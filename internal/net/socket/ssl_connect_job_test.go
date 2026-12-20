@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 type trackedTCPConn struct {
@@ -64,7 +65,12 @@ func TestSSLTransportFailureBeforeHandshake(t *testing.T) {
 			return raw, base.ERR_CONNECTION_RESET
 		},
 	}
-	conn, err := network.ConnectSSL(context.Background(), nil, nil, SSLSocketParams{})
+	client := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil)
+	client.Runner = testRunner(t)
+	conn, err := testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
+		return network.ConnectSSL(context.Background(), nil, client, SSLSocketParams{}, done)
+	})
+	client.Runner.Close()
 	if conn != nil || err != base.ERR_CONNECTION_RESET || calls != 1 || raw.closes != 1 {
 		t.Fatalf("connection %v, result %v, attempts %d, closes %d", conn, err, calls, raw.closes)
 	}
@@ -86,7 +92,17 @@ func TestSSLNestedTransportOwnership(t *testing.T) {
 			},
 		},
 	}
-	if err := j.doTransportConnect(); err != nil || j.nestedConnectJob.socket != raw || j.nestedSocket != nil {
+	j.Runner = testRunner(t)
+	done := make(chan error, 1)
+	j.Runner.Call(func() {
+		if rv := j.doTransportConnect(); rv != base.ERR_IO_PENDING {
+			done <- rv
+			return
+		}
+		// Stop between the two states to inspect the ownership transfer.
+		j.nestedConnectJob.Delegate = func(err error) { done <- err }
+	})
+	if err := <-done; err != nil || j.nestedConnectJob.socket != raw || j.nestedSocket != nil {
 		t.Fatalf("transport did not keep its socket until completion: %v", err)
 	}
 	if err := j.doTransportConnectComplete(nil); err != nil || j.nestedSocket != raw || j.nestedConnectJob.PassSocket() != nil {

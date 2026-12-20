@@ -271,12 +271,12 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 			}
 			m.receiving = nil
 			s.onProbeEvents(s.start)
-			if !path.validated || m.validator.retryTimer.IsZero() || s.reader == path.reader || string(path.pendingResponse) != "12345678" {
+			if !path.validated || !m.validator.retryTimer.isSet() || s.reader == path.reader || string(path.pendingResponse) != "12345678" {
 				t.Fatal("lost reverse challenge, write deadline, or original path")
 			}
 			if mode == "timeout" {
 				for i := 0; i <= maxPathValidationRetries; i++ {
-					s.onProbeEvents(m.validator.retryTimer)
+					m.validator.fireRetryTimer()
 				}
 				if !c.closed || m.validator.path != nil || s.reader == path.reader || s.err != nil {
 					t.Fatal("stalled write promoted or leaked a candidate")
@@ -305,10 +305,9 @@ func TestPortMigrationReaderYield(t *testing.T) {
 	for _, mode := range []string{"validating", "migrated"} {
 		t.Run(mode, func(t *testing.T) {
 			deadline := time.Now().Add(time.Hour)
-			timer := time.NewTimer(time.Hour)
-			defer timer.Stop()
+
 			m := new(clientMigration)
-			s := &Session{migration: m, wake: make(chan struct{}, 1)}
+			s := &Session{migration: m}
 			writer := new(chromiumPacketWriter)
 			var readers []*chromiumPacketReader
 			add := func() *pathValidationContext {
@@ -332,7 +331,7 @@ func TestPortMigrationReaderYield(t *testing.T) {
 						r.completed <- datagramRead{n: index + 1}
 					}
 				}
-				x := s.waitForCompletions(context.Background(), timer, deadline, false, initial.reader, writer, nil)
+				x := s.pollCompletions(initial.reader, writer, nil)
 				if !x.readReady || x.incoming.n < 1 || x.incoming.n > len(readers) {
 					t.Fatal("missing a ready datagram")
 				}

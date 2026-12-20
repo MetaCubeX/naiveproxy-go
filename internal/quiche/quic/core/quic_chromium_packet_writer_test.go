@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 )
 
@@ -34,18 +34,18 @@ func noBufferError() error {
 }
 
 func TestPacketWriterNoBuffers(t *testing.T) {
-	var writer chromiumPacketWriter
+	writer := chromiumPacketWriter{runner: chromium.NewSingleThreadTaskExecutor().TaskRunner()}
 	packet := []byte("datagram")
 	start := time.Unix(100, 0)
 	now := start
 	for i := 0; i < 12; i++ {
-		if !writer.maybeRetryAfterWriteError(noBufferError(), packet, now) {
+		if !writer.maybeRetryAfterWriteError(noBufferError(), packet) {
 			t.Fatalf("failed to buffer retry %d", i)
 		}
-		if !writer.isWriteBlocked() || !bytes.Equal(writer.packet, packet) || writer.retryAt.Sub(now) != time.Millisecond<<i {
+		if !writer.isWriteBlocked() || !bytes.Equal(writer.packet, packet) || !writer.retryTimer.IsRunning() || writer.retryTimer.GetCurrentDelay() != time.Millisecond<<i {
 			t.Fatalf("invalid retry %d: %+v", i, writer)
 		}
-		now = writer.retryAt
+		now = now.Add(writer.retryTimer.GetCurrentDelay())
 	}
 	if now.Sub(start) != 4095*time.Millisecond {
 		t.Fatal("incorrect retry budget", now.Sub(start))
@@ -59,7 +59,7 @@ func TestPacketWriterNoBuffers(t *testing.T) {
 		t.Fatal("did not buffer first error", err)
 	}
 	wire.write = func(p []byte) (int, error) { return len(p), nil }
-	if err := writer.writePacketToSocket(wire, writer.packet); err != nil || writer.isWriteBlocked() || writer.retryCount != 0 || !writer.retryAt.IsZero() {
+	if err := writer.writePacketToSocket(wire, writer.packet); err != nil || writer.isWriteBlocked() || writer.retryCount != 0 || writer.retryTimer.IsRunning() {
 		t.Fatal("did not clear retry state", err)
 	}
 	for _, tc := range []struct {
@@ -134,7 +134,7 @@ func TestPacketWriterDialBackoff(t *testing.T) {
 				return 0, noBufferError()
 			}}
 			cfg := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
-			_, err := dialTestClient(ctx, wire, cfg)
+			_, err := dialTestClient(t, ctx, wire, cfg)
 			switch op {
 			case "watchdog":
 				if !errors.Is(err, net.ErrClosed) {
@@ -175,14 +175,13 @@ func TestPacketWriterClose(t *testing.T) {
 		}
 		return 0, noBufferError()
 	}}
-	s, err := newSession(wire, nil, quic.SessionKey{}, false, cfg)
+	s, err := newSession(wire, newRunningSessionPool(t), testProxyKey(443), false, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s.cancel = cancel
-	go s.run(ctx)
+	s.startCryptoConnect(ctx)
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
@@ -325,14 +324,13 @@ func TestPacketWriterPendingCompletion(t *testing.T) {
 			defer a.Close()
 			close(wire.stall)
 			cfg := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
-			s, err := newSession(wire, nil, quic.SessionKey{}, false, cfg)
+			s, err := newSession(wire, newRunningSessionPool(t), testProxyKey(443), false, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			s.cancel = cancel
-			go s.run(ctx)
+			s.startCryptoConnect(ctx)
 			select {
 			case <-wire.entered:
 			case <-time.After(2 * time.Second):
@@ -416,8 +414,8 @@ func TestChromiumWriteErrorClosePolicy(t *testing.T) {
 			t.Fatal("second error replaced the first")
 		}
 	}
-	var writer chromiumPacketWriter
-	if !writer.maybeRetryAfterWriteError(base.ERR_NO_BUFFER_SPACE, []byte{1}, time.Now()) || !writer.isWriteBlocked() {
+	writer := chromiumPacketWriter{runner: chromium.NewSingleThreadTaskExecutor().TaskRunner()}
+	if !writer.maybeRetryAfterWriteError(base.ERR_NO_BUFFER_SPACE, []byte{1}) || !writer.isWriteBlocked() {
 		t.Fatal("pre-mapped error did not retry")
 	}
 }

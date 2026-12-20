@@ -59,7 +59,7 @@ func (st *Stream) DetachHandle(err error) {
 	}
 	st.handleErr = err
 	signalChannel(&st.readReady)
-	signalChannel(&st.writeReady)
+	st.notifyWriteReady()
 }
 
 // QuicChromiumClientStream::Handle has one outstanding write_callback_.
@@ -108,25 +108,49 @@ func (st *Stream) proxyWriteStopped() bool {
 	return ok && e.Remote
 }
 
-// WaitForWriteDrain implements the no-buffered-data completion condition
-// of QuicChromiumClientStream::WriteStreamData. Delivery acknowledgements
-// are not required. SetWriteDeadline interrupts an outstanding wait.
+// QuicChromiumClientStream::WriteStreamData completes when the transport
+// has consumed the last buffered byte. It does not wait for an ACK.
+func (st *Stream) writeDrainResult() (bool, error) {
+	if st.takeWriteCompletion() {
+		return true, nil
+	}
+	if err := st.writeError(); err != nil && (st.writeCallback != writeCallbackPending || !st.proxyWriteStopped()) {
+		return true, err
+	}
+	if err := st.session.err; err != nil {
+		return true, err
+	}
+	return !st.hasBufferedData(), nil
+}
+
+// OnWriteDrained takes a posting function. It runs under the transport
+// lock and must enqueue the continuation without entering the stream.
+func (st *Stream) OnWriteDrained(post func(error)) {
+	s := st.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st.postWriteComplete = post
+	st.notifyWriteReady()
+}
+
+func (st *Stream) notifyWriteReady() {
+	signalChannel(&st.writeReady)
+	if post := st.postWriteComplete; post != nil {
+		if ready, err := st.writeDrainResult(); ready {
+			st.postWriteComplete = nil
+			post(err)
+		}
+	}
+}
+
+// WaitForWriteDrain is the blocking net.Conn adapter.
 func (st *Stream) WaitForWriteDrain() error {
 	s := st.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for {
-		if st.takeWriteCompletion() {
-			return nil
-		}
-		if err := st.writeError(); err != nil && (st.writeCallback != writeCallbackPending || !st.proxyWriteStopped()) {
+		if ready, err := st.writeDrainResult(); ready {
 			return err
-		}
-		if s.err != nil {
-			return s.err
-		}
-		if !st.hasBufferedData() {
-			return nil
 		}
 		if expired(st.writeDeadline, time.Now()) {
 			return os.ErrDeadlineExceeded

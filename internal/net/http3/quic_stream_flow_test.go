@@ -10,7 +10,6 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qh "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/http"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
@@ -266,17 +265,19 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 	}
 	// Drive onConnectionClosed explicitly. The packet loop must be free to
 	// deliver any remaining DATA under s.mu until the transport has stopped.
-	conn, err := (*core.QuicSessionPool)(nil).NewClientSession(udp, quic.SessionKey{}, false, p.client.ForServer("proxy.example", p.port))
+	pool := testSessionPool(t)
+	conn, err := pool.NewClientSession(udp, quic.SessionKey{}, false, p.client.ForServer("proxy.example", p.port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	s := newClientSession(conn, nil, quic.SessionAliasKey{}, cryptoClientConfigHandle{})
+	s.runner = pool.Runner
 	if err := s.initialize(); err != nil {
 		t.Fatal(err)
 	}
 	conn.StartReading()
-	if err := conn.CryptoConnect(p.ctx); err != nil {
+	if err := s.cryptoConnectAndWait(p.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.Activate(); err != nil {
@@ -302,7 +303,7 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 		t.Error("HTTP/3 done with live body fragments and QPACK observer")
 	default:
 	}
-	go s.onConnectionClosed()
+	pool.Runner.PostTask(s.onConnectionClosed)
 	select {
 	case <-s.Done():
 	case <-time.After(2 * time.Second):

@@ -218,8 +218,8 @@ func (st *Stream) onHeadersReceived(responseHeaders *common.HttpHeaderBlock) {
 			return
 		}
 		st.responseState = readyForDataOrTrailers
-		// A concurrent net.Conn.Read may deliver the peer's response between
-		// Write accepting the HEADERS and the writer reacquiring session.mu.
+		// A host read may report a reply before the HEADERS write callback
+		// reaches the network sequence.
 		if st.ioState == stateIdle && st.session.inFlightWriteStream == st &&
 			st.session.inFlightWriteFrameType == decoder.Headers {
 			st.ioState = stateOpen
@@ -450,8 +450,7 @@ func (st *Stream) saveResponseHeaders(responseHeaders *common.HttpHeaderBlock) {
 	if st.delegate == nil {
 		return
 	}
-	// The framer transferred this block to OnHeaders. Give it to the Go
-	// waiter, which converts it after this callback. RST_STREAM reads the
-	// stream's private clone, since even Value() can populate a cache.
+	// RST_STREAM may inspect the private copy after the delegate consumes
+	// the original block. Even Value() can populate a header cache.
 	st.delegate.onHeadersReceived(responseHeaders)
 }

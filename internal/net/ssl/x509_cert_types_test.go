@@ -77,7 +77,7 @@ func TestCertificateEntryBeforeVerify(t *testing.T) {
 	const host = "proxy.example"
 	// Pass the raw chain directly to the verifier to isolate the entry check.
 	done := make(chan error, 1)
-	_, err = v.VerifyCachedCertificateAsync(ctx, &cert.X509Certificate{CertBuffers: [][]byte{bad}}, host, nil, nil, func() time.Time { return now },
+	_, err = v.Verify(ctx, &cert.X509Certificate{CertBuffers: [][]byte{bad}}, host, nil, nil, func() time.Time { return now },
 		func(_ cert.CertVerifyResult, err error) { done <- err })
 	if err != base.ERR_IO_PENDING {
 		t.Fatalf("cache miss: %v", err)

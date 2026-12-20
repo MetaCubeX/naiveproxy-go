@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
@@ -51,10 +52,10 @@ type idleSocket struct {
 type callbackResultPair struct {
 	handle *ClientSocketHandle
 	result error
-	next   *callbackResultPair
 }
 
 type Pool struct {
+	runner            *chromium.SingleThreadTaskRunner
 	socketSoftCap     int
 	poolExpandability socketPoolExpandability
 
@@ -66,21 +67,14 @@ type Pool struct {
 	maxSocketsPerGroup    int
 	usedIdleSocketTimeout time.Duration
 
-	mu                 sync.Mutex
-	jobs               sync.WaitGroup
-	closed             bool
-	toClose            []StreamSocket
-	lastPostedCallback *callbackResultPair
+	jobs    sync.WaitGroup
+	closed  bool
+	toClose []StreamSocket
 }
 
-func NewPool(socketSoftCap, maxSocketsPerGroup int) *Pool {
-	return NewPoolWithUsedIdleTimeout(socketSoftCap, maxSocketsPerGroup, usedIdleSocketTimeout)
-}
-
-// NewPoolWithUsedIdleTimeout sets the lifetime of idle, previously used
-// sockets for this pool. The proxy has no unused preconnect sockets.
-func NewPoolWithUsedIdleTimeout(socketSoftCap, maxSocketsPerGroup int, usedIdleTimeout time.Duration) *Pool {
+func newPool(runner *chromium.SingleThreadTaskRunner, socketSoftCap, maxSocketsPerGroup int, usedIdleTimeout time.Duration) *Pool {
 	return &Pool{
+		runner:                runner,
 		socketSoftCap:         socketSoftCap,
 		maxSocketsPerGroup:    maxSocketsPerGroup,
 		usedIdleSocketTimeout: usedIdleTimeout,
@@ -88,38 +82,36 @@ func NewPoolWithUsedIdleTimeout(socketSoftCap, maxSocketsPerGroup int, usedIdleT
 	}
 }
 
-// The handle holds p.mu until its synchronous result or asynchronous
-// callback has been installed.
-func (p *Pool) requestSocket(id GroupID, request *Request) (error, bool) {
+func (p *Pool) requestSocket(id GroupID, request *Request) error {
 	if p.closed {
-		return net.ErrClosed, false
+		return net.ErrClosed
 	}
 	p.cleanupIdleSockets(false)
-	rv, stalled := p.requestSocketInternal(id, request)
+	rv := p.requestSocketInternal(id, request)
 	if rv == base.ERR_IO_PENDING {
 		g := p.getOrCreateGroup(id)
 		request.handle.group = g
 		g.insertUnboundRequest(request)
 	}
-	return rv, stalled
+	return rv
 }
 
 // No preconnect requests or layered socket pools are registered. A host
 // job is always asynchronous. An idle match completes synchronously.
-func (p *Pool) requestSocketInternal(id GroupID, request *Request) (rv error, stalled bool) {
+func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
 	p.updateExpandabilityBeforeAllocation()
 	_, g := p.findGroup(id)
 	if g != nil {
 		if p.assignIdleSocketToRequest(request, g) {
-			return nil, false
+			return nil
 		}
 		if !g.hasAvailableSocketSlot(p.maxSocketsPerGroup) && request.respectLimits {
-			return base.ERR_IO_PENDING, true
+			return base.ERR_IO_PENDING
 		}
 	}
 	if p.expandability() == capped && request.respectLimits {
 		if p.idleSocketCount == 0 {
-			return base.ERR_IO_PENDING, true
+			return base.ERR_IO_PENDING
 		}
 		for p.idleSocketCount > 0 {
 			if !p.closeOneIdleSocketExceptInGroup(g) {
@@ -131,7 +123,7 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) (rv error, st
 			}
 		}
 		if p.expandability() == capped {
-			return base.ERR_IO_PENDING, true
+			return base.ERR_IO_PENDING
 		}
 	}
 	g = p.getOrCreateGroup(id)
@@ -142,7 +134,7 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) (rv error, st
 	}
 	g.addJob(connectJob)
 	p.connectingSocketCount++
-	return base.ERR_IO_PENDING, false
+	return base.ERR_IO_PENDING
 }
 
 // Every socket here has sent a CONNECT or preamble. There is no unused
@@ -168,7 +160,6 @@ func (p *Pool) assignIdleSocketToRequest(request *Request, g *group) bool {
 	return false
 }
 
-// ClientSocketHandle serializes cancellation and completion under p.mu.
 func (p *Pool) cancelRequest(handle *ClientSocketHandle, cancelConnectJob bool) bool {
 	g := handle.group
 	if pending := p.pendingCallbackMap[handle]; pending != nil {
@@ -205,9 +196,8 @@ func (p *Pool) cancelRequest(handle *ClientSocketHandle, cancelConnectJob bool) 
 }
 
 func (p *Pool) CloseIdleSockets() {
-	p.mu.Lock()
 	p.cleanupIdleSockets(true)
-	p.unlock()
+	p.closeRetiredSockets()
 }
 
 func (p *Pool) socketsInUse() int {
@@ -337,7 +327,7 @@ func (p *Pool) processPendingRequest(g *group) {
 	if g.idleSockets.Len() == 0 && !g.canUseAdditionalSocketSlot(p.maxSocketsPerGroup) {
 		return
 	}
-	rv, _ := p.requestSocketInternal(g.id, nextRequest)
+	rv := p.requestSocketInternal(g.id, nextRequest)
 	if rv != base.ERR_IO_PENDING {
 		request := g.popNextUnboundRequest()
 		if g.isEmpty() {

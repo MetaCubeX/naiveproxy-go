@@ -197,7 +197,7 @@ func (a *socketBIOAdapter) Write(in []byte) (int, error) {
 
 	if a.writeInterruptsRead(a.writeErr) && a.reading {
 		// Defer synchronous write errors until BIOWrite has returned.
-		go a.callOnReadReady()
+		a.owner.postTask(a.callOnReadReady)
 	}
 	return bytesCopied, nil
 }
@@ -258,9 +258,11 @@ func (a *socketBIOAdapter) onSocketWriteComplete(size int, epoch uint64, n int, 
 	a.handleSocketWriteResult(size, epoch, n, err)
 	result := a.writeErr // SocketWrite may fail synchronously on the next chunk.
 	a.socketWrite()
-	if c.alertDone != nil {
+	if c.alertPending {
 		if a.writeUsed == 0 || a.writeErr != nil {
-			close(c.alertDone)
+			c.alertPending = false
+			c.changed.Broadcast()
+			c.doConnectCallback(c.connectErr)
 		}
 		return
 	}

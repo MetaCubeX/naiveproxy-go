@@ -20,7 +20,7 @@ func TestPoolManager(t *testing.T) {
 		{base.DirectProxyChain(), 256, 6},
 		{proxy, 128, 6},
 	} {
-		m := NewPoolManager(PoolLimits{})
+		m := NewPoolManager(testRunner(t), PoolLimits{})
 		m.CloseIdleSockets()
 		if m.pool != nil {
 			t.Fatal("cleanup created the first pool")
@@ -34,9 +34,7 @@ func TestPoolManager(t *testing.T) {
 		}
 		s := new(poolSocket)
 		s.idle.Store(true)
-		p.mu.Lock()
 		p.addIdleSocket(s, p.getOrCreateGroup(preamble(1)))
-		p.mu.Unlock()
 		m.CloseIdleSockets()
 		if s.closed.Load() != 1 {
 			t.Fatal("retained an idle socket")
@@ -48,7 +46,7 @@ func TestPoolManager(t *testing.T) {
 		}
 	}
 
-	m := NewPoolManager(PoolLimits{})
+	m := NewPoolManager(testRunner(t), PoolLimits{})
 	m.MaxSocketsPerProxyChain = 2
 	m.UsedIdleSocketTimeout = time.Minute
 	var pools [20]*Pool
@@ -57,7 +55,7 @@ func TestPoolManager(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			pools[i] = m.GetSocketPool(proxy)
+			m.runner.Call(func() { pools[i] = m.GetSocketPool(proxy) })
 		}(i)
 	}
 	wg.Wait()

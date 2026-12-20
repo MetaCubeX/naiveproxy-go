@@ -8,6 +8,7 @@ package naive
 import (
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
@@ -62,7 +63,11 @@ func buildURLRequestContext(config Config, limits socket.PoolLimits, context htt
 
 // NewProxy builds the request context and network session for a single client.
 func NewProxy(config Config, sessionContext http.NetworkSessionContext) *Proxy {
+	ioTaskExecutor := chromium.NewSingleThreadTaskExecutor()
 	limits := normalSocketPoolLimits()
+	sessionContext.Runner = ioTaskExecutor.TaskRunner()
 	context := buildURLRequestContext(config, limits, sessionContext)
-	return newNaiveProxy(config, context)
+	proxy := newNaiveProxy(config, context)
+	go ioTaskExecutor.Run()
+	return proxy
 }

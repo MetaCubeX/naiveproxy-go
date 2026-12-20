@@ -18,6 +18,8 @@ import (
 // The connection owns packet parsing, keys, recovery and alarms. It
 // dispatches stream and handshake events to its QuicSession visitor.
 type quicConnection struct {
+	alarmFactory                      quicChromiumAlarmFactory
+	alarms                            alarmMultiplexer
 	framer                            *quicFramer
 	writer                            *chromiumPacketWriter
 	selfAddress                       netip.AddrPort
@@ -161,6 +163,7 @@ func (conn *quicConnection) getLimitedMaxPacketSize(suggestedMaxPacketSize uint6
 }
 
 func (conn *quicConnection) cancelAllAlarms() {
+	conn.alarms.cancelAllAlarms()
 	// The ACK alarm is derived from the deadlines of the three spaces.
 	for i := range conn.received.receivedPacketManagers {
 		conn.received.receivedPacketManagers[i].ackTimeout = time.Time{}
@@ -180,7 +183,7 @@ func (conn *quicConnection) closeConnection(dst []byte, now time.Time) [][]byte 
 	if frame, ok := conn.err.(*ConnectionError); ok && !frame.Remote && !conn.silent {
 		if !conn.writer.isWriteBlocked() {
 			datagrams = conn.sendConnectionClosePacket(frame, dst, now)
-		} else if conn.creator.hasPendingFrames() && conn.writer.retryAt.IsZero() {
+		} else if conn.creator.hasPendingFrames() && !conn.writer.retryTimer.IsRunning() {
 			// A previous UDP submission still owns dst. Preserve the packet
 			// already under construction without waiting for a socket retry.
 			datagrams = conn.sendConnectionClosePacket(frame, nil, now)
@@ -193,6 +196,7 @@ func (conn *quicConnection) closeConnection(dst []byte, now time.Time) [][]byte 
 func (conn *quicConnection) tearDownLocalConnectionState() {
 	conn.visitor.onChromiumConnectionClosed()
 	conn.cancelAllAlarms()
+	conn.peerIssuedCIDManager.retireConnectionIDAlarm.cancel()
 	conn.peerIssuedCIDManager = peerIssuedConnectionIDManager{}
 
 	// Stream handles may outlive the socket. Drop borrowed packet storage
@@ -377,7 +381,6 @@ func (conn *quicConnection) createCurrentOneRTTEncrypter() *packetCrypter {
 
 func (conn *quicConnection) onPeerIssuedConnectionIDRetired() {
 	m := &conn.peerIssuedCIDManager
-	m.retireConnectionIDAlarm = time.Time{}
 	// Replace the default path's ID before the alternative path's ID.
 	cid := conn.creator.serverID
 	if !cid.isEmpty() && !m.isConnectionIDActive(cid) {
@@ -413,6 +416,6 @@ func (conn *quicConnection) retirePeerIssuedConnectionIDsNoLongerOnPath() {
 
 func (conn *quicConnection) createConnectionIDManager() {
 	if !conn.creator.serverID.isEmpty() {
-		conn.peerIssuedCIDManager.initialize(conn.creator.serverID, minNumOfActiveConnectionIDs)
+		conn.peerIssuedCIDManager.initialize(conn.creator.serverID, minNumOfActiveConnectionIDs, conn.alarmFactory, conn.visitor.onRetireConnectionIDAlarm)
 	}
 }

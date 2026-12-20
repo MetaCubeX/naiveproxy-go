@@ -135,7 +135,8 @@ func (s *Session) planToCheckPingStatus() {
 		return
 	}
 	lastCheckTime := s.timeFunc()
-	s.checkPingStatusTimer = time.AfterFunc(hungInterval, func() { s.checkPingStatus(lastCheckTime) })
+	// Cancel the handle on drain in place of the session's weak pointer.
+	s.checkPingStatusTimer = s.runner.PostCancelableDelayedTask(func() { s.checkPingStatus(lastCheckTime) }, hungInterval)
 }
 
 func (s *Session) checkPingStatus(lastCheckTime time.Time) {
@@ -152,7 +153,7 @@ func (s *Session) checkPingStatus(lastCheckTime time.Time) {
 		return
 	}
 	delay := s.lastReadTime.Add(hungInterval).Sub(now)
-	s.checkPingStatusTimer = time.AfterFunc(delay, func() { s.checkPingStatus(now) })
+	s.checkPingStatusTimer = s.runner.PostCancelableDelayedTask(func() { s.checkPingStatus(now) }, delay)
 }
 
 // The BufferedFramer callbacks run synchronously in doReadComplete under s.mu.

@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
-	"sync"
 	"testing"
 	"time"
 
@@ -73,7 +72,7 @@ func TestChromiumSpdySendFlow(t *testing.T) {
 		t.Helper()
 		s := &Session{sessionSendWindowSize: window, streamInitialSendWindowSize: initial,
 			activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
-		s.writeReady = sync.NewCond(&s.mu)
+		s.runner = newManualRunner()
 		s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
 		s.bufferedSpdyFramer.SetVisitor(s)
 		in.WriteByte('F')

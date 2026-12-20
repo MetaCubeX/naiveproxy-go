@@ -35,10 +35,11 @@ type filterSourceStream struct {
 	inputBuffer          []byte
 	drainableInputBuffer netbase.DrainableIOBuffer
 	outputBuffer         []byte
+	callback             func(int, error)
 	upstreamEndReached   bool
 }
 
-func (s *filterSourceStream) ReadData(outputBuffer []byte) (int, error) {
+func (s *filterSourceStream) ReadData(outputBuffer []byte, callback func(int, error)) (int, error) {
 	if len(outputBuffer) == 0 {
 		return 0, nil
 	}
@@ -49,10 +50,22 @@ func (s *filterSourceStream) ReadData(outputBuffer []byte) (int, error) {
 		s.nextState = stateFilterData
 	}
 	s.outputBuffer = outputBuffer
-	n, err := s.doLoop()
-	// The blocking read also completes OnIOComplete's buffer hand-off.
-	s.outputBuffer = nil
+	n, err := s.doLoop(0, nil)
+	if err == netbase.ERR_IO_PENDING {
+		s.callback = callback
+	} else {
+		s.outputBuffer = nil
+	}
 	return n, err
+}
+
+func (s *filterSourceStream) onIOComplete(n int, err error) {
+	n, err = s.doLoop(n, err)
+	if err != netbase.ERR_IO_PENDING {
+		callback := s.callback
+		s.callback, s.outputBuffer = nil, nil
+		callback(n, err)
+	}
 }
 
 // The entries of kEncodingMap in the order used by MakeFixedFlatMap.
@@ -126,9 +139,7 @@ func CreateDecodingSourceStream(upstream SourceStream, types []SourceStreamType)
 	return upstream
 }
 
-func (s *filterSourceStream) doLoop() (int, error) {
-	var n int
-	var err error
+func (s *filterSourceStream) doLoop(n int, err error) (int, error) {
 	for {
 		state := s.nextState
 		s.nextState = stateNone
@@ -142,7 +153,7 @@ func (s *filterSourceStream) doLoop() (int, error) {
 		default:
 			return 0, netbase.ERR_UNEXPECTED
 		}
-		if s.nextState == stateNone {
+		if err == netbase.ERR_IO_PENDING || s.nextState == stateNone {
 			return n, err
 		}
 	}
@@ -150,7 +161,7 @@ func (s *filterSourceStream) doLoop() (int, error) {
 
 func (s *filterSourceStream) doReadData() (int, error) {
 	s.nextState = stateReadDataComplete
-	return s.upstream.ReadData(s.inputBuffer)
+	return s.upstream.ReadData(s.inputBuffer, s.onIOComplete)
 }
 
 func (s *filterSourceStream) doReadDataComplete(n int, err error) error {

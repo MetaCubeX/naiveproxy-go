@@ -86,12 +86,11 @@ func newSSLClientSocket(clientContext *ClientContext, conn net.Conn, hostAndPort
 	return c
 }
 
-// Connect starts the TLS client handshake on the connected stream.
-func (c *Conn) Connect(ctx context.Context) error {
+func (c *Conn) Connect(ctx context.Context, callback func(error)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		panic("SSLClientSocketImpl: Connect after Disconnect")
+		return net.ErrClosed
 	}
 	if c.bio.Conn == nil {
 		return errors.New("naive: missing TLS transport")
@@ -105,7 +104,19 @@ func (c *Conn) Connect(ctx context.Context) error {
 	if _, err := c.init(ctx, clientSSLContext); err != nil {
 		return err
 	}
-	return c.connectAndWaitLocked(ctx)
+
+	c.connecting = true
+	c.tls.SetConnectState()
+	c.nextHandshakeState = stateHandshake
+	rv := c.doHandshakeLoop(nil)
+	if rv != base.ERR_IO_PENDING {
+		rv = c.finishHandshake(rv)
+	}
+	if rv == base.ERR_IO_PENDING && callback != nil {
+		c.connectCallback = callback
+		c.stopWatching = c.context.Runner.WatchCancellation(ctx, c.onConnectCanceled)
+	}
+	return rv
 }
 
 // GetECHRetryConfigs is only called on ERR_ECH_NOT_NEGOTIATED.
@@ -115,34 +126,19 @@ func (c *Conn) GetECHRetryConfigs() []byte {
 	return append([]byte{}, c.tls.GetECHRetryConfigs()...)
 }
 
-// Keep initialization and the first handshake step on the same socket
-// sequence. Only the wait for a pending host operation releases the lock.
-func (c *Conn) connectAndWaitLocked(ctx context.Context) error {
-	c.connecting = true
-	c.connectDone = make(chan struct{})
-	c.tls.SetConnectState()
-	c.nextHandshakeState = stateHandshake
-	rv := c.doHandshakeLoop(nil)
-	if rv != base.ERR_IO_PENDING {
-		c.doConnectCallback(rv)
-	}
-	return c.waitForConnect(ctx)
-}
-
 func (c *Conn) disconnect() {
 	c.closed = true
+	c.cancelConnectCallback()
 	if c.certVerifierRequest != nil {
 		c.certVerifierRequest()
 		c.certVerifierRequest = nil
 	}
 	c.bio.discardBuffers()
 	if c.connecting {
-		c.connecting = false
 		c.connectErr = net.ErrClosed
-		close(c.connectDone)
-	} else if c.alertDone != nil && c.bio.writing {
-		close(c.alertDone)
+		c.connecting = false
 	}
+	c.alertPending = false
 	c.cancelReadIfReady()
 	if c.userRead.pending {
 		c.userRead = socketOperation{err: net.ErrClosed}
@@ -411,8 +407,8 @@ func (c *Conn) doHandshakeComplete(result error) error {
 	c.falseStart = c.tls.Version() < bssl.TLS13 && !c.tls.DidResume() && c.tls.InFalseStart()
 	c.completedConnect = true
 	c.nextHandshakeState = stateNone
-	if !c.disablePostHandshakePeekForTesting && !c.proxyConnectPending {
-		go c.postHandshakePeek()
+	if !c.disablePostHandshakePeekForTesting {
+		c.postTask(c.postHandshakePeek)
 	}
 	return nil
 }
@@ -444,13 +440,15 @@ func (c *Conn) verifyCert(ctx context.Context, chain [][]byte, ocsp, scts []byte
 	c.serverCertSeen = true
 	verifyCtx, cancel := context.WithCancel(ctx)
 	c.certVerifierRequest = cancel
-	_, c.certVerificationResult = c.context.verifier.VerifyCachedCertificateAsync(verifyCtx, peer, hostname, ocsp, scts, c.context.certificateTime,
+	_, c.certVerificationResult = c.context.verifier.Verify(verifyCtx, peer, hostname, ocsp, scts, c.context.certificateTime,
 		func(_ cert.CertVerifyResult, err error) {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if !c.closed && verifyCtx.Err() == nil {
-				c.onVerifyComplete(err)
-			}
+			c.dispatch(func() {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				if !c.closed && verifyCtx.Err() == nil {
+					c.onVerifyComplete(err)
+				}
+			})
 		})
 	return c.handleVerifyResult()
 }
@@ -475,10 +473,21 @@ func (c *Conn) handleVerifyResult() error {
 	return result
 }
 
+func (c *Conn) doConnectCallback(rv error) {
+	if callback := c.connectCallback; callback != nil {
+		c.cancelConnectCallback()
+		c.mu.Unlock()
+		callback(rv)
+		c.mu.Lock()
+	}
+}
+
 func (c *Conn) onHandshakeIOComplete(result error) {
 	rv := c.doHandshakeLoop(result)
 	if rv != base.ERR_IO_PENDING {
-		c.doConnectCallback(rv)
+		if rv = c.finishHandshake(rv); rv != base.ERR_IO_PENDING {
+			c.doConnectCallback(rv)
+		}
 	}
 }
 
@@ -583,11 +592,8 @@ func (c *Conn) retryAllOperations() {
 	}
 	if c.nextHandshakeState == stateHandshake {
 		c.onHandshakeIOComplete(nil)
-	} else if c.connectErr != nil {
-		return
 	}
-	// The nested Connect callback may still perform synchronous I/O.
-	if c.proxyConnectPending {
+	if c.closed || c.connectErr != nil {
 		return
 	}
 
@@ -606,21 +612,33 @@ func (c *Conn) retryAllOperations() {
 	}
 
 	var ready func(error)
+	var readDone, writeDone func(int, error)
 	if !bssl.WantsIO(errRead) {
+		readDone = c.userRead.complete
 		ready = c.doReadCallback(rvRead, errRead)
 	}
 	if !bssl.WantsIO(errWrite) {
+		writeDone = c.userWrite.complete
 		c.doWriteCallback(rvWrite, errWrite)
 	}
 	c.changed.Broadcast()
 
-	// Both blocking calls must own their results before releasing the
-	// socket lock. The readiness callback may immediately read, write or
-	// disconnect. This already runs on a transport completion.
-	if ready != nil {
+	// SSLClientSocketImpl::RetryAllOperations delivers the read first.
+	// Detach both results before the delegate can submit its next operation.
+	if ready != nil || readDone != nil || writeDone != nil {
 		c.mu.Unlock()
-		defer c.mu.Lock()
-		ready(errRead)
+		if ready != nil {
+			ready(errRead)
+		}
+		if readDone != nil {
+			readDone(rvRead, errRead)
+		}
+		c.mu.Lock()
+		if writeDone != nil && !c.closed {
+			c.mu.Unlock()
+			writeDone(rvWrite, errWrite)
+			c.mu.Lock()
+		}
 	}
 }
 

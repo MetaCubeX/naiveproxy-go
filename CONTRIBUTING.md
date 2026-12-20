@@ -43,22 +43,35 @@ Keep branches in the same order, including early returns, error handling,
 numeric widths and rounding. Separate checks that can change independently
 upstream should remain easy to compare.
 
-The host supplies dialing, DNS, clocks, cancellation and blocking I/O.
-Keep those adaptations near their interfaces. Explain which callback a
-goroutine replaces and who owns pending buffers or state. Leave protocol
-decisions in the corresponding protocol code. Document any deliberate
-difference next to the decision it affects.
+Keep blocking host I/O outside the client's
+[network sequence](internal/base/single_thread_task_executor.go). A synchronous result
+continues the current state machine immediately. Only `ERR_IO_PENDING`
+arms a completion callback. Return host results to the owning queue and
+invalidate outstanding callbacks when their owner disconnects. Use
+`PostTask` to yield. Calling `Call` from a task on the same runner would
+wait for itself.
+
+Keep scheduling policy in the matching Chromium source units. Timers
+belong on the owning sequence. Use the explicit task runner where the
+original obtains the current default. The client uses a single queue at
+the default priority and an outer run loop. The [Go pump](internal/base/message_pump_io.go)
+provides waits and wake-ups. [Host bindings](internal/base/single_thread_task_runner_io.go)
+handle cancellation, blocking cleanup and shutdown.
 
 For example, [naive_connection.go](internal/net/tools/naive/naive_connection.go)
-controls forwarding and disconnect decisions. The adjacent
-[naive_connection_io.go](internal/net/tools/naive/naive_connection_io.go)
-runs the two directions of blocking I/O. Follow that split when extending
-the relay.
+owns both forwarding directions and decides when to disconnect. The
+adjacent [naive_connection_io.go](internal/net/tools/naive/naive_connection_io.go)
+binds those callbacks to the application socket and transport. Keep
+pending buffer ownership explicit and explain deliberate differences
+next to the decision they affect.
 
 ### Source map
 
 | Upstream file | Go entry points |
 | --- | --- |
+| `base/task/single_thread_task_executor.cc` | [Executor setup](internal/base/single_thread_task_executor.go), [proxy startup](internal/net/tools/naive/naive_proxy_bin.go) |
+| `base/task/sequence_manager/` | [Task queue](internal/base/task_queue_impl.go), [selection](internal/base/task_queue_selector.go), [sequence manager](internal/base/sequence_manager_impl.go), [controller](internal/base/thread_controller_with_message_pump_impl.go) |
+| `base/timer/timer.cc` | [One-shot and repeating timers](internal/base/timer.go) |
 | `net/tools/naive/naive_proxy_bin.cc` | [Session setup and credentials](internal/net/tools/naive/naive_proxy_bin.go), [TLS configuration service](internal/net/ssl/naive_proxy_bin.go) |
 | `net/quic/quic_session_pool.cc` | [HTTP/3 pool and aliases](internal/net/http3/quic_session_pool.go), [TLS configuration](internal/net/ssl/quic_session_pool.go), [transport setup](internal/quiche/quic/core/quic_session_pool.go) |
 | `net/quic/quic_chromium_client_session.cc` | [Streams and handles](internal/net/http3/quic_chromium_client_session.go), [handshake and stream limits](internal/quiche/quic/core/quic_chromium_client_session.go), [migration](internal/quiche/quic/core/quic_chromium_client_session_path.go), [TLS options](internal/net/ssl/quic_chromium_client_session.go) |

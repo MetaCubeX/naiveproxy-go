@@ -23,20 +23,10 @@ func TestCloseIdleWithPendingRequest(t *testing.T) {
 	s, _ := pipeSession(t, settings)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	queued, done := make(chan struct{}), make(chan error, 1)
+	done := make(chan error, 1)
 	request := s.NewStreamRequest()
-	s.pool.CloseCurrentIdleSessions()
-	if !s.CanOpenStream() {
-		t.Fatal("drained a reservation before RequestStream")
-	}
-	go func() {
-		err := request.StartRequest(ctx, spdy.DefaultPriority, func() { close(queued) })
-		done <- err
-	}()
-	select {
-	case <-queued:
-	case <-ctx.Done():
-		t.Fatal("stream never queued")
+	if rv := request.StartRequest(ctx, spdy.DefaultPriority, func(err error) { done <- err }); rv != base.ERR_IO_PENDING {
+		t.Fatalf("stream request returned %v", rv)
 	}
 	s.pool.CloseCurrentIdleSessions()
 	s.pool.CloseCurrentIdleSessions()
@@ -75,7 +65,7 @@ func (c *checkingSocket) PeerApplicationSettings() []byte {
 }
 
 func TestPostInsertionChecks(t *testing.T) {
-	pool := NewSessionPool(serverproperties.NewServerProperties())
+	pool := testSessionPool(t, serverproperties.NewServerProperties())
 	key := SessionKey{HostPortPair: base.HostPortPair{Host: "proxy.test", Port: 443}, ProxyChain: base.DirectProxyChain(), NetworkAnonymizationKey: base.CreateTransient()}
 	var framer wire.Framer
 	badSettings := framer.SerializeSettings(&wire.SettingsIR{IsAck: true})
@@ -129,7 +119,7 @@ func TestPostInsertionChecks(t *testing.T) {
 }
 
 func TestAlpsSettingCanDrainInsertedSession(t *testing.T) {
-	pool := NewSessionPool(serverproperties.NewServerProperties())
+	pool := testSessionPool(t, serverproperties.NewServerProperties())
 	defer pool.CloseAllSessions()
 	client, peer := net.Pipe()
 	defer peer.Close()
@@ -150,23 +140,19 @@ func TestAlpsSettingCanDrainInsertedSession(t *testing.T) {
 	}
 }
 
-func TestCanceledStreamReservations(t *testing.T) {
+func TestCanceledStreamRequests(t *testing.T) {
 	s, _ := pipeSession(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	requests := []spdy.StreamRequest{s.NewStreamRequest(), s.NewStreamRequest()}
 	for _, r := range requests {
-		s.pool.CloseCurrentIdleSessions()
-		if !s.CanOpenStream() {
-			t.Fatal("drained while a reservation remained")
-		}
 		if err := r.StartRequest(ctx, spdy.DefaultPriority, nil); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 	}
 	s.pool.CloseCurrentIdleSessions()
 	if s.CanOpenStream() {
-		t.Fatal("canceled requests leaked their reservations")
+		t.Fatal("canceled requests kept an idle session alive")
 	}
 }
 

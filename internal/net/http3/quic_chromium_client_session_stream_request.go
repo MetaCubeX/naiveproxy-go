@@ -25,16 +25,21 @@ type streamRequest struct {
 	session   *SessionHandle
 	stream    *quicProxyClientSocket
 	nextState streamRequestState
+	callback  func(error)
 
 	transport core.StreamRequest
 }
 
-func (r *streamRequest) startRequest() error {
+func (r *streamRequest) startRequest(callback func(error)) error {
 	if !r.session.IsConnected() {
 		return base.ERR_CONNECTION_CLOSED
 	}
 	r.nextState = stateWaitForConfirmation
-	return r.doLoop(nil)
+	rv := r.doLoop(nil)
+	if rv == base.ERR_IO_PENDING {
+		r.callback = callback
+	}
+	return rv
 }
 
 func (r *streamRequest) releaseStream() *quicProxyClientSocket {
@@ -44,6 +49,25 @@ func (r *streamRequest) releaseStream() *quicProxyClientSocket {
 	stream := r.stream
 	r.stream = nil
 	return stream
+}
+
+func (r *streamRequest) onRequestCompleteSuccess(stream *quicProxyClientSocket) {
+	r.stream = stream
+	if r.callback != nil {
+		r.doCallback(nil)
+	}
+}
+
+func (r *streamRequest) onRequestCompleteFailure(rv error) {
+	// PostComplete already deferred the transport callback to avoid re-entry.
+	r.doCallback(rv)
+}
+
+func (r *streamRequest) doCallback(rv error) {
+	if callback := r.callback; callback != nil {
+		r.callback = nil
+		callback(rv)
+	}
 }
 
 func (r *streamRequest) doLoop(rv error) error {
@@ -91,6 +115,7 @@ func (r *streamRequest) doWaitForConfirmationComplete(rv error) error {
 
 func (r *streamRequest) doRequestStream() error {
 	r.nextState = stateRequestStreamComplete
+	r.transport.PostComplete = r.postComplete
 	return r.session.tryCreateStream(r)
 }
 

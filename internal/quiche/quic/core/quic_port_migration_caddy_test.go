@@ -56,7 +56,7 @@ https://:%d {
 }
 `, port)
 	})
-	return &interopServer{pool: newTestSessionPool(), key: testProxyKey(port), c: ssl.NewClientContext(ssl.NewNaiveConfigService(), v).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}, "another.example": {}}), port: port}
+	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: ssl.NewClientContext(ssl.NewNaiveConfigService(), v).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}, "another.example": {}}), port: port}
 }
 
 func expectSourcePort(t *testing.T, s *Session, st *Stream, port uint16) {

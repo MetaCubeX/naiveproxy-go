@@ -14,13 +14,16 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
 func testSessionPool(t *testing.T) *SessionPool {
 	t.Helper()
-	p := NewSessionPool(socket.Network{}, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), serverproperties.NewServerProperties(), nil)
+	p := NewSessionPool(testutil.NewTaskRunner(), socket.Network{}, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), serverproperties.NewServerProperties(), nil)
+	t.Cleanup(p.Runner.Close)
 	t.Cleanup(p.Close)
 	return p
 }
@@ -59,7 +62,7 @@ func activateTestSession(t *testing.T, p *SessionPool, key quic.SessionAliasKey)
 func acquire(ctx context.Context, p *SessionPool, key quic.SessionAliasKey, onQueued func()) (*Session, error) {
 	request := NewSessionRequest(p)
 	k := key.SessionKey
-	err := request.Request(ctx, key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), onQueued)
+	err := request.requestAndWait(ctx, key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), onQueued)
 	if err != nil {
 		return nil, err
 	}
@@ -155,9 +158,7 @@ func TestCloseAllSessionsKeepsPool(t *testing.T) {
 	retired.mu.Unlock()
 	active := activateTestSession(t, pool, key)
 	owner := active.cryptoConfigHandle.owner
-	pool.mu.Lock()
 	pool.closeAllSessions(base.ERR_CONNECTION_CLOSED, core.QUICConnectionCancelled)
-	pool.mu.Unlock()
 	if active.err != base.ERR_CONNECTION_CLOSED || retired.err != base.ERR_CONNECTION_CLOSED {
 		t.Fatalf("active %v, retired %v", active.err, retired.err)
 	}
@@ -188,8 +189,8 @@ func TestSessionPoolCancellation(t *testing.T) {
 	}
 }
 
-// The transport runs independently of HTTP/3. Its going-away notification
-// must take effect even if the HTTP/3 callback is waiting for the session lock.
+// A late OnConnectionClosed must not unmap a replacement session.
+// Delay the notification itself without blocking the shared sequence.
 func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
@@ -201,9 +202,9 @@ func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 	defer cancel()
 
 	var current *Session
+	posted := make(chan struct{})
+	old.conn.SetOnClosed(func() { close(posted) })
 	func() {
-		old.mu.Lock()
-		defer old.mu.Unlock()
 		if err := old.conn.CloseWithQuicError(core.QUICConnectionCancelled, "close transport"); err != nil {
 			t.Fatal(err)
 		}
@@ -211,6 +212,8 @@ func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 			t.Fatalf("request did not start a new job after transport close: %v", err)
 		}
 		current = activateTestSession(t, pool, key)
+		<-posted
+		pool.Runner.PostTask(old.onConnectionClosed)
 	}()
 	select {
 	case <-old.done:
@@ -222,13 +225,29 @@ func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 	}
 }
 
+// Use a real pending header callback so close ordering covers the handle
+// and its stream, including detachment before the posted notification.
+func onStreamClose(t *testing.T, s *Session, done func()) {
+	t.Helper()
+	st := newTestClientStream(t, s)
+	s.active[st.ID()] = st
+	_, err := st.ReadInitialHeaders(func(_ *common.HttpHeaderBlock, err error) {
+		if err != net.ErrClosed {
+			t.Errorf("read headers on close: %v", err)
+		}
+		done()
+	})
+	if err != base.ERR_IO_PENDING {
+		t.Fatal(err)
+	}
+}
+
 func TestQUICSessionUnmapsBeforeCloseCallbacks(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
 	s := activateTestSession(t, pool, key)
 	called := false
-	s.mu.Lock()
-	s.postedTasks = append(s.postedTasks, streamTask{run: func(*Stream) {
+	onStreamClose(t, s, func() {
 		called = true
 		pool.mu.Lock()
 		defer pool.mu.Unlock()
@@ -238,8 +257,7 @@ func TestQUICSessionUnmapsBeforeCloseCallbacks(t *testing.T) {
 		if _, ok := pool.allSessions[s]; !ok {
 			t.Error("session destroyed before close callback")
 		}
-	}})
-	s.mu.Unlock()
+	})
 	_ = s.Close()
 	if !called {
 		t.Fatal("missing close callback")
@@ -261,7 +279,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 		if late := old.createHandle(); late.IsConnected() || late.session != nil {
 			t.Fatal("GOAWAY accepted a new session handle")
 		}
-		if err := attached.RequestStream(context.Background(), nil); err != base.ERR_CONNECTION_CLOSED {
+		if err := attached.requestStreamAndWait(context.Background(), nil); err != base.ERR_CONNECTION_CLOSED {
 			t.Fatalf("attached handle started a new request after GOAWAY: %v", err)
 		}
 		current := activateTestSession(t, pool, key)
@@ -330,12 +348,15 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	first, second, removed := requests[0], requests[1], requests[2]
 	pool.activeJobs[key.SessionKey] = job
 	defer delete(pool.activeJobs, key.SessionKey)
-	for _, r := range requests {
+	results := make([]chan error, len(requests))
+	for i, r := range requests {
 		r.sessionKey = key.SessionKey
-		r.callback = make(chan error, 1)
+		result := make(chan error, 1)
+		results[i] = result
+		r.callback = func(err error) { result <- err }
 		job.addRequest(r)
 	}
-	firstResult, removedResult := first.callback, removed.callback
+	firstResult, removedResult := results[0], results[2]
 	removed.reset()
 	session := registerSession(t, pool, key)
 	if job.cryptoConfigHandle.owner.numRefs != 2 || pool.hasActiveSession(key.SessionKey) {
@@ -344,7 +365,13 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	if err := pool.activateSession(key, session); err != nil {
 		t.Fatal(err)
 	}
-	pool.onJobComplete(job, nil)
+	pool.Runner.Call(func() { pool.onJobComplete(job, nil) })
+	if err := <-results[1]; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-firstResult; err != nil {
+		t.Fatal(err)
+	}
 	if job.cryptoConfigHandle.owner.numRefs != 1 {
 		t.Fatal("job did not release its handle")
 	}
@@ -357,9 +384,6 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	if first.callback != nil || second.callback != nil {
 		t.Fatal("retained completed callback")
 	}
-	if err := <-firstResult; err != nil {
-		t.Fatal(err)
-	}
 	session.mu.Lock()
 	session.h3.OnHttp3GoAway(4)
 	session.mu.Unlock()
@@ -370,7 +394,7 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	if handle == nil || handle.session != session || first.session != nil {
 		t.Fatal("live handle not transferred")
 	}
-	if err := handle.RequestStream(context.Background(), nil); err != base.ERR_CONNECTION_CLOSED {
+	if err := handle.requestStreamAndWait(context.Background(), nil); err != base.ERR_CONNECTION_CLOSED {
 		t.Fatal("GOAWAY allowed a new stream", err)
 	}
 	second.reset()
@@ -389,14 +413,12 @@ func TestSessionHandlesClosedBeforePostedCallbacks(t *testing.T) {
 	handle := session.createHandle()
 	pending := SessionRequest{session: session.createHandle()}
 	called := false
-	session.mu.Lock()
-	session.postedTasks = append(session.postedTasks, streamTask{run: func(*Stream) {
+	onStreamClose(t, session, func() {
 		called = true
 		if handle.IsConnected() || pending.ReleaseSessionHandle() != nil {
 			t.Error("close task observed a live session handle")
 		}
-	}})
-	session.mu.Unlock()
+	})
 	_ = session.Close()
 	if !called {
 		t.Fatal("close task did not run")
@@ -429,7 +451,7 @@ func TestQUICSessionCompletionBeforeCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		request := NewSessionRequest(pool)
 		k := key.SessionKey
-		err := request.Request(ctx, key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), func() {
+		err := request.requestAndWait(ctx, key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), func() {
 			// Wait for publication under the job lock before canceling.
 			pool.mu.Lock()
 			job := pool.activeJobs[k]
@@ -446,6 +468,48 @@ func TestQUICSessionCompletionBeforeCancellation(t *testing.T) {
 		if request.pool != nil || request.callback != nil || request.session != nil {
 			t.Fatal("completed request retained its callback")
 		}
+	}
+}
+
+func TestQUICRequestRetryCancelsSibling(t *testing.T) {
+	pool := testSessionPool(t)
+	key := testSessionAliasKey(443)
+	pool.network.Resolve = func(context.Context) (socket.ServiceEndpoint, error) {
+		return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+	}
+	start := func(r *SessionRequest, done func(error)) {
+		k := key.SessionKey
+		rv := r.Request(context.Background(), key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), done)
+		if rv != base.ERR_IO_PENDING {
+			t.Errorf("Request: %v", rv)
+		}
+	}
+	requests := []*SessionRequest{NewSessionRequest(pool), NewSessionRequest(pool)}
+	retry := make(chan error, 1)
+	calls := 0
+	pool.Runner.Call(func() {
+		for i, request := range requests {
+			sibling := requests[1-i]
+			start(request, func(rv error) {
+				calls++
+				if rv != base.ERR_NAME_NOT_RESOLVED || calls != 1 {
+					t.Errorf("original callback %d: %v", calls, rv)
+					return
+				}
+				// Either waiter can run first. The new job has the same key
+				// but must never detach a waiter from the completed job.
+				start(NewSessionRequest(pool), func(rv error) { retry <- rv })
+				pool.CancelRequest(sibling)
+			})
+		}
+	})
+	select {
+	case rv := <-retry:
+		if rv != base.ERR_NAME_NOT_RESOLVED || calls != 1 {
+			t.Fatalf("retry returned %v after %d callbacks", rv, calls)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry did not complete")
 	}
 }
 
@@ -468,7 +532,7 @@ func TestDirectJobStartResult(t *testing.T) {
 		}
 		queued := 0
 		request := NewSessionRequest(pool)
-		rv := request.Request(context.Background(), destination, k.ProxyChain, k.NetworkAnonymizationKey, u, func() { queued++ })
+		rv := request.requestAndWait(context.Background(), destination, k.ProxyChain, k.NetworkAnonymizationKey, u, func() { queued++ })
 		if rv != base.ERR_NAME_NOT_RESOLVED || queued != want || int(resolved.Load()) != want || request.wasAddedToJob != pending {
 			t.Errorf("pending=%v: result=%v, queued=%d, resolutions=%d, added=%v", pending, rv, queued, resolved.Load(), request.wasAddedToJob)
 		}
@@ -645,4 +709,32 @@ func TestQUICJobCompletion(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The interop harness waits outside the client's network sequence.
+func (r *SessionRequest) requestAndWait(ctx context.Context, destination url.SchemeHostPort, chain base.ProxyChain, key base.NetworkAnonymizationKey, u url.GURL, onQueued func()) error {
+	pool := r.pool
+	done := make(chan error, 1)
+	var rv error
+	pool.Runner.Call(func() {
+		rv = r.Request(ctx, destination, chain, key, u, func(err error) { done <- err })
+	})
+	if rv != base.ERR_IO_PENDING {
+		return rv
+	}
+	if onQueued != nil {
+		onQueued()
+	}
+	select {
+	case rv = <-done:
+	case <-ctx.Done():
+		pool.Runner.Call(func() {
+			if r.pool != nil {
+				pool.CancelRequest(r)
+				done <- ctx.Err()
+			}
+		})
+		rv = <-done
+	}
+	return rv
 }

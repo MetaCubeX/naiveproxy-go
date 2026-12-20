@@ -443,7 +443,7 @@ func TestSocketBIOHandshakeFullDuplex(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- c.Connect(ctx) }()
+			go func() { done <- c.connectForTest(ctx) }()
 			waitSocketEvent(t, raw.writeStarted)
 			waitSocketEvent(t, raw.readStarted)
 			var want error
@@ -483,8 +483,8 @@ func TestSocketBIOHandshakeFullDuplex(t *testing.T) {
 			}
 			waitSocketEvent(t, raw.readDone)
 			waitSocketEvent(t, raw.writeDone)
-			if raw.closes != 1 || c.alertDone != nil {
-				t.Fatalf("closes=%d, waited for local alert=%v", raw.closes, c.alertDone != nil)
+			if raw.closes != 1 || c.alertPending {
+				t.Fatalf("closes=%d, waited for local alert=%v", raw.closes, c.alertPending)
 			}
 		})
 	}
@@ -646,7 +646,7 @@ func TestSocketBIOCloseDuringConnect(t *testing.T) {
 		conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
-		go func() { done <- conn.Connect(ctx) }()
+		go func() { done <- conn.connectForTest(ctx) }()
 		waitSocketEvent(t, raw.writeStarted)
 		if duringRead {
 			if _, err := b.Read(make([]byte, defaultOpenSSLBufferSize)); err != nil {
@@ -722,7 +722,7 @@ func TestSocketBIOCloseDuringFatalAlert(t *testing.T) {
 	client := NewClientContext(NewNaiveConfigService(), nil)
 	conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 	done := make(chan error, 1)
-	go func() { done <- conn.Connect(context.Background()) }()
+	go func() { done <- conn.connectForTest(context.Background()) }()
 	if _, err := b.Read(make([]byte, defaultOpenSSLBufferSize)); err != nil {
 		t.Fatal(err)
 	}
@@ -733,9 +733,7 @@ func TestSocketBIOCloseDuringFatalAlert(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-conn.alertDone:
-	default:
+	if conn.alertPending {
 		t.Fatal("Disconnect did not release the blocked alert writer")
 	}
 	if err := waitSocketEvent(t, done); !errors.Is(err, bssl.SSL_R_UNEXPECTED_RECORD) {
@@ -752,7 +750,7 @@ func TestSocketBIOTimedOutFatalAlert(t *testing.T) {
 	client := NewClientContext(NewNaiveConfigService(), nil)
 	conn := client.CreateSSLClientSocket(a, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 	done := make(chan error, 1)
-	go func() { done <- conn.Connect(context.Background()) }()
+	go func() { done <- conn.connectForTest(context.Background()) }()
 	if _, err := b.Read(make([]byte, defaultOpenSSLBufferSize)); err != nil {
 		t.Fatal(err)
 	}

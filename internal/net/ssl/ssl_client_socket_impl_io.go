@@ -5,7 +5,6 @@
 package ssl
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
@@ -38,121 +38,83 @@ func peerIP(conn net.Conn) string {
 	return ""
 }
 
-// mu serializes the callbacks which normally run on the socket's sequence.
-// readMu and writeMu allow one blocking Go caller per direction.
+// The network sequence runs protocol callbacks. mu also protects the
+// standalone blocking socket API, with one Go caller per direction.
 type socketIO struct {
-	mu                  sync.Mutex
-	changed             sync.Cond
-	readMu, writeMu     sync.Mutex
-	connectDone         chan struct{}
-	alertDone           chan struct{}
-	connectErr          error
-	connecting          bool
-	proxyConnectPending bool
-	proxyConnectDone    chan struct{}
-	observeIdle         bool
+	mu              sync.Mutex
+	changed         sync.Cond
+	readMu, writeMu sync.Mutex
+	connectCallback func(error)
+	stopWatching    func()
+	alertTimer      *chromium.DelayedTaskHandle
+	alertPending    bool
+	connectErr      error
+	connecting      bool
+	observeIdle     bool
 }
 
 // Each direction has at most one pending user operation. The caller retains
 // the application buffer until the operation has completed or disconnected.
 type socketOperation struct {
+	complete            func(int, error)
 	buf                 []byte
 	n                   int
 	err                 error
 	pending, closeWrite bool
 }
 
-// waitForConnect replaces the pending Connect callback. Calling SetDeadline
-// interrupts a blocking host read or write if its context was cancelled.
-func (c *Conn) waitForConnect(ctx context.Context) error {
-	c.mu.Unlock()
-	interrupt := false
-	select {
-	case <-c.connectDone:
-		// Only a blocking net.Conn can still own the alert. Bound the
-		// wait here without replacing an earlier host write deadline.
-		if c.alertDone != nil {
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-c.alertDone:
-			case <-timer.C:
-				interrupt = true
-			case <-ctx.Done():
-				interrupt = true
-			}
-			timer.Stop()
-		}
-	case <-ctx.Done():
-		interrupt = true
-	}
-	if interrupt && c.bio.Conn.SetDeadline(time.Now()) != nil {
-		_ = c.Close()
-	}
-
-	c.mu.Lock()
-	if ctx.Err() != nil {
-		c.connectErr = ctx.Err()
-	}
-	return c.connectErr
-}
-
-func (c *Conn) doConnectCallback(rv error) {
-	if !c.connecting {
+func (c *Conn) dispatch(f func()) {
+	if c.context != nil && c.context.Runner != nil {
+		c.context.Runner.PostTask(f)
 		return
 	}
+	f()
+}
+
+func (c *Conn) postTask(f func()) {
+	if c.context != nil && c.context.Runner != nil {
+		c.context.Runner.PostTask(f)
+		return
+	}
+	go f()
+}
+
+func (c *Conn) onConnectCanceled(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.doConnectCallback(err)
+}
+
+func (c *Conn) cancelConnectCallback() {
+	c.connectCallback = nil
+	if c.stopWatching != nil {
+		c.stopWatching()
+		c.stopWatching = nil
+	}
+	c.alertTimer.CancelTask()
+	c.alertTimer = nil
+}
+
+// A blocking net.Conn may still own a locally generated fatal alert.
+// Give it one second to drain without delaying a peer alert or timeout.
+func (c *Conn) finishHandshake(rv error) error {
+	c.connecting = false
 	c.connectErr = rv
-	// A peer alert, EOF or timeout can arrive before a blocking
-	// ClientHello write returns. Only a local alert needs draining.
+	c.changed.Broadcast()
 	if alert, ok := rv.(*bssl.AlertError); ok && !alert.Remote && c.bio.writing {
 		if _, async := c.bio.Conn.(asyncWriteSocket); !async {
-			c.alertDone = make(chan struct{})
+			c.alertPending = true
+			if runner := c.context.Runner; runner != nil {
+				c.alertTimer = runner.PostCancelableDelayedTask(func() {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					c.doConnectCallback(c.connectErr)
+				}, time.Second)
+			}
+			return base.ERR_IO_PENDING
 		}
 	}
-	c.connecting = false
-	close(c.connectDone)
-}
-
-// ConnectForProxy starts a fresh socket with the nested Connect callback
-// still on the stack. The proxy job resumes on a different Go goroutine.
-func (c *Conn) ConnectForProxy(ctx context.Context) error {
-	c.proxyConnectPending = true
-	return c.Connect(ctx)
-}
-
-// FinishProxyConnect runs the posted task on the first yield, or when a
-// synchronous HTTP/1 exchange returns without blocking.
-func (c *Conn) FinishProxyConnect() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.finishProxyConnect()
-}
-
-func (c *Conn) finishProxyConnect() {
-	if !c.proxyConnectPending {
-		return
-	}
-	c.proxyConnectPending = false
-	if !c.closed {
-		c.doPeek()
-	}
-	if c.proxyConnectDone != nil {
-		close(c.proxyConnectDone)
-		c.proxyConnectDone = nil
-	}
-}
-
-// ProxyConnectDone is non-nil while the nested Connect callback owns the
-// socket. Only an HTTP/2 session needs to wait for this callback to yield.
-func (c *Conn) ProxyConnectDone() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.proxyConnectPending || c.closed {
-		return nil
-	}
-	if c.proxyConnectDone == nil {
-		c.proxyConnectDone = make(chan struct{})
-	}
-	return c.proxyConnectDone
+	return rv
 }
 
 func (c *Conn) postHandshakePeek() {
@@ -162,6 +124,56 @@ func (c *Conn) postHandshakePeek() {
 		c.doPeek()
 		c.probeIdleTransport()
 	}
+}
+
+// ReadAsync and WriteAsync run on the network sequence. ERR_IO_PENDING
+// transfers the buffer to the socket until completion or Disconnect.
+func (c *Conn) ReadAsync(b []byte, complete func(int, error)) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.userRead.pending || c.userReadCallback != nil {
+		return 0, base.ERR_UNEXPECTED
+	}
+	c.observeIdle = false
+	n, err := c.read(b)
+	if !bssl.WantsIO(err) {
+		return n, err
+	}
+	c.userRead.complete = complete
+	return 0, base.ERR_IO_PENDING
+}
+
+func (c *Conn) WriteAsync(b []byte, complete func(int, error)) (int, error) {
+	return c.writeAsync(b, false, complete)
+}
+
+func (c *Conn) CloseWriteAsync(complete func(int, error)) error {
+	_, err := c.writeAsync(nil, true, complete)
+	return err
+}
+
+func (c *Conn) writeAsync(b []byte, fin bool, complete func(int, error)) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.userWrite.pending {
+		return 0, base.ERR_UNEXPECTED
+	}
+	if deadlineReached(c.bio.writeDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.observeIdle = false
+	n, err := c.write(b, fin)
+	if !bssl.WantsIO(err) {
+		return n, err
+	}
+	c.userWrite.complete = complete
+	return 0, base.ERR_IO_PENDING
 }
 
 func (c *Conn) Read(b []byte) (int, error) {
@@ -182,7 +194,6 @@ func (c *Conn) Read(b []byte) (int, error) {
 	if n, err := c.read(b); !bssl.WantsIO(err) {
 		return n, err
 	}
-	c.finishProxyConnect()
 	for c.userRead.pending {
 		c.changed.Wait()
 	}
@@ -210,7 +221,6 @@ func (c *Conn) ReadIfReady(b []byte, ready func(error)) (int, error) {
 	c.observeIdle = false
 	n, err := c.readIfReady(b, ready)
 	if bssl.WantsIO(err) {
-		c.finishProxyConnect()
 		return 0, base.ERR_IO_PENDING
 	}
 	return n, err
@@ -249,7 +259,6 @@ func (c *Conn) writeOperation(p []byte, closeWrite bool, pending func()) (int, e
 	if n, err := c.write(p, closeWrite); !bssl.WantsIO(err) {
 		return n, err
 	}
-	c.finishProxyConnect()
 	if pending != nil {
 		pending()
 	}
@@ -281,21 +290,44 @@ func (c *Conn) flushCloseWrite() (int, error) {
 	return 0, nil
 }
 
+// Disconnect tears down a TLS socket on its network sequence before
+// releasing the underlying host connection. HTTP/1 may also pass plain TCP.
+func Disconnect(runner *chromium.SingleThreadTaskRunner, conn net.Conn) {
+	if socket, ok := conn.(*Conn); ok {
+		conn = socket.detach()
+		if conn == nil {
+			return
+		}
+	}
+	base.CloseHost(runner, conn, nil)
+}
+
+// A retry must release its old connection before starting another attempt.
+func (c *Conn) DisconnectForRetry(done func()) error {
+	if conn := c.detach(); conn != nil {
+		return base.CloseHost(c.context.Runner, conn, done)
+	}
+	return nil
+}
+
 func (c *Conn) Close() error {
+	if conn := c.detach(); conn != nil {
+		return conn.Close()
+	}
+	return nil
+}
+
+func (c *Conn) detach() net.Conn {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil
 	}
 	c.disconnect()
-	c.finishProxyConnect()
 	c.mu.Unlock()
 	// Disconnect aborts a pending host operation without waiting on the
 	// application's readMu or writeMu, or flushing queued ciphertext.
-	if c.bio.Conn == nil {
-		return nil
-	}
-	return c.bio.Conn.Close()
+	return c.bio.Conn
 }
 
 func (c *Conn) GetSSLInfo(info *Info) bool {

@@ -32,7 +32,7 @@ func hostsFromSchemeHostPorts(schemeHostPorts []url.SchemeHostPort) map[string]s
 type SessionRequest struct {
 	pool              *SessionPool
 	sessionKey        quic.SessionKey
-	callback          chan error
+	callback          func(error)
 	session           *SessionHandle
 	wasAddedToJob     bool
 	wasRemovedFromJob bool
@@ -69,22 +69,26 @@ func (r *SessionRequest) reset() {
 	r.session = nil
 }
 
-func (r *SessionRequest) request(ctx context.Context, destination url.SchemeHostPort, proxyChain base.ProxyChain, key base.NetworkAnonymizationKey, requestURL url.GURL) error {
+func (r *SessionRequest) Request(ctx context.Context, destination url.SchemeHostPort, proxyChain base.ProxyChain, key base.NetworkAnonymizationKey, requestURL url.GURL, callback func(error)) error {
 	r.sessionKey = quic.NewSessionKey(base.HostPortPairFromURL(requestURL), proxyChain, key)
-	rv := r.pool.requestSession(ctx, r.sessionKey, destination, r)
+	pool := r.pool
+	pool.mu.Lock()
+	rv := pool.requestSession(ctx, r.sessionKey, destination, r)
 	if rv == base.ERR_IO_PENDING {
-		r.callback = make(chan error, 1)
+		r.callback = callback
 	} else {
 		r.pool = nil
 	}
+	pool.mu.Unlock()
 	return rv
 }
 
 func (r *SessionRequest) onRequestComplete(rv error) {
 	r.pool = nil
-	callback := r.callback
-	r.callback = nil
-	callback <- rv
+	if callback := r.callback; callback != nil {
+		r.callback = nil
+		callback(rv)
+	}
 }
 
 func (r *SessionRequest) ReleaseSessionHandle() *SessionHandle {
@@ -118,12 +122,13 @@ type SessionPool struct {
 	clockSkewDetector     quicClockSkewDetector
 }
 
-func NewSessionPool(network socket.Network, client *ssl.ClientContext, properties *serverproperties.ServerProperties, originsToForceQUICOn map[url.SchemeHostPort]struct{}) *SessionPool {
+func NewSessionPool(runner *chromium.SingleThreadTaskRunner, network socket.Network, client *ssl.ClientContext, properties *serverproperties.ServerProperties, originsToForceQUICOn map[url.SchemeHostPort]struct{}) *SessionPool {
 	s := &SessionPool{
 		QuicSessionPool:  core.NewQuicSessionPool(properties),
 		network:          network,
 		sslClientContext: client,
 	}
+	s.Runner = runner
 	// QuicSessionPool copies QuicParams before creating any crypto configs.
 	origins := make([]url.SchemeHostPort, 0, len(originsToForceQUICOn))
 	for origin := range originsToForceQUICOn {
@@ -220,7 +225,10 @@ func (s *SessionPool) onSessionClosed(session *Session) {
 // Removing the last request does not cancel the shared handshake.
 func (s *SessionPool) cancelRequest(request *SessionRequest) {
 	if job := s.activeJobs[request.sessionKey]; job != nil {
-		job.removeRequest(request)
+		// A completion callback may already have started a new job for this key.
+		if _, attached := job.requests[request]; attached {
+			job.removeRequest(request)
+		}
 	}
 }
 
@@ -228,42 +236,48 @@ func (s *SessionPool) cancelRequest(request *SessionRequest) {
 // they may still be initializing. Only pool destruction clears cached configs.
 func (s *SessionPool) Close() {
 	s.cancelAndWaitForJobs()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closeAllSessions(base.ERR_ABORTED, core.QUICConnectionCancelled)
-	s.recentCryptoConfigMap.Clear()
+	s.Runner.Call(func() {
+		s.mu.Lock()
+		s.recentCryptoConfigMap.Clear()
+		s.mu.Unlock()
+	})
 }
 
-// Called under the pool lock. Closing a session can re-enter the pool,
-// removing its aliases and the session itself before the next iteration.
+// Initiate every close before waiting for a host socket. Sessions can
+// synchronously remove their own aliases from CloseSessionOnError.
 func (s *SessionPool) closeAllSessions(netError error, quicError uint32) {
-	for len(s.activeSessions) != 0 {
+	var current []*Session
+	s.Runner.Call(func() {
+		s.mu.Lock()
 		for _, session := range s.activeSessions {
-			s.mu.Unlock()
-			_ = session.closeSessionOnError(netError, quicError)
-			s.mu.Lock()
-			break
+			current = append(current, session)
 		}
-	}
-	for len(s.allSessions) != 0 {
 		for session := range s.allSessions {
-			s.mu.Unlock()
-			_ = session.closeSessionOnError(netError, quicError)
-			s.mu.Lock()
-			break
+			if s.activeSessions[session.sessionAliasKey.SessionKey] != session {
+				current = append(current, session)
+			}
 		}
+		s.mu.Unlock()
+		for _, session := range current {
+			session.closeSessionOnError(netError, quicError)
+		}
+	})
+	for _, session := range current {
+		<-session.done
+		<-session.conn.Done()
 	}
 }
 
 func (s *SessionPool) onJobComplete(job *directJob, rv error) {
-	defer job.cryptoConfigHandle.release()
+	s.mu.Lock()
 	key := job.key.SessionKey
 	if s.activeJobs[key] != job {
 		panic("unknown QUIC session job")
 	}
 	delete(s.activeJobs, key)
 	// GOAWAY or transport shutdown can arrive between DoConfirmConnection
-	// and the completion callback on the job goroutine.
+	// and the completion callback on the owning network sequence.
 	if s.closed {
 		rv = net.ErrClosed
 	} else if rv == nil && s.activeSessions[key] == nil {
@@ -277,28 +291,40 @@ func (s *SessionPool) onJobComplete(job *directJob, rv error) {
 			request.setSession(session.createHandle())
 		}
 	}
+	// Callbacks may request another session or cancel a sibling inline.
+	// All handles are visible and the completed job is no longer reusable.
+	job.cryptoConfigHandle.release()
+	s.mu.Unlock()
 	for request := range job.requests {
 		request.onRequestComplete(rv)
 	}
 }
 
-// The Linux client uses CreateSessionSync. The direct job already runs on
-// its own goroutine, so a blocking UDP connect does not hold the pool lock.
-func (s *SessionPool) createSessionSync(ctx context.Context, key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint) (*Session, error) {
-	peerAddress := endpoint.AddrPort
-	udp, rv := s.configureSocket(ctx, peerAddress)
+// The host connects and configures the UDP socket off the network sequence.
+// The job owns the endpoint until FinishCreateSession runs on that sequence.
+func (s *SessionPool) createSessionAsync(ctx context.Context, key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint, callback func(*Session, error)) error {
+	go func() {
+		udp, rv := s.configureSocket(ctx, endpoint.AddrPort)
+		s.Runner.PostTask(func() {
+			s.finishCreateSession(key, requireConfirmation, endpoint, udp, rv, callback)
+		})
+	}()
+	return base.ERR_IO_PENDING
+}
+
+func (s *SessionPool) finishCreateSession(key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint, udp net.Conn, rv error, callback func(*Session, error)) {
 	if rv != nil {
-		return nil, rv
+		callback(nil, rv)
+		return
 	}
-	session, err := s.createSessionHelper(key, requireConfirmation, udp, endpoint.ECHConfigList)
-	if err != nil {
-		return nil, err
+	session, rv := s.createSessionHelper(key, requireConfirmation, udp, endpoint.ECHConfigList)
+	if rv == nil {
+		// A port probe may change the local port, never the resolved peer.
+		session.conn.SetPortMigrationDialer(endpoint.AddrPort, func(ctx context.Context) (net.Conn, error) {
+			return s.configureSocket(ctx, endpoint.AddrPort)
+		})
 	}
-	// A port probe may change the local port, never the resolved peer.
-	session.conn.SetPortMigrationDialer(peerAddress, func(ctx context.Context) (net.Conn, error) {
-		return s.configureSocket(ctx, peerAddress)
-	})
-	return session, nil
+	callback(session, rv)
 }
 
 // CreateSessionHelper takes ownership of a connected datagram socket.
@@ -308,7 +334,7 @@ func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfi
 	if s.closed {
 		s.mu.Unlock()
 		if udp != nil {
-			_ = udp.Close()
+			base.CloseHost(s.Runner, udp, nil)
 		}
 		return nil, net.ErrClosed
 	}
@@ -330,14 +356,14 @@ func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfi
 	s.mu.Unlock()
 
 	if err := session.initialize(); err != nil || conn.Err() != nil {
-		_ = conn.Close()
+		conn.RequestClose(core.QUICConnectionCancelled, "initialization failed")
 		session.h3.Close()
 		s.mu.Lock()
 		s.onSessionClosed(session)
 		s.mu.Unlock()
 		return nil, base.ERR_CONNECTION_CLOSED
 	}
-	go session.onConnectionClosed()
+	conn.SetOnClosed(session.onConnectionClosed)
 	return session, nil
 }
 

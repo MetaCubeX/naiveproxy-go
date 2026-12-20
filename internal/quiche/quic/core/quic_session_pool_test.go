@@ -14,6 +14,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -25,6 +26,9 @@ func newSession(udp net.Conn, pool *QuicSessionPool, key quic.SessionKey, requir
 	s, err := pool.NewClientSession(udp, key, requireConfirmation, cfg)
 	if err != nil {
 		return nil, err
+	}
+	if s.alarmFactory.taskRunner == nil {
+		s.alarmFactory = testAlarmFactory()
 	}
 	if err := s.Initialize(nil); err != nil {
 		_ = s.Close()
@@ -63,6 +67,13 @@ func newTestSessionPool() *QuicSessionPool {
 	return NewQuicSessionPool(serverproperties.NewServerProperties())
 }
 
+func newRunningSessionPool(t *testing.T) *QuicSessionPool {
+	pool := newTestSessionPool()
+	pool.Runner = testutil.NewTaskRunner()
+	t.Cleanup(pool.Runner.Close)
+	return pool
+}
+
 func testProxyKey(port int) quic.SessionKey {
 	return quic.NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, base.DirectProxyChain(), base.CreateTransient())
 }
@@ -71,44 +82,27 @@ func testOrigin(key quic.SessionKey) url.SchemeHostPort {
 	return url.CheckedHTTPSOrigin(key.ServerID.Host, key.ServerID.Port)
 }
 
-// Allow transport tests to inspect early data before confirmation.
-func (p *QuicSessionPool) DialClient(ctx context.Context, key quic.SessionKey, udp net.Conn, cfg *qcrypto.ClientConfig) (*Session, error) {
-	if err := ctx.Err(); err != nil {
-		if udp != nil {
-			udp.Close()
-		}
-		return nil, err
-	}
-	s, err := p.newTestTransport(udp, key, p.WasQuicRecentlyBroken(key), cfg)
-	if err != nil {
-		return nil, err
-	}
-	s.StartReading()
-	if err := s.startCryptoConnect(ctx, s.ready); err != nil {
-		s.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
 func (s *Session) ConfirmConnection(ctx context.Context) error {
-	if s.requireConfirmation {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-s.done:
-			return s.Err()
-		case <-s.complete:
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.requireConfirmation && !s.OneRTTKeysAvailable() {
+		return errors.New("activation before handshake confirmation")
 	}
 	return s.Activate()
 }
 
-func dialTestClient(ctx context.Context, udp net.Conn, cfg *qcrypto.ClientConfig) (*Session, error) {
-	return (*QuicSessionPool)(nil).DialClient(ctx, quic.SessionKey{}, udp, cfg)
+func dialTestClient(t *testing.T, ctx context.Context, udp net.Conn, cfg *qcrypto.ClientConfig) (*Session, error) {
+	s, err := newRunningSessionPool(t).newTestTransport(udp, testProxyKey(443), false, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.StartReading()
+	if err := <-s.startCryptoConnect(ctx); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 func TestServerNetworkStats(t *testing.T) {
@@ -265,27 +259,15 @@ func (p *interopServer) recentlyBroken() bool {
 	return p.pool.WasQuicRecentlyBroken(p.key)
 }
 
-func (p *interopServer) dialGated(t *testing.T) (*Session, *gatedHandshake) {
+func (p *interopServer) startGated(t *testing.T, ctx context.Context) (*Session, *gatedHandshake, <-chan error) {
 	t.Helper()
 	g := &gatedHandshake{earlyGate: earlyGate{gate: make(chan struct{})}, release: make(chan struct{}), stop: make(chan struct{})}
-	s := p.dial(t, func(c net.Conn) net.Conn { g.Conn = c; return g })
+	s := p.newTransport(t, func(c net.Conn) net.Conn { g.Conn = c; return g })
+	result := s.startCryptoConnect(ctx)
 	if s.EarlyApplicationState() == nil {
 		t.Fatal("missing cached state")
 	}
-	return s, g
-}
-
-// Signal when ConfirmConnection has started selecting on cancellation so
-// the test can release the peer without depending on a scheduling delay.
-type observeConfirmation struct {
-	context.Context
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (c *observeConfirmation) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
+	return s, g, result
 }
 
 func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
@@ -304,9 +286,12 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 
 			// A session activated with the first ticket disappears before
 			// any 1-RTT response reaches the client.
-			old, cut := p.dialGated(t)
+			old, cut, firstResult := p.startGated(t, ctx)
 			if old.requireConfirmation {
 				t.Fatal("warm session should activate immediately")
+			}
+			if err := <-firstResult; err != nil {
+				t.Fatal(err)
 			}
 			if err := old.ConfirmConnection(ctx); err != nil {
 				t.Fatal(err)
@@ -335,7 +320,7 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 
 			// The second ticket still permits 0-RTT SETTINGS. Application
 			// requests must wait until the new TLS handshake completes.
-			s, gate := p.dialGated(t)
+			s, gate, result := p.startGated(t, ctx)
 			if !s.requireConfirmation {
 				t.Fatal("second ticket did not require confirmation")
 			}
@@ -349,15 +334,10 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			wait := &observeConfirmation{Context: ctx, waiting: make(chan struct{})}
-			result := make(chan error, 1)
-			go func() { result <- s.ConfirmConnection(wait) }()
 			select {
 			case err := <-result:
 				t.Fatalf("returned before peer response: %v", err)
-			case <-wait.waiting:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
+			default:
 			}
 			var want error
 			switch mode {
@@ -388,6 +368,9 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 				}
 				return
 			}
+			if err := s.ConfirmConnection(ctx); err != nil {
+				t.Fatal(err)
+			}
 			if !s.EarlyDataAccepted() || !p.recentlyBroken() {
 				t.Fatal("expected accepted 0-RTT and deferred service confirmation")
 			}
@@ -397,9 +380,12 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			if p.recentlyBroken() {
 				t.Fatal("GOAWAY did not confirm recovered session")
 			}
-			next, last := p.dialGated(t)
+			next, last, lastResult := p.startGated(t, ctx)
 			if next.requireConfirmation {
 				t.Fatal("subsequent session still waiting for 1-RTT")
+			}
+			if err := <-lastResult; err != nil {
+				t.Fatal(err)
 			}
 			if err := next.ConfirmConnection(ctx); err != nil {
 				t.Fatal(err)
@@ -423,8 +409,8 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.sent.rtt.updateRTT(38*time.Millisecond, 0, s.start)
-	req := new(StreamRequest)
-	if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || req.done == nil {
+	req := newTestStreamRequest()
+	if _, err := s.TryCreateStream(&req.StreamRequest); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("request not queued", err)
 	}
 	s.OnSessionGoingAway()
@@ -446,8 +432,8 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	default:
 		t.Fatal("queued request did not receive credit")
 	}
-	next := new(StreamRequest)
-	if _, err := s.TryCreateStream(next); err != base.ERR_IO_PENDING || next.done == nil {
+	next := newTestStreamRequest()
+	if _, err := s.TryCreateStream(&next.StreamRequest); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("second request not queued", err)
 	}
 	s.NotifySessionGoingAway()
@@ -582,7 +568,7 @@ func TestSessionPoolSharesNetworkStateAcrossKeys(t *testing.T) {
 }
 
 func TestCreateSessionAndCancelBeforeCryptoConnect(t *testing.T) {
-	p := newTestSessionPool()
+	p := newRunningSessionPool(t)
 	p.SetHasQuicEverWorkedOnCurrentNetwork(true)
 	key := testProxyKey(443)
 	service := base.HostPortPair{Host: key.ServerID.Host, Port: key.ServerID.Port}
@@ -608,7 +594,7 @@ func TestCreateSessionAndCancelBeforeCryptoConnect(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err := s.CryptoConnect(ctx); !errors.Is(err, context.Canceled) {
+		if err := <-s.startCryptoConnect(ctx); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 		returned := make(chan error, 2)
@@ -712,14 +698,9 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 	}
 	defer s.Close()
 	s.StartReading()
-	result := make(chan error, 1)
-	go func() { result <- s.CryptoConnect(ctx) }()
-	select {
-	case <-s.ready:
-	case err := <-result:
-		t.Fatal("CryptoConnect before encryption", err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	result := s.startCryptoConnect(ctx)
+	if s.EarlyApplicationState() == nil {
+		t.Fatal("missing 0-RTT state")
 	}
 	control := testStaticStreams(s)[0]
 	if err := control.WriteOrBufferData([]byte{0, 4, 0}, false); err != nil {

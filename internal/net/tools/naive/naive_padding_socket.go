@@ -6,7 +6,6 @@ package naive
 
 import (
 	"io"
-	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -20,9 +19,12 @@ const (
 // NaiveConnection has one reader and one writer. Their framer state is
 // independent. Keep the raw transport private so Write cannot bypass padding.
 type paddingSocket struct {
-	transportSocket net.Conn
-	paddingType     paddingType
-	direction       direction
+	transportSocket             netbase.StreamSocket
+	readCallback, writeCallback func(int, error)
+	writeSize                   int
+	closed                      bool
+	paddingType                 paddingType
+	direction                   direction
 
 	readUserBuf         []byte
 	writeUserPayloadLen int
@@ -32,7 +34,7 @@ type paddingSocket struct {
 	entropy io.Reader
 }
 
-func newPaddingSocket(transportSocket net.Conn, paddingType paddingType, direction direction) *paddingSocket {
+func newPaddingSocket(transportSocket netbase.StreamSocket, paddingType paddingType, direction direction) *paddingSocket {
 	return &paddingSocket{
 		transportSocket: transportSocket,
 		paddingType:     paddingType,
@@ -41,7 +43,17 @@ func newPaddingSocket(transportSocket net.Conn, paddingType paddingType, directi
 	}
 }
 
-func (c *paddingSocket) Close() error { return c.transportSocket.Close() }
+func (c *paddingSocket) Close() error {
+	c.cancelPendingIO()
+	return c.transportSocket.Close()
+}
+
+func (c *paddingSocket) cancelPendingIO() {
+	c.closed = true
+	c.readCallback, c.writeCallback = nil, nil
+	c.readUserBuf = nil
+	c.writeBuf = netbase.DrainableIOBuffer{}
+}
 
 func (c *paddingSocket) Read(buf []byte) (int, error) {
 	if len(buf) == 0 {
@@ -61,22 +73,41 @@ func (c *paddingSocket) Read(buf []byte) (int, error) {
 }
 
 func (c *paddingSocket) readNoPadding(buf []byte) (int, error) {
-	return c.transportSocket.Read(buf)
+	return c.transportSocket.ReadAsync(buf, c.readCallback)
 }
 
 func (c *paddingSocket) readPaddingV1(buf []byte) (int, error) {
 	bufLen := minInt(len(buf), maxBufferSize)
 	c.readUserBuf = buf[:bufLen]
 	rv, err := c.readPaddingV1Payload()
-	c.readUserBuf = nil
+	if err != netbase.ERR_IO_PENDING {
+		c.readUserBuf = nil
+	}
 	return rv, err
+}
+
+func (c *paddingSocket) onReadPaddingV1Complete(n int, err error) {
+	if c.closed {
+		return
+	}
+	if n > 0 {
+		n = c.framer.read(c.readUserBuf[:n], c.readUserBuf)
+		if n == 0 && err == nil {
+			n, err = c.readPaddingV1Payload()
+			if err == netbase.ERR_IO_PENDING {
+				return
+			}
+		}
+	}
+	c.readUserBuf = nil
+	c.readCallback(n, err)
 }
 
 // The destination can be decoded in place. Its write cursor never
 // overtakes the read cursor, even when the header straddles two reads.
 func (c *paddingSocket) readPaddingV1Payload() (int, error) {
 	for {
-		rv, err := c.transportSocket.Read(c.readUserBuf)
+		rv, err := c.transportSocket.ReadAsync(c.readUserBuf, c.onReadPaddingV1Complete)
 		if rv <= 0 {
 			return rv, err
 		}
@@ -103,7 +134,7 @@ func (c *paddingSocket) write(buf []byte) (int, error) {
 }
 
 func (c *paddingSocket) writeNoPadding(buf []byte) (int, error) {
-	return c.transportSocket.Write(buf)
+	return c.transportSocket.WriteAsync(buf, c.writeCallback)
 }
 
 func (c *paddingSocket) writePaddingV1(buf []byte) (int, error) {
@@ -129,6 +160,29 @@ func (c *paddingSocket) writePaddingV1(buf []byte) (int, error) {
 	c.writeBuf = netbase.NewDrainableIOBuffer(padded[:writeBufLen])
 
 	rv, err := c.writePaddingV1Drain()
+	if err == netbase.ERR_IO_PENDING {
+		return 0, err
+	}
+	return c.finishPaddingWrite(rv, err)
+}
+
+func (c *paddingSocket) onWritePaddingV1Complete(n int, err error) {
+	if c.closed {
+		return
+	}
+	n, err = writeResult(c.writeSize, n, err)
+	if err == nil {
+		c.writeBuf.DidConsume(n)
+		n, err = c.writePaddingV1Drain()
+		if err == netbase.ERR_IO_PENDING {
+			return
+		}
+	}
+	n, err = c.finishPaddingWrite(n, err)
+	c.writeCallback(n, err)
+}
+
+func (c *paddingSocket) finishPaddingWrite(rv int, err error) (int, error) {
 	if err != nil {
 		rv = writtenPayload(c.writeBuf.BytesConsumed()+rv, c.writeUserPayloadLen)
 	}
@@ -147,7 +201,11 @@ func (c *paddingSocket) writePaddingV1Drain() (int, error) {
 			}
 			remaining = minInt(remaining, size)
 		}
-		rv, err := c.transportSocket.Write(c.writeBuf.Data()[:remaining])
+		rv, err := c.transportSocket.WriteAsync(c.writeBuf.Data()[:remaining], c.onWritePaddingV1Complete)
+		if err == netbase.ERR_IO_PENDING {
+			c.writeSize = remaining
+			return 0, err
+		}
 		rv, err = writeResult(remaining, rv, err)
 		if err != nil {
 			return rv, err
@@ -155,11 +213,4 @@ func (c *paddingSocket) writePaddingV1Drain() (int, error) {
 		c.writeBuf.DidConsume(rv)
 	}
 	return c.writeUserPayloadLen, nil
-}
-
-func (c *paddingSocket) CloseWrite() error {
-	if writer, ok := c.transportSocket.(interface{ CloseWrite() error }); ok {
-		return writer.CloseWrite()
-	}
-	return netbase.ERR_NOT_IMPLEMENTED
 }

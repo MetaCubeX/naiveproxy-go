@@ -18,11 +18,11 @@ const (
 	endStreamSent
 )
 
-// The CONNECT job and response processing live in net/http. This delegate
-// bridges its SendRequestHeaders and ReadResponse calls to the stream callbacks.
-// A Go caller can have one pending Read and one pending Write concurrently.
+// The stream keeps its DATA queues after OnClose. Forward CONNECT events
+// to the proxy socket in net/http outside the session lock.
 type spdyProxyClientSocket struct {
 	spdyStream      *Stream
+	headerDelegate  spdy.StreamDelegate
 	disconnected    bool
 	headersSent     bool
 	finComplete     bool // CloseWrite retains its result after OnClose.
@@ -46,6 +46,8 @@ func (c *spdyProxyClientSocket) init(stream *Stream) {
 }
 
 func (c *spdyProxyClientSocket) disconnect() {
+	c.readDone, c.writeDone, c.finDone = nil, nil, nil
+	c.headerDelegate = nil
 	c.readBufferQueue.Clear()
 	c.userBuffer = nil
 	c.readCallback = false
@@ -108,22 +110,36 @@ func (c *spdyProxyClientSocket) write(buf []byte) (*pendingSend, error) {
 func (c *spdyProxyClientSocket) runWriteCallback() {
 	// OnDataSent posts this completion after SpdyStream releases its
 	// DATA buffer. OnClose can consume the callback in the meantime.
-	if c.writeCallback != nil {
+	if p := c.writeCallback; p != nil {
 		c.writeCallback = nil
+		if done := c.writeDone; done != nil {
+			c.writeDone = nil
+			c.runCompletion(done, p.buffer.BytesConsumed(), nil)
+		}
 	} else if c.spdyStream == nil {
 		return
 	}
 	// A timed-out Go write can still have a DATA frame in flight.
 	// Wake the next writer once that frame has left the stream.
-	c.changed.Broadcast()
-	if c.endStreamState == endStreamReceived && c.spdyStream != nil {
+	c.notifyWaiters()
+	if (c.endStreamState == endStreamReceived || c.finDone != nil) && c.spdyStream != nil {
 		c.session.postTask(c.maybeSendEndStream)
 	}
 }
 
 func (c *spdyProxyClientSocket) onHeadersSent() {
+	// Only a reply received before the write completion needs replaying.
+	// OnHeadersSent can itself close the socket.
+	earlyResponse := c.response
 	c.headersSent = true
-	close(c.requestWritten)
+	if d := c.headerDelegate; d != nil {
+		c.session.mu.Unlock()
+		d.OnHeadersSent()
+		c.session.mu.Lock()
+	}
+	if earlyResponse != nil && c.headerDelegate != nil {
+		c.onHeadersReceived(earlyResponse)
+	}
 	if c.endStreamState == endStreamReceived {
 		c.maybeSendEndStream()
 	}
@@ -131,7 +147,11 @@ func (c *spdyProxyClientSocket) onHeadersSent() {
 
 func (c *spdyProxyClientSocket) onHeadersReceived(responseHeaders *common.HttpHeaderBlock) {
 	c.response = responseHeaders
-	close(c.responseReady)
+	if d := c.headerDelegate; d != nil && c.headersSent {
+		c.session.mu.Unlock()
+		d.OnHeadersReceived(responseHeaders)
+		c.session.mu.Lock()
+	}
 }
 
 func (c *spdyProxyClientSocket) onDataReceived(buffer *spdy.Buffer) {
@@ -157,6 +177,11 @@ func (c *spdyProxyClientSocket) onDataReceived(buffer *spdy.Buffer) {
 }
 
 func (c *spdyProxyClientSocket) onDataSent() {
+	if done := c.finDone; done != nil && c.spdyStream.pendingSendStatus == noMoreDataToSend {
+		c.finDone = nil
+		c.finComplete = true
+		c.runCompletion(done, 0, nil)
+	}
 	if c.endStreamState == endStreamSent {
 		return
 	}
@@ -174,11 +199,14 @@ func (c *spdyProxyClientSocket) onClose(status error) {
 	c.err = status
 	writeCallback := c.writeCallback
 	c.writeCallback = nil
-	if !c.headersSent {
-		close(c.requestWritten)
+	if status == nil {
+		status = base.ERR_CONNECTION_CLOSED
 	}
-	if c.response == nil {
-		close(c.responseReady)
+	if d := c.headerDelegate; d != nil {
+		c.headerDelegate = nil
+		c.session.mu.Unlock()
+		d.OnClose(status)
+		c.session.mu.Lock()
 	}
 	// Fast Open can already have a pending read before HEADERS. The
 	// header waiter keeps the stream error, the read receives EOF.
@@ -189,10 +217,17 @@ func (c *spdyProxyClientSocket) onClose(status error) {
 	// even when the response header callback receives a different status.
 	if writeCallback != nil {
 		writeCallback.callbackError = base.ERR_CONNECTION_CLOSED
+		if done := c.writeDone; done != nil {
+			c.writeDone = nil
+			c.runCompletion(done, writeCallback.buffer.BytesConsumed(), c.uploadError(writeCallback.callbackError))
+		}
 	}
-	c.onQueued = nil
+	if done := c.finDone; done != nil {
+		c.finDone = nil
+		c.runCompletion(done, 0, c.writeError())
+	}
 	c.userBuffer = nil
-	c.changed.Broadcast()
+	c.notifyWaiters()
 }
 
 func (c *spdyProxyClientSocket) maybeSendEndStream() {

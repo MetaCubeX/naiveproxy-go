@@ -24,6 +24,7 @@ func (JobValues) Err() error                  { return nil }
 
 type poolConnectJob struct {
 	ConnectJob[StreamSocket]
+	cancel      context.CancelFunc
 	priority    spdy.Priority
 	connectFunc ConnectFunc
 	state       ConnectState
@@ -35,72 +36,58 @@ func (job *poolConnectJob) changePriority(priority spdy.Priority) {
 	job.priority = priority
 }
 
-// Host jobs complete asynchronously. The pool lock keeps their callbacks
-// from running before RequestSocketInternal has finished registering them.
+// Start the job after RequestSocketInternal has registered it. Even a
+// synchronous result from an existing session must observe the new request.
 func (job *poolConnectJob) connect() {
 	p := job.delegate.clientSocketPool
 	job.Context, job.cancel = context.WithCancel(job.Context)
 	job.state.set(base.LoadStateResolvingHost, false)
 	p.jobs.Add(1)
-	go func() {
-		defer p.jobs.Done()
-		defer job.cancel()
-		socket, rv := job.connectFunc(job.Context, &job.state)
-		p.mu.Lock()
-		job.SetSocket(socket)
-		if job.delegate != nil {
-			job.notifyDelegateOfCompletion(rv)
-		}
-		// A canceled or unclaimed failed job still owns its socket.
-		if job.socket != nil {
-			p.toClose = append(p.toClose, job.PassSocket())
-		}
-		p.unlock()
-	}()
+	p.runner.PostTask(func() {
+		job.connectFunc(job.Context, &job.state, func(socket StreamSocket, rv error) {
+			p.onJobComplete(job, socket, rv)
+		})
+	})
+}
+
+func (p *Pool) onJobComplete(job *poolConnectJob, socket StreamSocket, rv error) {
+	defer p.jobs.Done()
+	defer job.cancel()
+	job.SetSocket(socket)
+	if job.delegate != nil {
+		job.notifyDelegateOfCompletion(rv)
+	}
+	if job.socket != nil {
+		p.toClose = append(p.toClose, job.PassSocket())
+	}
+	p.closeRetiredSockets()
 }
 
 // As in ConnectJob::NotifyDelegateOfCompletion, the delegate takes
-// ownership of this job. A prior cancellation clears it under the pool lock.
+// ownership of this job. A prior cancellation clears the delegate.
 func (job *poolConnectJob) notifyDelegateOfCompletion(rv error) {
 	delegate := job.delegate
 	job.delegate = nil
 	delegate.onConnectJobComplete(rv, job)
 }
 
-// A transport destructor can re-enter the pool. Close after unlocking.
-func (p *Pool) unlock() {
+// A socket destructor may reenter the pool. Finish mutating the group first.
+func (p *Pool) closeRetiredSockets() {
 	toClose := p.toClose
 	p.toClose = nil
-	p.mu.Unlock()
 	for _, socket := range toClose {
 		_ = socket.Close()
 	}
 }
 
-// Queue the task under p.mu. Start only the head so handles
-// are committed in posting order, including during a flush.
+// Commit and deliver in posting order. The callback may immediately
+// reuse its handle or start another request on the same sequence.
 func (p *Pool) postUserCallback(pending *callbackResultPair) {
-	if p.lastPostedCallback == nil {
-		go p.runPostedUserCallback(pending)
-	} else {
-		p.lastPostedCallback.next = pending
-	}
-	p.lastPostedCallback = pending
+	p.runner.PostTask(func() { p.runPostedUserCallback(pending) })
 }
 
 func (p *Pool) runPostedUserCallback(pending *callbackResultPair) {
-	p.mu.Lock()
 	callback := p.invokeUserCallback(pending)
-	if pending.next != nil {
-		go p.runPostedUserCallback(pending.next)
-		pending.next = nil
-	} else if p.lastPostedCallback == pending {
-		p.lastPostedCallback = nil
-	}
-	p.mu.Unlock()
-
-	// The handle is committed. User code may reuse it immediately,
-	// block on a preamble or wait for a later completion in this queue.
 	if callback != nil {
 		callback(pending.result)
 	}
@@ -109,10 +96,13 @@ func (p *Pool) runPostedUserCallback(pending *callbackResultPair) {
 // The proxy shuts down its handles before it destroys the pool. An
 // outstanding backup job may still be using a transport at that point.
 func (p *Pool) Close() {
-	p.mu.Lock()
+	p.runner.Call(p.shutdown)
+	p.jobs.Wait()
+}
+
+func (p *Pool) shutdown() {
 	p.closed = true
 	p.flushWithError(net.ErrClosed)
 	p.groupMap = nil
-	p.unlock()
-	p.jobs.Wait()
+	p.closeRetiredSockets()
 }

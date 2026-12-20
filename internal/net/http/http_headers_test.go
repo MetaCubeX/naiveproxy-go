@@ -78,8 +78,15 @@ func (r *limitedReadWriter) Read(p []byte) (int, error) {
 	}
 	return r.Reader.Read(p)
 }
+
+type inlineStream struct{ io.ReadWriter }
+
+func (s inlineStream) ReadAsync(buf []byte, _ func(int, error)) (int, error)  { return s.Read(buf) }
+func (s inlineStream) WriteAsync(buf []byte, _ func(int, error)) (int, error) { return s.Write(buf) }
+func (s inlineStream) CloseWriteAsync(func(int, error)) error                 { return base.ERR_NOT_IMPLEMENTED }
+
 func newTestStreamParser(socket io.ReadWriter, port int) *streamParser {
-	p := newStreamParser(socket, false, url.NewGURL("https://target.example:"+strconv.Itoa(port)), "CONNECT", new(base.GrowableIOBuffer))
+	p := newStreamParser(inlineStream{socket}, false, url.NewGURL("https://target.example:"+strconv.Itoa(port)), "CONNECT", new(base.GrowableIOBuffer))
 	// The reference harness enters after SendRequest attached its response.
 	p.response = new(responseInfo)
 	return p

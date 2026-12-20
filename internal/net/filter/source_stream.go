@@ -16,7 +16,8 @@ const (
 )
 
 // SourceStream delivers a single net::SourceStream::Read result. Positive
-// sizes are data, zero is end of stream and a non-nil error is a failure.
+// sizes are data and zero is end of stream. Only ERR_IO_PENDING transfers
+// the output buffer and the callback to the source.
 type SourceStream interface {
-	ReadData(dest []byte) (int, error)
+	ReadData(dest []byte, callback func(int, error)) (int, error)
 }

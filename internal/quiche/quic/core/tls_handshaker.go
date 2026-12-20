@@ -72,6 +72,7 @@ func (h *TLSClientHandshaker) verifyCert(ctx context.Context, chain [][]byte, oc
 	result := h.proofVerifier(pending, chain, ocsp, scts, func(err error) {
 		select {
 		case completed <- err:
+			h.session.signal()
 		case <-pending.Done():
 		}
 	})

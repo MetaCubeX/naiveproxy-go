@@ -4,7 +4,7 @@ package http
 
 import "github.com/metacubex/naiveproxy-go/internal/net/socket"
 
-// ClientSocketFactory adapts Chromium's nested jobs to blocking host I/O.
+// All nested connection jobs resume on the owning network sequence.
 type clientSocketFactory struct{ socket.Network }
 
 func NewClientSocketFactory(network socket.Network) ClientSocketFactory {
@@ -13,10 +13,4 @@ func NewClientSocketFactory(network socket.Network) ClientSocketFactory {
 
 func (f *clientSocketFactory) DatagramNetwork() socket.Network {
 	return f.Network
-}
-
-func (s *NetworkSession) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
 }

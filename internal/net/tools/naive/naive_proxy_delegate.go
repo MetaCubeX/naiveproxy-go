@@ -6,7 +6,6 @@ package naive
 
 import (
 	"io"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -21,7 +20,6 @@ type proxyDelegate struct {
 	preambleRequestHeadersByServer  map[netbase.ProxyServer][]http.RequestHeaders
 	preambleResponseHeadersByServer map[netbase.ProxyServer][]*http.ResponseHeaders
 
-	mu      sync.Mutex
 	entropy io.Reader
 }
 
@@ -62,9 +60,7 @@ func (d *proxyDelegate) OnBeforeTunnelRequest(proxyChain netbase.ProxyChain, cha
 	}
 	fillNonindexHeaderValue(bits, padding)
 	extraHeaders.SetHeader(paddingHeader, string(padding))
-	d.mu.Lock()
 	_, known := d.paddingTypeByServer[proxyServer]
-	d.mu.Unlock()
 	if known {
 		extraHeaders.SetHeader("fastopen", "1")
 	}
@@ -83,8 +79,6 @@ func (d *proxyDelegate) OnBeforePreambleRequest(proxyChain netbase.ProxyChain, p
 	if !proxyServer.IsSecureHTTPLike() {
 		panic("preamble requires a secure HTTP proxy")
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	headers, ok := d.preambleRequestHeadersByServer[proxyServer]
 	if !ok {
 		return
@@ -106,8 +100,6 @@ func (d *proxyDelegate) OnPreambleHeadersReceived(proxyChain netbase.ProxyChain,
 	if !proxyServer.IsSecureHTTPLike() {
 		panic("preamble requires a secure HTTP proxy")
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	headers := d.preambleResponseHeadersByServer[proxyServer]
 	if preambleIndex >= len(headers) {
 		headers = append(headers, make([]*http.ResponseHeaders, preambleIndex+1-len(headers))...)
@@ -143,12 +135,10 @@ func (d *proxyDelegate) OnTunnelHeadersReceived(proxyChain netbase.ProxyChain, c
 	if !ok {
 		return netbase.ERR_INVALID_RESPONSE
 	}
-	d.mu.Lock()
 	paddingType, known := d.paddingTypeByServer[proxyServer]
 	if !known || paddingType != newPaddingType {
 		d.paddingTypeByServer[proxyServer] = newPaddingType
 	}
-	d.mu.Unlock()
 	return nil
 }
 
@@ -156,15 +146,11 @@ func (d *proxyDelegate) getProxyChainPaddingType(proxyChain netbase.ProxyChain) 
 	if proxyChain.IsDirect() {
 		return paddingNone, true
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	padding, ok := d.paddingTypeByServer[proxyChain.Last()]
 	return padding, ok
 }
 
 func (d *proxyDelegate) setPreambleRequestHeaders(proxyServer netbase.ProxyServer, preambleIndex int, header http.RequestHeaders) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	headers := d.preambleRequestHeadersByServer[proxyServer]
 	if preambleIndex >= len(headers) {
 		headers = append(headers, make([]http.RequestHeaders, preambleIndex+1-len(headers))...)
@@ -174,8 +160,6 @@ func (d *proxyDelegate) setPreambleRequestHeaders(proxyServer netbase.ProxyServe
 }
 
 func (d *proxyDelegate) getPreambleResponseHeaders(proxyServer netbase.ProxyServer, preambleIndex int) *http.ResponseHeaders {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	headers, ok := d.preambleResponseHeadersByServer[proxyServer]
 	if !ok {
 		return nil

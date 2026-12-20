@@ -6,13 +6,9 @@
 package naive
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net"
-	"runtime"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -34,103 +30,93 @@ const (
 )
 
 // NaiveConnection owns both endpoints from DoConnect until Disconnect.
-// connectCancel and timedOut are protected by proxy.mu.
 type connection struct {
-	id            uint32
-	proxy         *Proxy
-	nak           base.NetworkAnonymizationKey
-	connectCancel context.CancelFunc
-	timedOut      bool
+	id    uint32
+	proxy *Proxy
+	nak   base.NetworkAnonymizationKey
+	dial  *dialRequest
 
 	nextState       connectionState
-	connectCallback func(error)
+	connectCallback func(*connection, error)
 	runCallback     func(*connection, error)
 	*clientSocket
 	serverSocketHandle http.ClientSocketHandle
 	server             *paddingSocket
 
-	errors [numDirections]error // accessed only by the terminal callback in finishOnce
+	errors [numDirections]error
 	// Each Pull owns its source budget and the opposite socket's
 	// write buffer until OnPushComplete finishes.
+	readBuffers                [numDirections]*relayBuffer
+	readErrors                 [numDirections]error
 	writeBuffers               [numDirections]base.DrainableIOBuffer
 	bytesPassedWithoutYielding [numDirections]int
 	yieldAfterTime             [numDirections]time.Time
 
 	fullDuplex    bool
-	lastWriteTime [numDirections]atomic.Int64
-	createdAt     time.Time
-
-	workers      sync.WaitGroup
-	closeOnce    sync.Once
-	disconnected atomic.Bool
+	finPending    bool
+	lastWriteTime [numDirections]time.Time
+	disconnected  bool
 }
 
 func newConnection(id uint32, proxy *Proxy, nak base.NetworkAnonymizationKey) *connection {
 	return &connection{
-		id:           id,
-		proxy:        proxy,
-		nak:          nak,
-		nextState:    connectNone,
-		clientSocket: newClientSocket(),
-		createdAt:    proxy.now(),
+		id:            id,
+		proxy:         proxy,
+		nak:           nak,
+		nextState:     connectNone,
+		clientSocket:  newClientSocket(),
+		lastWriteTime: [numDirections]time.Time{proxy.nullTicks, proxy.nullTicks},
 	}
 }
 
 // DialContext has already supplied a connected application endpoint and its
 // destination. The application cannot issue an early write before it returns.
-func (c *connection) connect(ctx context.Context, endpoint url.SchemeHostPort, callback func(error)) error {
+func (c *connection) connect(callback func(*connection, error)) error {
 	if c.fullDuplex {
 		return nil
 	}
 	c.nextState = connectServer
-	// The pool may post completion before its caller returns. Install the
-	// callback before submission and discard it on synchronous completion.
-	c.connectCallback = callback
-	rv := c.doLoop(ctx, endpoint, nil)
-	if rv != base.ERR_IO_PENDING {
-		c.connectCallback = nil
+	rv := c.doLoop(nil)
+	if rv == base.ERR_IO_PENDING {
+		c.connectCallback = callback
 	}
 	return rv
 }
 
-func (c *connection) disconnect(reason error) (err error) {
+func (c *connection) disconnect(reason error) {
 	c.finishOnce(func() {
 		c.fullDuplex = false
-		if c.serverSocketHandle.Socket != nil {
-			err = c.serverSocketHandle.Socket.Close()
-		}
 		c.clientSocket.disconnect(reason)
 		c.nextState = connectNone
 		c.onBothDisconnected()
 		c.connectCallback = nil
 	})
-	return err
 }
 
 func (c *connection) doCallback(result error) {
 	callback := c.connectCallback
 	c.connectCallback = nil
-	callback(result)
+	callback(c, result)
 }
 
-func (c *connection) onIOComplete(ctx context.Context, endpoint url.SchemeHostPort, result error) {
+func (c *connection) onIOComplete(result error) {
 	if c.nextState == connectNone {
 		return
 	}
-	rv := c.doLoop(ctx, endpoint, result)
+	rv := c.doLoop(result)
 	if rv != base.ERR_IO_PENDING {
 		c.doCallback(rv)
 	}
 }
 
-func (c *connection) doLoop(ctx context.Context, endpoint url.SchemeHostPort, lastIOResult error) error {
+func (c *connection) doLoop(lastIOResult error) error {
 	rv := lastIOResult
 	for {
 		state := c.nextState
 		c.nextState = connectNone
 		switch state {
 		case connectServer:
-			rv = c.doConnectServer(ctx, endpoint)
+			rv = c.doConnectServer()
 		case connectServerComplete:
 			rv = c.doConnectServerComplete(rv)
 		default:
@@ -154,11 +140,10 @@ func RequestEndpoint(origin base.HostPortPair) (url.SchemeHostPort, error) {
 	return endpoint, nil
 }
 
-func (c *connection) doConnectServer(ctx context.Context, endpoint url.SchemeHostPort) error {
+func (c *connection) doConnectServer() error {
 	c.nextState = connectServerComplete
-	return c.proxy.session.InitSocketHandleForHTTPRequest(ctx, endpoint,
-		socket.LoadIgnoreLimits, spdy.MaximumPriority, c.nak, &c.serverSocketHandle, nil,
-		func(rv error) { c.onIOComplete(ctx, endpoint, rv) })
+	return c.proxy.session.InitSocketHandleForHTTPRequest(c.dial.ctx, c.dial.endpoint,
+		socket.LoadIgnoreLimits, spdy.MaximumPriority, c.nak, &c.serverSocketHandle, c.onIOComplete)
 }
 
 func (c *connection) doConnectServerComplete(result error) error {
@@ -175,50 +160,49 @@ func (c *connection) doConnectServerComplete(result error) error {
 	return nil
 }
 
-// Run starts one Pull in each direction. The host supplies the endpoint
-// at DialContext, so no local payload is available before this point.
+// Run starts one Pull in each direction. Neither a pending host read
+// nor a slow application owns the sequence while waiting for completion.
 func (c *connection) run(callback func(*connection, error)) {
+	if c.disconnected {
+		return
+	}
 	c.runCallback = callback
-	c.workers.Add(2)
-	c.proxy.wg.Add(2)
 	c.bytesPassedWithoutYielding[clientSide] = 0
 	c.bytesPassedWithoutYielding[serverSide] = 0
 	c.yieldAfterTime[clientSide] = c.proxy.now().Add(http2.YieldAfterDuration)
 	c.yieldAfterTime[serverSide] = c.yieldAfterTime[clientSide]
 
-	go c.relay(clientSide, serverSide)
-	go c.relay(serverSide, clientSide)
+	c.server.readCallback = c.onServerRead
+	c.server.writeCallback = c.onServerWrite
+	c.pull(clientSide, serverSide)
+	c.pull(serverSide, clientSide)
 }
 
-// A blocking Read resumes here. The next iteration replaces the Pull
-// dispatched by OnPushComplete once the last short write has drained.
-func (c *connection) pull(from, to direction, readBuffer *relayBuffer) error {
-	for !c.disconnected.Load() {
-		var result int
-		var err error
-		if from == clientSide {
-			readBuffer, result, err = c.clientSocket.pull()
-			if readBuffer == nil && err == nil {
-				// The Go application requested a half-close.
-				return c.server.CloseWrite()
-			}
-		} else {
-			result, err = c.server.Read(readBuffer[:])
-		}
-		if result == 0 && err == nil {
-			// A Go Reader can make no progress without signaling EOF.
-			runtime.Gosched()
-			continue
-		}
-		err = c.onPullComplete(from, to, readBuffer, result, err)
-		if from == clientSide && readBuffer != nil {
-			recycleBuffer(readBuffer)
-		}
-		if err != nil {
-			return err
-		}
+func (c *connection) pull(from, to direction) {
+	if c.disconnected {
+		return
 	}
-	return nil
+	var result int
+	var err error
+	if from == clientSide {
+		c.readBuffers[from], result, err = c.clientSocket.pull(c.resumeClientPull)
+		if err == nil && c.readBuffers[from] == nil {
+			// CloseWrite drains every accepted application write before FIN.
+			c.finPending = true
+			if rv := c.server.transportSocket.CloseWriteAsync(c.onFinishWrite); rv != base.ERR_IO_PENDING {
+				c.onFinishWrite(0, rv)
+			}
+			return
+		}
+	} else {
+		if c.readBuffers[from] == nil {
+			c.readBuffers[from] = relayBuffers.Get().(*relayBuffer)
+		}
+		result, err = c.server.Read(c.readBuffers[from][:])
+	}
+	if err != base.ERR_IO_PENDING {
+		c.onPullComplete(from, to, result, err)
+	}
 }
 
 func (c *connection) push(from, to direction, data []byte) (int, error) {
@@ -226,19 +210,12 @@ func (c *connection) push(from, to direction, data []byte) (int, error) {
 		return 0, nil
 	}
 	c.writeBuffers[to] = base.NewDrainableIOBuffer(data)
-	// A blocking Go Write has no separate submission result. Stamp it
-	// as it starts, so a pending write does not defer idle cleanup.
-	c.setLastWriteTime(to, c.proxy.now())
+	c.lastWriteTime[to] = c.proxy.now()
 	rv, err := c.write(to, c.writeBuffers[to].Data())
-	return c.onPushComplete(from, to, rv, err)
-}
-
-func (c *connection) disconnectSide(side direction, reason error) {
-	if side == clientSide {
-		c.clientSocket.disconnect(reason)
-	} else if c.server != nil {
-		_ = c.server.Close()
+	if err == base.ERR_IO_PENDING {
+		return 0, err
 	}
+	return c.onPushComplete(from, to, rv, err)
 }
 
 func (c *connection) onBothDisconnected() {
@@ -257,85 +234,103 @@ func (c *connection) onBothDisconnected() {
 }
 
 func (c *connection) onPullError(from, to direction, err error) {
+	// A TCP peer can acknowledge FIN and close before CloseWrite returns.
+	// Its EOF must not replace the result of an already submitted FIN.
+	if from == serverSide && err == io.EOF && c.finPending {
+		c.errors[from] = err
+		return
+	}
 	c.finishOnce(func() {
 		c.errors[from] = err
-		c.disconnectSide(from, err)
-		// Pull only runs after the preceding write to this side completed.
-		c.disconnectSide(to, err)
+		c.clientSocket.disconnect(err)
 		c.onBothDisconnected()
 	})
 }
 
 func (c *connection) onPushError(from, to direction, err error) {
-	if err != nil {
-		// SpdyProxyClientSocket::OnClose runs the read callback first.
-		// The Go writer can wake first, so let the reader deliver the
-		// complete response and disconnect on EOF.
-		if to == serverSide && errors.Is(err, http2.ErrResponseComplete) && c.clientSocket.stopWriting() {
-			return
-		}
-		if to == clientSide && err == net.ErrClosed && !c.disconnected.Load() {
-			// Local Close leaves accepted application writes for the other
-			// Pull to drain. Its completion owns the final Disconnect.
-			return
-		}
-		c.finishOnce(func() {
-			c.errors[to] = err
-			c.disconnectSide(serverSide, err)
-			c.disconnectSide(clientSide, err)
-			c.onBothDisconnected()
-		})
+	if err == nil {
+		return
 	}
-	// A concurrent Disconnect already closes both sides. There is no
-	// interval in which a successful Push must close just the second one.
+	if to == serverSide && errors.Is(err, http2.ErrResponseComplete) && c.clientSocket.stopWriting() {
+		// The application can still be consuming the last response block.
+		c.clientSocket.finishWrite(err)
+		return
+	}
+	if to == clientSide && err == net.ErrClosed {
+		// Local Close leaves already accepted writes for the upstream Pull.
+		return
+	}
+	c.finishOnce(func() {
+		c.errors[to] = err
+		c.clientSocket.disconnect(err)
+		c.onBothDisconnected()
+	})
 }
 
-func (c *connection) onPullComplete(from, to direction, readBuffer *relayBuffer, result int, readErr error) error {
+func (c *connection) onPullComplete(from, to direction, result int, err error) {
+	if c.disconnected {
+		return
+	}
 	if result <= 0 {
-		if readErr == nil {
-			readErr = io.EOF
+		if err == nil {
+			err = io.EOF
 		}
-		c.onPullError(from, to, readErr)
-		return readErr
+		c.onPullError(from, to, err)
+		return
 	}
-	if _, err := c.push(from, to, readBuffer[:result]); err != nil {
-		return err
-	}
-	// A Go Reader may report both data and an error in one completion.
-	if readErr != nil {
-		c.onPullError(from, to, readErr)
-	}
-	return readErr
+	// A Go Reader may deliver its terminal error with the last bytes.
+	c.readErrors[from] = err
+	_, _ = c.push(from, to, c.readBuffers[from][:result])
 }
 
-// A blocking Write returns at OnPushComplete. Loop over short writes
-// in place of recursively dispatching an inline completion.
 func (c *connection) onPushComplete(from, to direction, result int, err error) (int, error) {
-	for err == nil {
-		c.bytesPassedWithoutYielding[from] += result
-		c.writeBuffers[to].DidConsume(result)
-		size := c.writeBuffers[to].BytesRemaining()
-		if size > 0 {
-			c.setLastWriteTime(to, c.proxy.now())
-			result, err = c.write(to, c.writeBuffers[to].Data())
-			continue
+	if c.disconnected {
+		return 0, net.ErrClosed
+	}
+	buf := &c.writeBuffers[to]
+	for {
+		result, err = writeResult(buf.BytesRemaining(), result, err)
+		if err != nil {
+			break
 		}
-		break
+		c.bytesPassedWithoutYielding[from] += result
+		buf.DidConsume(result)
+		if buf.BytesRemaining() == 0 {
+			break
+		}
+		c.lastWriteTime[to] = c.proxy.now()
+		result, err = c.write(to, buf.Data())
+		if err == base.ERR_IO_PENDING {
+			return 0, err
+		}
 	}
-
-	written := c.writeBuffers[to].BytesConsumed()
+	written := buf.BytesConsumed()
 	if err != nil {
-		written += result // Go can return a prefix with the terminal error.
+		written += result
 	}
-	c.writeBuffers[to] = base.DrainableIOBuffer{}
+	*buf = base.DrainableIOBuffer{}
+	if from == clientSide && c.readBuffers[from] != nil {
+		recycleBuffer(c.readBuffers[from])
+		c.readBuffers[from] = nil
+	}
 	c.onPushError(from, to, err)
-
+	if err != nil {
+		return written, err
+	}
+	if readErr := c.readErrors[from]; readErr != nil {
+		c.onPullError(from, to, readErr)
+		return written, nil
+	}
 	if c.bytesPassedWithoutYielding[from] > http2.YieldAfterBytesRead || c.proxy.now().After(c.yieldAfterTime[from]) {
 		c.bytesPassedWithoutYielding[from] = 0
 		c.yieldAfterTime[from] = c.proxy.now().Add(http2.YieldAfterDuration)
-		runtime.Gosched()
+		if c.runCallback != nil {
+			c.proxy.session.Runner.PostTask(func() { c.pull(from, to) })
+		}
+	} else if c.runCallback != nil {
+		c.pull(from, to)
 	}
-	return written, err
+	return written, nil
 }
 
 func (c *connection) getServerPaddingType() (paddingType, bool) {
@@ -343,8 +338,8 @@ func (c *connection) getServerPaddingType() (paddingType, bool) {
 }
 
 func (c *connection) getLastWriteTime() time.Time {
-	client := c.writeTime(clientSide)
-	server := c.writeTime(serverSide)
+	client := c.lastWriteTime[clientSide]
+	server := c.lastWriteTime[serverSide]
 	if client.After(server) {
 		return client
 	} else {

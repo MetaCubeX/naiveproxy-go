@@ -7,25 +7,28 @@ package http2
 import (
 	"context"
 
-	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
 
 // SpdyStreamRequest owns an outstanding request until a stream is created.
-// The Go waiter retains the completion channel across Reset. All transitions
-// run on the session sequence under Session.mu.
 type streamRequest struct {
-	session             *Session
-	stream              *Stream
-	priority            spdy.Priority
-	done                chan struct{}
-	waitForProxyConnect <-chan struct{}
-	err                 error
+	session  *Session
+	stream   *Stream
+	priority spdy.Priority
+	callback func(error)
 }
 
-func (r *streamRequest) startRequest(session *Session, priority spdy.Priority) error {
-	r.session = session
+func (r *streamRequest) StartRequest(ctx context.Context, priority spdy.Priority, callback func(error)) error {
+	session := r.session
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		r.reset()
+		return err
+	}
+
 	r.priority = priority
+	r.callback = callback
 
 	// HttpProxyConnectJob::DoSpdyProxyCreateStream passes can_send_early=false.
 	if rv := session.confirmHandshake(); rv != nil {
@@ -33,9 +36,6 @@ func (r *streamRequest) startRequest(session *Session, priority spdy.Priority) e
 	}
 	stream, rv := session.tryCreateStream(r)
 	if rv != nil {
-		if rv == base.ERR_IO_PENDING {
-			r.done = make(chan struct{})
-		}
 		return rv
 	}
 
@@ -44,9 +44,11 @@ func (r *streamRequest) startRequest(session *Session, priority spdy.Priority) e
 	return nil
 }
 
-func (r *streamRequest) cancelRequest() {
-	if r.session != nil {
-		r.session.cancelStreamRequest(r)
+func (r *streamRequest) CancelRequest() {
+	if s := r.session; s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.cancelStreamRequest(r)
 	}
 	// A posted CompleteStreamRequest observes the cleared session in place
 	// of Chromium's invalidated WeakPtr.
@@ -60,107 +62,30 @@ func (r *streamRequest) ReleaseStream() spdy.ClientStream {
 }
 
 func (r *streamRequest) onRequestCompleteSuccess(stream *Stream) {
-	done := r.done
+	s, callback := r.session, r.callback
 	r.reset()
 	r.stream = stream
-	close(done)
+	if callback != nil {
+		s.mu.Unlock()
+		callback(nil)
+		s.mu.Lock()
+	}
 }
 
 func (r *streamRequest) onRequestCompleteFailure(rv error) {
-	done := r.done
+	s, callback := r.session, r.callback
 	r.reset()
-	r.err = rv
-	close(done)
+	if callback != nil {
+		s.mu.Unlock()
+		callback(rv)
+		s.mu.Lock()
+	}
 }
 
 func (r *streamRequest) reset() {
 	*r = streamRequest{}
 }
 
-// NewStreamRequest reserves the interval between the pool lookup and
-// StartRequest. On Chromium's network sequence an idle sweep cannot run
-// between those steps.
 func (s *Session) NewStreamRequest() spdy.StreamRequest {
-	s.mu.Lock()
-	r := &streamRequest{session: s}
-	// A second job may find the new session while its owner is still
-	// reserving the first stream or preparing its CONNECT headers.
-	if s.startingStreams != 0 || len(s.createdStreams) != 0 {
-		r.waitForProxyConnect = s.proxyConnectDone
-	}
-	s.startingStreams++
-	s.mu.Unlock()
-	return r
-}
-
-// StartRequest adapts the completion callback to the blocking Go caller.
-// On synchronous success onQueued is deferred until the HEADERS write.
-func (r *streamRequest) StartRequest(ctx context.Context, priority spdy.Priority, onQueued func()) error {
-	s := r.session
-	if r.waitForProxyConnect != nil {
-		select {
-		case <-r.waitForProxyConnect:
-		case <-s.done:
-		case <-ctx.Done():
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.startingStreams--
-	if err := ctx.Err(); err != nil {
-		r.reset()
-		return err
-	}
-	rv := r.startRequest(s, priority)
-	if rv == base.ERR_IO_PENDING {
-		rv = r.waitForCompletion(ctx, s, onQueued)
-		onQueued = nil
-	}
-	if rv != nil {
-		r.cancelRequest()
-		return rv
-	}
-	if r.stream.isClosed() {
-		err := r.stream.err
-		r.reset()
-		if err != nil {
-			return err
-		}
-		return base.ERR_CONNECTION_CLOSED
-	}
-	r.stream.onQueued = onQueued
-	return nil
-}
-
-// Called under Session.mu. A Go cancellation can race an already posted
-// completion. Reclaim a stream acquired in that interval before returning.
-func (r *streamRequest) waitForCompletion(ctx context.Context, s *Session, onQueued func()) error {
-	ready := r.done
-	s.mu.Unlock()
-	if onQueued != nil {
-		onQueued()
-	}
-	select {
-	case <-ready:
-	case <-ctx.Done():
-	case <-s.done:
-	}
-	s.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		if r.stream != nil {
-			r.stream.cancel(base.ERR_ABORTED)
-		}
-		return err
-	}
-	if r.err != nil {
-		return r.err
-	}
-	if r.session != nil {
-		// A transport shutdown can drop a posted task before it runs.
-		if s.errorOnClose != nil {
-			return s.errorOnClose
-		}
-		return base.ERR_CONNECTION_CLOSED
-	}
-	return nil
+	return &streamRequest{session: s}
 }

@@ -41,7 +41,7 @@ trigger more than one host socket operation.
 | Lifetime | State |
 | --- | --- |
 | Process | Read-only protocol tables, embedded Chrome roots, policy data and compression dictionaries. |
-| Client | Proxy credentials, authentication cache, verifier, padding negotiation, preamble headers, socket pools, network session and cleanup task. |
+| Client | Network task queue, proxy credentials, authentication cache, verifier, padding negotiation, preamble headers, socket pools, network session and cleanup task. |
 | Partition | Transient network key, preamble resources, reusable HTTP/2 and HTTP/3 sessions, QUIC tickets and network statistics. |
 | Tunnel | Destination, deadlines, queues, padding frames and activity times. |
 
@@ -62,6 +62,40 @@ new key. Existing streams can finish on their original connections.
   work within a partition. The client tracks previous QUIC success, PING
   timing and clock changes across its partitions. A session can remain
   alive for existing streams after GOAWAY stops new streams from using it.
+
+## How a client runs
+
+On the first dial, [proxy setup](../internal/net/tools/naive/naive_proxy_bin.go)
+creates a [single-thread executor](../internal/base/single_thread_task_executor.go).
+It installs the initial tasks and timers before starting the event loop.
+One goroutine runs the protocol callbacks for all partitions, pooled sessions
+and tunnels of that client. It can finish several steps before yielding.
+Each client has its own queue. No goroutine is pinned to an OS thread.
+
+The [default queue](../internal/base/task_queue_impl.go) receives immediate
+tasks in posting order. The [sequence manager](../internal/base/sequence_manager_impl.go)
+moves due timers to the delayed work queue as a group. The
+[selector](../internal/base/task_queue_selector.go) compares the two queues
+by enqueue order. While an immediate task is waiting, at most three delayed
+tasks can run in a row. The [Go message pump](../internal/base/message_pump_io.go)
+waits for a notification or the next deadline using one reusable timer.
+
+DNS, dialing, certificate verification and blocking socket operations
+can run concurrently. Their completions resume the protocol on the
+client's queue. A pending read, a stalled application or a slow host
+dial leaves the runner free to process other streams. CPU-intensive
+protocol work on that queue can delay other tunnels on the same client.
+
+The [application connection](../internal/net/tools/naive/client_socket.go)
+provides blocking reads, writes and deadlines. It resumes the relay when
+data or buffer space becomes available. A deadline on one tunnel leaves
+the shared transport and other tunnels alone.
+
+Closing the client cancels requests and tears down its pools on the
+network queue. The caller waits outside the queue for outstanding jobs
+and transport cleanup. The runner stops accepting new tasks, cancels
+future timers and drains runnable work. Host callbacks must respect
+cancellation and connections must unblock pending I/O on close.
 
 ## Protocol reference
 
@@ -89,9 +123,8 @@ directory, external executable, session files or system CA bundle.
 
 The protocol code follows the client paths in
 [NaiveProxy v154.0.8037.49-5](https://github.com/klzgrad/naiveproxy/tree/d04efe1ea4477c2db24a7d0e2f068b3bee931e45/src).
-Go goroutines, locks and contexts handle blocking I/O and cancellation.
 The OS, host connection and scheduler influence packet timing, TCP
-segmentation and event ordering. See [TLS read-ahead](protocols/tls.md#read-ahead-and-reuse)
+segmentation and the order in which completions reach the queue. See [TLS read-ahead](protocols/tls.md#read-ahead-and-reuse)
 and [QUIC migration](protocols/quic.md#local-port-migration) for specific
 differences.
 

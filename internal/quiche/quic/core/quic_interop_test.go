@@ -67,10 +67,10 @@ func echoServer(t *testing.T, options ...string) *interopServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &interopServer{pool: newTestSessionPool(), key: testProxyKey(port), c: ssl.NewClientContext(ssl.NewNaiveConfigService(), v).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}, "another.example": {}}), port: port}
+	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: ssl.NewClientContext(ssl.NewNaiveConfigService(), v).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}, "another.example": {}}), port: port}
 }
 
-func (p *interopServer) dial(t *testing.T, wrap func(net.Conn) net.Conn) *Session {
+func (p *interopServer) newTransport(t *testing.T, wrap func(net.Conn) net.Conn) *Session {
 	t.Helper()
 	udp, err := net.Dial("udp", "127.0.0.1:"+strconv.Itoa(p.port))
 	if err != nil {
@@ -79,13 +79,23 @@ func (p *interopServer) dial(t *testing.T, wrap func(net.Conn) net.Conn) *Sessio
 	if wrap != nil {
 		udp = wrap(udp)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	s, err := p.pool.DialClient(ctx, p.key, udp, p.c.ForServer("proxy.example", p.port))
+	s, err := p.pool.newTestTransport(udp, p.key, p.recentlyBroken(), p.c.ForServer("proxy.example", p.port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
+	s.StartReading()
+	return s
+}
+
+func (p *interopServer) dial(t *testing.T, wrap func(net.Conn) net.Conn) *Session {
+	t.Helper()
+	s := p.newTransport(t, wrap)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := <-s.startCryptoConnect(ctx); err != nil {
+		t.Fatal(err)
+	}
 	return s
 }
 
@@ -231,9 +241,7 @@ func TestQUICInteropEarlyData(t *testing.T) {
 			default:
 				t.Fatal("no 0-RTT packet sent")
 			}
-			select {
-			case <-s.HandshakeComplete():
-			default:
+			if !s.OneRTTKeysAvailable() {
 				t.Fatal("handshake incomplete")
 			}
 			if s.EarlyDataAccepted() != (mode != "reject") {
@@ -529,7 +537,7 @@ func TestQUICInteropPeerVerification(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	s, err := dialTestClient(ctx, udp, p.c.ForServer("another.example", p.port))
+	s, err := dialTestClient(t, ctx, udp, p.c.ForServer("another.example", p.port))
 	if s != nil {
 		s.Close()
 		t.Fatal("accepted wrong proxy certificate")

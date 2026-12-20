@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
@@ -63,8 +64,10 @@ func newTCPConnectJob(ctx context.Context, network Network, state *ConnectState)
 	return job
 }
 
-func (network Network) ConnectTCP(ctx context.Context, state *ConnectState) (net.Conn, error) {
+func (network Network) ConnectTCP(ctx context.Context, state *ConnectState, runner *chromium.SingleThreadTaskRunner, done func(net.Conn, error)) (net.Conn, error) {
 	job := newTCPConnectJob(ctx, network, state)
+	job.Runner = runner
+	job.Delegate = func(rv error) { done(job.PassSocket(), rv) }
 	rv := job.Connect(job.connectInternal)
 	return job.PassSocket(), rv
 }
@@ -78,11 +81,24 @@ func (j *tcpConnectJob) getLoadState() base.LoadState {
 
 func (j *tcpConnectJob) connectInternal() error {
 	j.state.set(j.getLoadState(), j.hasEstablishedConnection)
-	var rv error
-	if !j.endpoint.IsValid() {
-		j.endpoint, rv = j.network.Resolve(j.Context)
+	if j.endpoint.IsValid() {
+		return j.doServiceEndpointsUpdated(nil)
 	}
-	return j.doServiceEndpointsUpdated(rv)
+	ctx := j.Context
+	go func() {
+		endpoint, err := j.network.Resolve(ctx)
+		j.Runner.PostTask(func() {
+			if j.Delegate == nil {
+				return // OnTimeout already completed the job.
+			}
+			j.endpoint = endpoint
+			if err == base.ERR_IO_PENDING {
+				err = base.ERR_UNEXPECTED
+			}
+			j.onServiceEndpointRequestFinished(err)
+		})
+	}()
+	return base.ERR_IO_PENDING
 }
 
 func (j *tcpConnectJob) doServiceEndpointsUpdated(dnsRequestFinalResult error) error {
@@ -126,6 +142,17 @@ func (j *tcpConnectJob) advanceConnectionState(state *tcpConnectionState) error 
 	return base.ERR_IO_PENDING
 }
 
+func (j *tcpConnectJob) onServiceEndpointRequestFinished(rv error) {
+	j.notifyDelegateIfDone(j.doServiceEndpointsUpdated(rv))
+}
+
+func (j *tcpConnectJob) onConnectorComplete(result error, connector *tcpConnector) {
+	rv := j.doConnectorComplete(result, connector)
+	if rv != base.ERR_IO_PENDING {
+		j.NotifyDelegateOfCompletion(rv)
+	}
+}
+
 func (j *tcpConnectJob) getNextIPEndPoint() (netip.AddrPort, error) {
 	state := &j.freshState
 	// The endpoint is usable for either family. Revisit it on failure
@@ -165,4 +192,10 @@ func (j *tcpConnectJob) setDone(result error, connector *tcpConnector) error {
 	}
 	j.resetConnectionState(&j.freshState)
 	return result
+}
+
+func (j *tcpConnectJob) notifyDelegateIfDone(result error) {
+	if result != base.ERR_IO_PENDING {
+		j.NotifyDelegateOfCompletion(result)
+	}
 }

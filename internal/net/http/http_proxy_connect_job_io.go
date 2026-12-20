@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go blocking calls and cancellation for net/http/http_proxy_connect_job.cc.
+// Completion callbacks and host cancellation for net/http/http_proxy_connect_job.cc.
 
 package http
 
@@ -9,73 +9,78 @@ import (
 	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/http2"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
 // The socket pool keeps a connect job alive if its caller goes away.
 // Each job captures its own parameters, including the transient key.
-func (s *NetworkSession) connect(ctx context.Context, endpoint url.SchemeHostPort, key base.NetworkAnonymizationKey, state *socket.ConnectState, onQueued func()) (socket.StreamSocket, error) {
+func (s *NetworkSession) startConnect(ctx context.Context, endpoint url.SchemeHostPort, key base.NetworkAnonymizationKey, state *socket.ConnectState, callback func(socket.StreamSocket, error)) {
 	params := s.createProxyParams(base.HostPortPairFromSchemeHostPort(endpoint), s.Chain.Length()-1, key)
-	j := newHTTPProxyConnectJob(s, params, state, onQueued)
+	j := newHTTPProxyConnectJob(s, params, state)
 	j.Context = ctx
-	if err := j.Connect(j.connectInternal); err != nil {
-		if j.transportSocket != nil {
+	j.Delegate = func(rv error) { callback(j.takeResult(rv)) }
+	if rv := j.Connect(j.connectInternal); rv != base.ERR_IO_PENDING {
+		callback(j.takeResult(rv))
+	}
+}
+
+// The nested dial already observes cancellation. Start watching the job's
+// context when it switches to the tunnel timer, before requesting a stream.
+func (j *httpProxyConnectJob) resetTunnelTimer() {
+	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
+	if j.Delegate != nil {
+		j.stopWatching = j.session.Runner.WatchCancellation(j.Context, j.NotifyDelegateOfCompletion)
+	}
+}
+
+func (j *httpProxyConnectJob) takeResult(rv error) (socket.StreamSocket, error) {
+	if j.stopWatching != nil {
+		j.stopWatching()
+		j.stopWatching = nil
+	}
+	if err := j.Context.Err(); err != nil {
+		rv = err
+	}
+	conn := j.PassSocket()
+	if rv != nil {
+		if j.spdyStreamRequest != nil {
+			j.spdyStreamRequest.CancelRequest()
+		}
+		if j.quicSessionRequest != nil {
+			j.session.quicSessionPool.CancelRequest(j.quicSessionRequest)
+		}
+		if j.quicSession != nil {
+			j.quicSession.CancelRequest()
+		}
+		switch {
+		case conn != nil:
+			_ = conn.Close()
+		case j.transportSocket != nil:
 			_ = j.transportSocket.Close()
-		} else if j.nestedSSLSocket != nil {
-			_ = j.nestedSSLSocket.Close()
-		} else if j.nestedSocket != nil {
-			_ = j.nestedSocket.Close()
+		case j.nestedSSLSocket != nil:
+			ssl.Disconnect(j.session.Runner, j.nestedSSLSocket)
+		case j.nestedSocket != nil:
+			ssl.Disconnect(j.session.Runner, j.nestedSocket)
 		}
-		return nil, err
+		return nil, rv
 	}
-	return j.PassSocket(), nil
+	return conn, nil
 }
 
-type responseCallback func(context.Context, *common.HttpHeaderBlock, error) error
-
-// SendRequestHeaders already waits for the write callback. Only a pending
-// ReadInitialHeaders or OnHeadersReceived needs to block the calling goroutine.
-func waitForStreamHeaders(ctx context.Context, stream spdy.Stream, onHeaders responseCallback) error {
-	headers, result := stream.ReadResponse(ctx)
-	return onHeaders(ctx, headers, result)
-}
-
-// ReadResponse joins two SpdyStream delegate callbacks in one channel.
-// A cancelled Go wait is neither a HEADERS block nor a peer close.
-func (s *spdyProxyClientSocket) onStreamResponse(ctx context.Context, headers *common.HttpHeaderBlock, err error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		if ctx.Err() != nil {
-			s.nextState = spdyDisconnected
-			return err
-		}
-		return s.onClose(err)
+func (j *httpProxyConnectJob) startTransportConnect(factory ClientSocketFactory, scheme base.ProxyScheme) error {
+	var rv error
+	if scheme == base.SchemeHTTP {
+		j.nestedSocket, rv = factory.ConnectTCP(j.Context, j.state, j.session.Runner, func(conn net.Conn, err error) {
+			j.nestedSocket = conn
+			j.onConnectJobComplete(err)
+		})
+	} else {
+		j.nestedSSLSocket, rv = factory.ConnectSSL(j.Context, j.state, j.session.sslClientContext, j.params.sslParams, func(conn ssl.ClientSocket, err error) {
+			j.nestedSSLSocket = conn
+			j.onConnectJobComplete(err)
+		})
 	}
-	return s.onHeadersReceived(ctx, headers)
-}
-
-func (j *httpProxyConnectJob) notifyQueued() {
-	if j.onQueued != nil {
-		j.onQueued()
-		j.onQueued = nil
-	}
-}
-
-// Reserve the request before the idle sweep can run. The session may
-// still receive GOAWAY, which StartRequest handles on the session lock.
-func (s *NetworkSession) lookupSpdySession(key http2.SessionKey) (spdy.StreamRequest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, net.ErrClosed
-	}
-	if session := s.SpdySessionPool.FindAvailableSession(key); session != nil {
-		return session.NewStreamRequest(), nil
-	}
-	return nil, nil
+	return rv
 }

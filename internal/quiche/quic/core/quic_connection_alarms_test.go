@@ -1,24 +1,37 @@
 package core
 
 import (
-	"context"
 	"testing"
 	"time"
+
+	"github.com/metacubex/naiveproxy-go/internal/base"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
+// A stopped pump lets tests fire individual alarms at exact deadlines.
+func testAlarmFactory() quicChromiumAlarmFactory {
+	return quicChromiumAlarmFactory{taskRunner: base.NewSingleThreadTaskExecutor().TaskRunner()}
+}
+
 func (conn *quicConnection) nextAlarm(retryAt time.Time) time.Time {
-	return conn.nextAlarmForWriter(&alarmMultiplexer{}, conn.start, !retryAt.IsZero(), retryAt)
+	alarms := newAlarmMultiplexer(testAlarmFactory(), func() {})
+	alarms.rescheduleUnderlyingAlarms(conn.start, conn.alarmDeadlinesForWriter(!retryAt.IsZero()))
+	at := earlier(alarms.nowAlarm.deadline, alarms.laterAlarm.deadline)
+	at = earlier(at, conn.peerIssuedCIDManager.retireConnectionIDAlarm.deadline)
+	return earlier(at, retryAt)
 }
 
 func TestAlarmMultiplexerReschedule(t *testing.T) {
 	now := time.Unix(1, 0)
 	for _, shift := range []time.Duration{-time.Millisecond, -999 * time.Microsecond, 999 * time.Microsecond, time.Millisecond} {
 		var conn quicConnection
-		var m alarmMultiplexer
+		fires := 0
+		m := newAlarmMultiplexer(testAlarmFactory(), func() { fires++ })
 		first := now.Add(5 * time.Millisecond)
 		conn.sendAlarm = first
-		if got := conn.nextAlarmForWriter(&m, now, false, time.Time{}); got != first {
-			t.Fatal(got)
+		m.rescheduleUnderlyingAlarms(now, conn.alarmDeadlines())
+		if m.laterAlarm.deadline != first || !m.laterAlarm.timer.IsRunning() {
+			t.Fatal(m.laterAlarm.deadline)
 		}
 		// The future alarm keeps its deadline across a slot change.
 		conn.sendAlarm = time.Time{}
@@ -27,70 +40,84 @@ func TestAlarmMultiplexerReschedule(t *testing.T) {
 		if shift.Abs() < time.Millisecond {
 			want = first
 		}
-		if got := conn.nextAlarmForWriter(&m, now, false, time.Time{}); got != want || m.laterAlarm != want {
-			t.Fatalf("shift %v: got %v, want %v", shift, got, want)
+		m.rescheduleUnderlyingAlarms(now, conn.alarmDeadlines())
+		if m.laterAlarm.deadline != want {
+			t.Fatalf("shift %v: got %v, want %v", shift, m.laterAlarm.deadline, want)
 		}
 		conn.sendAlarm = now
-		if got := conn.nextAlarmForWriter(&m, now, false, time.Time{}); got != now || m.laterAlarm != want {
-			t.Fatal("immediate slot displaced the future alarm", got, m.laterAlarm)
+		m.rescheduleUnderlyingAlarms(now, conn.alarmDeadlines())
+		if m.nowAlarm.deadline != now || m.laterAlarm.deadline != want || !m.nowAlarm.timer.IsRunning() || !m.laterAlarm.timer.IsRunning() {
+			t.Fatal("immediate slot displaced the future alarm")
 		}
-		if !m.fire(now) || !m.nowAlarm.IsZero() || m.fire(now) || m.laterAlarm != want {
+		m.nowAlarm.fire()
+		m.nowAlarm.fire()
+		if fires != 1 || m.nowAlarm.isSet() || m.laterAlarm.deadline != want {
 			t.Fatal("immediate alarm did not fire once")
 		}
 		conn.sendAlarm = time.Time{}
-		if m.fire(want.Add(-time.Microsecond)) || !m.fire(want) || !m.laterAlarm.IsZero() {
-			t.Fatal("future alarm did not fire at retained deadline")
+		m.laterAlarm.fire()
+		if fires != 2 || m.laterAlarm.isSet() {
+			t.Fatal("future alarm did not fire")
 		}
 		if err := conn.fireAlarms(want, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		got := conn.nextAlarmForWriter(&m, want, false, time.Time{})
+		m.rescheduleUnderlyingAlarms(want, conn.alarmDeadlines())
 		if want.Before(first.Add(shift)) {
-			if got != first.Add(shift) {
-				t.Fatal("early platform wake did not arm remaining delay", got)
+			if m.laterAlarm.deadline != first.Add(shift) {
+				t.Fatal("early platform wake did not arm remaining delay", m.laterAlarm.deadline)
 			}
-		} else if !got.IsZero() {
-			t.Fatal("consumed ACK remained scheduled", got)
+		} else if m.laterAlarm.isSet() || m.nowAlarm.isSet() {
+			t.Fatal("consumed ACK remained scheduled")
 		}
 	}
 }
 
 func TestAlarmMultiplexerIndependentDeadlines(t *testing.T) {
-	now := time.Unix(1, 0)
-	var conn quicConnection
-	var m alarmMultiplexer
-	conn.sendAlarm, conn.ackAlarm = now, now
-	conn.retransmissionAlarm = now.Add(3 * time.Millisecond)
-	retry := conn.retransmissionAlarm.Add(-time.Microsecond)
-	if got := conn.nextAlarmForWriter(&m, now, true, retry); got != retry || !m.nowAlarm.IsZero() || m.laterAlarm != conn.retransmissionAlarm {
-		t.Fatal("socket retry joined the connection alarms", got)
+	s := activeTestSession(t)
+	s.replaceInitialServerConnectionID("old")
+	now := s.start
+	s.sendAlarm, s.ackAlarm = now, now
+	s.retransmissionAlarm = now.Add(3 * time.Millisecond)
+	retire := &s.peerIssuedCIDManager.retireConnectionIDAlarm
+	retire.set(now.Add(time.Millisecond))
+	s.alarms.rescheduleUnderlyingAlarms(now, s.alarmDeadlinesForWriter(true))
+	if s.alarms.nowAlarm.isSet() || s.alarms.laterAlarm.deadline != s.retransmissionAlarm ||
+		!retire.timer.IsRunning() || retire.deadline != now.Add(time.Millisecond) {
+		t.Fatal("connection ID retirement and transport alarms must be independent")
 	}
-	conn.peerIssuedCIDManager.retireConnectionIDAlarm = retry.Add(-time.Microsecond)
-	if got := conn.nextAlarmForWriter(&m, now, true, retry); got != conn.peerIssuedCIDManager.retireConnectionIDAlarm || m.laterAlarm != conn.retransmissionAlarm {
-		t.Fatal("connection ID retirement was coalesced with a connection alarm", got)
+	s.alarms.cancelAllAlarms()
+	s.alarms.rescheduleUnderlyingAlarms(now, s.alarmDeadlines())
+	if !retire.isSet() || s.alarms.laterAlarm.isSet() || s.alarms.nowAlarm.isSet() ||
+		!s.alarms.nowAlarm.isPermanentlyCancelled() || !s.alarms.laterAlarm.isPermanentlyCancelled() {
+		t.Fatal("canceling connection alarms affected a standalone alarm")
 	}
-	conn.peerIssuedCIDManager.retireConnectionIDAlarm = time.Time{}
-	conn.retransmissionAlarm = time.Time{}
-	if got := conn.nextAlarmForWriter(&m, now, true, time.Time{}); !got.IsZero() || !m.laterAlarm.IsZero() {
-		t.Fatal("canceled slot retained its wakeup", got)
-	}
+	retire.cancel()
 }
 
-func TestAlarmWaitWithoutDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
-	s := &Session{}
-	got := s.waitForCompletions(ctx, timer, time.Time{}, false, new(chromiumPacketReader), new(chromiumPacketWriter), nil)
-	if got.cancelErr != context.DeadlineExceeded {
-		t.Fatal("a canceled timer must not wake the event loop", got)
+func TestQuicChromeAlarmRearm(t *testing.T) {
+	runner := testutil.NewTaskRunner()
+	defer runner.Close()
+	woke := make(chan struct{}, 1)
+	factory := quicChromiumAlarmFactory{taskRunner: runner}
+	alarm := factory.createAlarm(func() { woke <- struct{}{} })
+	runner.Call(func() {
+		alarm.set(time.Now().Add(time.Hour))
+		alarm.onAlarm()
+		if !alarm.timer.IsRunning() || len(woke) != 0 {
+			t.Error("early wake-up fired the delegate")
+		}
+		alarm.cancel()
+		if alarm.isSet() || alarm.timer.IsRunning() {
+			t.Error("a canceled timer must not wake the event loop")
+		}
+		alarm.set(time.Now())
+	})
+	select {
+	case <-woke:
+	case <-time.After(time.Second):
+		t.Fatal("alarm did not rearm")
 	}
-}
-
-// Timer-only tests inspect the pending probe before the writer runs.
-func (conn *quicConnection) onAlarm(now time.Time) error {
-	return conn.fireAlarms(now, nil, nil)
 }
 
 func TestNetworkAlarmDeadlines(t *testing.T) {
@@ -118,11 +145,11 @@ func TestNetworkAlarmDeadlines(t *testing.T) {
 	if got := s.nextAlarm(time.Time{}); got != due {
 		t.Fatal("handshake deadline", got)
 	}
-	if e, ok := s.onAlarm(due).(*ConnectionError); !ok || e.internal != qNetworkIdleTimeout {
+	if e, ok := s.fireAlarms(due, nil, nil).(*ConnectionError); !ok || e.internal != qNetworkIdleTimeout {
 		t.Fatal("an exact tie must select the idle timeout", e)
 	}
 	s.idleNetworkDetector.onPacketReceived(s.start.Add(5 * time.Second))
-	if e, ok := s.onAlarm(due).(*ConnectionError); !ok || e.internal != qHandshakeTimeout {
+	if e, ok := s.fireAlarms(due, nil, nil).(*ConnectionError); !ok || e.internal != qHandshakeTimeout {
 		t.Fatal("expected handshake timeout", e)
 	}
 }
@@ -169,7 +196,7 @@ func TestKeepAliveGranularity(t *testing.T) {
 	if s.pingManager.alarm != first.Add(time.Second) {
 		t.Fatal("failed to extend keep-alive")
 	}
-	if err := s.onAlarm(s.start.Add(5 * time.Second)); err != nil {
+	if err := s.fireAlarms(s.start.Add(5*time.Second), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s.pingManager.alarm != first.Add(time.Second) {
@@ -259,7 +286,7 @@ func TestEarlierLossAlarmCancelsBlackholeDetection(t *testing.T) {
 		t.Fatal("expected an outstanding packet with a loss deadline")
 	}
 	s.blackholeDetector.restartDetection(time.Time{}, s.retransmissionAlarm.Add(time.Microsecond), time.Time{})
-	if err := s.onAlarm(s.blackholeDetector.alarm); err != nil {
+	if err := s.fireAlarms(s.blackholeDetector.alarm, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if m.unacked.hasInFlightPackets() || !s.blackholeDetector.alarm.IsZero() {
@@ -291,7 +318,7 @@ func TestDuplicateNewConnectionIDDoesNotInstigateAck(t *testing.T) {
 	if m.isConnectionIDNew("replacement") || !m.isConnectionIDNew("original") {
 		t.Fatal("pending retirement used the old ID")
 	}
-	s.onPeerIssuedConnectionIDRetired()
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.creator.serverID != "last" || !m.isConnectionIDActive("last") || len(m.retiring) != 0 {
 		t.Fatal("missing active ID after retirement")
 	}
@@ -312,7 +339,7 @@ func TestMTUReductionAndBlackholeAlarm(t *testing.T) {
 	}
 	due := s.start.Add(250 * time.Millisecond)
 	d.restartDetection(due, due, due)
-	if e, ok := s.onAlarm(due).(*ConnectionError); !ok || e.internal != qTooManyRTOS {
+	if e, ok := s.fireAlarms(due, nil, nil).(*ConnectionError); !ok || e.internal != qTooManyRTOS {
 		t.Fatal("blackhole error", e)
 	}
 	if !s.isPathDegrading || s.sent.stats.numPathDegrading != 1 || s.maxPacketLength() != old || s.previousValidatedMTU != 0 || d.isDetectionInProgress() {
@@ -326,7 +353,7 @@ func TestForwardProgressAfterPathDegrading(t *testing.T) {
 	s.onForwardProgressMade(s.start)
 	d := &s.blackholeDetector
 	due := d.pathDegradingDeadline
-	if err := s.onAlarm(due); err != nil || !s.isPathDegrading || d.alarm != d.blackholeDeadline {
+	if err := s.fireAlarms(due, nil, nil); err != nil || !s.isPathDegrading || d.alarm != d.blackholeDeadline {
 		t.Fatal("missing path degradation", err)
 	}
 	s.onForwardProgressMade(due)
@@ -541,21 +568,21 @@ func TestConnectionIDRetirementAlarm(t *testing.T) {
 		}
 	}
 	send(1, 1, "one")
-	if m.retireConnectionIDAlarm.IsZero() || s.creator.serverID != "old" || s.nextAlarm(time.Time{}) != m.retireConnectionIDAlarm {
+	if !m.retireConnectionIDAlarm.isSet() || s.creator.serverID != "old" || s.nextAlarm(time.Time{}) != m.retireConnectionIDAlarm.deadline {
 		t.Fatal("rotation occurred inside frame parsing")
 	}
-	s.onPeerIssuedConnectionIDRetired()
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.creator.serverID != "one" || s.peerResetToken[0] != 1 || s.sent.stats.numRetireConnectionIDSent != 1 {
 		t.Fatal("new default path was not installed on alarm")
 	}
 	send(3, 3, "three")
-	due := m.retireConnectionIDAlarm
+	due := m.retireConnectionIDAlarm.deadline
 	send(2, 0, "delayed")
-	if due.IsZero() || m.retireConnectionIDAlarm != due || len(m.retiring) != 2 || s.creator.serverID != "one" || s.peerResetToken[0] != 1 {
+	if due.IsZero() || m.retireConnectionIDAlarm.deadline != due || len(m.retiring) != 2 || s.creator.serverID != "one" || s.peerResetToken[0] != 1 {
 		t.Fatal("out-of-order ID rescheduled the alarm or overwrote the current path token")
 	}
-	s.onPeerIssuedConnectionIDRetired()
-	if !m.retireConnectionIDAlarm.IsZero() || s.creator.serverID != "three" || s.peerResetToken[0] != 3 || s.sent.stats.numRetireConnectionIDSent != 3 {
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
+	if m.retireConnectionIDAlarm.isSet() || s.creator.serverID != "three" || s.peerResetToken[0] != 3 || s.sent.stats.numRetireConnectionIDSent != 3 {
 		t.Fatal("rotation did not consume both queued sequence numbers")
 	}
 	send(4, 0, "four")
@@ -563,10 +590,10 @@ func TestConnectionIDRetirementAlarm(t *testing.T) {
 		t.Fatal("unused CID")
 	}
 	s.retirePeerIssuedConnectionIDsNoLongerOnPath()
-	if len(m.active) != 1 || m.active[0].connectionID != "three" || len(m.retiring) != 1 || m.retiring[0].sequenceNumber != 4 || m.retireConnectionIDAlarm.IsZero() {
+	if len(m.active) != 1 || m.active[0].connectionID != "three" || len(m.retiring) != 1 || m.retiring[0].sequenceNumber != 4 || !m.retireConnectionIDAlarm.isSet() {
 		t.Fatal("unreferenced active ID remained on the path")
 	}
-	s.onPeerIssuedConnectionIDRetired()
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.creator.serverID != "three" || s.sent.stats.numRetireConnectionIDSent != 4 {
 		t.Fatal("retiring another path changed the current path")
 	}

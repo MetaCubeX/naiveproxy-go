@@ -87,8 +87,8 @@ const (
 	jobNone
 )
 
-// A job owns one tunnel attempt. Blocking transport and stream methods
-// resume on this goroutine at their corresponding Do*Complete steps.
+// A job owns one tunnel attempt. Every callback reenters DoLoop on the
+// same network sequence, at its corresponding Do*Complete step.
 type httpProxyConnectJob struct {
 	socket.ConnectJob[proxyClientSocket]
 	params             httpProxySocketParams
@@ -101,19 +101,19 @@ type httpProxyConnectJob struct {
 	quicSession        *http3.SessionHandle
 	httpAuthController *authController
 
-	session  *NetworkSession
-	state    *socket.ConnectState
-	onQueued func()
+	session      *NetworkSession
+	state        *socket.ConnectState
+	stopWatching func()
 }
 
-func newHTTPProxyConnectJob(session *NetworkSession, params httpProxySocketParams, state *socket.ConnectState, onQueued func()) *httpProxyConnectJob {
+func newHTTPProxyConnectJob(session *NetworkSession, params httpProxySocketParams, state *socket.ConnectState) *httpProxyConnectJob {
 	return &httpProxyConnectJob{
+		ConnectJob:         socket.ConnectJob[proxyClientSocket]{Runner: session.Runner},
 		params:             params,
 		nextState:          jobNone,
 		httpAuthController: newAuthController(AuthProxy, makeProxyURL(params.proxyServer()), params.networkAnonymizationKey, session.HTTPAuthCache, session.httpAuthHandlerFactory),
 		session:            session,
 		state:              state,
-		onQueued:           onQueued,
 	}
 }
 
@@ -126,6 +126,15 @@ func alternateNestedConnectionTimeout() time.Duration {
 	return defaultAlternateTimeout
 }
 
+func (j *httpProxyConnectJob) onConnectJobComplete(result error) {
+	// A host transport can finish after the outer job timed out.
+	if j.Delegate == nil {
+		j.takeResult(base.ERR_ABORTED)
+		return
+	}
+	j.onIOComplete(result)
+}
+
 func (j *httpProxyConnectJob) connectInternal() error {
 	j.nextState = jobBeginConnect
 	return j.doLoop(nil)
@@ -133,6 +142,13 @@ func (j *httpProxyConnectJob) connectInternal() error {
 
 func (j *httpProxyConnectJob) getProxyServerScheme() base.ProxyScheme {
 	return j.params.proxyServer().Scheme()
+}
+
+func (j *httpProxyConnectJob) onIOComplete(result error) {
+	rv := j.doLoop(result)
+	if rv != base.ERR_IO_PENDING {
+		j.NotifyDelegateOfCompletion(rv)
+	}
 }
 
 func (j *httpProxyConnectJob) doLoop(result error) error {
@@ -152,13 +168,6 @@ func (j *httpProxyConnectJob) doLoop(result error) error {
 		case jobHTTPProxyConnectComplete:
 			rv = j.doHTTPProxyConnectComplete(rv)
 		case jobSpdyProxyCreateStream:
-			// A new TLS socket keeps the nested Connect callback until
-			// StartRequest stalls or SendRequestHeaders queues HEADERS.
-			// Return it on synchronous failure too, including a bad ALPS.
-			if c, ok := j.nestedSSLSocket.(*ssl.Conn); ok {
-				j.onQueued = c.FinishProxyConnect
-				defer c.FinishProxyConnect()
-			}
 			rv = j.doSpdyProxyCreateStream()
 		case jobSpdyProxyCreateStreamComplete:
 			rv = j.doSpdyProxyCreateStreamComplete(rv)
@@ -197,33 +206,17 @@ func (j *httpProxyConnectJob) doBeginConnect() error {
 func (j *httpProxyConnectJob) doTransportConnect() error {
 	s := j.session
 	scheme := j.getProxyServerScheme()
-	if scheme == base.SchemeHTTP {
-		if s.isClosed() {
-			return net.ErrClosed
-		}
-	} else {
-		request, err := s.lookupSpdySession(j.createSpdySessionKey())
-		if err != nil {
-			return err
-		}
-		if request != nil {
-			j.spdyStreamRequest = request
-			j.state.EstablishingProxyTunnel()
-			j.nextState = jobSpdyProxyCreateStream
-			return nil
-		}
+	if s.closed {
+		return net.ErrClosed
+	}
+	if scheme == base.SchemeHTTPS && s.SpdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
+		j.state.EstablishingProxyTunnel()
+		j.nextState = jobSpdyProxyCreateStream
+		return nil
 	}
 
 	j.nextState = jobTransportConnectComplete
-	j.notifyQueued()
-	factory := s.ClientSocketFactory
-	var rv error
-	if scheme == base.SchemeHTTP {
-		j.nestedSocket, rv = factory.ConnectTCP(j.Context, j.state)
-	} else {
-		j.nestedSSLSocket, rv = factory.ConnectSSL(j.Context, j.state, s.sslClientContext, j.params.sslParams)
-	}
-	return rv
+	return j.startTransportConnect(s.ClientSocketFactory, scheme)
 }
 
 // Only the first proxy hop is used. Retain the underlying error for
@@ -260,7 +253,7 @@ func (j *httpProxyConnectJob) doTransportConnectComplete(result error) error {
 			j.nestedSocket = j.nestedSSLSocket
 			j.nestedSSLSocket = nil
 		}
-		if j.session.isClosed() {
+		if j.session.closed {
 			return net.ErrClosed
 		}
 		if err := j.Context.Err(); err != nil {
@@ -273,20 +266,15 @@ func (j *httpProxyConnectJob) doTransportConnectComplete(result error) error {
 
 func (j *httpProxyConnectJob) doHTTPProxyConnect() error {
 	j.nextState = jobHTTPProxyConnectComplete
-	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
-	j.notifyQueued()
+	j.resetTunnelTimer()
 	socket := newHTTPProxyClientSocket(j.nestedSocket, j.params.endpoint, j.params.proxyChain, j.params.proxyChainIndex, j.httpAuthController, j.session.ProxyDelegate)
 	j.transportSocket = socket
 	j.nestedSocket = nil
-	rv := socket.connectContext(j.Context)
-	if rv == nil {
-		// An HTTP/1 CONNECT can finish in the nested callback without
-		// yielding to any pending transport operation.
-		if c, ok := socket.Conn.(*ssl.Conn); ok {
-			c.FinishProxyConnect()
-		}
+	socket.runner = j.session.Runner
+	if stream, ok := socket.Conn.(*ssl.Conn); ok {
+		return socket.connect(stream, j.onIOComplete)
 	}
-	return rv
+	return socket.connect(base.HostStream{Conn: socket.Conn, Runner: socket.runner}, j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doHTTPProxyConnectComplete(result error) error {
@@ -307,38 +295,37 @@ func (j *httpProxyConnectJob) doHTTPProxyConnectComplete(result error) error {
 }
 
 func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
-	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
-	// A pool hit in DoTransportConnect already reserved this request.
-	// After ALPN repeat the lookup before inserting a new session.
-	if j.spdyStreamRequest == nil {
-		key := j.createSpdySessionKey()
-		s := j.session
-		nestedSocket := j.nestedSSLSocket
+	j.resetTunnelTimer()
+
+	s := j.session
+	if s.closed {
+		return net.ErrClosed
+	}
+	if err := j.Context.Err(); err != nil {
+		return err
+	}
+	key := j.createSpdySessionKey()
+	spdySession := s.SpdySessionPool.FindAvailableSession(key)
+	// Another connection may have created the session during ALPN.
+	if spdySession != nil {
+		if j.nestedSSLSocket != nil {
+			ssl.Disconnect(s.Runner, j.nestedSSLSocket)
+			j.nestedSSLSocket = nil
+		}
+	} else {
+		if j.nestedSSLSocket == nil {
+			return base.ERR_CONNECTION_CLOSED
+		}
+		var err error
+		spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, j.nestedSSLSocket)
 		j.nestedSSLSocket = nil
-		s.mu.Lock()
-		err := j.Context.Err()
-		if s.closed {
-			err = net.ErrClosed
-		} else if err == nil {
-			spdySession := s.SpdySessionPool.FindAvailableSession(key)
-			if spdySession == nil {
-				spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, nestedSocket)
-				nestedSocket = nil
-			}
-			if err == nil {
-				j.spdyStreamRequest = spdySession.NewStreamRequest()
-			}
-		}
-		s.mu.Unlock()
-		if nestedSocket != nil {
-			_ = nestedSocket.Close()
-		}
 		if err != nil {
 			return err
 		}
 	}
 	j.nextState = jobSpdyProxyCreateStreamComplete
-	return j.spdyStreamRequest.StartRequest(j.Context, spdy.DefaultPriority, j.onQueued)
+	j.spdyStreamRequest = spdySession.NewStreamRequest()
+	return j.spdyStreamRequest.StartRequest(j.Context, spdy.DefaultPriority, j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doSpdyProxyCreateStreamComplete(result error) error {
@@ -354,11 +341,11 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStreamComplete(result error) erro
 	j.spdyStreamRequest = nil
 	socket := newSpdyProxyClientSocket(stream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
 	j.transportSocket = socket
-	return socket.connect(j.Context)
+	return socket.connect(j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doQUICProxyCreateSession() error {
-	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
+	j.resetTunnelTimer()
 	j.nextState = jobQUICProxyCreateStream
 	proxyServer := j.params.proxyServer().HostPortPair()
 	j.quicSessionRequest = http3.NewSessionRequest(j.session.quicSessionPool)
@@ -366,7 +353,7 @@ func (j *httpProxyConnectJob) doQUICProxyCreateSession() error {
 	// The checking constructor receives HostPortPair::host(), including
 	// bare IPv6, not the bracketed serialization used in the proxy URL.
 	destination := url.CheckedHTTPSOrigin(proxyServer.Host, proxyServer.Port)
-	return j.quicSessionRequest.Request(j.Context, destination, quicProxies, j.params.networkAnonymizationKey, url.NewGURL("https://"+proxyServer.ToString()), j.notifyQueued)
+	return j.quicSessionRequest.Request(j.Context, destination, quicProxies, j.params.networkAnonymizationKey, url.NewGURL("https://"+proxyServer.ToString()), j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doQUICProxyCreateStream(result error) error {
@@ -380,7 +367,7 @@ func (j *httpProxyConnectJob) doQUICProxyCreateStream(result error) error {
 	if j.quicSession == nil {
 		return base.ERR_CONNECTION_CLOSED
 	}
-	return j.quicSession.RequestStream(j.Context, j.onQueued)
+	return j.quicSession.RequestStream(j.Context, j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doQUICProxyCreateStreamComplete(result error) error {
@@ -396,7 +383,7 @@ func (j *httpProxyConnectJob) doQUICProxyCreateStreamComplete(result error) erro
 	socket := newQuicProxyClientSocket(quicStream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
 	j.transportSocket = socket
 	j.quicSession = nil
-	return socket.connect(j.Context)
+	return socket.connect(j.onIOComplete)
 }
 
 // TransportClientSocketPool::OnNeedsProxyAuth cannot bind a request

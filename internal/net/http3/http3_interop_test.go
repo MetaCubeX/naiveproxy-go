@@ -134,7 +134,7 @@ func (p *peer) request(op string) testutil.Request {
 		{Name: "proxy-authorization", Value: "Basic ZGVtbzpwYXNz"}, {Name: "x-test", Value: op},
 	}}
 }
-func (p *peer) connect(s *Session, index int) (spdy.Stream, error) {
+func (p *peer) connect(s *Session, index int) (testutil.Stream, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, 6*time.Second)
 	defer cancel()
 	req := p.request("connect")
@@ -156,12 +156,12 @@ func (p *peer) connect(s *Session, index int) (spdy.Stream, error) {
 	return r.Body, nil
 }
 
-func echo(st spdy.Stream, data []byte) error {
+func echo(st testutil.Stream, data []byte) error {
 	defer st.Close()
 	return echoWithoutDisconnect(st, data)
 }
 
-func echoWithoutDisconnect(st spdy.Stream, data []byte) error {
+func echoWithoutDisconnect(st testutil.Stream, data []byte) error {
 	st.SetDeadline(time.Now().Add(15 * time.Second))
 	sent := make(chan error, 1)
 	go func() {
@@ -256,7 +256,7 @@ func TestHTTP3Connect(t *testing.T) {
 	}
 }
 
-func checkProxyState(t *testing.T, st spdy.Stream, wantConnected, wantIdle bool) {
+func checkProxyState(t *testing.T, st testutil.Stream, wantConnected, wantIdle bool) {
 	t.Helper()
 	stream := st.(spdy.QUICClientStream)
 	connected := stream.IsOpen()
@@ -372,7 +372,7 @@ func TestHTTP3ResumeBlockedRegion(t *testing.T) {
 	waitForStream(t, st, func(q *qh.SpdyStream) bool {
 		return q.BlockedOnDecodingHeaders() && st.raw.ReadState().FinReceived
 	})
-	if resp, err := st.ReadInitialHeaders(); err != base.ERR_IO_PENDING {
+	if resp, err := st.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
 		t.Fatalf("premature response %+v: %v", resp, err)
 	}
 	if _, err = st.Write([]byte("unblock")); err != nil {
@@ -522,7 +522,7 @@ func TestHTTP3CancelAndGoAway(t *testing.T) {
 	if !handle.IsOpen() {
 		t.Fatal("request detached before receiving a response")
 	}
-	if _, err := handle.ReadInitialHeaders(); err != base.ERR_IO_PENDING {
+	if _, err := handle.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
 		t.Fatal("premature response")
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, 40*time.Millisecond)
@@ -614,7 +614,7 @@ func TestHTTP3PostedHeadersAndGoAway(t *testing.T) {
 			}
 			st := raw.(*Stream)
 			defer st.Close()
-			if _, err := st.ReadInitialHeaders(); err != base.ERR_IO_PENDING {
+			if _, err := st.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
 				t.Fatal("expected a pending header read")
 			}
 			if _, err = st.Write([]byte(tc.name)); err != nil {
@@ -627,8 +627,8 @@ func TestHTTP3PostedHeadersAndGoAway(t *testing.T) {
 			if tc.closed {
 				select {
 				case <-s.Done():
-					if len(s.postedTasks) != 0 {
-						t.Fatal("close did not drain posted callbacks")
+					if st.readHeadersPending || st.headersReceived != nil {
+						t.Fatal("close did not drain posted header callback")
 					}
 				case <-ctx.Done():
 					t.Fatal("connection remained open after duplicate SETTINGS")
@@ -728,17 +728,19 @@ func TestHTTP3StaticStreamLimits(t *testing.T) {
 			}
 			// Require confirmation even when the cached ticket can send
 			// SETTINGS early. The peer's new limits must fail the handshake.
-			conn, err := (*core.QuicSessionPool)(nil).NewClientSession(udp, quic.SessionKey{}, true, p.client.ForServer("proxy.example", p.port))
+			pool := testSessionPool(t)
+			conn, err := pool.NewClientSession(udp, quic.SessionKey{}, true, p.client.ForServer("proxy.example", p.port))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Close()
 			app := newClientSession(conn, nil, quic.SessionAliasKey{}, cryptoClientConfigHandle{})
+			app.runner = pool.Runner
 			if err := app.initialize(); err != nil {
 				t.Fatal(err)
 			}
 			conn.StartReading()
-			err = conn.CryptoConnect(ctx)
+			err = app.cryptoConnectAndWait(ctx)
 			if err == nil {
 				t.Fatal("accepted a peer with only two unidirectional streams")
 			}
@@ -779,7 +781,7 @@ func TestHTTP3HandleCloseWithAndWithoutFin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := pending.(*Stream).ReadInitialHeaders(); err != base.ERR_IO_PENDING {
+			if _, err := pending.(*Stream).ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
 				t.Fatal("unexpected CONNECT response")
 			}
 			if err = s.conn.CloseWithQuicError(uint32(tc.code), "end of test"); err != nil {
@@ -876,7 +878,7 @@ func TestHTTP3ConnectionErrors(t *testing.T) {
 	}
 }
 
-func waitForStream(t *testing.T, stream spdy.Stream, condition func(*qh.SpdyStream) bool) {
+func waitForStream(t *testing.T, stream testutil.Stream, condition func(*qh.SpdyStream) bool) {
 	t.Helper()
 	st := stream.(*Stream)
 	s := st.session
@@ -896,7 +898,7 @@ func waitForStream(t *testing.T, stream spdy.Stream, condition func(*qh.SpdyStre
 	}
 }
 
-func waitForReadReset(t *testing.T, stream spdy.Stream) {
+func waitForReadReset(t *testing.T, stream testutil.Stream) {
 	t.Helper()
 	st := stream.(*Stream)
 	waitForStream(t, st, func(*qh.SpdyStream) bool {
@@ -912,7 +914,7 @@ func TestHTTP3Resets(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForStream(t, st, (*qh.SpdyStream).BlockedOnDecodingHeaders)
-	if _, err := st.(*Stream).ReadInitialHeaders(); err != base.ERR_IO_PENDING {
+	if _, err := st.(*Stream).ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
 		t.Fatal("blocked headers completed early")
 	}
 	waitForHeaders := func() error { return os.ErrDeadlineExceeded }
@@ -923,7 +925,7 @@ func TestHTTP3Resets(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForReadReset(t, st)
-	if _, err := st.(*Stream).ReadInitialHeaders(); err != base.ERR_IO_PENDING {
+	if _, err := st.(*Stream).ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
 		t.Fatal("RESET_STREAM alone completed blocked headers")
 	}
 	// Handle::ReadBody checks read_side_closed() on a new read, even
@@ -1121,7 +1123,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 			ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 			defer cancel()
 			type result struct {
-				st  spdy.Stream
+				st  testutil.Stream
 				err error
 			}
 			enqueue := func(wait context.Context) <-chan result {
@@ -1224,7 +1226,9 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 			ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 			defer cancel()
 			calls := 0
-			err := h.RequestStream(ctx, func() {
+			var request *streamRequest
+			err := h.requestStreamAndWait(ctx, func() {
+				request = h.streamRequest
 				calls++
 				if !s.CanOpenStream() || s.conn.NumPendingStreamRequests() != 1 {
 					t.Fatal("callback before queuing the request")
@@ -1243,16 +1247,16 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 			if calls != 1 || s.conn.NumPendingStreamRequests() != 0 {
 				t.Fatalf("callbacks %d, pending %d", calls, s.conn.NumPendingStreamRequests())
 			}
-			if h.streamRequest.nextState != stateRequestStreamComplete {
-				t.Fatalf("queued completion re-entered DoLoop: %v", h.streamRequest.nextState)
+			if request.nextState != stateRequestStreamComplete {
+				t.Fatalf("queued completion re-entered DoLoop: %v", request.nextState)
 			}
 			if action != "grant" {
 				want := error(base.ERR_CONNECTION_CLOSED)
 				if action == "cancel" {
 					want = context.Canceled
 				}
-				if !errors.Is(err, want) || h.streamRequest.stream != nil {
-					t.Fatalf("failed request returned %v, stream %p", err, h.streamRequest.stream)
+				if !errors.Is(err, want) || request.stream != nil || action == "cancel" && h.streamRequest != nil {
+					t.Fatalf("failed request returned %v, stream %p", err, request.stream)
 				}
 				return
 			}
@@ -1261,19 +1265,19 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 			}
 			st := h.ReleaseStream()
 			defer st.Close()
-			if st.ID() != 0 || st.onQueued != nil || h.streamRequest != nil {
+			if st.ID() != 0 || request.callback != nil || h.streamRequest != nil {
 				t.Fatal("queued stream not transferred")
 			}
-			if err := h.RequestStream(ctx, func() { calls++ }); err != nil {
+			if err := h.requestStreamAndWait(ctx, func() { calls++ }); err != nil {
 				t.Fatal(err)
 			}
-			if h.streamRequest.nextState != stateNone || calls != 1 {
+			if h.streamRequest.nextState != stateNone || h.streamRequest.callback != nil || calls != 1 {
 				t.Fatal("immediate request used the pending callback")
 			}
 			next := h.ReleaseStream()
 			defer next.Close()
-			if next.ID() != 4 || next.onQueued == nil || h.streamRequest != nil {
-				t.Fatal("immediate request lost its reservation before sending headers")
+			if next.ID() != 4 || h.streamRequest != nil {
+				t.Fatal("immediate stream not transferred")
 			}
 		})
 	}
@@ -1358,9 +1362,9 @@ func (s *Session) unavailableError() error {
 
 // Tests that send requests without HttpProxyConnectJob still use a fresh
 // session handle for each RequestStream/ReleaseStream pair.
-func (s *Session) RequestStream(ctx context.Context, onQueued func()) (spdy.RequestStream, error) {
+func (s *Session) RequestStream(ctx context.Context, onQueued func()) (testutil.RequestStream, error) {
 	handle := s.createHandle()
-	if err := handle.RequestStream(ctx, onQueued); err != nil {
+	if err := handle.requestStreamAndWait(ctx, onQueued); err != nil {
 		return nil, err
 	}
 	// Expose the decoder to tests inspecting QPACK state. All socket I/O
@@ -1376,3 +1380,43 @@ func (s *Session) RequestStream(ctx context.Context, onQueued func()) (spdy.Requ
 
 // Observe an already attached handle. New handles detach after GOAWAY.
 func (s *Session) IsConnected() bool { return (&SessionHandle{session: s}).IsConnected() }
+
+func (h *SessionHandle) requestStreamAndWait(ctx context.Context, onQueued func()) error {
+	done := make(chan error, 1)
+	if !h.IsConnected() {
+		return base.ERR_CONNECTION_CLOSED
+	}
+	started := make(chan error, 1)
+	if !h.session.runner.PostTask(func() {
+		started <- h.RequestStream(ctx, func(err error) { done <- err })
+	}) {
+		return base.ERR_CONNECTION_CLOSED
+	}
+	if rv := <-started; rv != base.ERR_IO_PENDING {
+		return rv
+	}
+	if onQueued != nil {
+		onQueued()
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		canceled := make(chan struct{})
+		if h.session.runner.PostTask(func() {
+			h.CancelRequest()
+			close(canceled)
+		}) {
+			<-canceled
+		}
+		return ctx.Err()
+	}
+}
+
+// Close is also used to abandon a session that was never activated.
+func (s *Session) Close() error {
+	s.runner.PostTask(func() { s.closeSessionOnError(net.ErrClosed, core.QUICConnectionCancelled) })
+	<-s.done
+	<-s.conn.Done()
+	return nil
+}

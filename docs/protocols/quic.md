@@ -18,7 +18,8 @@ connection attempt among concurrent requests in a partition. Canceling
 one waiter leaves the other requests in place. The
 [direct job](../../internal/net/http3/quic_session_pool_direct_job.go)
 resolves the proxy and the [session attempt](../../internal/net/http3/quic_session_attempt.go)
-asks the host dialer to connect. A failed handshake closes the socket.
+asks the pool to open a connected UDP socket through the host dialer.
+A failed handshake closes the socket.
 
 A client starts with an empty source connection ID. The pool brings a
 connection into service in three steps.
@@ -39,13 +40,19 @@ connection into service in three steps.
    unacknowledged packets and applies the configuration. The client then
    creates the control and QPACK streams. Initialization failure releases
    the connection, registration and configuration handle.
-3. The attempt calls `StartReading` before `CryptoConnect`. It checks
-   cancellation and connection state before `Activate` adds the session
-   to `activeSessions` for reuse.
+3. The attempt calls `StartReading` before [CryptoConnect](../../internal/quiche/quic/core/quic_chromium_client_session.go).
+   It checks cancellation and connection state before activating the
+   session for reuse.
 
 The first successful QUIC session on a network must complete its TLS
 handshake. A recent QUIC failure for the proxy also requires confirmation.
 Otherwise a resumed session can send SETTINGS once early keys are ready.
+If `CryptoConnect` is still pending, the handshake or the arrival of
+permitted early keys resumes the attempt.
+
+The pool removes the completed job and assigns each waiting request its
+own session handle before calling any of them back. A callback can
+immediately request another session or cancel another waiter.
 
 ## Resumption and early data
 
@@ -184,22 +191,30 @@ connection usable.
 
 ## Host I/O and shutdown
 
-The [session loop](../../internal/quiche/quic/core/quic_session_io.go)
-waits outside the lock. It then processes completed writes, proof
-verification, path probes and reads under the lock. After migration callbacks
-it checks that the connection is usable, fires [due timers](../../internal/quiche/quic/core/quic_connection_alarms.go)
-and resumes sending. The [stream adapter](../../internal/quiche/quic/core/quic_stream_io.go)
-handles blocking stream operations and cancellation. The client leaves
-interface selection, kernel transmit scheduling and batching to the host.
+The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
+and [writer](../../internal/quiche/quic/core/quic_chromium_packet_writer.go)
+perform blocking UDP I/O outside the client queue. Several completions
+can share a [packet pump](../../internal/quiche/quic/core/quic_session_io.go)
+task. The pump yields between read bursts so other sessions and tunnel
+callbacks can run on the same queue.
+
+The [QUIC alarm multiplexer](../../internal/quiche/quic/core/quic_connection_alarms.go)
+keeps separate alarms for immediate and future work. Each
+[alarm](../../internal/quiche/quic/core/quic_chromium_alarm_factory.go)
+runs on the network sequence and checks its deadline again before firing.
+The multiplexer collects due slots and processes them in deadline order.
+Connection ID retirement and socket retries have independent timers.
 
 The first shutdown error cancels pending probe dials and closes owned
 sockets. Each reader closes its socket. Cancellation during the handshake
 can close silently. A fallback timer can close the current socket if a
 close packet is blocked. Both paths share the same close operation.
 
-The session waits for its I/O goroutines. A probe result transfers through
-an unbuffered channel. If the session exits first, the dialing goroutine
-closes the late socket. That cleanup can finish after `Client.Close`.
+The network sequence releases the session before waiting for host I/O
+to finish. A [probe dial](../../internal/quiche/quic/core/quic_chromium_client_session_path.go)
+hands its result to the session for processing on the next turn. If
+cancellation wins, the dialing goroutine closes the late socket. That
+cleanup can finish after `Client.Close`.
 
 [Interoperability tests](../../internal/quiche/quic/core/quic_interop_test.go)
 cover handshakes, stream resets, ticket resumption and key updates with an

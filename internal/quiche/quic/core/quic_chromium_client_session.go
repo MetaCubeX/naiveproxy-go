@@ -6,6 +6,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"time"
@@ -49,15 +50,44 @@ func (s *Session) adjustPacketLengthForLocalAddress(local net.Addr) {
 	}
 }
 
-// CryptoConnect waits for the TLS callback appropriate to this attempt.
-// Sending HTTP/3 SETTINGS with early keys remains independent of the
-// caller's permission to open request streams.
-func (s *Session) CryptoConnect(ctx context.Context) error {
-	ready := s.ready
-	if s.requireConfirmation {
-		ready = s.complete
+// CryptoConnect starts the handshake on the network sequence. Early keys
+// can be used synchronously once PrepareZeroRttConfig has returned.
+func (s *Session) CryptoConnect(ctx context.Context, callback func(error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return s.startCryptoConnect(ctx, ready)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	if s.cancel != nil {
+		return errors.New("quic: handshake already started")
+	}
+
+	config := &s.cryptoStream.sslConfig
+	if config.RejectUnusableECHConfig && len(config.ECHConfigList) == 0 {
+		return base.ERR_STRICT_ECH_REQUIRED
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	events := &sessionIO{ctx: runCtx, runner: s.pool.Runner}
+	s.startIO(events)
+	if err := s.cryptoStream.cryptoConnect(runCtx); err != nil {
+		s.fail(err, false)
+		return err
+	}
+	if s.cryptoStream.oneRTTKeysAvailable() {
+		return nil
+	}
+	if !s.requireConfirmation && s.cryptoStream.encryptionEstablished {
+		return nil
+	}
+
+	events.onConnect = callback
+	events.stopWatching = events.runner.WatchCancellation(ctx, s.cancelCryptoConnect)
+	return base.ERR_IO_PENDING
 }
 
 // StartReading posts the single outstanding datagram read. It is safe to
@@ -66,7 +96,7 @@ func (s *Session) StartReading() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err == nil {
-		s.reader.startReadLoop(nil)
+		s.reader.startReadLoop(s.signal)
 	}
 }
 
@@ -114,7 +144,6 @@ func (s *Session) onCryptoHandshakeComplete() {
 	if s.pool != nil {
 		s.pool.SetHasQuicEverWorkedOnCurrentNetwork(true)
 	}
-	close(s.complete)
 }
 
 // GoingAway is read by AddHandle under the pool lock. Only the transport
@@ -134,21 +163,18 @@ func (s *Session) HandlesClosed() bool {
 }
 
 // StreamRequest is the transport part of one Chromium StreamRequest.
-// Only a request that exhausts stream credit needs a completion channel.
 type StreamRequest struct {
-	stream *Stream
-	done   chan struct{}
-	err    error
+	// PostComplete enqueues a task without reentering the transport.
+	// It is called only for a pending request that was not canceled.
+	PostComplete func(*Stream, error)
 }
 
 func (r *StreamRequest) onRequestCompleteSuccess(stream *Stream) {
-	r.stream = stream
-	close(r.done)
+	r.PostComplete(stream, nil)
 }
 
 func (r *StreamRequest) onRequestCompleteFailure(err error) {
-	r.err = err
-	close(r.done)
+	r.PostComplete(nil, err)
 }
 
 func (s *Session) TryCreateStream(request *StreamRequest) (*Stream, error) {
@@ -170,9 +196,14 @@ func (s *Session) TryCreateStream(request *StreamRequest) (*Stream, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	request.done = make(chan struct{})
 	s.streamRequests = append(s.streamRequests, request)
 	return nil, base.ERR_IO_PENDING
+}
+
+func (s *Session) CancelStreamRequest(request *StreamRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelRequest(request)
 }
 
 func (s *Session) cancelRequest(request *StreamRequest) {
@@ -263,9 +294,7 @@ func (s *Session) onChromiumConfigNegotiated() error {
 }
 
 func (s *Session) onChromiumTLSHandshakeComplete() {
-	if !s.attemptedZeroRTT {
-		close(s.ready)
-	}
+	s.runConnectCallback()
 	s.onCryptoHandshakeComplete()
 	s.onTLSHandshakeComplete()
 }
@@ -274,9 +303,13 @@ func (s *Session) onNewEncryptionKeyAvailable(level encryptionLevel, encrypter *
 	if level == earlyData {
 		s.attemptedZeroRTT = true
 	}
-	// The synchronous 0-RTT return from CryptoConnect follows
-	// PrepareZeroRttConfig. Keep the Go caller blocked through that call.
-	return s.onSpdyNewEncryptionKeyAvailable(level, encrypter)
+	if err := s.onSpdyNewEncryptionKeyAvailable(level, encrypter); err != nil {
+		return err
+	}
+	if !s.requireConfirmation && level == earlyData {
+		s.runConnectCallback()
+	}
+	return nil
 }
 
 // OnWriteComplete and the posted WriteToNewSocket both resume the

@@ -5,31 +5,27 @@ package spdy
 
 import (
 	"context"
-	"net"
 
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 )
 
-type Stream interface {
-	net.Conn
-	CloseWrite() error
-	ReadResponse(context.Context) (*common.HttpHeaderBlock, error)
-}
+type HeadersCallback func(*common.HttpHeaderBlock, error)
 
-// RequestStream has been acquired from a session but does not yet have
-// request headers. Proxy authentication and the delegate run in between.
-type RequestStream interface {
-	Stream
-	// ReadWithPendingHeaders registers a Fast Open body read before
-	// waiting for the proxy delegate to accept the CONNECT response.
-	ReadWithPendingHeaders([]byte, func() error) (int, error)
-	SetPriority(Priority) error
-	SendRequestHeaders(context.Context, *common.HttpHeaderBlock, bool) error
+// StreamDelegate receives the CONNECT events of a bidirectional SPDY stream.
+// The stream keeps handling DATA and flow control until OnClose.
+type StreamDelegate interface {
+	OnHeadersSent()
+	OnHeadersReceived(*common.HttpHeaderBlock)
+	OnClose(error)
 }
 
 // ClientStream exposes the HTTP/2 stream state and the delegate's read queue.
 type ClientStream interface {
-	RequestStream
+	base.StreamSocket
+	SetDelegate(StreamDelegate)
+	SetPriority(Priority) error
+	SendRequestHeaders(*common.HttpHeaderBlock, bool) error
 	IsClosed() bool
 	IsOpen() bool
 	ReadBufferEmpty() bool
@@ -38,10 +34,12 @@ type ClientStream interface {
 // QUICClientStream exposes the handle queries needed by QuicProxyClientSocket
 // before authentication and before deciding whether to use fast open.
 type QUICClientStream interface {
-	RequestStream
+	base.StreamSocket
+	SetPriority(Priority) error
 	IsOpen() bool
 	HasBytesToRead() bool
-	ReadInitialHeaders() (*common.HttpHeaderBlock, error)
+	WriteHeaders(*common.HttpHeaderBlock, bool) error
+	ReadInitialHeaders(HeadersCallback) (*common.HttpHeaderBlock, error)
 }
 
 // Session creates one SpdyStreamRequest for each HTTP/2 proxy tunnel.
@@ -50,6 +48,7 @@ type Session interface {
 }
 
 type StreamRequest interface {
-	StartRequest(context.Context, Priority, func()) error
+	StartRequest(context.Context, Priority, func(error)) error
+	CancelRequest()
 	ReleaseStream() ClientStream
 }

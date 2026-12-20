@@ -9,6 +9,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
 // One bounded application-to-proxy queue. Pull takes all bytes currently
@@ -30,6 +32,7 @@ type clientSocket struct {
 	writeMu                     sync.Mutex
 	readDeadline, writeDeadline time.Time
 
+	onPull, onPush        func()
 	in                    []byte // a pending server-to-application Push
 	out                   *relayBuffer
 	size                  int
@@ -49,6 +52,7 @@ func (s *clientSocket) disconnect(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.err = err
+	s.onPull, s.onPush = nil, nil
 	s.in = nil
 	s.discardOutput()
 	s.changed.Broadcast()
@@ -138,7 +142,10 @@ func (s *clientSocket) Read(b []byte) (int, error) {
 			s.in = s.in[n:]
 			if len(s.in) == 0 {
 				s.in = nil
-				s.changed.Broadcast()
+				if resume := s.onPush; resume != nil {
+					s.onPush = nil
+					resume()
+				}
 			}
 			return n, nil
 		}
@@ -146,23 +153,25 @@ func (s *clientSocket) Read(b []byte) (int, error) {
 	}
 }
 
-// push keeps the read buffer alive until the local side accepts the entire
-// block. A short application read does not start another upstream Pull.
-func (s *clientSocket) push(b []byte) (int, error) {
+// A short application read keeps the current block and its flow-control
+// credit pending. Only the last byte schedules the next upstream Pull.
+func (s *clientSocket) push(b []byte, resume func()) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return 0, s.err
 	}
 	s.in = b
+	s.onPush = resume
 	s.changed.Broadcast()
-	for len(s.in) != 0 && s.err == nil {
-		s.changed.Wait()
+	return 0, base.ERR_IO_PENDING
+}
+
+func (s *clientSocket) notifyPull() {
+	if resume := s.onPull; resume != nil {
+		s.onPull = nil
+		resume()
 	}
-	if s.err != nil {
-		return 0, s.err
-	}
-	return len(b), nil
 }
 
 func (s *clientSocket) writeError() error {
@@ -198,19 +207,20 @@ func (s *clientSocket) Write(b []byte) (int, error) {
 		k := copy(s.out[s.size:], b[n:])
 		s.size += k
 		n += k
-		s.changed.Broadcast()
+		s.notifyPull()
 	}
 	return n, nil
 }
 
 // pull transfers the entire buffer to the server-facing Push. Once the
 // local side half-closes, drain all accepted bytes before sending the FIN.
-func (s *clientSocket) pull() (*relayBuffer, int, error) {
+func (s *clientSocket) pull(resume func()) (*relayBuffer, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writing = false
-	for s.out == nil && !s.finRequested && s.err == nil {
-		s.changed.Wait()
+	if s.out == nil && !s.finRequested && s.err == nil {
+		s.onPull = resume
+		return nil, 0, base.ERR_IO_PENDING
 	}
 	if s.out == nil {
 		return nil, 0, s.err
@@ -237,6 +247,7 @@ func (s *clientSocket) closeLocal() bool {
 	defer s.mu.Unlock()
 	if s.err == nil {
 		s.err = net.ErrClosed
+		s.onPush = nil
 		s.in = nil
 		s.changed.Broadcast()
 	}
@@ -252,9 +263,9 @@ func (s *clientSocket) CloseWrite() error {
 		return s.writeError()
 	}
 	s.finRequested = true
-	s.changed.Broadcast()
+	s.notifyPull()
 	for !s.finSent {
-		if s.err != nil && s.err != io.EOF {
+		if s.err != nil {
 			return s.writeError()
 		}
 		if !s.writeDeadline.IsZero() && !time.Now().Before(s.writeDeadline) {

@@ -7,32 +7,28 @@ package socket
 import (
 	"context"
 	"io"
-	"sync"
+	"net"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 )
 
-// The pool's backup timer observes the nested job's GetLoadState and
-// HasEstablishedConnection while the network goroutine is blocked in I/O.
+// The backup timer and nested job observe the same network sequence.
 type ConnectState struct {
-	mu                       sync.Mutex
 	loadState                base.LoadState
 	hasEstablishedConnection bool
 }
 
 func (s *ConnectState) set(state base.LoadState, established bool) {
 	if s != nil {
-		s.mu.Lock()
 		s.loadState = state
 		s.hasEstablishedConnection = established
-		s.mu.Unlock()
 	}
 }
 
 func (s *ConnectState) snapshot() (base.LoadState, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.loadState, s.hasEstablishedConnection
 }
 
@@ -40,18 +36,21 @@ func (s *ConnectState) EstablishingProxyTunnel() {
 	s.set(base.LoadStateEstablishingProxyTunnel, true)
 }
 
-// ConnectJob drives one blocking ConnectInternal. Context follows the
+// ConnectJob drives one ConnectInternal. Context follows the
 // current stage. Stopping its timer restores the caller's own deadline.
 type ConnectJob[S interface {
 	io.Closer
 	comparable
 }] struct {
 	timeoutDuration time.Duration
+	timer           chromium.OneShotTimer
+	Delegate        func(error)
 	socket          S
 
+	Runner  *chromium.SingleThreadTaskRunner
 	Context context.Context
 	parent  context.Context
-	cancel  context.CancelFunc
+	cancel  context.CancelCauseFunc
 }
 
 // PassSocket moves the successful job's socket to its caller. A second
@@ -65,16 +64,22 @@ func (j *ConnectJob[S]) PassSocket() S {
 
 func (j *ConnectJob[S]) Connect(connectInternal func() error) error {
 	if j.timeoutDuration != 0 {
-		j.ResetTimer(j.timeoutDuration)
+		j.startTimer(j.timeoutDuration)
 	}
 	rv := connectInternal()
-	// The socket wrappers wait for pending I/O and transfer ownership before
-	// returning. OnTimeout takes precedence if the job's own timer fired.
-	if j.cancel != nil && j.Context.Err() == context.DeadlineExceeded && j.parent.Err() == nil {
-		rv = j.onTimeout()
+	if rv != base.ERR_IO_PENDING {
+		j.stopTimerAndLogConnectCompletion(rv)
+		j.Delegate = nil
 	}
-	j.stopTimer()
 	return rv
+}
+
+// Clear the delegate before invoking it. The callback may destroy the job.
+func (j *ConnectJob[S]) NotifyDelegateOfCompletion(rv error) {
+	delegate := j.Delegate
+	j.Delegate = nil
+	j.stopTimerAndLogConnectCompletion(rv)
+	delegate(rv)
 }
 
 // The host resolver supplies a single address and no DNS aliases.
@@ -83,27 +88,35 @@ func (j *ConnectJob[S]) SetSocket(socket S) {
 	j.socket = socket
 	var empty S
 	if old != empty {
-		_ = old.Close()
+		if transport, ok := any(old).(net.Conn); ok {
+			ssl.Disconnect(j.Runner, transport)
+		} else {
+			_ = old.Close()
+		}
 	}
 }
 
 func (j *ConnectJob[S]) ResetTimer(remainingTime time.Duration) {
-	j.stopTimer()
+	j.timer.Stop()
+	j.cancelStage(nil)
 	if remainingTime != 0 {
-		j.parent = j.Context
-		j.Context, j.cancel = context.WithTimeout(j.parent, remainingTime)
+		j.startTimer(remainingTime)
 	}
 }
 
-func (j *ConnectJob[S]) stopTimer() {
-	if j.cancel != nil {
-		j.cancel()
-		j.Context, j.parent, j.cancel = j.parent, nil, nil
-	}
+func (j *ConnectJob[S]) TimerIsRunning() bool {
+	return j.timer.IsRunning()
 }
 
-func (j *ConnectJob[S]) onTimeout() error {
+// The host owns logging. Completion disarms both the timer and the
+// cancellation signal seen by a pending host operation.
+func (j *ConnectJob[S]) stopTimerAndLogConnectCompletion(rv error) {
+	j.timer.Stop()
+	j.cancelStage(rv)
+}
+
+func (j *ConnectJob[S]) onTimeout() {
 	var empty S
 	j.SetSocket(empty)
-	return base.ERR_TIMED_OUT
+	j.NotifyDelegateOfCompletion(base.ERR_TIMED_OUT)
 }

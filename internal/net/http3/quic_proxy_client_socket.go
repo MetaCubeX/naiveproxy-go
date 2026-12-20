@@ -57,7 +57,7 @@ func (c *quicProxyClientSocket) onReadComplete(n int, rv error) (int, error) {
 }
 
 // The HTTP job hands out the socket only in STATE_CONNECT_COMPLETE.
-// writeMu serializes the outstanding write and its completion.
+// Only one DATA frame can be awaiting its write completion.
 func (c *quicProxyClientSocket) proxyWrite(data []byte) (int, error) {
 	c.owner.mu.Lock()
 	defer c.owner.mu.Unlock()

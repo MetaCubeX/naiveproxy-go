@@ -5,10 +5,8 @@
 package http
 
 import (
-	"context"
 	"io"
 	"strings"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
@@ -35,8 +33,7 @@ const (
 )
 
 type spdyProxyClientSocket struct {
-	spdy.Stream
-	mu                   sync.Mutex // Fast Open response, connection queries and Close
+	proxySocketIO
 	nextState            spdyProxySocketState
 	spdyStream           spdy.ClientStream
 	request              requestInfo
@@ -49,14 +46,14 @@ type spdyProxyClientSocket struct {
 	proxyChainIndex      int
 	proxyDelegate        ProxyDelegate
 
-	useFastOpen        bool
-	readHeadersPending optionalBool
-	preambleIndex      int
+	connectCallback func(error)
+	useFastOpen     bool
+	preambleIndex   int
 }
 
 func newSpdyProxyClientSocket(spdyStream spdy.ClientStream, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *spdyProxyClientSocket {
 	s := &spdyProxyClientSocket{
-		Stream:          spdyStream,
+		proxySocketIO:   proxySocketIO{StreamSocket: spdyStream},
 		spdyStream:      spdyStream,
 		endpoint:        endpoint,
 		auth:            auth,
@@ -65,6 +62,7 @@ func newSpdyProxyClientSocket(spdyStream spdy.ClientStream, chain base.ProxyChai
 		proxyDelegate:   delegate,
 		preambleIndex:   -1,
 	}
+	spdyStream.SetDelegate(s)
 	s.request.method = "CONNECT"
 	s.request.url = url.NewGURL("https://" + endpoint.ToString())
 	if endpoint.Host == "preamble" {
@@ -81,31 +79,25 @@ func newSpdyProxyClientSocket(spdyStream spdy.ClientStream, chain base.ProxyChai
 	return s
 }
 
-func (s *spdyProxyClientSocket) connect(ctx context.Context) error {
+func (s *spdyProxyClientSocket) connect(callback func(error)) error {
 	if s.nextState == spdyOpen {
 		return nil
 	}
 	s.nextState = spdyGenerateAuthToken
-	rv := s.doLoop(ctx, nil)
+	rv := s.doLoop(nil)
 	if rv == base.ERR_IO_PENDING {
-		return waitForStreamHeaders(ctx, s.spdyStream, s.onStreamResponse)
-	}
-	if rv == nil && s.readHeadersPending == optionalTrue {
-		s.Stream = newFastOpenConn(s.spdyStream, s.onStreamResponse)
+		s.connectCallback = callback
 	}
 	return rv
 }
 
 func (s *spdyProxyClientSocket) Close() error {
-	s.mu.Lock()
+	s.connectCallback = nil
 	s.nextState = spdyDisconnected
-	s.mu.Unlock()
-	return s.Stream.Close()
+	return s.proxySocketIO.Close()
 }
 
 func (s *spdyProxyClientSocket) IsConnected() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	// OnClose after HEADERS is delivered to the HTTP/2 delegate.
 	// Its stream is then CLOSED even if buffered bytes remain.
 	return s.nextState == spdyOpen && !s.spdyStream.IsClosed()
@@ -115,17 +107,24 @@ func (s *spdyProxyClientSocket) IsConnectedAndIdle() bool {
 	return s.IsConnected() && s.spdyStream.ReadBufferEmpty() && s.spdyStream.IsOpen()
 }
 
-func (s *spdyProxyClientSocket) onIOComplete(ctx context.Context, result error) error {
-	rv := s.doLoop(ctx, result)
-	if rv != base.ERR_IO_PENDING && s.useFastOpen && s.readHeadersPending == optionalFalse {
+func (s *spdyProxyClientSocket) onIOComplete(result error) {
+	rv := s.doLoop(result)
+	if rv == base.ERR_IO_PENDING {
+		return
+	}
+	if s.useFastOpen && s.readHeadersPending == optionalFalse {
 		if rv != nil {
 			s.nextState = spdyDisconnected
 		}
+		s.completeHeaders(rv)
+		return
 	}
-	return rv
+	callback := s.connectCallback
+	s.connectCallback = nil
+	callback(rv)
 }
 
-func (s *spdyProxyClientSocket) doLoop(ctx context.Context, lastIOResult error) error {
+func (s *spdyProxyClientSocket) doLoop(lastIOResult error) error {
 	rv := lastIOResult
 	for {
 		state := s.nextState
@@ -145,7 +144,7 @@ func (s *spdyProxyClientSocket) doLoop(ctx context.Context, lastIOResult error) 
 				s.nextState = spdyDisconnected
 			}
 		case spdySendRequest:
-			rv = s.doSendRequest(ctx)
+			rv = s.doSendRequest()
 		case spdySendRequestComplete:
 			rv = s.doSendRequestComplete(rv)
 		case spdyReadReplyComplete:
@@ -236,16 +235,13 @@ func (s *spdyProxyClientSocket) doCalculateHeadersComplete(result error) error {
 	return result
 }
 
-func (s *spdyProxyClientSocket) doSendRequest(ctx context.Context) error {
+func (s *spdyProxyClientSocket) doSendRequest() error {
 	s.nextState = spdySendRequestComplete
 	var requestLine string
 	buildTunnelRequest(s.endpoint, s.authorizationHeaders, "", &requestLine, &s.request.extraHeaders)
 	headers := new(common.HttpHeaderBlock)
 	createSpdyHeadersFromHttpRequest(&s.request, s.request.extraHeaders, headers)
-	if s.preambleIndex >= 0 {
-		return s.spdyStream.SendRequestHeaders(ctx, headers, true)
-	}
-	return s.spdyStream.SendRequestHeaders(ctx, headers, false)
+	return s.spdyStream.SendRequestHeaders(headers, s.preambleIndex >= 0)
 }
 
 func (s *spdyProxyClientSocket) doSendRequestComplete(result error) error {
@@ -310,22 +306,25 @@ func (s *spdyProxyClientSocket) doProcessResponseCode() error {
 	}
 }
 
-func (s *spdyProxyClientSocket) onHeadersReceived(ctx context.Context, headers *common.HttpHeaderBlock) error {
+func (s *spdyProxyClientSocket) OnHeadersSent() {
+	s.onIOComplete(nil)
+}
+
+func (s *spdyProxyClientSocket) OnHeadersReceived(headers *common.HttpHeaderBlock) {
 	if s.useFastOpen && s.readHeadersPending != optionalUnset && s.nextState == spdyOpen {
 		s.readHeadersPending = optionalFalse
 		s.nextState = spdyReadReplyComplete
 	}
 	if s.nextState != spdyReadReplyComplete {
-		return nil
+		return
 	}
 	rv := spdyHeadersToHttpResponse(headers, &s.response)
-	return s.onIOComplete(ctx, rv)
+	s.onIOComplete(rv)
 }
 
-// SpdyProxyClientSocket::OnClose. The stream delegate in net/http2
-// handles buffered data and the pending write callback. Before HEADERS
-// there is no body to drain, so OnDataReceived(nullptr) returns EOF.
-func (s *spdyProxyClientSocket) onClose(status error) error {
+// The stream delegate in net/http2 drains buffered DATA and completes
+// outstanding writes. Before the reply a pending Fast Open read sees EOF.
+func (s *spdyProxyClientSocket) OnClose(status error) {
 	connecting := s.nextState != spdyDisconnected && s.nextState < spdyOpen
 	if s.nextState == spdyOpen {
 		s.nextState = spdyClosed
@@ -333,7 +332,10 @@ func (s *spdyProxyClientSocket) onClose(status error) error {
 		s.nextState = spdyDisconnected
 	}
 	if connecting {
-		return status
+		callback := s.connectCallback
+		s.connectCallback = nil
+		callback(status)
+	} else if s.readHeadersPending == optionalTrue {
+		s.completeHeaders(io.EOF)
 	}
-	return io.EOF
 }

@@ -59,6 +59,13 @@ func (c *tcpConnector) passSocket() net.Conn {
 	return socket
 }
 
+func (c *tcpConnector) onIOComplete(result error) {
+	rv := c.doLoop(result)
+	if rv != base.ERR_IO_PENDING {
+		c.parent.onConnectorComplete(rv, c)
+	}
+}
+
 func (c *tcpConnector) doLoop(result error) error {
 	rv := result
 	for {
@@ -100,9 +107,28 @@ func (c *tcpConnector) doObtainIPEndPoint() error {
 func (c *tcpConnector) doTCPConnect() error {
 	c.nextState = tcpConnectComplete
 	c.parent.state.set(c.parent.getLoadState(), c.parent.hasEstablishedConnection)
-	var err error
-	c.transportSocket, err = c.parent.network.Dial(c.parent.Context, "tcp", c.currentAddress)
-	return err
+	j, ctx, address := c.parent, c.parent.Context, c.currentAddress
+	go func() {
+		conn, err := j.network.Dial(ctx, "tcp", address)
+		if !j.Runner.PostTask(func() {
+			if j.Delegate == nil {
+				// The host may deliver a socket after OnTimeout.
+				if conn != nil {
+					base.CloseHost(j.Runner, conn, nil)
+				}
+				return
+			}
+			c.transportSocket = conn
+			if err == base.ERR_IO_PENDING {
+				err = base.ERR_UNEXPECTED
+			}
+			c.onIOComplete(err)
+		}) && conn != nil {
+			// The sequence has shut down. This is the dial worker.
+			_ = conn.Close()
+		}
+	}()
+	return base.ERR_IO_PENDING
 }
 
 func (c *tcpConnector) doTCPConnectComplete(result error) error {
@@ -129,7 +155,7 @@ func (c *tcpConnector) onEndpointFailed(err error) error {
 		c.parent.lastAttempt = err
 	}
 	if c.transportSocket != nil {
-		_ = c.transportSocket.Close()
+		base.CloseHost(c.parent.Runner, c.transportSocket, nil)
 		c.transportSocket = nil
 	}
 	c.currentAddress = netip.AddrPort{}

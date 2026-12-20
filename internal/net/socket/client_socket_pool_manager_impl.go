@@ -5,8 +5,7 @@
 package socket
 
 import (
-	"sync"
-
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
@@ -14,13 +13,13 @@ import (
 // NetworkAnonymizationKey is part of a socket group, not a separate pool.
 type PoolManager struct {
 	PoolLimits
+	runner *chromium.SingleThreadTaskRunner
 
-	mu     sync.Mutex
 	pool   *Pool
 	closed bool
 }
 
-func NewPoolManager(limits PoolLimits) *PoolManager {
+func NewPoolManager(runner *chromium.SingleThreadTaskRunner, limits PoolLimits) *PoolManager {
 	if limits == (PoolLimits{}) {
 		limits = PoolLimits{
 			SocketSoftCapPerPool:    socketSoftCapPerPool,
@@ -29,33 +28,32 @@ func NewPoolManager(limits PoolLimits) *PoolManager {
 			UsedIdleSocketTimeout:   usedIdleSocketTimeout,
 		}
 	}
-	return &PoolManager{PoolLimits: limits}
+	return &PoolManager{runner: runner, PoolLimits: limits}
 }
 
-// Closing sockets can run callbacks. Drop the manager lock before
-// canceling the outstanding jobs or closing an idle socket.
+// Tear down the pool on its owning sequence, then wait for outstanding
+// jobs from the caller of NetworkSession.Close.
 func (m *PoolManager) Close() {
-	m.mu.Lock()
-	m.closed = true
-	pool := m.pool
-	m.mu.Unlock()
+	var pool *Pool
+	m.runner.Call(func() {
+		m.closed = true
+		pool = m.pool
+		if pool != nil {
+			pool.shutdown()
+		}
+	})
 	if pool != nil {
-		pool.Close()
+		pool.jobs.Wait()
 	}
 }
 
 func (m *PoolManager) CloseIdleSockets() {
-	m.mu.Lock()
-	pool := m.pool
-	m.mu.Unlock()
-	if pool != nil {
-		pool.CloseIdleSockets()
+	if m.pool != nil {
+		m.pool.CloseIdleSockets()
 	}
 }
 
 func (m *PoolManager) GetSocketPool(proxyChain base.ProxyChain) *Pool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
 		return nil
 	}
@@ -74,6 +72,6 @@ func (m *PoolManager) GetSocketPool(proxyChain base.ProxyChain) *Pool {
 			socketsPerGroup = socketsPerProxyChain
 		}
 	}
-	m.pool = NewPoolWithUsedIdleTimeout(socketsPerProxyChain, socketsPerGroup, m.UsedIdleSocketTimeout)
+	m.pool = newPool(m.runner, socketsPerProxyChain, socketsPerGroup, m.UsedIdleSocketTimeout)
 	return m.pool
 }

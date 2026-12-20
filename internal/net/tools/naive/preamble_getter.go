@@ -7,9 +7,7 @@ package naive
 import (
 	"context"
 	"io"
-	"runtime"
 	"strings"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/components/embedder_support"
@@ -31,28 +29,50 @@ func serializeHeaderString(value http.Item) string {
 // The socket is a Go Reader. When it supplies a prefix and an error
 // together, deliver the error on the next SourceStream read.
 type preambleGetterSourceStream struct {
-	socket           io.Reader
+	socket           netbase.AsyncStream
 	pendingReadError error
+	dest             []byte
+	callback         func(int, error)
 }
 
-func (s *preambleGetterSourceStream) ReadData(dest []byte) (int, error) {
+func (s *preambleGetterSourceStream) ReadData(dest []byte, callback func(int, error)) (int, error) {
 	if len(dest) == 0 {
 		return 0, nil
 	}
-	err := s.pendingReadError
-	s.pendingReadError = nil
-	for err == nil {
-		var n int
-		n, err = s.socket.Read(dest)
-		if n > 0 {
-			s.pendingReadError = err
-			return n, nil
+	if err := s.pendingReadError; err != nil {
+		s.pendingReadError = nil
+		return s.readResult(0, err)
+	}
+	for {
+		n, err := s.socket.ReadAsync(dest, s.onReadComplete)
+		if err == netbase.ERR_IO_PENDING {
+			s.dest, s.callback = dest, callback
+			return 0, err
 		}
-		if err == nil {
-			// A zero result means EOF to SourceStream, but a Go Reader
-			// can return (0, nil) without reaching the end.
-			runtime.Gosched()
+		if n != 0 || err != nil {
+			return s.readResult(n, err)
 		}
+	}
+}
+
+func (s *preambleGetterSourceStream) onReadComplete(n int, err error) {
+	dest, callback := s.dest, s.callback
+	s.dest, s.callback = nil, nil
+	// A Go Reader may report no progress before the first bytes.
+	if n == 0 && err == nil {
+		n, err = s.ReadData(dest, callback)
+		if err != netbase.ERR_IO_PENDING {
+			callback(n, err)
+		}
+		return
+	}
+	callback(s.readResult(n, err))
+}
+
+func (s *preambleGetterSourceStream) readResult(n int, err error) (int, error) {
+	if n > 0 {
+		s.pendingReadError = err
+		return n, nil
 	}
 	if err == io.EOF {
 		return 0, nil
@@ -97,8 +117,6 @@ type preambleGetter struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	mu     sync.Mutex
-	wg     sync.WaitGroup
 }
 
 func newPreambleGetter(ctx context.Context, session *http.NetworkSession, networkAnonymizationKey netbase.NetworkAnonymizationKey, delegate *proxyDelegate) *preambleGetter {
@@ -122,16 +140,17 @@ func newPreambleGetter(ctx context.Context, session *http.NetworkSession, networ
 	return g
 }
 
-func (g *preambleGetter) onIOComplete(ctx context.Context, req *preambleRequest, result error) {
-	rv := g.doLoop(ctx, req, result)
-	if rv != netbase.ERR_IO_PENDING {
+func (g *preambleGetter) onIOComplete(ctx context.Context, req *preambleRequest, n int, result error) {
+	if ctx.Err() != nil || req.pending == nil {
+		return
+	}
+	if rv := g.doLoop(req, n, result); rv != netbase.ERR_IO_PENDING {
+		g.finishJob(req)
 		g.doCallback(req, rv)
 	}
 }
 
-func (g *preambleGetter) doLoop(ctx context.Context, req *preambleRequest, lastIOResult error) error {
-	rv := lastIOResult
-	var result int
+func (g *preambleGetter) doLoop(req *preambleRequest, result int, rv error) error {
 	for {
 		state := req.nextState
 		req.nextState = preambleNone
@@ -139,9 +158,9 @@ func (g *preambleGetter) doLoop(ctx context.Context, req *preambleRequest, lastI
 		case preambleConnectServerComplete:
 			rv = g.doConnectServerComplete(req, rv)
 		case preambleRead:
-			result, rv = g.doRead(ctx, req)
+			result, rv = g.doRead(req)
 		case preambleReadComplete:
-			rv = g.doReadComplete(ctx, req, result, rv)
+			rv = g.doReadComplete(req, result, rv)
 		default:
 			rv = netbase.ERR_UNEXPECTED
 		}
@@ -217,10 +236,16 @@ func (p *preambleGetter) addHeaders(path, ext string, headers *http.RequestHeade
 	}
 }
 
-// start is called with the request table locked. The socket handle either
-// returns an immediate result or transfers completion to onIOComplete.
-func (g *preambleGetter) start(ctx context.Context, callback func(error), preambleIndex int, onQueued func()) error {
+// The socket handle either returns an immediate result or transfers
+// completion to onIOComplete on the same network sequence.
+func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
+	if err := g.ctx.Err(); err != nil {
+		return err
+	}
 	req := g.requests[preambleIndex]
+	if req.pending != nil {
+		g.cancelJob(req, false)
+	}
 	req.nextState = preambleConnectServerComplete
 	// The delegate and callback keep the original index. SchemeHostPort
 	// narrows only the synthetic port passed to the proxy socket.
@@ -246,9 +271,17 @@ func (g *preambleGetter) start(ctx context.Context, callback func(error), preamb
 		// The pool check includes the dot in PreambleGetter::Start.
 		priority = spdy.Low
 	}
-	return g.session.InitSocketHandleForHTTPRequest(
+
+	ctx, cancel := context.WithCancel(g.ctx)
+	req.pending = &preambleJob{ctx: ctx, cancel: cancel}
+	rv := g.session.InitSocketHandleForHTTPRequest(
 		ctx, endpoint, socket.LoadNormal, priority, g.networkAnonymizationKey,
-		&req.serverSocketHandle, onQueued, func(result error) { g.onSocketComplete(ctx, req, result) })
+		&req.serverSocketHandle, func(result error) { g.onIOComplete(ctx, req, 0, result) })
+	if rv != netbase.ERR_IO_PENDING {
+		req.callback = nil
+		g.finishJob(req)
+	}
+	return rv
 }
 
 func (g *preambleGetter) doConnectServerComplete(req *preambleRequest, result error) error {
@@ -260,11 +293,10 @@ func (g *preambleGetter) doConnectServerComplete(req *preambleRequest, result er
 		return netbase.ERR_INVALID_ARGUMENT
 	}
 
+	req.upstream = &preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}
 	if req.index == 0 {
 		types := filter.GetContentEncodingTypes(headers)
-		req.upstream = filter.CreateDecodingSourceStream(&preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}, types)
-	} else {
-		req.upstream = &preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}
+		req.upstream = filter.CreateDecodingSourceStream(req.upstream, types)
 	}
 	req.nextState = preambleRead
 	return nil
@@ -279,17 +311,17 @@ func (g *preambleGetter) doCallback(req *preambleRequest, result error) {
 	req.readBuffer = nil
 }
 
-func (g *preambleGetter) doRead(ctx context.Context, req *preambleRequest) (int, error) {
+func (g *preambleGetter) doRead(req *preambleRequest) (int, error) {
 	req.nextState = preambleReadComplete
 	readSize := preambleBufferSize
-	// No reader retains the buffer between two synchronous DoReads.
+	// The completed read returns ownership before the next DoRead.
 	if req.readBuffer == nil {
 		req.readBuffer = make([]byte, readSize)
 	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return req.upstream.ReadData(req.readBuffer[:readSize])
+	ctx := req.pending.ctx
+	return req.upstream.ReadData(req.readBuffer[:readSize], func(n int, err error) {
+		g.onIOComplete(ctx, req, n, err)
+	})
 }
 
 func consumeAttrValue(input string, i *int) (string, bool) {
@@ -396,7 +428,7 @@ func extractLinkAndScriptURLs(html string) []string {
 	return results
 }
 
-func (g *preambleGetter) doReadComplete(ctx context.Context, req *preambleRequest, result int, readErr error) error {
+func (g *preambleGetter) doReadComplete(req *preambleRequest, result int, readErr error) error {
 	if result <= 0 {
 		return readErr
 	}
@@ -405,16 +437,10 @@ func (g *preambleGetter) doReadComplete(ctx context.Context, req *preambleReques
 	}
 
 	newData := string(req.readBuffer[:result])
-	g.mu.Lock()
 	req.lastContent += newData
 	links := extractLinkAndScriptURLs(req.lastContent)
-	// Start may wait for the host to queue a resource. Make the end
-	// of this read visible to a replacement StartOne before unlocking.
 	req.lastContent = newData
 	for _, link := range links {
-		if g.requests[req.index] != req || ctx.Err() != nil {
-			break
-		}
 		gurl := g.root.Resolve(link)
 		if !gurl.IsValid() {
 			continue
@@ -451,24 +477,20 @@ func (g *preambleGetter) doReadComplete(ctx context.Context, req *preambleReques
 
 		index := len(g.requests)
 		g.requests = append(g.requests, &preambleRequest{index: index, path: path, ext: ext})
-		_ = g.submitLocked(ctx, index, false)
-		g.mu.Lock()
+		_ = g.start(nil, index)
 	}
-	g.mu.Unlock()
 
 	req.nextState = preambleRead
 	return nil
 }
 
-func (g *preambleGetter) startOne(ctx context.Context) {
-	g.mu.Lock()
-	n := len(g.requests)
-	g.mu.Unlock()
-	if n == 0 {
-		return
+func (g *preambleGetter) startOne() error {
+	if len(g.requests) == 0 {
+		return nil
 	}
-	index, err := base.RandIntInclusive(g.delegate.entropy, 0, n-1)
-	if err == nil {
-		_ = g.submit(ctx, index, false)
+	index, err := base.RandIntInclusive(g.delegate.entropy, 0, len(g.requests)-1)
+	if err != nil {
+		return err
 	}
+	return g.start(nil, index)
 }

@@ -6,7 +6,6 @@ package core
 
 import (
 	"net"
-	"runtime"
 	"sync"
 	"time"
 
@@ -71,6 +70,10 @@ func (r *chromiumPacketReader) readPackets(wake func()) {
 // joining its worker, including a path discarded while visiting a packet.
 func (r *chromiumPacketReader) stopReading() {
 	r.stopped = true
+	r.join()
+}
+
+func (r *chromiumPacketReader) join() {
 	if r.completed != nil {
 		close(r.resume)
 		for range r.completed {
@@ -91,13 +94,11 @@ func (r *chromiumPacketReader) startReading(now time.Time) {
 
 // Only a completion already available to the protocol loop counts as
 // synchronous. Waiting for a read completion already yields the thread.
-// PostTask is represented by yielding the Go scheduler before dispatch.
+// A zero packet count makes the session post the next OnReadComplete.
 func (r *chromiumPacketReader) readIfReady(now time.Time) (datagramRead, bool) {
 	select {
 	case d := <-r.completed:
-		if r.shouldYield(now) {
-			runtime.Gosched()
-		}
+		r.shouldYield(now)
 		return d, true
 	default:
 		r.numPacketsRead = 0

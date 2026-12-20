@@ -133,11 +133,9 @@ const (
 )
 
 // Session takes ownership of an already-negotiated HTTP/2 connection.
-// Chromium dispatches stream and framer callbacks on the same IO thread.
-// Here mu serializes those transitions. The transport itself must never be
-// read or written under mu, including during TLS alerts and shutdown.
+// The client's task runner owns both pumps and all posted callbacks.
+// mu also covers synchronous stream users waiting for a completion.
 type Session struct {
-	inReadCallback            bool
 	spdySessionKey            SessionKey
 	pool                      *SessionPool
 	properties                *serverproperties.ServerProperties
@@ -168,7 +166,7 @@ type Session struct {
 	pingInFlight         bool
 	nextPingID           uint64
 	lastReadTime         time.Time
-	checkPingStatusTimer *time.Timer
+	checkPingStatusTimer *base.DelayedTaskHandle
 
 	sessionSendWindowSize          int
 	sessionRecvWindowSize          int
@@ -183,20 +181,16 @@ type Session struct {
 	priorityDependencyState        spdy.PriorityDependencies
 	acceptCHEntriesReceivedViaALPS map[url.SchemeHostPort]string
 
-	// Serialize Chromium's sequence and deliver its posted tasks and close
-	// callbacks to the Go read and write loops.
-	mu               sync.Mutex
-	writeReady       *sync.Cond
-	closeOnce        sync.Once
-	done             chan struct{}
-	postedReadTasks  []func()
-	writeTaskIndex   int
-	postedWriteTasks []func()
-	drainPending     bool
-	drainTimer       *time.Timer
-	startingStreams  int
-	initialWriter    *ssl.Conn
-	proxyConnectDone <-chan struct{}
+	mu     sync.Mutex
+	runner interface {
+		PostTask(func()) bool
+		PostCancelableDelayedTask(func(), time.Duration) *base.DelayedTaskHandle
+	}
+	transportClosed bool
+	done            chan struct{}
+	waitingForRead  bool
+	drainPending    bool
+	drainTimer      *base.DelayedTaskHandle
 }
 
 type streamQueues [spdy.Highest + 1]base.CircularDeque[*streamRequest]
@@ -223,7 +217,6 @@ func newSession(key SessionKey, properties *serverproperties.ServerProperties, i
 		createdStreams:              make(map[*Stream]struct{}),
 		done:                        make(chan struct{}),
 	}
-	s.writeReady = sync.NewCond(&s.mu)
 	return s
 }
 
@@ -465,13 +458,9 @@ func (s *Session) initializeInternal(pool *SessionPool) {
 	s.bufferedSpdyFramer.UpdateHeaderDecoderTableSize(s.maxHeaderTableSize)
 	s.sendInitialData()
 	s.pool = pool
-	// Only a new proxy connection is still nested in the TLS callback.
-	if c, ok := s.conn.(*ssl.Conn); ok {
-		s.proxyConnectDone = c.ProxyConnectDone()
-		if s.proxyConnectDone != nil {
-			s.initialWriter = c
-		}
-	}
+
+	// Bootstrap the read loop after the preface write has been posted.
+	s.postTask(func() { s.pumpReadLoop(0, nil) })
 }
 
 func (s *Session) tryCreateStream(request *streamRequest) (*Stream, error) {
@@ -537,18 +526,12 @@ func (s *Session) processPendingStreamRequests() {
 	// below the number of streams, post all waiters. CompleteStreamRequest
 	// rechecks the limit and can queue them again.
 	maxRequestsToProcess := uint(s.maxConcurrentStreams) - uint(len(s.activeStreams)+len(s.createdStreams))
-	dispatchAfterLoop := !s.inReadCallback && s.writeState != writeStateDoWrite && len(s.postedWriteTasks) == 0
 	for i := uint(0); i < maxRequestsToProcess; i++ {
 		pendingRequest := s.getNextPendingStreamRequest()
 		if pendingRequest == nil {
 			break
 		}
 		s.postTask(func() { s.completeStreamRequest(pendingRequest) })
-	}
-	// A local Close can run with both pumps idle or blocked on the socket.
-	// Dispatch only after the loop, since TryCreateStream can requeue.
-	if dispatchAfterLoop {
-		s.runPostedWriteTasks()
 	}
 }
 
@@ -707,16 +690,6 @@ func (s *Session) doDrainSessionAsync(err netbase.NetError, description string) 
 	s.makeUnavailable(err)
 	s.drainPending = true
 	s.postTask(func() { s.doDrainSession(err, description) })
-
-	// A caller outside the I/O loops (e.g. CreateStream) may find both
-	// pumps blocked. Only the first task needs to arrange dispatch.
-	if !s.inReadCallback && len(s.postedWriteTasks) == 1 {
-		go func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.runPostedWriteTasks()
-		}()
-	}
 }
 
 func (s *Session) completeStreamRequest(pendingRequest *streamRequest) {

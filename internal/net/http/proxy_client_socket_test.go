@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -67,9 +66,10 @@ func (d *testDelegate) checkCalls(t *testing.T, chain base.ProxyChain, preambleI
 
 var endpoint = base.HostPortPair{Host: "2001:db8::1", Port: 443}
 
-func testProxy(d *testDelegate) *NetworkSession {
+func testProxy(t *testing.T, d *testDelegate) *NetworkSession {
 	server := url.SchemeHostPort{Scheme: "https", Host: "proxy.test", Port: 443}
-	session := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Chain: testChain(base.SchemeHTTPS, 443), ProxyDelegate: d})
+	session := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: testChain(base.SchemeHTTPS, 443), ProxyDelegate: d})
+	t.Cleanup(session.Close)
 	session.HTTPAuthCache = testAuthCache(server, "test", "pass")
 	return session
 }
@@ -77,11 +77,28 @@ func testProxy(d *testDelegate) *NetworkSession {
 func (c *NetworkSession) ConnectHTTP(ctx context.Context, socket net.Conn, endpoint base.HostPortPair) (*ResponseHeaders, error) {
 	auth := newAuthController(AuthProxy, makeProxyURL(c.Chain.Last()), base.NetworkAnonymizationKey{}, c.HTTPAuthCache, c.httpAuthHandlerFactory)
 	s := newHTTPProxyClientSocket(socket, endpoint, c.Chain, c.Chain.Length()-1, auth, c.ProxyDelegate)
-	err := s.connectContext(ctx)
+	err := c.runHTTPConnect(ctx, s)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	return s.response.headers, err
+}
+
+func (c *NetworkSession) runHTTPConnect(ctx context.Context, s *httpProxyClientSocket) error {
+	done := make(chan error, 1)
+	c.Runner.PostTask(func() {
+		s.runner = c.Runner
+		if rv := s.connect(base.HostStream{Conn: s.Conn, Runner: c.Runner}, func(rv error) { done <- rv }); rv != base.ERR_IO_PENDING {
+			done <- rv
+		}
+	})
+	select {
+	case rv := <-done:
+		return rv
+	case <-ctx.Done():
+		c.Runner.Call(func() { _ = s.Close() })
+		return ctx.Err()
+	}
 }
 
 func TestConnectHTTP(t *testing.T) {
@@ -100,7 +117,7 @@ func TestConnectHTTP(t *testing.T) {
 		{"HTTP/0.9 200\r\n\r\n", false, base.ERR_TUNNEL_CONNECTION_FAILED},
 	} {
 		d := &testDelegate{tunnel: RequestHeaders{{"padding", "x"}, {"fastopen", "1"}, {"proxy-authorization", "overridden"}}}
-		p := testProxy(d)
+		p := testProxy(t, d)
 		c, server := net.Pipe()
 		var got bytes.Buffer
 		done := make(chan struct{})
@@ -158,22 +175,22 @@ func (c *finalHeaderConn) Read(b []byte) (int, error) {
 func TestHTTPProxySocketFinalHeaderReadError(t *testing.T) {
 	for _, fields := range []string{"", "Content-Length: 0\r\n"} {
 		raw := &finalHeaderConn{response: "HTTP/1.1 200 OK\r\n" + fields + "\r\n", err: io.ErrUnexpectedEOF}
-		p := testProxy(&testDelegate{})
+		p := testProxy(t, &testDelegate{})
 		auth := newAuthController(AuthProxy, makeProxyURL(p.Chain.Last()), base.NetworkAnonymizationKey{}, p.HTTPAuthCache, p.httpAuthHandlerFactory)
 		s := newHTTPProxyClientSocket(raw, endpoint, p.Chain, 0, auth, p.ProxyDelegate)
-		if err := s.connect(); err != nil {
+		if err := s.connect(inlineStream{raw}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if s.IsConnectedAndIdle() {
 			t.Fatal("tunnel with a pending transport error was reusable")
 		}
-		if n, err := s.Read(nil); n != 0 || err != nil {
+		if n, err := s.ReadAsync(nil, nil); n != 0 || err != nil {
 			t.Fatalf("empty read returned %d, %v", n, err)
 		}
-		if n, err := s.Read(make([]byte, 1)); n != 0 || err != raw.err || raw.reads != 1 {
+		if n, err := s.ReadAsync(make([]byte, 1), nil); n != 0 || err != raw.err || raw.reads != 1 {
 			t.Fatalf("deferred error returned %d, %v after %d transport reads", n, err, raw.reads)
 		}
-		if n, err := s.Read(make([]byte, 1)); n != 0 || err != io.EOF || raw.reads != 2 {
+		if n, err := s.ReadAsync(make([]byte, 1), nil); n != 0 || err != io.EOF || raw.reads != 2 {
 			t.Fatalf("subsequent read returned %d, %v after %d transport reads", n, err, raw.reads)
 		}
 	}
@@ -193,7 +210,7 @@ func TestHTTPProxySocketCheckDone(t *testing.T) {
 	client, server := net.Pipe()
 	defer server.Close()
 	raw := &closeCountingSocket{Conn: client}
-	p := testProxy(&testDelegate{})
+	p := testProxy(t, &testDelegate{})
 	auth := newAuthController(AuthProxy, makeProxyURL(p.Chain.Last()), base.NetworkAnonymizationKey{}, p.HTTPAuthCache, p.httpAuthHandlerFactory)
 	s := newHTTPProxyClientSocket(raw, endpoint, p.Chain, 0, auth, p.ProxyDelegate)
 	defer s.Close()
@@ -201,7 +218,7 @@ func TestHTTPProxySocketCheckDone(t *testing.T) {
 	// read. CheckDone must reject it without accessing the transport.
 	s.response.headers = &ResponseHeaders{StatusCode: 407}
 	_ = client.SetReadDeadline(time.Now().Add(-time.Second))
-	if n, err := s.Read(make([]byte, 1)); n != 0 || err != base.ERR_TUNNEL_CONNECTION_FAILED {
+	if n, err := s.ReadAsync(make([]byte, 1), nil); n != 0 || err != base.ERR_TUNNEL_CONNECTION_FAILED {
 		t.Fatalf("407 response body read: %d, %v", n, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -210,12 +227,47 @@ func TestHTTPProxySocketCheckDone(t *testing.T) {
 		_, _ = server.Read(make([]byte, 1))
 		cancel()
 	}()
-	if err := s.connectContext(ctx); err != context.Canceled {
+	if err := p.runHTTPConnect(ctx, s); err != context.Canceled {
 		t.Fatalf("canceled CONNECT: %v", err)
 	}
 	_ = s.Close()
+	p.Close()
 	if raw.closes.Load() != 1 || s.IsConnected() || s.IsConnectedAndIdle() {
 		t.Fatalf("socket closed %d times, connected=%t", raw.closes.Load(), s.IsConnected())
+	}
+}
+
+type pendingHeaderWrite struct {
+	base.AsyncStream
+	done   func(int, error)
+	writes int
+}
+
+func (w *pendingHeaderWrite) WriteAsync(_ []byte, done func(int, error)) (int, error) {
+	w.done = done
+	w.writes++
+	return 0, base.ERR_IO_PENDING
+}
+
+func TestCancelWithPartialCONNECTWrite(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	p := testProxy(t, &testDelegate{})
+	w := new(pendingHeaderWrite)
+	var rv error
+	p.Runner.Call(func() {
+		auth := newAuthController(AuthProxy, makeProxyURL(p.Chain.Last()), base.NetworkAnonymizationKey{}, p.HTTPAuthCache, p.httpAuthHandlerFactory)
+		s := newHTTPProxyClientSocket(client, endpoint, p.Chain, 0, auth, p.ProxyDelegate)
+		s.runner = p.Runner
+		rv = s.connect(w, func(error) { t.Error("canceled CONNECT completed") })
+		_ = s.Close()
+		// The host might have accepted only the first byte before Close.
+		if w.done != nil {
+			w.done(1, nil)
+		}
+	})
+	if rv != base.ERR_IO_PENDING || w.writes != 1 {
+		t.Fatalf("CONNECT result %v, host writes %d", rv, w.writes)
 	}
 }
 
@@ -224,50 +276,60 @@ func TestHTTPAbort(t *testing.T) {
 	defer r.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel()
-	_, err := testProxy(&testDelegate{}).ConnectHTTP(ctx, c, endpoint)
+	_, err := testProxy(t, &testDelegate{}).ConnectHTTP(ctx, c, endpoint)
 	if err != context.DeadlineExceeded {
 		t.Fatal(err)
 	}
 }
 
 type testStream struct {
-	net.Conn
-	headers    chan *common.HttpHeaderBlock
-	headerErr  error
+	headers    *common.HttpHeaderBlock
+	delegate   spdy.StreamDelegate
+	onHeaders  spdy.HeadersCallback
+	onClose    func()
+	body       string
+	written    string
 	session    *testSession
 	detached   bool
 	halfClosed bool
 	buffered   bool
 }
 
-func (s *testStream) IsClosed() bool        { return s.detached }
-func (s *testStream) IsOpen() bool          { return !s.detached && !s.halfClosed }
-func (s *testStream) ReadBufferEmpty() bool { return !s.buffered }
-func (s *testStream) HasBytesToRead() bool  { return s.buffered }
-func (s *testStream) CloseWrite() error     { return nil }
-func (s *testStream) ReadWithPendingHeaders(b []byte, wait func() error) (int, error) {
-	if err := wait(); err != nil {
-		return 0, err
+func (s *testStream) IsClosed() bool                         { return s.detached }
+func (s *testStream) IsOpen() bool                           { return !s.detached && !s.halfClosed }
+func (s *testStream) ReadBufferEmpty() bool                  { return !s.buffered }
+func (s *testStream) HasBytesToRead() bool                   { return s.buffered }
+func (s *testStream) LocalAddr() net.Addr                    { return nil }
+func (s *testStream) RemoteAddr() net.Addr                   { return nil }
+func (s *testStream) CloseWriteAsync(func(int, error)) error { return nil }
+func (s *testStream) Close() error {
+	s.detached = true
+	if s.onClose != nil {
+		s.onClose()
 	}
-	return s.Read(b)
+	return nil
 }
-
-func (s *testStream) ReadResponse(ctx context.Context) (*common.HttpHeaderBlock, error) {
-	select {
-	case r := <-s.headers:
-		return r, s.headerErr
-	case <-ctx.Done():
-		return nil, ctx.Err()
+func (s *testStream) ReadAsync(buf []byte, _ func(int, error)) (int, error) {
+	if s.body == "" {
+		return 0, io.EOF
 	}
+	n := copy(buf, s.body)
+	s.body = s.body[n:]
+	return n, nil
 }
-
-func (s *testStream) ReadInitialHeaders() (*common.HttpHeaderBlock, error) {
-	select {
-	case r := <-s.headers:
-		return r, s.headerErr
-	default:
+func (s *testStream) WriteAsync(buf []byte, _ func(int, error)) (int, error) {
+	s.written += string(buf)
+	return len(buf), nil
+}
+func (s *testStream) ReadInitialHeaders(done spdy.HeadersCallback) (*common.HttpHeaderBlock, error) {
+	if s.headers == nil {
+		if s.onHeaders != nil {
+			panic("second ReadInitialHeaders while pending")
+		}
+		s.onHeaders = done
 		return nil, base.ERR_IO_PENDING
 	}
+	return s.headers, nil
 }
 
 type testSession struct {
@@ -275,21 +337,21 @@ type testSession struct {
 	req testutil.Request
 }
 
-func (s *testSession) StartRequest(context.Context, spdy.Priority, func()) error { return nil }
-func (s *testSession) ReleaseStream() spdy.ClientStream                          { return s.st }
+func unexpectedCompletion(error) { panic("unexpected asynchronous CONNECT completion") }
 
-func (s *testSession) connect(ctx context.Context, session *NetworkSession, endpoint base.HostPortPair) (net.Conn, error) {
+func (s *testSession) connect(ctx context.Context, session *NetworkSession, endpoint base.HostPortPair) (proxyClientSocket, error) {
 	params := session.createProxyParams(endpoint, session.Chain.Length()-1, base.NetworkAnonymizationKey{})
-	j := newHTTPProxyConnectJob(session, params, nil, nil)
+	j := newHTTPProxyConnectJob(session, params, nil)
 	j.Context = ctx
 	var err error
 	if session.Chain.Last().IsQUIC() {
 		q := newQuicProxyClientSocket(s.st, params.proxyChain, params.proxyChainIndex, params.endpoint, j.httpAuthController, session.ProxyDelegate)
 		j.transportSocket = q
-		err = q.connect(ctx)
+		err = q.connect(unexpectedCompletion)
 	} else {
-		j.spdyStreamRequest = s
-		err = j.doSpdyProxyCreateStreamComplete(nil)
+		h2 := newSpdyProxyClientSocket(s.st, params.proxyChain, params.proxyChainIndex, params.endpoint, j.httpAuthController, session.ProxyDelegate)
+		j.transportSocket = h2
+		err = s.st.runConnect(h2)
 	}
 	if err = j.doHTTPProxyConnectComplete(err); err != nil {
 		if j.transportSocket != nil {
@@ -305,32 +367,70 @@ func (st *testStream) SetPriority(value spdy.Priority) error {
 	return nil
 }
 
-func (st *testStream) SendRequestHeaders(_ context.Context, headers *common.HttpHeaderBlock, endStream bool) error {
+func (st *testStream) WriteHeaders(headers *common.HttpHeaderBlock, endStream bool) error {
 	st.session.req.Headers = headerblock.Consolidated(headers)
 	st.session.req.EndStream = endStream
 	return nil
 }
 
-func setupSession(t *testing.T) (*testSession, net.Conn) {
-	t.Helper()
-	c, server := net.Pipe()
-	t.Cleanup(func() { c.Close(); server.Close() })
-	st := &testStream{Conn: c, headers: make(chan *common.HttpHeaderBlock, 1)}
-	s := &testSession{st: st, req: testutil.Request{Priority: spdy.DefaultPriority}}
-	st.session = s
-	return s, server
+func (s *testStream) SetDelegate(d spdy.StreamDelegate) { s.delegate = d }
+
+func (s *testStream) SendRequestHeaders(h *common.HttpHeaderBlock, fin bool) error {
+	if err := s.WriteHeaders(h, fin); err != nil {
+		return err
+	}
+	return base.ERR_IO_PENDING
+}
+
+func (s *testStream) deliverHeaders(h *common.HttpHeaderBlock, err error) {
+	if s.delegate != nil {
+		if err != nil {
+			s.delegate.OnClose(err)
+		} else {
+			s.delegate.OnHeadersReceived(h)
+		}
+		return
+	}
+	done := s.onHeaders
+	s.onHeaders = nil
+	done(h, err)
+}
+
+func (s *testStream) runConnect(socket interface{ connect(func(error)) error }) error {
+	rv := error(base.ERR_IO_PENDING)
+	if err := socket.connect(func(err error) {
+		if rv != base.ERR_IO_PENDING {
+			panic("duplicate CONNECT completion")
+		}
+		rv = err
+	}); err != base.ERR_IO_PENDING {
+		return err
+	}
+	if s.delegate != nil {
+		s.delegate.OnHeadersSent()
+	}
+	if s.headers != nil {
+		s.deliverHeaders(s.headers, nil)
+	}
+	return rv
+}
+
+func setupSession() *testSession {
+	s := &testSession{req: testutil.Request{Priority: spdy.DefaultPriority}}
+	s.st = &testStream{session: s}
+	return s
 }
 
 func TestProxyClientSocketState(t *testing.T) {
 	for _, scheme := range []base.ProxyScheme{base.SchemeHTTPS, base.SchemeQUIC} {
 		for _, status := range []string{"200", "403"} {
-			s, _ := setupSession(t)
-			p := testProxy(&testDelegate{})
+			s := setupSession()
+			p := testProxy(t, &testDelegate{})
 			p.Chain = testChain(scheme, 443)
 			auth := newAuthController(AuthProxy, makeProxyURL(p.Chain.Last()), base.NetworkAnonymizationKey{}, p.HTTPAuthCache, p.httpAuthHandlerFactory)
 			var socket interface {
 				proxyClientSocket
-				connect(context.Context) error
+				connect(func(error)) error
 			}
 			if scheme == base.SchemeQUIC {
 				socket = newQuicProxyClientSocket(s.st, p.Chain, 0, endpoint, auth, p.ProxyDelegate)
@@ -344,8 +444,8 @@ func TestProxyClientSocketState(t *testing.T) {
 				}
 			}
 			check(false, false)
-			s.st.headers <- headerblock.New(common.Headers{{Name: ":status", Value: status}})
-			err := socket.connect(context.Background())
+			s.st.headers = headerblock.New(common.Headers{{Name: ":status", Value: status}})
+			err := s.st.runConnect(socket)
 			if status == "200" {
 				if err != nil {
 					t.Fatal(err)
@@ -375,10 +475,10 @@ func TestProxyClientSocketState(t *testing.T) {
 }
 
 func TestQUICProxyConnectDetachedHandle(t *testing.T) {
-	s, _ := setupSession(t)
+	s := setupSession()
 	s.st.detached = true
-	s.st.headers <- headerblock.New(common.Headers{{Name: ":status", Value: "200"}})
-	p := testProxy(&testDelegate{})
+	s.st.headers = headerblock.New(common.Headers{{Name: ":status", Value: "200"}})
+	p := testProxy(t, &testDelegate{})
 	p.Chain = testChain(base.SchemeQUIC, 443)
 	conn, err := s.connect(context.Background(), p, endpoint)
 	headers := p.ProxyDelegate.(*testDelegate).result
@@ -390,13 +490,13 @@ func TestQUICProxyConnectDetachedHandle(t *testing.T) {
 func TestSpdyProxyClientSocket(t *testing.T) {
 	for _, q := range []bool{false, true} {
 		d := &testDelegate{tunnel: RequestHeaders{{"padding", "a"}, {"x-user", "b"}, {"HOST", "drop"}, {"connection", "c"}, {"Transfer-Encoding", "x"}, {"padding-type-request", "1, 0"}}}
-		p := testProxy(d)
+		p := testProxy(t, d)
 		if q {
 			p.Chain = testChain(base.SchemeQUIC, 443)
 		}
-		s, _ := setupSession(t)
+		s := setupSession()
 		ctx := context.Background()
-		s.st.headers <- headerblock.New(common.Headers{{Name: ":status", Value: "200"}, {Name: "location", Value: "a\x00b"}})
+		s.st.headers = headerblock.New(common.Headers{{Name: ":status", Value: "200"}, {Name: "location", Value: "a\x00b"}})
 		_, err := s.connect(ctx, p, endpoint)
 		want := common.Headers{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "[2001:db8::1]:443"}, {Name: "padding", Value: "a"}, {Name: "x-user", Value: "b"}, {Name: "padding-type-request", Value: "1, 0"}, {Name: "proxy-authorization", Value: "Basic dGVzdDpwYXNz"}}
 		if !reflect.DeepEqual(s.req.Headers, want) || s.req.EndStream || s.req.Priority != spdy.Lowest {
@@ -406,9 +506,9 @@ func TestSpdyProxyClientSocket(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.checkCalls(t, p.Chain, -1, false)
-		s, _ = setupSession(t)
+		s = setupSession()
 		d.preamble = RequestHeaders{{"_method", "GET"}, {"_path", "/scripts/app.js"}, {"priority", "u=2"}}
-		s.st.headers <- headerblock.New(common.Headers{{Name: ":status", Value: "404"}, {Name: "content-encoding", Value: "br, gzip\x00deflate"}})
+		s.st.headers = headerblock.New(common.Headers{{Name: ":status", Value: "404"}, {Name: "content-encoding", Value: "br, gzip\x00deflate"}})
 		conn, err := s.connect(ctx, p, base.HostPortPair{Host: "preamble", Port: 2})
 		h := d.result
 		if !s.req.EndStream || s.req.Priority != spdy.Low || len(s.req.Headers) != 5 || headerblock.Get(s.req.Headers, ":authority") != "proxy.test" || headerblock.Get(s.req.Headers, ":path") != "/scripts/app.js" || headerblock.Get(s.req.Headers, "proxy-authorization") != "" {
@@ -429,10 +529,10 @@ func TestFastOpen(t *testing.T) {
 
 func testFastOpen(t *testing.T, quic bool) {
 	for _, status := range []int{200, 403, 0} {
-		s, server := setupSession(t)
+		s := setupSession()
 		ctx, cancel := context.WithCancel(context.Background())
 		d := &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}}
-		p := testProxy(d)
+		p := testProxy(t, d)
 		if quic {
 			p.Chain = testChain(base.SchemeQUIC, 443)
 		}
@@ -442,7 +542,7 @@ func testFastOpen(t *testing.T, quic bool) {
 		if err != nil || h != nil || headerblock.Get(s.req.Headers, "fastopen") != "" {
 			t.Fatalf("%v %v %v", err, h, s.req)
 		}
-		socket := conn.(proxyClientSocket)
+		socket := conn
 		if !socket.IsConnected() || !socket.IsConnectedAndIdle() {
 			t.Fatal("Fast Open failed to open before response headers")
 		}
@@ -452,36 +552,25 @@ func testFastOpen(t *testing.T, quic bool) {
 			}
 			continue
 		}
-		_ = server.SetDeadline(time.Now().Add(2 * time.Second))
-		go func() {
-			b := make([]byte, 5)
-			if _, err := io.ReadFull(server, b); err == nil && string(b) == "early" {
-				_, _ = server.Write([]byte("reply"))
-			}
-		}()
-		if _, err := conn.Write([]byte("early")); err != nil {
-			t.Fatal(err)
+		if n, err := conn.WriteAsync([]byte("early"), nil); n != 5 || err != nil || s.st.written != "early" {
+			t.Fatal(n, err, s.st.written)
 		}
-		errc := make(chan error, 1)
-		go func() { _, err := conn.Read(make([]byte, 16)); errc <- err }()
-		if err := conn.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-errc; !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatal(err)
-		}
-		_ = conn.SetDeadline(time.Now().Add(time.Second))
-		s.st.headers <- headerblock.New(common.Headers{{Name: ":status", Value: strconv.Itoa(status)}})
-		// The pending response may complete on another goroutine.
-		socket.IsConnected()
-		socket.IsConnectedAndIdle()
+		s.st.body = "reply"
 		buf := make([]byte, 8)
-		n, err := conn.Read(buf)
-		if status == 403 && (n != 0 || !errors.Is(err, base.ERR_TUNNEL_CONNECTION_FAILED)) {
-			t.Fatalf("%d %v", n, err)
+		var n, calls int
+		var result error
+		if _, rv := conn.ReadAsync(buf, func(count int, err error) { n, result = count, err; calls++ }); rv != base.ERR_IO_PENDING || calls != 0 || s.st.body != "reply" {
+			t.Fatal("unverified response body reached the tunnel", rv)
 		}
-		if status == 200 && (err != nil || string(buf[:n]) != "reply") {
-			t.Fatalf("%d %v", n, err)
+		s.st.deliverHeaders(headerblock.New(common.Headers{{Name: ":status", Value: strconv.Itoa(status)}}), nil)
+		if calls != 1 {
+			t.Fatalf("read completed %d times", calls)
+		}
+		if status == 403 && (n != 0 || !errors.Is(result, base.ERR_TUNNEL_CONNECTION_FAILED) || s.st.body != "reply") {
+			t.Fatalf("%d %v", n, result)
+		}
+		if status == 200 && (result != nil || string(buf[:n]) != "reply") {
+			t.Fatalf("%d %v", n, result)
 		}
 		if socket.IsConnected() != (status == 200) || socket.IsConnectedAndIdle() != (status == 200) {
 			t.Fatalf("connection state after Fast Open reply %d", status)
@@ -493,11 +582,11 @@ func testFastOpen(t *testing.T, quic bool) {
 
 func TestQuicFastOpenSynchronousReply(t *testing.T) {
 	for _, status := range []int{200, 403, 407} {
-		s, _ := setupSession(t)
+		s := setupSession()
 		d := &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}}
-		p := testProxy(d)
+		p := testProxy(t, d)
 		p.Chain = testChain(base.SchemeQUIC, 443)
-		s.st.headers <- headerblock.New(common.Headers{{Name: ":status", Value: strconv.Itoa(status)}, {Name: "proxy-authenticate", Value: "Basic"}})
+		s.st.headers = headerblock.New(common.Headers{{Name: ":status", Value: strconv.Itoa(status)}, {Name: "proxy-authenticate", Value: "Basic"}})
 		conn, err := s.connect(context.Background(), p, endpoint)
 		h := d.result
 		if h == nil || h.StatusCode != status {
@@ -506,7 +595,7 @@ func TestQuicFastOpenSynchronousReply(t *testing.T) {
 		switch status {
 		case 200:
 			socket, ok := conn.(*quicProxyClientSocket)
-			if err != nil || !ok || socket.Stream != s.st {
+			if err != nil || !ok || socket.StreamSocket != s.st {
 				t.Fatalf("synchronous success: %T %v", conn, err)
 			}
 			conn.Close()
@@ -525,8 +614,8 @@ func TestQuicFastOpenSynchronousReply(t *testing.T) {
 func TestMissingPreambleFieldsNeverWriteHeaders(t *testing.T) {
 	for _, q := range []bool{false, true} {
 		for _, fields := range []RequestHeaders{{{"_method", "GET"}}, {{"_path", "/"}}} {
-			s, _ := setupSession(t)
-			p := testProxy(&testDelegate{preamble: fields})
+			s := setupSession()
+			p := testProxy(t, &testDelegate{preamble: fields})
 			if q {
 				p.Chain = testChain(base.SchemeQUIC, 443)
 			}

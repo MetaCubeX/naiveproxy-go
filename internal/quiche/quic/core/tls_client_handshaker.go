@@ -83,11 +83,6 @@ func (h *TLSClientHandshaker) cryptoConnect(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// QuicChromiumClientSession::CryptoConnect checks strict ECH before
-	// the TLS stream consumes any cached session or address token.
-	if h.sslConfig.RejectUnusableECHConfig && len(h.sslConfig.ECHConfigList) == 0 {
-		return base.ERR_STRICT_ECH_REQUIRED
-	}
 	if _, _, err := h.ConfigureSSL(nil); err != nil {
 		return err
 	}
@@ -343,7 +338,6 @@ func (h *TLSClientHandshaker) onEnterEarlyData() error {
 	if err := h.prepareZeroRTTConfig(h.cachedState); err != nil {
 		return err
 	}
-	close(h.session.ready)
 	return nil
 }
 

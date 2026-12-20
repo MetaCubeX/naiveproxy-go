@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 func TestChooseBestProxyChallenge(t *testing.T) {
@@ -62,15 +63,20 @@ func TestConcurrentProxyAuthRejection(t *testing.T) {
 			t.Fatalf("preemptive Basic: %v", err)
 		}
 	}
+	// Concurrent transports deliver their 407 responses to one client queue.
+	runner := testutil.NewTaskRunner()
+	defer runner.Close()
 	var wg sync.WaitGroup
 	for i := range controllers {
 		wg.Add(1)
 		go func(a *authController) {
 			defer wg.Done()
 			h := tryToCreate("HTTP/1.1 407 Auth\nProxy-Authenticate: Basic realm=\"unsupported\"\nProxy-Authenticate: Basic\n\n")
-			if err := handleProxyAuthChallenge(a, &responseInfo{headers: h}); err != base.ERR_PROXY_AUTH_REQUESTED || a.haveAuth() {
-				t.Errorf("unexpected challenge result: %v", err)
-			}
+			runner.Call(func() {
+				if err := handleProxyAuthChallenge(a, &responseInfo{headers: h}); err != base.ERR_PROXY_AUTH_REQUESTED || a.haveAuth() {
+					t.Errorf("unexpected challenge result: %v", err)
+				}
+			})
 		}(controllers[i])
 	}
 	wg.Wait()

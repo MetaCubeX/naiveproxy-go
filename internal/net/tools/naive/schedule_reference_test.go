@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/peer"
 )
@@ -26,8 +27,9 @@ func resourceTrace(s string) []string {
 	d := newProxyDelegate(nil, []paddingType{paddingVariant1, paddingNone})
 	rng := sequenceReader(binary.LittleEndian.Uint64([]byte(s)))
 	d.entropy = &rng
-	session := http.NewNetworkSession(normalSocketPoolLimits(), http.NetworkSessionContext{Chain: testProxyChain(base.SchemeHTTPS), ProxyDelegate: d, ClientSocketFactory: origin})
+	session := http.NewNetworkSession(normalSocketPoolLimits(), http.NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: testProxyChain(base.SchemeHTTPS), ProxyDelegate: d, ClientSocketFactory: origin})
 	session.SpdySessionPool = origin
+	origin.runner = session.Runner
 	defer session.Close()
 	g := newPreambleGetter(ctx, session, base.CreateTransient(), d)
 	defer g.close()
@@ -44,21 +46,28 @@ func resourceTrace(s string) []string {
 		if n > len(s) {
 			n = len(s)
 		}
-		req.readBuffer = []byte(s[:n])
-		if err := g.doReadComplete(ctx, req, n, nil); err != nil {
-			panic(err)
-		}
+		g.session.Runner.Call(func() {
+			req.readBuffer = []byte(s[:n])
+			if err := g.doReadComplete(req, n, nil); err != nil {
+				panic(err)
+			}
+		})
 		s = s[n:]
 	}
-	req.readBuffer = nil
-	count := len(g.requests) - 1
+	var count int
+	session.Runner.Call(func() {
+		req.readBuffer = nil
+		count = len(g.requests) - 1
+	})
 	for i := 0; i < 5; i++ {
-		g.startOne(ctx)
+		_ = g.submit(ctx, -1, false)
 	}
 	ext := map[string]string{}
-	for _, req := range g.requests {
-		ext[req.path] = req.ext
-	}
+	session.Runner.Call(func() {
+		for _, req := range g.requests {
+			ext[req.path] = req.ext
+		}
+	})
 	var trace strings.Builder
 	for i, req := range origin.log()[1:] {
 		path := headerblock.Get(req.Headers, ":path")
@@ -78,11 +87,11 @@ type failFirstHandshake struct {
 	failPreamble atomic.Bool
 }
 
-func (t *failFirstHandshake) ConnectSSL(ctx context.Context, state *socket.ConnectState, client *ssl.ClientContext, params socket.SSLSocketParams) (ssl.ClientSocket, error) {
+func (t *failFirstHandshake) ConnectSSL(ctx context.Context, state *socket.ConnectState, client *ssl.ClientContext, params socket.SSLSocketParams, done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
 	if _, seen := t.seen.LoadOrStore(params.NetworkAnonymizationKey, struct{}{}); !seen && t.failPreamble.Load() {
 		return nil, base.ERR_FAILED
 	}
-	return t.testOrigin.ConnectSSL(ctx, state, client, params)
+	return t.testOrigin.ConnectSSL(ctx, state, client, params, done)
 }
 
 func rotationTrace(s string) []string {
@@ -127,17 +136,11 @@ func rotationTrace(s string) []string {
 				prev = t.urlGetter
 			}
 			transport.failPreamble.Store(flags&2 != 0)
-			ready := make(chan error, 1)
-			conn, err := p.doLoop(ctx, func() {}, target, func(rv error) { ready <- rv })
-			if err == base.ERR_IO_PENDING {
-				err = <-ready
-			}
+			tcp, err := p.DialContext(ctx, target)
 			if err != nil {
-				if conn != nil {
-					_ = conn.disconnect(err)
-				}
 				panic(err)
 			}
+			conn := tcp.(*connection)
 			tunnel := p.tunnels[index]
 			switch {
 			case tunnel.urlGetter == nil:
@@ -148,29 +151,22 @@ func rotationTrace(s string) []string {
 				trace.WriteByte('S')
 			}
 			if flags&4 != 0 {
-				conn.setLastWriteTime(serverSide, p.now())
+				conn.lastWriteTime[serverSide] = p.now()
 			}
-			p.mu.Lock()
-			// Model Run without starting socket I/O on this synthetic timeline.
-			conn.runCallback = p.onRunComplete
-			conn.connectCancel = nil
-			p.mu.Unlock()
 			all = append(all, conn)
 		}
 		if flags&8 != 0 && len(all) > 0 {
-			all[int(s[pos+3])%len(all)].setLastWriteTime(serverSide, p.now())
+			all[int(s[pos+3])%len(all)].lastWriteTime[serverSide] = p.now()
 		}
 		if flags&16 != 0 {
-			p.cleanUpIdleConnections(p.now())
+			p.sweep(p.now())
 		}
 		trace.WriteByte('[')
-		p.mu.Lock()
 		for i, c := range all {
 			if p.connectionByID[c.id] == c {
 				trace.WriteString(strconv.Itoa(i) + ",")
 			}
 		}
-		p.mu.Unlock()
 		trace.WriteByte(']')
 	}
 	return []string{trace.String()}

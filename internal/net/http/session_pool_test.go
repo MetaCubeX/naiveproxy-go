@@ -13,13 +13,13 @@ import (
 
 // The two job states are consecutive on Chromium's network sequence.
 // A Go idle sweep must not drain a pooled connection in between them.
-func TestIdleSweepBetweenLookupAndStream(t *testing.T) {
+func TestIdleSweepAfterSessionLookup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	p := newTestNetwork(testChain(base.SchemeHTTPS, 443), &jobTransport{})
 	defer p.Close()
 	params := p.createProxyParams(base.HostPortPair{Host: "target.test", Port: 443}, 0, p.networkAnonymizationKey)
-	job := newHTTPProxyConnectJob(p.NetworkSession, params, nil, nil)
+	job := newHTTPProxyConnectJob(p.NetworkSession, params, nil)
 	job.Context = ctx
 	defer job.ResetTimer(0)
 	client, peer := net.Pipe()
@@ -28,15 +28,21 @@ func TestIdleSweepBetweenLookupAndStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = job.doTransportConnect(); err != nil || job.nextState != jobSpdyProxyCreateStream || job.spdyStreamRequest == nil {
-		t.Fatalf("lookup %v", err)
-	}
-	p.CloseIdleConnections()
-	if p.SpdySessionPool.FindAvailableSession(job.createSpdySessionKey()) != entry {
-		t.Fatal("idle sweep removed the reserved session")
-	}
-	if err := job.doSpdyProxyCreateStream(); err != nil {
-		t.Fatalf("session drained between consecutive states: %v", err)
+	p.Runner.Call(func() {
+		if err = job.doTransportConnect(); err != nil || job.nextState != jobSpdyProxyCreateStream || job.spdyStreamRequest != nil {
+			t.Errorf("lookup %v", err)
+			return
+		}
+		p.Runner.PostTask(p.CloseIdleConnections)
+		err = job.doSpdyProxyCreateStream()
+	})
+	p.Runner.Call(func() {
+		if p.SpdySessionPool.FindAvailableSession(job.createSpdySessionKey()) != entry {
+			t.Error("idle sweep removed the session with a created stream")
+		}
+	})
+	if err != nil || job.spdyStreamRequest == nil {
+		t.Fatalf("stream creation: %v", err)
 	}
 	_ = job.spdyStreamRequest.ReleaseStream().Close()
 }

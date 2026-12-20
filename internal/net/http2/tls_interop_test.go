@@ -68,43 +68,68 @@ func TestTLSConnect(t *testing.T) {
 			}
 			raw.SetDeadline(time.Now().Add(12 * time.Second))
 			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), verifier)
+			client.Runner = testutil.NewTaskRunner()
+			defer client.Runner.Close()
 			cfg := ssl.SocketConfig{ALPNProtos: []string{"h2", "http/1.1"}, ApplicationSettings: map[string][]byte{"h2": {}}}
 			if client.ShouldAdvertiseTrustAnchorIDs() {
 				cfg.TrustAnchorIDs = client.SelectAllTrustAnchorIDs()
 			}
 			tls := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, cfg)
 			defer tls.Close()
-			if err := tls.ConnectForProxy(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if tls.NegotiatedProtocol() != "h2" {
-				t.Fatal(tls.NegotiatedProtocol())
-			}
-			s, err := CreateAvailableSessionFromSocket(SessionKey{}, tls, serverproperties.NewServerProperties())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			// The first CONNECT is still on the nested TLS callback stack.
-			// A concurrent pool hit must not reserve stream ID 1 ahead of it.
-			first, err := s.RequestStream(ctx, tls.FinishProxyConnect)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tls.ProxyConnectDone() == nil {
-				t.Fatal("TLS connect callback returned before CONNECT was queued")
-			}
 			req := testutil.Request{Priority: spdy.DefaultPriority, Headers: common.Headers{
 				{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "127.0.0.1:" + strconv.Itoa(target)},
 				{Name: "proxy-authorization", Value: "Basic ZGVtbzpwYXNz"},
 			}}
+			pool := NewSessionPool(client.Runner, serverproperties.NewServerProperties())
+			var s *Session
+			var first *Stream
+			queued, written := make(chan error, 1), make(chan error, 1)
+			// The first CONNECT queues HEADERS on the TLS callback stack.
+			// A concurrent pool hit must not reserve stream ID 1 ahead of it.
+			onConnect := func(err error) {
+				if err != nil {
+					queued <- err
+					return
+				}
+				if tls.NegotiatedProtocol() != "h2" {
+					queued <- fmt.Errorf("unexpected ALPN %q", tls.NegotiatedProtocol())
+					return
+				}
+				session, err := pool.CreateAvailableSessionFromSocket(SessionKey{}, tls)
+				if err != nil {
+					queued <- err
+					return
+				}
+				s = session.(*Session)
+				request := s.NewStreamRequest()
+				if err := request.StartRequest(ctx, spdy.DefaultPriority, nil); err != nil {
+					queued <- err
+					return
+				}
+				first = request.ReleaseStream().(*Stream)
+				first.SetDelegate(&testStreamDelegate{sent: written})
+				err = first.SendRequestHeaders(headerblock.New(req.Headers), false)
+				if err != base.ERR_IO_PENDING {
+					written <- err
+				}
+				queued <- nil
+			}
+			client.Runner.PostTask(func() {
+				if rv := tls.Connect(ctx, onConnect); rv != base.ERR_IO_PENDING {
+					onConnect(rv)
+				}
+			})
+			if err := <-queued; err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
 			results := make(chan error, streams)
 			for i := streams - 1; i >= 0; i-- {
 				go func(i int) {
 					var r *testutil.Response
 					var err error
 					if i == 0 {
-						err = first.SendRequestHeaders(ctx, headerblock.New(req.Headers), false)
+						err = <-written
 						if err == nil {
 							r, err = testutil.ReadResponse(ctx, first)
 						}

@@ -79,8 +79,8 @@ func TestChromiumStreamCreation(t *testing.T) {
 		t.Fatal("incoming stream", in, err)
 	}
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams = 1
-	request := new(StreamRequest)
-	if stream, err := s.TryCreateStream(request); err != nil || stream == nil || stream != s.streamMap[0] || request.done != nil || s.numTotalStreams != 2 {
+	request := &StreamRequest{PostComplete: func(*Stream, error) { t.Error("unexpected asynchronous completion") }}
+	if stream, err := s.TryCreateStream(request); err != nil || stream == nil || stream != s.streamMap[0] || s.NumPendingStreamRequests() != 0 || s.numTotalStreams != 2 {
 		t.Fatal("outgoing stream", stream, err)
 	}
 	if st, err := s.getOrCreateStream(3, fStream); err != nil || st != in || s.numTotalStreams != 2 {
@@ -427,7 +427,7 @@ func TestLivenessAndPathChallenge(t *testing.T) {
 
 func TestPeerConnectionIDs(t *testing.T) {
 	s := activeTestSession(t)
-	s.peerIssuedCIDManager.initialize("original", 2)
+	s.peerIssuedCIDManager.initialize("original", 2, testAlarmFactory(), s.onRetireConnectionIDAlarm)
 	s.creator.serverID = "original"
 	one := newConnectionIDFrame{sequenceNumber: 1, connectionID: "one"}
 	two := newConnectionIDFrame{sequenceNumber: 2, retirePriorTo: 2, connectionID: "two", statelessResetToken: [16]byte{3, 4, 5}}
@@ -440,7 +440,7 @@ func TestPeerConnectionIDs(t *testing.T) {
 	if dup, err := s.peerIssuedCIDManager.onNewConnectionIDFrame(two); dup || err != nil {
 		t.Fatal(err)
 	}
-	s.onPeerIssuedConnectionIDRetired()
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.creator.serverID != "two" || s.controlFrameManager.controlFrames.Size() != 2 || len(s.peerIssuedCIDManager.retiring) != 0 {
 		t.Fatal("rotation failed")
 	}
@@ -459,7 +459,7 @@ func TestPeerConnectionIDs(t *testing.T) {
 	if err := conn.onNewConnectionIDFrameInner(one); err == nil {
 		t.Fatal("NEW_CONNECTION_ID with empty ID")
 	}
-	m.initialize("original", 2)
+	m.initialize("original", 2, testAlarmFactory(), func() {})
 	m.onNewConnectionIDFrame(one)
 	two.retirePriorTo = 0
 	if _, err := m.onNewConnectionIDFrame(two); err == nil {
@@ -541,7 +541,7 @@ func TestDialCancellationAndWireOwnership(t *testing.T) {
 		}
 		result := make(chan error, 1)
 		wire := &countedDatagramConn{Conn: a}
-		go func() { _, err := dialTestClient(ctx, wire, cfg); result <- err }()
+		go func() { _, err := dialTestClient(t, ctx, wire, cfg); result <- err }()
 		select {
 		case err := <-result:
 			if err != context.Canceled {
@@ -654,7 +654,7 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 		return len(data), nil
 	}}
 	cfg := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
-	s, err := newSession(wire, nil, quic.SessionKey{}, false, cfg)
+	s, err := newSession(wire, newRunningSessionPool(t), testProxyKey(443), false, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,8 +693,7 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 	writeReady := st.testWriteNotification()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s.cancel = cancel
-	go s.run(ctx)
+	s.startCryptoConnect(ctx)
 	select {
 	case <-wrote:
 	case <-time.After(3 * time.Second):
@@ -749,18 +748,50 @@ func (s *Session) OpenStream(ctx context.Context) (*Stream, error) {
 }
 
 // Direct transport tests have no HTTP/3 session handle.
+type testStreamRequest struct {
+	StreamRequest
+	stream *Stream
+	err    error
+	done   chan struct{}
+}
+
+func newTestStreamRequest() *testStreamRequest {
+	r := &testStreamRequest{done: make(chan struct{})}
+	r.PostComplete = func(stream *Stream, err error) {
+		r.stream, r.err = stream, err
+		close(r.done)
+	}
+	return r
+}
+
+func (r *testStreamRequest) wait(ctx context.Context, s *Session) (*Stream, error) {
+	select {
+	case <-r.done:
+		return r.stream, r.err
+	case <-ctx.Done():
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// A completed request wins over simultaneous cancellation.
+		if r.stream != nil || r.err != nil {
+			return r.stream, r.err
+		}
+		s.cancelRequest(&r.StreamRequest)
+		return nil, ctx.Err()
+	}
+}
+
 func (s *Session) OpenStreamQueued(ctx context.Context, onQueued func()) (*Stream, error) {
-	var request StreamRequest
+	request := newTestStreamRequest()
 	var raw *Stream
 	rv := ctx.Err()
 	if rv == nil {
-		raw, rv = s.TryCreateStream(&request)
+		raw, rv = s.TryCreateStream(&request.StreamRequest)
 	}
 	if rv != nil && onQueued != nil {
 		onQueued()
 	}
 	if rv == base.ERR_IO_PENDING {
-		return s.WaitForStream(ctx, &request)
+		return request.wait(ctx, s)
 	}
 	return raw, rv
 }
@@ -798,4 +829,22 @@ func TestSessionInitialization(t *testing.T) {
 	if u.packets.Capacity() != 64 || u.packets.Size() != 64 || u.largestSent != 64 {
 		t.Fatal("initial packet capacity", u.packets.Capacity(), u.packets.Size(), u.largestSent)
 	}
+}
+
+// Start the real handshake on the owning sequence. A test can inspect
+// early data while a confirmation-required attempt is still pending.
+func (s *Session) startCryptoConnect(ctx context.Context) <-chan error {
+	result := make(chan error, 1)
+	done := func(rv error) {
+		if rv == nil && s.requireConfirmation && !s.OneRTTKeysAvailable() {
+			rv = errors.New("CryptoConnect completed before 1-RTT keys were available")
+		}
+		result <- rv
+	}
+	s.pool.Runner.Call(func() {
+		if rv := s.CryptoConnect(ctx, done); rv != base.ERR_IO_PENDING {
+			done(rv)
+		}
+	})
+	return result
 }

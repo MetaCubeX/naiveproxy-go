@@ -14,9 +14,16 @@ const maxPathValidationRetries = 2
 type pathValidator struct {
 	conn        *quicConnection
 	path        *pathValidationContext
-	retryTimer  time.Time
+	retryTimer  quicChromeAlarm
 	retryCount  int
 	probingData [1 + maxPathValidationRetries][8]byte
+}
+
+func newPathValidator(conn *quicConnection) pathValidator {
+	return pathValidator{
+		conn:       conn,
+		retryTimer: conn.alarmFactory.createAlarm(conn.visitor.onPathValidationRetry),
+	}
 }
 
 func (v *pathValidator) onPathResponse(data []byte, reader *chromiumPacketReader) {
@@ -47,7 +54,7 @@ func (v *pathValidator) startPathValidation(path *pathValidationContext, now tim
 
 func (v *pathValidator) resetPathValidation() {
 	v.path = nil
-	v.retryTimer = time.Time{}
+	v.retryTimer.cancel()
 	v.retryCount = 0
 }
 
@@ -75,5 +82,5 @@ func (v *pathValidator) sendPathChallengeAndSetAlarm(now time.Time) {
 		return
 	}
 	// GetRetryTimeout uses three initial RTTs for a non-default writer.
-	v.retryTimer = now.Add(3 * initialRTT)
+	v.retryTimer.set(now.Add(3 * initialRTT))
 }

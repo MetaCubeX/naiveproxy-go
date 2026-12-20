@@ -19,6 +19,7 @@ const maxWriteSpan = 64 * 1024
 
 type streamIO struct {
 	writeMu                      sync.Mutex
+	postWriteComplete            func(error)
 	readReady, writeReady        chan struct{}
 	readDeadline, writeDeadline  time.Time
 	readReset                    chan struct{}
@@ -43,7 +44,7 @@ func (st *Stream) setDeadline(t time.Time, read, write bool) error {
 	}
 	if write {
 		st.writeDeadline = t
-		signalChannel(&st.writeReady)
+		st.notifyWriteReady()
 	}
 	return nil
 }
@@ -334,13 +335,17 @@ func (st *Stream) ResetWithError(code uint64, maybeBundle func()) {
 	if s.streamMap[st.id] != st || st.isZombie() {
 		return
 	}
-	// ConsumeRetransmittableControlFrame bundles the decoder stream upon
-	// the first control write. The calling HTTP/3 decoder owns its lock,
-	// so invoke its callback directly rather than re-entering the visitor.
-	if maybeBundle != nil && s.err == nil && !s.controlFrameManager.hasBufferedFrames() && (!st.stopSendingSent || !st.rstSent) {
-		s.bundleForReset(maybeBundle)
+	// The HTTP/3 decoder already holds its session lock. Use its visitor
+	// directly if this reset actually writes a control frame.
+	if maybeBundle != nil {
+		s.flusher.bundleControl = func() {
+			s.mu.Unlock()
+			maybeBundle()
+			s.mu.Lock()
+		}
 	}
 	st.resetWithError(resetErrorFromIETF(code))
+	s.flusher.bundleControl = nil
 }
 
 func (st *Stream) CancelRead(code uint64) {

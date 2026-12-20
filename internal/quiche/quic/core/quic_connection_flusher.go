@@ -138,7 +138,7 @@ func (f *scopedPacketFlusher) prepareForConnectionClose() {
 			// The final datagram owns separate storage. writeClosingPackets
 			// drains a previous submission before handing this one to UDP.
 			// The buffered QPACK instructions only populate this datagram.
-			if s.writer != nil && s.writer.isWriteBlocked() && s.writer.retryAt.IsZero() {
+			if s.writer != nil && s.writer.isWriteBlocked() && !s.writer.retryTimer.IsRunning() {
 				p.delegate = nil
 			}
 			bundled := s.flusher.flushDirectWrites(p)

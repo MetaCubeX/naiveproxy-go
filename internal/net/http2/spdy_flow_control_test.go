@@ -26,7 +26,7 @@ type writeResult struct {
 	err error
 }
 
-func startWrite(st spdy.Stream, b []byte) <-chan writeResult {
+func startWrite(st testutil.Stream, b []byte) <-chan writeResult {
 	result := make(chan writeResult, 1)
 	go func() { n, err := st.Write(b); result <- writeResult{n, err} }()
 	return result
@@ -165,7 +165,7 @@ func TestMultiplexedEcho(t *testing.T) {
 	const streams = 12
 	const size = 240000
 	s, server := pipeSession(t, nil)
-	all := make([]spdy.Stream, streams)
+	all := make([]testutil.Stream, streams)
 	for i := range all {
 		id := uint32(i*2 + 1)
 		st := openStream(t, s, server, id)
@@ -177,7 +177,7 @@ func TestMultiplexedEcho(t *testing.T) {
 	results := make(chan error, 2*streams)
 	for i, st := range all {
 		input := bytes.Repeat([]byte{byte(i + 1)}, size)
-		go func(st spdy.Stream, b []byte) {
+		go func(st testutil.Stream, b []byte) {
 			n, err := st.Write(b)
 			if n != len(b) && err == nil {
 				err = io.ErrShortWrite
@@ -187,7 +187,7 @@ func TestMultiplexedEcho(t *testing.T) {
 			}
 			results <- err
 		}(st, input)
-		go func(st spdy.Stream, b []byte) {
+		go func(st testutil.Stream, b []byte) {
 			data, err := io.ReadAll(st)
 			if !bytes.Equal(data, b) && err == nil {
 				err = errors.New("echo mismatch")
@@ -274,7 +274,7 @@ func TestSessionAndStreamErrors(t *testing.T) {
 func TestALPSAndConcurrentLimit(t *testing.T) {
 	var f wire.Framer
 	c, peer := net.Pipe()
-	if _, err := CreateAvailableSessionFromSocket(SessionKey{}, &testutil.SSLClientSocket{Conn: c, ALPS: f.SerializeSettings(&wire.SettingsIR{IsAck: true})}, serverproperties.NewServerProperties()); err != base.ERR_HTTP2_PROTOCOL_ERROR {
+	if _, err := createTestSession(t, SessionKey{}, &testutil.SSLClientSocket{Conn: c, ALPS: f.SerializeSettings(&wire.SettingsIR{IsAck: true})}, serverproperties.NewServerProperties()); err != base.ERR_HTTP2_PROTOCOL_ERROR {
 		t.Fatal(err)
 	}
 	peer.Close()

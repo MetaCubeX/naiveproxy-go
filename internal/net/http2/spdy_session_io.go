@@ -8,11 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"sync"
-	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
@@ -27,138 +26,84 @@ const (
 // readiness, as SpdySession::DoRead clears read_buffer_ on ERR_IO_PENDING.
 var readBuffers = sync.Pool{New: func() any { return new([readBufferSize]byte) }}
 
-// PostTask queues one callback on the session sequence. The two blocking
-// Go pumps dispatch callbacks when the corresponding I/O loop yields.
+// A posted task runs only after the current read, write or delegate returns.
+// This includes tasks posted while another stream's socket operation is pending.
 func (s *Session) postTask(task func()) {
-	if s.inReadCallback {
-		s.postedReadTasks = append(s.postedReadTasks, task)
-	} else {
-		s.postedWriteTasks = append(s.postedWriteTasks, task)
-	}
-}
-
-func (s *Session) runPostedReadTasks() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A PumpWriteLoop posted during this batch selects its frame before
-	// later callbacks can enqueue higher-priority HEADERS or END_STREAM.
-	writePending := s.writeState == writeStateDoWrite
-	for i, task := range s.postedReadTasks {
-		s.postedReadTasks[i] = nil
-		if writePending && i >= s.writeTaskIndex {
-			s.postedWriteTasks = append(s.postedWriteTasks, task)
-		} else {
-			task()
-		}
-	}
-	s.postedReadTasks = s.postedReadTasks[:0]
-	s.writeTaskIndex = 0
-	if writePending {
-		s.writeReady.Signal()
-	}
-}
-
-// A posted task can run once the write loop yields to its socket or
-// reaches idle. In particular, it cannot interrupt HEADERS activation.
-func (s *Session) runPostedWriteTasks() {
-	// A callback can append more work. Run it after all earlier callbacks.
-	for i := 0; i < len(s.postedWriteTasks); i++ {
-		task := s.postedWriteTasks[i]
-		s.postedWriteTasks[i] = nil
-		task()
-	}
-	s.postedWriteTasks = s.postedWriteTasks[:0]
-}
-
-func (s *Session) pumpReadLoop() {
-	defer func() {
-		// ProcessInput can cause a drain. Release HPACK state only after the
-		// decoder has unwound. All remaining session writes are serialized.
+	s.runner.PostTask(func() {
 		s.mu.Lock()
-		s.bufferedSpdyFramer = nil
-		s.postedReadTasks = nil
-		s.mu.Unlock()
-	}()
-	ready := make(chan error, 1)
-	notify := func(err error) { ready <- err }
-	for {
-		select {
-		case <-s.done:
-			return
-		default:
-		}
-		pending := s.doReadLoop(notify)
-		s.runPostedReadTasks()
-		if !pending {
-			runtime.Gosched()
-			continue
-		}
-		select {
-		case <-s.done:
-			_ = s.conn.CancelReadIfReady()
-			return
-		case err := <-ready:
-			if err != nil {
-				s.mu.Lock()
-				s.completeSocketRead(0, err)
-				s.mu.Unlock()
-				return
-			}
-		}
-	}
+		defer s.mu.Unlock()
+		task()
+	})
 }
 
-// Return true only when ReadIfReady has installed a one-shot callback.
-// Both the byte and time budgets restart at each PumpReadLoop dispatch.
-func (s *Session) doReadLoop(notify func(error)) bool {
-	var result int
-	var err error
+func (s *Session) pumpReadLoop(n int, err error) {
+	s.waitingForRead = false
+	if s.availabilityState == draining {
+		return
+	}
+	s.doReadLoop(n, err)
+}
+
+func (s *Session) doReadLoop(result int, err error) {
 	bytesReadWithoutYielding := 0
 	yieldAfterTime := s.timeFunc().Add(YieldAfterDuration)
 	for {
 		switch s.readState {
 		case readStateDoRead:
-			result, err = s.doRead(notify)
+			if err != nil {
+				s.completeSocketRead(0, err)
+				return
+			}
+			result, err = s.doRead()
 		case readStateDoReadComplete:
 			if result > 0 {
 				bytesReadWithoutYielding += result
 			}
-			s.mu.Lock()
 			s.completeSocketRead(result, err)
-			finished := s.availabilityState == draining
-			s.mu.Unlock()
 			readBuffers.Put(s.readBuffer)
 			s.readBuffer = nil
-			if finished {
-				return false
-			}
+			result, err = 0, nil
 		}
-		if err == base.ERR_IO_PENDING && s.readState == readStateDoRead {
-			return true
+		if s.availabilityState == draining || err == base.ERR_IO_PENDING {
+			return
 		}
 		if s.readState == readStateDoRead &&
 			(bytesReadWithoutYielding > YieldAfterBytesRead || s.timeFunc().After(yieldAfterTime)) {
-			return false
+			s.postTask(func() { s.pumpReadLoop(0, nil) })
+			return
 		}
 	}
 }
 
-func (s *Session) doRead(notify func(error)) (int, error) {
+func (s *Session) doRead() (int, error) {
 	s.readState = readStateDoReadComplete
 	s.readBuffer = readBuffers.Get().(*[readBufferSize]byte)
-	rv, err := s.conn.ReadIfReady(s.readBuffer[:], notify)
+	n, err := s.conn.ReadIfReady(s.readBuffer[:], s.onReadReady)
 	if err == base.ERR_IO_PENDING {
 		readBuffers.Put(s.readBuffer)
 		s.readBuffer = nil
 		s.readState = readStateDoRead
-		return 0, base.ERR_IO_PENDING
+		s.waitingForRead = true
 	}
 	if err == base.ERR_READ_IF_READY_NOT_IMPLEMENTED {
-		// Dispatch posted callbacks before blocking this goroutine.
-		s.runPostedReadTasks()
-		return s.conn.Read(s.readBuffer[:])
+		// A host stream may expose only blocking Read. The worker owns
+		// the buffer until it returns the completion to this sequence.
+		buf := s.readBuffer
+		go func() {
+			n, err := s.conn.Read(buf[:])
+			s.postTask(func() { s.pumpReadLoop(n, err) })
+		}()
+		return 0, base.ERR_IO_PENDING
 	}
-	return rv, err
+	return n, err
+}
+
+// SSLClientSocketImpl has already returned to the network sequence.
+// Resume on its callback stack, before other tasks posted by this flight.
+func (s *Session) onReadReady(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pumpReadLoop(0, err)
 }
 
 // A Go socket can return both complete frames and a terminal error. Present
@@ -197,8 +142,6 @@ func (s *Session) doReadComplete(result int) {
 		return
 	}
 
-	s.inReadCallback = true
-	defer func() { s.inReadCallback = false }()
 	s.lastReadTime = s.timeFunc()
 	availableData := s.readBuffer[:result]
 	for len(availableData) > 0 {
@@ -223,57 +166,31 @@ const (
 	writeStateDoWriteComplete
 )
 
-// InitializeInternal posts PumpReadLoop after SendInitialData posts
-// PumpWriteLoop. Only the write goroutine consumes this first read task.
-func (s *Session) startReadLoop() {
-	if s.initialWriter != nil {
-		s.initialWriter = nil
-		go s.pumpReadLoop()
+func (s *Session) pumpWriteLoop(n int, err error) {
+	if s.transportClosed {
+		return
 	}
-}
-
-func (s *Session) pumpWriteLoop() {
-	defer s.closeTransport()
-	if s.proxyConnectDone != nil {
-		<-s.proxyConnectDone
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.proxyConnectDone = nil
-	for {
-		for s.writeState == writeStateIdle && s.availabilityState != draining {
-			s.writeReady.Wait()
-		}
-		s.doWriteLoop()
-		s.startReadLoop()
-		s.runPostedWriteTasks()
-		if s.availabilityState == draining && s.inFlightWrite == nil && s.writeQueue.isEmpty() {
-			if s.pool != nil {
-				s.pool.removeUnavailableSession(s)
-			}
-			return
-		}
+	s.doWriteLoop(n, err)
+	if s.availabilityState == draining && s.inFlightWrite == nil && s.writeQueue.isEmpty() {
+		s.closeTransport()
 	}
 }
 
 func (s *Session) maybePostWriteLoop() {
 	if s.writeState == writeStateIdle {
 		s.writeState = writeStateDoWrite
-		s.writeTaskIndex = len(s.postedReadTasks)
-		// DoReadLoop can consume several ready buffers before it yields.
-		if !s.inReadCallback {
-			s.writeReady.Signal()
-		}
+		s.postTask(func() { s.pumpWriteLoop(0, nil) })
 	}
 }
 
-func (s *Session) doWriteLoop() {
-	var result int
-	var err error
+func (s *Session) doWriteLoop(result int, err error) {
 	for s.writeState != writeStateIdle {
 		switch s.writeState {
 		case writeStateDoWrite:
 			result, err = s.doWrite()
+			if err == base.ERR_IO_PENDING {
+				return
+			}
 		case writeStateDoWriteComplete:
 			s.completeSocketWrite(result, err)
 		}
@@ -303,27 +220,30 @@ func (s *Session) doWrite() (int, error) {
 	}
 	s.writeState = writeStateDoWriteComplete
 	writeIOBuffer := s.inFlightWrite.GetIOBufferForRemainingData()
-	// A Go Write can block indefinitely. The selected frame and its
-	// stream ID are now fixed, so dispatch tasks before unlocking.
-	s.runPostedWriteTasks()
-	s.mu.Unlock()
-	var result int
-	var err error
-	if c := s.initialWriter; c != nil {
-		result, err = c.WriteWithPending(writeIOBuffer, s.startReadLoop)
-	} else {
-		result, err = s.conn.Write(writeIOBuffer)
+	if socket, ok := s.conn.(interface {
+		WriteAsync([]byte, func(int, error)) (int, error)
+	}); ok {
+		return socket.WriteAsync(writeIOBuffer, s.onWriteComplete)
 	}
+	go func() {
+		n, err := s.conn.Write(writeIOBuffer)
+		s.postTask(func() { s.pumpWriteLoop(n, err) })
+	}()
+	return 0, base.ERR_IO_PENDING
+}
+
+func (s *Session) onWriteComplete(n int, err error) {
 	s.mu.Lock()
-	if result < 0 || result > len(writeIOBuffer) || (result == 0 && err == nil) {
-		return 0, io.ErrShortWrite
-	}
-	return result, err
+	defer s.mu.Unlock()
+	s.pumpWriteLoop(n, err)
 }
 
 // A Go Write can complete a frame and report an error together. Present
 // the accepted prefix first, just as completeSocketRead does for reads.
 func (s *Session) completeSocketWrite(n int, err error) {
+	if n < 0 || n > s.inFlightWrite.GetRemainingSize() || n == 0 && err == nil {
+		n, err = 0, io.ErrShortWrite
+	}
 	if n > 0 || err == nil {
 		s.doWriteComplete(n)
 	}
@@ -378,13 +298,22 @@ func (s *Session) doWriteComplete(result int) {
 // No more streams may be created. Wake Go waiters and bound teardown if
 // the peer stops reading before the last queued write completes.
 func (s *Session) onDrain() {
-	if s.checkPingStatusTimer != nil {
-		s.checkPingStatusTimer.Stop()
-	}
+	s.checkPingStatusTimer.CancelTask()
+	s.checkPingStatusTimer = nil
 	s.streamSendUnstallQueue = sendStallQueues{}
 	s.pendingCreateStreamQueues = streamQueues{}
+	if s.waitingForRead {
+		s.waitingForRead = false
+		_ = s.conn.CancelReadIfReady()
+	}
 	close(s.done)
-	s.drainTimer = time.AfterFunc(hungInterval, s.closeTransport)
+	if s.pool != nil {
+		s.drainTimer = s.pool.runner.PostCancelableDelayedTask(func() {
+			s.mu.Lock()
+			s.closeTransport()
+			s.mu.Unlock()
+		}, hungInterval)
+	}
 }
 
 func (s *Session) abort(err error) {
@@ -392,13 +321,18 @@ func (s *Session) abort(err error) {
 	s.writeQueue.clear()
 }
 
+// Detach the TLS socket while still on the network sequence. Only the
+// underlying host Close may block behind another proxy.
 func (s *Session) closeTransport() {
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		if s.drainTimer != nil {
-			s.drainTimer.Stop()
-		}
-		s.mu.Unlock()
-		s.conn.Close()
-	})
+	if s.transportClosed {
+		return
+	}
+	s.transportClosed = true
+	s.drainTimer.CancelTask()
+	if s.pool != nil {
+		s.pool.removeUnavailableSession(s)
+		ssl.Disconnect(s.pool.runner, s.conn)
+	} else {
+		ssl.Disconnect(nil, s.conn)
+	}
 }

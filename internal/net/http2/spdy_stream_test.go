@@ -13,6 +13,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 )
 
@@ -134,7 +135,7 @@ func TestResponseDuringRequestHeadersWrite(t *testing.T) {
 				t.Fatal("preamble remained open")
 			}
 		} else {
-			s.runPostedReadTasks()
+			s.runNextTask()
 			w, ok := s.writeQueue.dequeue()
 			var f wire.Framer
 			if !ok || w.frameType != decoder.Data || !bytes.Equal(w.frameProducer.ProduceBuffer().GetRemaining(), f.SerializeData(&wire.DataIR{StreamID: 1, Data: nil, Fin: true})) || !s.writeQueue.isEmpty() {
@@ -190,7 +191,7 @@ func TestRstAfterRemoteEndStream(t *testing.T) {
 		response.Clear()
 		stream.onDataReceived(nil)
 		s.OnRstStream(1, tc.code)
-		s.runPostedReadTasks()
+		s.runPostedTasks()
 		if !stream.isClosed() || stream.err != tc.wantError || len(s.activeStreams) != 0 || !s.writeQueue.isEmpty() {
 			t.Fatalf("status=%s reset=%d: state %d, err %v", tc.status, tc.code, stream.ioState, stream.err)
 		}
@@ -226,7 +227,9 @@ func TestCloseBeforePostedWriteCallback(t *testing.T) {
 	st := newStream(s, spdy.DefaultPriority, 100, streamMaxRecvWindowSize)
 	st.streamID, st.headersSent, st.ioState = 1, true, stateOpen
 	s.activeStreams[1] = st
-	go s.pumpWriteLoop()
+	runner := testutil.NewTaskRunner()
+	defer runner.Close()
+	s.runner = runner
 	expectWrite(t, startWrite(st, payload), len(payload), base.ERR_CONNECTION_CLOSED)
 	if s.Err() != io.ErrUnexpectedEOF {
 		t.Fatal("lost underlying socket error", s.Err())
@@ -242,6 +245,7 @@ func TestWriteCallbackPostsEndStreamAfterCompletion(t *testing.T) {
 	if _, err := st.write([]byte("data")); err != nil {
 		t.Fatal(err)
 	}
+	s.manual().tasks = s.manual().tasks[1:]
 	w, ok := s.writeQueue.dequeue()
 	if !ok {
 		t.Fatal("missing data write")
@@ -253,11 +257,11 @@ func TestWriteCallbackPostsEndStreamAfterCompletion(t *testing.T) {
 	// A task posted by OnDataReceived can reach MaybeSendEndStream
 	// after the stream released its payload but before RunWriteCallback.
 	st.maybeSendEndStream()
-	if len(s.postedWriteTasks) != 1 || st.writeCallback == nil || !s.writeQueue.isEmpty() {
+	if len(s.manual().tasks) != 1 || st.writeCallback == nil || !s.writeQueue.isEmpty() {
 		t.Fatal("write callback ran inside OnFrameWriteComplete")
 	}
-	s.runPostedWriteTasks()
-	if len(s.postedWriteTasks) != 0 || st.endStreamState != endStreamSent {
+	s.runPostedTasks()
+	if len(s.manual().tasks) != 0 || st.endStreamState != endStreamSent {
 		t.Fatal("END_STREAM not posted by RunWriteCallback")
 	}
 	w, ok = s.writeQueue.dequeue()
@@ -270,7 +274,7 @@ func TestWriteCallbackPostsEndStreamAfterCompletion(t *testing.T) {
 	}
 	buffer.Consume(buffer.GetRemainingSize())
 	st.onFrameWriteComplete(decoder.Data, wire.DataFrameMinimumSize)
-	if !st.isClosed() || st.streamID != 0 || st.ID() != 0 || len(s.postedWriteTasks) != 0 {
+	if !st.isClosed() || st.streamID != 0 || st.ID() != 0 || len(s.manual().tasks) != 0 {
 		t.Fatal("closed stream retained its protocol ID or callback")
 	}
 }

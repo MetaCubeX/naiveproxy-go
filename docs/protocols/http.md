@@ -20,6 +20,11 @@ toward its total.
 | HTTP or HTTPS CONNECT | 10 seconds after obtaining the connection or session | 30 seconds after obtaining the connection or session |
 | HTTP/3 CONNECT | 10 seconds including the QUIC session request | 30 seconds including the QUIC session request |
 
+The [connect job](../../internal/net/socket/connect_job.go) arms a timer
+on the network sequence for each timed phase. If it fires, the job reports
+the timeout and cancels the host operation. The client closes any socket
+that arrives after the timeout.
+
 A caller can use a shorter [dial deadline](../usage.md#deadlines-and-shutdown).
 These limits are independent of the `tunnel-timeout` setting, which controls
 partition rotation. The [idle scan](naive.md#idle-cleanup) can also close a
@@ -57,15 +62,19 @@ caller write while the response is pending. This is separate from TCP
 Fast Open.
 
 - [HTTP/2](../../internal/net/http/spdy_proxy_client_socket.go) can return
-  the stream after it writes the request headers.
-- [HTTP/3](../../internal/net/http/quic_proxy_client_socket.go) first tries
-  to read the response headers. It can return the stream early when that
-  operation is pending.
+  the stream from `OnHeadersSent`. The proxy socket processes the reply
+  in `OnHeadersReceived`. If the host reports a reply before the write
+  completes, the [stream delegate](../../internal/net/http2/spdy_proxy_client_socket.go)
+  delivers the send notification first.
+- [HTTP/3](../../internal/net/http/quic_proxy_client_socket.go) calls
+  `ReadInitialHeaders` once. If the reply is ready, the socket validates
+  it immediately. Only a pending read allows an early return. Its callback
+  resumes the same CONNECT state machine.
 - HTTP/1.1 always waits for the response.
 
-The [fast-open socket](../../internal/net/http/fastopen.go) validates the
-response before releasing data to readers. An error page from the proxy
-never becomes tunnel data. A pending read receives the validation error.
+While the proxy socket validates the reply, the [Go I/O adapter](../../internal/net/http/fastopen.go)
+holds a pending application read. An error page from the proxy never
+becomes tunnel data. A pending read receives the validation error.
 Later operations can report `ERR_SOCKET_NOT_CONNECTED`. The Go error chain
 retains the underlying failure where available. If an HTTP/2 stream closes
 before headers arrive, a socket already returned to the caller can report EOF.
@@ -99,11 +108,14 @@ reuse. [TLS read-ahead](tls.md#read-ahead-and-reuse) can affect this check.
 
 ### Settings and streams
 
-The [session](../../internal/net/http2/spdy_session.go) assigns stream IDs
+The [connection job](../../internal/net/http/http_proxy_connect_job.go)
+checks for a reusable session before opening a TCP connection and again
+before requesting a stream. If another dial established a session during
+the TLS handshake, the job closes its redundant socket without sending
+an HTTP/2 preface. A new [session](../../internal/net/http2/spdy_session.go)
+queues the preface write before the first read. It assigns stream IDs
 and runs [HPACK](../../internal/quiche/http2/hpack) when HEADERS leaves
-the write queue. Parallel TCP jobs check the session pool again before
-creating a stream, so a redundant connection can close before sending its
-initial frames.
+the write queue.
 
 The [ALPS decoder](../../internal/net/spdy/alps_decoder.go) validates TLS
 application settings before handing over the session. It applies SETTINGS
@@ -156,16 +168,15 @@ time, it schedules draining after the active frame callback returns.
   fail with `ERR_CONNECTION_CLOSED` and later writes with
   `ERR_SOCKET_NOT_CONNECTED`. The cause can include a reset or
   `io.ErrClosedPipe`.
-- With fast open, the first DATA callback fixes the size of an outstanding
-  read. The bytes wait for header validation. Later reads can combine other
-  queued DATA frames.
+- With fast open, the first read waits for header validation. A successful
+  header callback resumes the read immediately. The stream can combine
+  DATA frames already waiting in its read queue.
 - If the peer's END_STREAM arrives while the local `CloseWrite` end frame
   is still being written, the [socket](../../internal/net/http2/spdy_proxy_client_socket.go)
   waits for that write to finish or fail before delivering EOF.
 - [Idle session cleanup](../../internal/net/http2/spdy_session_pool.go)
-  skips sessions with active, newly created or starting streams. It also
-  skips sessions that are already draining. Requests still waiting for
-  stream slots do not keep the session active.
+  skips draining sessions and those with active or newly created streams.
+  Requests still waiting for stream slots do not keep a session active.
 
 On `HTTP_1_1_REQUIRED`, the [server properties cache](../../internal/net/http/serverproperties/http_server_properties.go)
 records the HTTPS origin and partition. Future handshakes there advertise
@@ -183,9 +194,9 @@ service cache. The configured proxy stays in control of the tunnel route.
 
 The [direct job](../../internal/net/http3/quic_session_pool_direct_job.go)
 resolves the proxy. The [attempt](../../internal/net/http3/quic_session_attempt.go)
-checks recent QUIC failures, opens a UDP socket and starts reading before
-the handshake. The pool activates a successful session and closes a failed
-one. See [QUIC session setup](quic.md#session-setup).
+checks recent QUIC failures and asks the pool to open a UDP socket.
+Reading starts before the handshake. A successful attempt makes the
+session available to other requests. See [QUIC session setup](quic.md#session-setup).
 
 The [HTTP/3 session](../../internal/net/http3/quic_chromium_client_session.go)
 uses [QUICHE](../../internal/quiche/quic/core/http/quic_spdy_session.go)

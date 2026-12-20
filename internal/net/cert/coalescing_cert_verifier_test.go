@@ -35,7 +35,7 @@ func TestJoinedVerificationSurvivesFirstCancellation(t *testing.T) {
 	var finished []int
 	join := func(ctx context.Context, index int, now time.Time) *verificationRequest {
 		t.Helper()
-		_, err := v.VerifyCachedCertificateAsync(ctx, params.certificate, params.hostname, nil, nil, fixedVerificationTime(now),
+		_, err := v.Verify(ctx, params.certificate, params.hostname, nil, nil, fixedVerificationTime(now),
 			func(_ CertVerifyResult, err error) {
 				if err != nil {
 					t.Fatal(err)
@@ -82,7 +82,7 @@ func TestVerificationCallbacksAreOrderedAndReentrant(t *testing.T) {
 	var requests []*verificationRequest
 	for i := 0; i < 5; i++ {
 		i := i
-		_, err := v.VerifyCachedCertificateAsync(context.Background(), leaf, params.hostname, nil, nil, fixedVerificationTime(now), func(result CertVerifyResult, err error) {
+		_, err := v.Verify(context.Background(), leaf, params.hostname, nil, nil, fixedVerificationTime(now), func(result CertVerifyResult, err error) {
 			if job.pendingRequest != nil || pending.callback != nil || pending.callerResult != nil || pending.stop != nil {
 				t.Fatal("internal request was still attached in a caller's callback")
 			}
@@ -137,7 +137,7 @@ func TestLastVerificationCancellationAbortsJob(t *testing.T) {
 	pending := attachTestWorker(job, stop)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := v.VerifyCachedCertificateAsync(ctx, leaf, params.hostname, nil, nil, fixedVerificationTime(time.Unix(100, 0)),
+	_, err := v.Verify(ctx, leaf, params.hostname, nil, nil, fixedVerificationTime(time.Unix(100, 0)),
 		func(CertVerifyResult, error) { t.Error("canceled request ran callback") })
 	if err != base.ERR_IO_PENDING {
 		t.Fatal(err)
@@ -250,7 +250,7 @@ func TestVerificationCacheClockPrecision(t *testing.T) {
 		{verificationTTL - time.Microsecond, true},
 	} {
 		done := make(chan error, 1)
-		_, err := v.VerifyCachedCertificateAsync(context.Background(), cert, "proxy.example", nil, nil,
+		_, err := v.Verify(context.Background(), cert, "proxy.example", nil, nil,
 			fixedVerificationTime(start.Add(tc.offset)), func(_ CertVerifyResult, err error) { done <- err })
 		if hit := err != base.ERR_IO_PENDING; hit != tc.hit {
 			t.Errorf("offset %v, cache hit %t, want %t", tc.offset, hit, tc.hit)
@@ -277,7 +277,7 @@ func TestEmptyHostnameVerificationCompletesInline(t *testing.T) {
 	defer cancel()
 	callback := make(chan error, 3)
 	for _, offset := range []time.Duration{0, verificationTTL - time.Microsecond, verificationTTL} {
-		result, err := v.VerifyCachedCertificateAsync(ctx, cert, "", nil, nil, fixedVerificationTime(start.Add(offset)),
+		result, err := v.Verify(ctx, cert, "", nil, nil, fixedVerificationTime(start.Add(offset)),
 			func(_ CertVerifyResult, err error) { callback <- err })
 		if err == base.ERR_IO_PENDING {
 			t.Fatal("empty hostname started a worker")

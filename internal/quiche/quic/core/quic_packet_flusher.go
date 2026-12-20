@@ -18,7 +18,7 @@ type packetFlusher struct {
 	depth         int
 	continuing    bool
 	lossFast      bool
-	bundleControl bool // receive-side control write, outside the application lock
+	bundleControl func() // QPACK visitor for the first control frame
 	direct        []streamWrite
 	beforeControl int         // writes from nested MaybeBundleOpportunistically
 	active        streamWrite // a resumed write from the blocked list

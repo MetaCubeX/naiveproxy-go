@@ -53,14 +53,14 @@ func (s *Session) processReadUnidirectionalPendingStream(pending *pendingStream)
 		return stream, nil
 	}
 
-	s.flusher.bundleControl = true
+	s.flusher.bundleControl = s.maybeBundleOpportunistically
 	s.maybeSendStopSendingFrame(pending.id, resetErrorFromInternal(rStreamStreamCreationError))
 	pending.stopReading()
-	s.flusher.bundleControl = false
+	s.flusher.bundleControl = nil
 	return nil, s.err
 }
 
-// The decoder reenters WriteOrBufferData while holding the HTTP/3 lock.
+// The HTTP/3 visitor may synchronously write QPACK instructions.
 func (s *Session) maybeBundleOpportunistically() {
 	app := s.application
 	if app == nil {
@@ -93,20 +93,19 @@ func (s *Session) packetForBundledData() *packetBuilder {
 	return p
 }
 
-// The decoder can synchronously enqueue QPACK instructions while processing
-// STREAM. Resume those writes in the enclosing ProcessUdpPacket flusher before
-// STOP_SENDING and RESET_STREAM. Other writes retain their original scope.
-func (s *Session) bundleForReset(maybeBundle func()) {
+// Use the same packet scope for a peer reset, a local reset and a
+// receive-window update. Clear the visitor before it can reenter us.
+func (s *Session) bundleControlFrame() {
+	maybeBundle := s.flusher.bundleControl
+	s.flusher.bundleControl = nil
 	priorWrites := len(s.flusher.direct)
 	s.flusher.depth++
-	s.mu.Unlock()
 	maybeBundle()
-	s.mu.Lock()
 	s.flusher.depth--
 	if s.framer.isProcessingPacket {
 		s.takeWriteCompletion()
 	}
-	if s.err != nil || !s.cryptoStream.encryptionEstablished || s.flusher.depth != 0 {
+	if s.err != nil || !s.cryptoStream.encryptionEstablished {
 		return
 	}
 	// While the writer owns the packet buffer, OnCanWrite will resume

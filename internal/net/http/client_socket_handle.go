@@ -6,15 +6,13 @@
 package http
 
 import (
-	"context"
-	"net"
-
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 )
 
 type ClientSocketHandle struct{ socket.ClientSocketHandle }
 
-func (h *ClientSocketHandle) Conn() net.Conn {
+func (h *ClientSocketHandle) Conn() base.StreamSocket {
 	return h.Socket.(proxyClientSocket)
 }
 
@@ -27,22 +25,14 @@ func (h *ClientSocketHandle) HoldPreambleSocket() {
 
 func (h *ClientSocketHandle) ReleaseClosedStream() {
 	if h.Socket != nil && !h.Socket.(proxyClientSocket).IsConnected() {
-		_ = h.Socket.Close()
+		h.Disconnect()
 	}
 }
 
-// WatchSocket interrupts a blocking operation when ctx is canceled.
-// The host socket need not implement deadlines. Call the returned function
-// before handing the socket back to its owner.
-func WatchSocket(ctx context.Context, socket net.Conn) func() {
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		select {
-		case <-stop:
-		case <-ctx.Done():
-			_ = socket.Close()
-		}
-	}()
-	return func() { close(stop); <-done }
+// HTTP/1 sockets dispatch their host Close. A multiplexed socket drops
+// just its stream, leaving the transport with its session pool.
+func (h *ClientSocketHandle) Disconnect() {
+	if h.Socket != nil {
+		_ = h.Socket.Close()
+	}
 }

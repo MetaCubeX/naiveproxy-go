@@ -8,6 +8,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -77,7 +78,8 @@ func TestCryptoConfigOriginSnapshot(t *testing.T) {
 	alias := url.CheckedHTTPSOrigin("other.test", 8443)
 	earlier := url.CheckedHTTPSOrigin("first.example", 443)
 	origins := map[url.SchemeHostPort]struct{}{proxy: {}, earlier: {}}
-	p := NewSessionPool(socket.Network{}, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), serverproperties.NewServerProperties(), origins)
+	p := NewSessionPool(testutil.NewTaskRunner(), socket.Network{}, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), serverproperties.NewServerProperties(), origins)
+	defer p.Runner.Close()
 	defer p.Close()
 	delete(origins, proxy)
 	origins[alias] = struct{}{}

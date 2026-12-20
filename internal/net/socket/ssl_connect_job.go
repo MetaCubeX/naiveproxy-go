@@ -56,7 +56,7 @@ type sslConnectJob struct {
 	disableLegacyCryptoWithFallback bool
 }
 
-func (network Network) ConnectSSL(ctx context.Context, state *ConnectState, client *ssl.ClientContext, params SSLSocketParams) (ssl.ClientSocket, error) {
+func (network Network) ConnectSSL(ctx context.Context, state *ConnectState, client *ssl.ClientContext, params SSLSocketParams, done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
 	job := sslConnectJob{
 		ConnectJob:                      ConnectJob[*ssl.Conn]{Context: ctx},
 		state:                           state,
@@ -66,21 +66,40 @@ func (network Network) ConnectSSL(ctx context.Context, state *ConnectState, clie
 		nextState:                       sslNone,
 		disableLegacyCryptoWithFallback: true,
 	}
-	if err := job.Connect(job.connectInternal); err != nil {
-		// A proxy certificate error leaves a socket on the nested job.
-		// HttpProxyConnectJob rejects it without taking the socket.
-		if s := job.PassSocket(); s != nil {
-			_ = s.Close()
-		}
-		if job.sslSocket != nil {
-			_ = job.sslSocket.Close()
-		}
-		return nil, err
+	job.Runner = client.Runner
+	job.Delegate = func(rv error) { done(job.takeResult(rv)) }
+	rv := job.Connect(job.connectInternal)
+	if rv == base.ERR_IO_PENDING {
+		return nil, rv
 	}
-	return job.PassSocket(), nil
+	return job.takeResult(rv)
 }
 
-// Blocking host calls resume at the matching completion state.
+func (j *sslConnectJob) takeResult(rv error) (ssl.ClientSocket, error) {
+	if rv != nil {
+		// A rejected certificate leaves the socket on the nested job.
+		if s := j.PassSocket(); s != nil {
+			ssl.Disconnect(j.Runner, s)
+		}
+		if j.sslSocket != nil {
+			ssl.Disconnect(j.Runner, j.sslSocket)
+		}
+		return nil, rv
+	}
+	return j.PassSocket(), nil
+}
+
+func (j *sslConnectJob) onConnectJobComplete(result error) {
+	j.onIOComplete(result)
+}
+
+func (j *sslConnectJob) onIOComplete(result error) {
+	rv := j.doLoop(result)
+	if rv != base.ERR_IO_PENDING {
+		j.NotifyDelegateOfCompletion(rv)
+	}
+}
+
 func (j *sslConnectJob) doLoop(result error) error {
 	rv := result
 	for {
@@ -107,6 +126,8 @@ func (j *sslConnectJob) doLoop(result error) error {
 func (j *sslConnectJob) doTransportConnect() error {
 	j.nextState = sslTransportConnectComplete
 	j.nestedConnectJob = newTCPConnectJob(j.Context, j.network, j.state)
+	j.nestedConnectJob.Runner = j.Runner
+	j.nestedConnectJob.Delegate = j.onConnectJobComplete
 	// Authenticated retry configs apply to the same server, without new DNS.
 	if j.echRetryConfigs != nil {
 		j.nestedConnectJob.endpoint = j.serviceEndpointResult
@@ -140,7 +161,7 @@ func (j *sslConnectJob) doSSLConnect() error {
 	j.nestedSocket = nil
 	j.nestedConnectJob = nil
 	j.state.set(base.LoadStateSSLHandshake, j.sslSocket != nil)
-	return j.sslSocket.ConnectForProxy(j.Context)
+	return j.sslSocket.Connect(j.Context, j.onIOComplete)
 }
 
 func (j *sslConnectJob) doSSLConnectComplete(result error) error {
@@ -152,16 +173,12 @@ func (j *sslConnectJob) doSSLConnectComplete(result error) error {
 	if j.disableLegacyCryptoWithFallback &&
 		(code == base.ERR_CONNECTION_CLOSED || code == base.ERR_CONNECTION_RESET ||
 			code == base.ERR_SSL_PROTOCOL_ERROR || code == base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH) {
-		j.resetStateForRestart()
 		j.disableLegacyCryptoWithFallback = false
-		j.nextState = j.getInitialState()
-		return nil
+		return j.resetStateForRestart()
 	}
 	if j.echRetryConfigs == nil && code == base.ERR_ECH_NOT_NEGOTIATED && len(j.serviceEndpointResult.ECHConfigList) != 0 {
 		j.echRetryConfigs = j.sslSocket.GetECHRetryConfigs()
-		j.resetStateForRestart()
-		j.nextState = j.getInitialState()
-		return nil
+		return j.resetStateForRestart()
 	}
 	if result == nil || base.IsCertificateError(code) {
 		j.SetSocket(j.sslSocket)
@@ -183,15 +200,19 @@ func (j *sslConnectJob) connectInternal() error {
 	return j.doLoop(nil)
 }
 
-func (j *sslConnectJob) resetStateForRestart() {
+func (j *sslConnectJob) resetStateForRestart() error {
 	j.ResetTimer(0)
+	j.nextState = j.getInitialState()
 	j.nestedConnectJob = nil
 	if j.nestedSocket != nil {
-		_ = j.nestedSocket.Close()
+		socket := j.nestedSocket
 		j.nestedSocket = nil
+		return base.CloseHost(j.Runner, socket, func() { j.onIOComplete(nil) })
 	}
 	if j.sslSocket != nil {
-		_ = j.sslSocket.Close()
+		socket := j.sslSocket
 		j.sslSocket = nil
+		return socket.DisconnectForRetry(func() { j.onIOComplete(nil) })
 	}
+	return nil
 }

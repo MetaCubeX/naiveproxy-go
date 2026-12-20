@@ -263,14 +263,12 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 				}
 				return bssl.ErrWantCertificateVerify
 			}
-			s, err := newSession(udp, nil, quic.SessionKey{}, false, cfg)
+			s, err := newSession(udp, newRunningSessionPool(t), testProxyKey(443), false, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			s.application = initializeTestStreams(s)
-			runCtx, stop := context.WithCancel(ctx)
-			s.cancel = stop
-			go s.run(runCtx)
+			result := s.startCryptoConnect(ctx)
 			defer s.Close()
 			if mode != "callback_before_return" {
 				var verifier verification
@@ -316,7 +314,10 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 				verifier.finish(nil)
 			}
 			select {
-			case <-s.ready:
+			case err := <-result:
+				if err != nil {
+					t.Fatal(err)
+				}
 				p.echo(t, s, []byte("asynchronous certificate verified"))
 			case <-s.done:
 				t.Fatal(s.Err())

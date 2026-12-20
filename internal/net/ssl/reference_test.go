@@ -190,7 +190,7 @@ func TestTCPReference(t *testing.T) {
 				cfg := client.testSocketConfig(false)
 				cfg.ECHConfigList = s.echConfigList
 				conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, cfg)
-				if err := conn.Connect(context.Background()); err != nil {
+				if err := conn.connectForTest(context.Background()); err != nil {
 					t.Fatalf("handshake %d: %v", i, err)
 				}
 				if conn.tls.ECHAccepted() != (s.echConfigList != nil) {
@@ -437,7 +437,7 @@ func TestTCPReferenceSessionIsolation(t *testing.T) {
 				cfg.NetworkAnonymizationKey = it.key
 				server := base.HostPortPair{Host: "127.0.0.1", Port: it.port}
 				conn := it.c.CreateSSLClientSocket(raw, server, cfg)
-				if err := conn.Connect(context.Background()); err != nil {
+				if err := conn.connectForTest(context.Background()); err != nil {
 					_ = conn.Close()
 					t.Fatalf("handshake %d: %v", i, err)
 				}

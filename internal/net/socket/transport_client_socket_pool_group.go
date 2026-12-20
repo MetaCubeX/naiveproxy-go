@@ -6,8 +6,8 @@ package socket
 
 import (
 	"container/list"
-	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
@@ -22,7 +22,7 @@ type group struct {
 	unassignedJobs    list.List // *poolConnectJob
 	unboundRequests   base.PriorityQueue[*Request]
 	activeSocketCount int
-	backupJobTimer    *time.Timer
+	backupJobTimer    chromium.OneShotTimer
 }
 
 func newGroup(id GroupID, clientSocketPool *Pool) *group {
@@ -64,28 +64,15 @@ func (g *group) startBackupJobTimer() {
 	if g.backupJobTimerIsRunning() {
 		return
 	}
-	var timer *time.Timer
-	timer = time.AfterFunc(maxConnectRetryInterval, func() {
-		p := g.clientSocketPool
-		p.mu.Lock()
-		if g.backupJobTimer == timer {
-			g.backupJobTimer = nil
-			g.onBackupJobTimerFired()
-		}
-		p.mu.Unlock()
-	})
-	g.backupJobTimer = timer
+	g.backupJobTimer.Start(g.clientSocketPool.runner, maxConnectRetryInterval, g.onBackupJobTimerFired)
 }
 
 func (g *group) backupJobTimerIsRunning() bool {
-	return g.backupJobTimer != nil
+	return g.backupJobTimer.IsRunning()
 }
 
 func (g *group) stopBackupJobTimer() {
-	if g.backupJobTimer != nil {
-		g.backupJobTimer.Stop()
-		g.backupJobTimer = nil
-	}
+	g.backupJobTimer.Stop()
 }
 
 func (g *group) addJob(job *poolConnectJob) {

@@ -200,25 +200,28 @@ a write timeout leaves an independent application read running.
 
 ### When reading begins
 
-The [TLS socket](../../internal/net/ssl/ssl_client_socket_impl.go) schedules
-`DoPeek` after a successful handshake. [ConnectForProxy](../../internal/net/ssl/ssl_client_socket_impl_io.go)
-preserves the order of the nested connection callbacks.
+On a successful handshake, the [TLS socket](../../internal/net/ssl/ssl_client_socket_impl.go)
+queues a peek. If `Connect` returned `ERR_IO_PENDING`, `doConnectCallback`
+resumes the connection job immediately. The queued peek waits for the
+current task to return.
 
 - HTTP/1.1 can send CONNECT and read response headers synchronously before
   the first peek. Read-ahead starts when I/O first blocks or the tunnel
   succeeds synchronously.
 - HTTP/2 [checks the pool again](../../internal/net/http/http_proxy_connect_job.go)
-  and closes redundant TLS connections without peeking. A new session
-  handles ALPS and requests its first stream. Once that request waits or
-  HEADERS is queued, the callback returns and permits read-ahead and the
-  [first write](../../internal/net/http2/spdy_session_io.go). The read loop
-  processes SETTINGS after the queue empties or `SSL_write` first blocks.
+  and closes a redundant TLS connection before its peek runs. A new
+  [session](../../internal/net/http2/spdy_session.go) queues the preface
+  write and then the first read. The connection job applies ALPS and
+  requests a stream before yielding. The queued tasks then run in order,
+  starting with the TLS peek. A pending write leaves the read loop free
+  to process SETTINGS.
 - QUIC reads datagrams through its own transport.
 
 A pending peek waits through `WANT_READ` or `WANT_WRITE`. Completion
 advances the handshake, peek, application read and application write in
-that order. The adapter saves results under the lock and invokes one-shot
-callbacks after releasing it. A read continues while it has plaintext,
+that order. The adapter clears each completed operation before invoking
+its callback, which can immediately issue another operation or disconnect
+the socket. A read continues while it has plaintext,
 room in the caller's buffer and buffered ciphertext. If an error follows
 plaintext, the next read reports it.
 

@@ -11,49 +11,27 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
-// Only a pending protocol request installs a completion callback. Hold a
-// local reference across unlock: OnRequestComplete moves it out of r.
-func (r *SessionRequest) Request(ctx context.Context, destination url.SchemeHostPort, proxyChain base.ProxyChain, key base.NetworkAnonymizationKey, requestURL url.GURL, onQueued func()) error {
-	pool := r.pool
-	pool.mu.Lock()
-	rv := r.request(ctx, destination, proxyChain, key, requestURL)
-	callback := r.callback
-	pool.mu.Unlock()
-	if rv != base.ERR_IO_PENDING {
-		return rv
-	}
-	if onQueued != nil {
-		onQueued()
-	}
-	select {
-	case rv := <-callback:
-		return rv
-	case <-ctx.Done():
-		// Resolve simultaneous cancellation and publication in pool order.
-		pool.mu.Lock()
-		defer pool.mu.Unlock()
-		if r.callback == nil {
-			return <-callback
-		}
-		r.reset()
-		return ctx.Err()
-	}
+func (s *SessionPool) CancelRequest(r *SessionRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r.reset()
 }
 
 // The host resolver and dialer may be executing outside the pool lock.
 // Stop both and join their jobs before destroying the pool's sessions.
 func (s *SessionPool) cancelAndWaitForJobs() {
-	s.mu.Lock()
-	s.closed = true
 	var jobs []*directJob
-	for _, job := range s.activeJobs {
-		job.cancel()
-		jobs = append(jobs, job)
-	}
-	s.mu.Unlock()
+	s.Runner.Call(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.closed = true
+		for _, job := range s.activeJobs {
+			job.cancel()
+			jobs = append(jobs, job)
+		}
+	})
 	for _, job := range jobs {
 		<-job.done
 	}
@@ -92,14 +70,14 @@ func (j *directJob) startResolveHost(ctx context.Context) error {
 	j.cancel = cancel
 	j.done = make(chan struct{})
 	go func() {
-		defer close(j.done)
-		defer cancel()
-		var rv error
-		j.endpoint, rv = j.pool.network.Resolve(dial)
+		endpoint, rv := j.pool.network.Resolve(dial)
 		if rv == base.ERR_IO_PENDING {
 			rv = base.ERR_UNEXPECTED
 		}
-		j.onResolveHostComplete(dial, rv)
+		j.pool.Runner.PostTask(func() {
+			j.endpoint = endpoint
+			j.onResolveHostComplete(dial, rv)
+		})
 	}()
 	return base.ERR_IO_PENDING
 }

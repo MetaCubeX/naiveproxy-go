@@ -18,7 +18,7 @@ import (
 func projectRelay(input string) []string {
 	s := []byte(input[1:])
 	wire := &captureSocket{limit: int(binary.LittleEndian.Uint16(s[8:]))}
-	conn := newPaddingSocket(wire, paddingType(s[10]), serverSide)
+	conn := inlinePaddingSocket(wire, paddingType(s[10]), serverSide)
 	source := sequenceReader(binary.LittleEndian.Uint64(s))
 	conn.entropy = &source
 	var trace strings.Builder
@@ -113,7 +113,7 @@ func (w *readTraceWire) Read(p []byte) (int, error) {
 func projectReadRelay(input string) []string {
 	data := []byte(input[1:])
 	wire := &readTraceWire{input: data[3:], limit: int(binary.LittleEndian.Uint16(data))}
-	conn := newPaddingSocket(wire, paddingType(data[2]), serverSide)
+	conn := inlinePaddingSocket(wire, paddingType(data[2]), serverSide)
 	var output strings.Builder
 	var sizes []int
 	var b [maxBufferSize]byte

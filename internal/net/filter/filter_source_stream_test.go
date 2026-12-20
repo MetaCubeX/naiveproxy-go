@@ -94,7 +94,7 @@ type chunkReader struct {
 	err   error
 }
 
-func (r *chunkReader) ReadData(dst []byte) (int, error) {
+func (r *chunkReader) ReadData(dst []byte, _ func(int, error)) (int, error) {
 	if len(dst) > r.chunk {
 		dst = dst[:r.chunk]
 	}
@@ -109,7 +109,7 @@ func (r *chunkReader) ReadData(dst []byte) (int, error) {
 type streamReader struct{ SourceStream }
 
 func (r streamReader) Read(dest []byte) (int, error) {
-	n, err := r.ReadData(dest)
+	n, err := r.ReadData(dest, nil)
 	if n == 0 && err == nil {
 		return 0, io.EOF
 	}

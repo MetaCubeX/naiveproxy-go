@@ -338,6 +338,86 @@ func TestSingleProxyLifetime(t *testing.T) {
 	_ = next.Close()
 }
 
+type delayedCloseConn struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *delayedCloseConn) Close() error {
+	close(c.started)
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestBlockedTransportClose(t *testing.T) {
+	cfg := sampleConfig()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	first := &delayedCloseConn{started: make(chan struct{}), release: make(chan struct{})}
+	dial := pipeProxy(echoConn)
+	var once sync.Once
+	cfg.Dialer = testutil.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		once.Do(func() {
+			first.Conn = conn
+			conn = first
+		})
+		return conn, err
+	})
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	defer close(first.release)
+	conn, err := client.DialContext(ctx, "tcp", "first.example:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- conn.Close() }()
+	select {
+	case <-first.started:
+	case <-ctx.Done():
+		t.Fatal("underlying Close was never called")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("tunnel Close waited for the host")
+	}
+	// A second tunnel on this same client must keep progressing even
+	// though the first host still owns its outstanding Read and Close.
+	echo := make(chan error, 1)
+	go func() {
+		second, err := client.DialContext(ctx, "tcp", "second.example:443")
+		if err == nil {
+			defer second.Close()
+			_, err = second.Write([]byte("ok"))
+			if err == nil {
+				var b [2]byte
+				_, err = io.ReadFull(second, b[:])
+				if err == nil && string(b[:]) != "ok" {
+					err = fmt.Errorf("echo %q", b)
+				}
+			}
+		}
+		echo <- err
+	}()
+	select {
+	case err := <-echo:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("blocked Close stalled a different tunnel")
+	}
+}
+
 func TestCloseCancelsPending(t *testing.T) {
 	for _, where := range []string{"resolve", "ech-https", "ech-quic", "dial", "quic", "connect", "tls"} {
 		t.Run(where, func(t *testing.T) {

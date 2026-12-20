@@ -11,11 +11,13 @@ import (
 	"runtime"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 )
 
 type ClientContext struct {
+	Runner           *chromium.SingleThreadTaskRunner
 	sslConfigService ConfigService
 	verifier         *cert.Verifier
 	cache            *clientSessionCache

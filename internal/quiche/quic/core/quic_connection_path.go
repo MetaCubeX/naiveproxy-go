@@ -25,9 +25,17 @@ func (conn *quicConnection) validatePath(path *pathValidationContext, now time.T
 }
 
 func (conn *quicConnection) onPathValidationFailureAtClient(path *pathValidationContext) {
+	path.writer.retryTimer.Stop()
 	conn.visitor.migration.alternative = connectionIDData{}
 	conn.retirePeerIssuedConnectionIDsNoLongerOnPath()
-	path.close()
+	// Validation can fail in a read callback. Retire the path now and
+	// leave the blocking socket close and worker joins to the host.
+	if events := conn.visitor.events.Load(); events != nil {
+		path.reader.stopped = true
+		events.runner.RunBlocking(path.close)
+	} else {
+		path.close()
+	}
 }
 
 func (conn *quicConnection) sendPathChallenge(path *pathValidationContext, data []byte, now time.Time) bool {
@@ -60,7 +68,7 @@ func (conn *quicConnection) writePathProbe(path *pathValidationContext, frameTyp
 	if path.writer.isWriteBlocked() {
 		// A Go Write can reach the peer before its completion is posted.
 		// Defer just this response until the socket returns the buffer.
-		if frameType == fPathResponse && path.wroteChallenge && path.writer.retryAt.IsZero() && path.pendingResponse == nil {
+		if frameType == fPathResponse && path.wroteChallenge && !path.writer.retryTimer.IsRunning() && path.pendingResponse == nil {
 			path.pendingResponse = bytes.Clone(data)
 		}
 		return true

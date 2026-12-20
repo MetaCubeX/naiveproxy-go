@@ -6,12 +6,13 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
 func TestProxyALPNPerJobAndNetworkKey(t *testing.T) {
 	proxy := testChain(base.SchemeHTTPS, 8443)
-	session := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Chain: proxy})
+	session := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: proxy})
 	defer session.Close()
 	key := base.CreateTransient()
 	first := session.createProxyParams(endpoint, 0, key)

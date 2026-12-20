@@ -32,6 +32,21 @@ func testSSLParams(c *Client) socket.SSLSocketParams {
 	}
 }
 
+func testSSLConnect(t *testing.T, ctx context.Context, c *Client) (conn ssl.ClientSocket, rv error) {
+	t.Helper()
+	client := ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier)
+	client.Runner = testutil.NewTaskRunner()
+	t.Cleanup(client.Runner.Close)
+	factory := c.networkSessionContext().ClientSocketFactory
+	conn, rv = testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
+		return factory.ConnectSSL(ctx, nil, client, testSSLParams(c), done)
+	})
+	if rv != nil {
+		client.Runner.Close()
+	}
+	return conn, rv
+}
+
 // Return the scripted TLS response only after receiving ClientHello.
 type handshakeConn struct {
 	net.Conn
@@ -153,7 +168,7 @@ func TestHTTPSHandshakeRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			conn, err := c.networkSessionContext().ClientSocketFactory.ConnectSSL(ctx, nil, ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier), testSSLParams(c))
+			conn, err := testSSLConnect(t, ctx, c)
 			if conn != nil || !errors.Is(err, tc.want) || tc.cause != nil && !errors.Is(err, tc.cause) {
 				t.Fatalf("handshake returned %v, want %v wrapping %v", err, tc.want, tc.cause)
 			}
@@ -216,7 +231,7 @@ func TestHTTPSHandshakeRestartScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			_, err = c.networkSessionContext().ClientSocketFactory.ConnectSSL(ctx, nil, ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier), testSSLParams(c))
+			_, err = testSSLConnect(t, ctx, c)
 			if !errors.Is(err, tc.want) || resolves != tc.resolves || dials != tc.dials {
 				t.Fatalf("got %v, resolved %d, dialed %d", err, resolves, dials)
 			}
@@ -325,7 +340,7 @@ func TestHTTPSHandshakeRestartReference(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			conn, err := c.networkSessionContext().ClientSocketFactory.ConnectSSL(ctx, nil, ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier), testSSLParams(c))
+			conn, err := testSSLConnect(t, ctx, c)
 			if conn != nil {
 				defer conn.Close()
 			}

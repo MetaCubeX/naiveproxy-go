@@ -10,44 +10,44 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
-type postedTaskRecorder struct {
-	ClientApplication
-	runs int
-}
-
-func (app *postedTaskRecorder) RunPostedTasks() { app.runs++ }
-
 func TestPostedTasksAtReaderYield(t *testing.T) {
-	app := new(postedTaskRecorder)
-	s := &Session{application: app, wake: make(chan struct{}, 1)}
-	deadline := time.Now().Add(time.Hour)
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
-	r := &chromiumPacketReader{completed: make(chan datagramRead, 1), yieldAfter: deadline}
-	w := new(chromiumPacketWriter)
-	read := func() sessionCompletions {
-		t.Helper()
-		return s.waitForCompletions(context.Background(), timer, deadline, false, r, w, nil)
+	runner := testutil.NewTaskRunner()
+	defer runner.Close()
+	s := activeTestSession(t)
+	// Empty datagrams cause the visitor to issue another read immediately.
+	// Preload one more than the synchronous burst permits.
+	const count = yieldAfterPacketsRead + 1
+	r := s.reader
+	r.resume = make(chan struct{}, count)
+	r.completed = make(chan datagramRead, count)
+	r.yieldAfter = time.Now().Add(time.Hour)
+	for i := 0; i < count; i++ {
+		r.completed <- datagramRead{}
 	}
-	// The first synchronous completions stay in StartReading. The 33rd
-	// schedules its own OnReadComplete behind the existing tasks.
-	for i := 0; i < yieldAfterPacketsRead; i++ {
-		r.completed <- datagramRead{n: i + 1}
-		if result := read(); !result.readReady || result.incoming.n != i+1 || app.runs != 0 {
-			t.Fatalf("read %d completed %+v, task runs %d", i+1, result, app.runs)
+	s.writer = &chromiumPacketWriter{forceWriteBlocked: true}
+	events := &sessionIO{ctx: context.Background(), runner: runner, initial: r}
+	s.alarms = newAlarmMultiplexer(quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
+	s.events.Store(events)
+	observed := make(chan int, 1)
+	runner.Call(func() {
+		s.signal()
+		runner.PostTask(func() { observed <- len(r.resume) })
+	})
+	if n := <-observed; n != yieldAfterPacketsRead {
+		t.Fatalf("posted callback ran after %d datagrams", n)
+	}
+	runner.Call(func() {
+		s.events.Store(nil)
+		s.alarms.cancelAllAlarms()
+		if n := len(r.resume); n != count || r.numPacketsRead != 0 {
+			t.Errorf("after yield: reads=%d burst=%d", n, r.numPacketsRead)
 		}
-	}
-	r.completed <- datagramRead{n: 33}
-	if result := read(); !result.readReady || app.runs != 1 {
-		t.Fatalf("yielded %+v, task runs %d", result, app.runs)
-	}
-	s.signal()
-	if result := read(); result.readReady || app.runs != 2 {
-		t.Fatalf("pending read %+v, task runs %d", result, app.runs)
-	}
+	})
 }
 
 func TestReaderYieldBudget(t *testing.T) {
@@ -219,21 +219,28 @@ func TestSessionDispatchReaderAfterMigration(t *testing.T) {
 
 func TestSessionDispatchWriteRetry(t *testing.T) {
 	s := activeTestSession(t)
-	w := &chromiumPacketWriter{pending: make(chan []byte, 2), packet: []byte("pending")}
+	executor := chromium.NewSingleThreadTaskExecutor()
+	w := &chromiumPacketWriter{runner: executor.TaskRunner(), pending: make(chan []byte, 2), packet: []byte("pending")}
 	s.writer = w
 	s.migration = &clientMigration{sendPacketAfterMigration: true}
 	completed := sessionCompletions{writeReady: true, written: datagramWrite{err: noBufferError()}}
 	s.dispatchCompletions(context.Background(), nil, &completed)
-	if w.retryAt.IsZero() || !s.migration.sendPacketAfterMigration || len(w.pending) != 0 {
+	if !w.retryTimer.IsRunning() || !s.migration.sendPacketAfterMigration || len(w.pending) != 0 {
 		t.Fatal("write unblocked while in backoff")
 	}
-	s.resumePacketWrites(w.retryAt.Add(-time.Nanosecond), true)
+	s.resumePacketWrites(time.Now().Add(time.Second), true)
 	if len(w.pending) != 0 {
-		t.Fatal("retried before the deadline")
+		t.Fatal("packet pump ran the retry outside its timer callback")
 	}
-	s.resumePacketWrites(w.retryAt, false)
-	if len(w.pending) != 1 || string(<-w.pending) != "pending" || !w.retryAt.IsZero() {
-		t.Fatal("missing original datagram at retry deadline")
+	go executor.Run()
+	defer w.runner.Close()
+	select {
+	case packet := <-w.pending:
+		if string(packet) != "pending" || w.retryTimer.IsRunning() {
+			t.Fatal("missing original datagram at retry deadline")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not retry")
 	}
 }
 

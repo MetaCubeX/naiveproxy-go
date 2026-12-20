@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
@@ -31,6 +32,7 @@ var quicSessionPoolConfig = initializeQuicConfig()
 // client. Session callbacks run under the session lock, then take mu.
 // The request/alias maps live in net/http3 and are never locked here.
 type QuicSessionPool struct {
+	Runner                          *chromium.SingleThreadTaskRunner
 	mu                              sync.Mutex
 	httpServerProperties            *serverproperties.ServerProperties
 	everWorked                      bool
@@ -61,6 +63,14 @@ func (p *QuicSessionPool) WasQuicRecentlyBroken(key quic.SessionKey) bool {
 	return p.httpServerProperties.WasAlternativeServiceRecentlyBroken(alternativeService, key.NetworkAnonymizationKey)
 }
 
+func (p *QuicSessionPool) closeSocket(socket net.Conn) {
+	if p != nil && p.Runner != nil {
+		base.CloseHost(p.Runner, socket, nil)
+	} else {
+		_ = socket.Close()
+	}
+}
+
 // NewClientSession constructs the transport in QuicSessionPool::CreateSessionHelper.
 // It takes ownership of udp. The caller adds the session to all_sessions_
 // before calling Initialize and opening the HTTP/3 static streams.
@@ -70,33 +80,33 @@ func (p *QuicSessionPool) NewClientSession(udp net.Conn, key quic.SessionKey, re
 	}
 	random, err := newQuicheRandom(nil)
 	if err != nil {
-		_ = udp.Close()
+		p.closeSocket(udp)
 		return nil, err
 	}
 	var cid [defaultConnectionIDLength]byte
 	if err := random.randBytes(cid[:]); err != nil {
-		_ = udp.Close()
+		p.closeSocket(udp)
 		return nil, err
 	}
 	server := connectionID(cid[:])
 	now := time.Now()
 	s := &Session{
-		local:    udp.LocalAddr(),
-		remote:   udp.RemoteAddr(),
-		done:     make(chan struct{}),
-		ready:    make(chan struct{}),
-		complete: make(chan struct{}),
-		wake:     make(chan struct{}, 1),
+		local:  udp.LocalAddr(),
+		remote: udp.RemoteAddr(),
+		done:   make(chan struct{}),
+	}
+	if p != nil {
+		s.alarmFactory = quicChromiumAlarmFactory{taskRunner: p.Runner}
 	}
 	if err := s.quicConnection.initialize(random, server, now); err != nil {
-		_ = udp.Close()
+		p.closeSocket(udp)
 		return nil, err
 	}
 	s.setMaxPacketLength(defaultMaxPacketSize)
 	config := quicSessionPoolConfig
 	requireConfirmation = p.configureSessionAttempt(key, &s.quicConnection, &config, requireConfirmation)
 	if err := s.constructClientSession(p, key, udp, &config, requireConfirmation, cryptoConfig); err != nil {
-		_ = udp.Close()
+		p.closeSocket(udp)
 		return nil, err
 	}
 	return s, nil

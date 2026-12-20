@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
-func checkProxyState(t *testing.T, st spdy.Stream, wantConnected, wantIdle bool) {
+func checkProxyState(t *testing.T, st testutil.Stream, wantConnected, wantIdle bool) {
 	t.Helper()
 	stream := st.(spdy.ClientStream)
 	connected := !stream.IsClosed()
@@ -246,6 +247,47 @@ func (st *Stream) ID() uint64 {
 	return uint64(st.streamID)
 }
 
+type earlyResponseDelegate struct {
+	stream      *Stream
+	closeOnSent bool
+	events      []string
+}
+
+func (d *earlyResponseDelegate) OnHeadersSent() {
+	d.events = append(d.events, "sent")
+	if d.closeOnSent {
+		_ = d.stream.Close()
+	}
+}
+
+func (d *earlyResponseDelegate) OnHeadersReceived(*common.HttpHeaderBlock) {
+	d.events = append(d.events, "received")
+}
+func (d *earlyResponseDelegate) OnClose(error) { d.events = append(d.events, "closed") }
+
+func TestResponseBeforeHeadersWriteCompletion(t *testing.T) {
+	for _, closeOnSent := range []bool{false, true} {
+		s := writeTestSession(t, &shortFrameConn{}, 100)
+		st := newStream(s, spdy.DefaultPriority, 100, 100)
+		st.streamID = 1
+		s.activeStreams[1] = st
+		s.inFlightWriteStream, s.inFlightWriteFrameType = st, decoder.Headers
+		d := &earlyResponseDelegate{stream: st, closeOnSent: closeOnSent}
+		st.SetDelegate(d)
+		s.mu.Lock()
+		st.onHeadersReceived(statusBlock("200"))
+		st.onFrameWriteComplete(decoder.Headers, 10)
+		s.mu.Unlock()
+		want := "sent received"
+		if closeOnSent {
+			want = "sent"
+		}
+		if got := strings.Join(d.events, " "); got != want {
+			t.Fatalf("close on sent %t: events %q, want %q", closeOnSent, got, want)
+		}
+	}
+}
+
 func TestFastOpenCancelsReadIfReadyBeforeData(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{}, 100)
 	st := newStream(s, spdy.DefaultPriority, 100, 100)
@@ -288,7 +330,7 @@ func TestFastOpenResetBeforeHeadersCompletesPendingRead(t *testing.T) {
 		if st.readCallback || st.readCount != 0 {
 			t.Fatalf("OnClose left a pending read before HEADERS: callback=%t count=%d", st.readCallback, st.readCount)
 		}
-		if st.endStreamState != endStreamReceived || len(s.postedReadTasks) != 0 {
+		if st.endStreamState != endStreamReceived || len(s.manual().tasks) != 0 {
 			t.Fatal("OnClose must complete the read with EOF without scheduling another FIN")
 		}
 		return io.EOF
@@ -314,7 +356,7 @@ func TestSocketDrainsReadBufferAfterStreamClose(t *testing.T) {
 	if socket.spdyStream != nil || socket.IsOpen() || !socket.IsClosed() || socket.ReadBufferEmpty() {
 		t.Fatal("OnClose must detach the stream and preserve the socket's queued data")
 	}
-	s.runPostedReadTasks()
+	s.runPostedTasks()
 	socket.maybeSendEndStream()
 	if !s.writeQueue.isEmpty() {
 		t.Fatal("detached socket sent a late END_STREAM")

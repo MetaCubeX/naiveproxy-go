@@ -10,10 +10,69 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
+
+// Blocking socket tests submit Connect on the same sequence as SSLConnectJob.
+func (c *Conn) connectForTest(ctx context.Context) error {
+	var rv error
+	start := func() { rv = c.Connect(ctx, nil) }
+	if c.context.Runner == nil {
+		start()
+	} else if !c.context.Runner.Call(start) {
+		return net.ErrClosed
+	}
+	if rv != base.ERR_IO_PENDING {
+		return rv
+	}
+	return c.waitForConnect(ctx)
+}
+
+func (c *Conn) waitForConnect(ctx context.Context) error {
+	c.mu.Lock()
+	if ctx.Done() != nil {
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-ctx.Done():
+				c.mu.Lock()
+				c.changed.Broadcast()
+				c.mu.Unlock()
+			case <-stop:
+			}
+		}()
+	}
+	for c.connecting && ctx.Err() == nil {
+		c.changed.Wait()
+	}
+	if c.alertPending {
+		expired := false
+		timer := time.AfterFunc(time.Second, func() {
+			c.mu.Lock()
+			expired = true
+			c.changed.Broadcast()
+			c.mu.Unlock()
+		})
+		for c.alertPending && !expired && ctx.Err() == nil {
+			c.changed.Wait()
+		}
+		timer.Stop()
+	}
+	rv, interrupt := c.connectErr, c.alertPending
+	c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		rv, interrupt = err, true
+	}
+	if interrupt && c.bio.Conn.SetDeadline(time.Now()) != nil {
+		_ = c.Close()
+	}
+	return rv
+}
 
 // These helpers reproduce the proxy connect-job inputs in socket-level tests.
 func (c *ClientContext) testSocketConfig(requireHTTP11 bool) SocketConfig {
@@ -36,7 +95,7 @@ func (c *ClientContext) Connect(ctx context.Context, conn net.Conn, serverName s
 
 func (c *ClientContext) ConnectWithHTTP11(ctx context.Context, conn net.Conn, serverName string, port int, requireHTTP11 bool) (*Conn, error) {
 	s := c.CreateSSLClientSocket(conn, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
-	if err := s.Connect(ctx); err != nil {
+	if err := s.connectForTest(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -456,16 +515,38 @@ func TestPostedPeekOrderReference(t *testing.T) {
 	for _, mode := range cases {
 		t.Run(mode, func(t *testing.T) {
 			client := testClientContext(t, keys.roots)
-			raw := &readyTransport{Conn: server.dial(t), waiting: make(chan func(error), 1)}
+			// The test pauses the network sequence while reading the two
+			// peer records below TLS. Write synchronously so a queued
+			// ClientHello completion cannot hold back the client's Finished.
+			raw := &heldWriteTransport{readyTransport: &readyTransport{Conn: server.dial(t), waiting: make(chan func(error), 1)}}
 			conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
-			if err := conn.ConnectForProxy(context.Background()); err != nil {
+			executor := chromium.NewSingleThreadTaskExecutor()
+			go executor.Run()
+			client.Runner = executor.TaskRunner()
+			defer client.Runner.Close()
+			defer conn.Close()
+			// Hold the actual handshake callback until the first application
+			// operation would return control to the network sequence.
+			connected, resume := make(chan error, 1), make(chan struct{})
+			var release sync.Once
+			yield := func() {
+				release.Do(func() { close(resume) })
+				client.Runner.Call(func() {})
+			}
+			defer yield()
+			onConnect := func(err error) {
+				connected <- err
+				<-resume
+			}
+			client.Runner.PostTask(func() {
+				if err := conn.Connect(context.Background(), onConnect); err != base.ERR_IO_PENDING {
+					onConnect(err)
+				}
+			})
+			if err := waitSocketEvent(t, connected); err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
-			conn.mu.Lock()
-			held := conn.proxyConnectPending && !conn.peekComplete && !conn.bio.reading
-			conn.mu.Unlock()
-			if !held {
+			if conn.peekComplete || conn.bio.reading {
 				t.Fatal("TLS peek ran before the nested proxy callback")
 			}
 			first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
@@ -475,14 +556,14 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			callback := func(err error) { ready <- err }
 			syncRead := mode == "buffered_first" || mode == "ready_first"
 			if mode == "deferred_eof" {
+				yield()
 				if err := conn.CloseWrite(); err != nil {
 					t.Fatal(err)
 				}
 				eof := readTLSRecord(t, raw)
 				raw.set(true, bytes.Join([][]byte{first, second, eof}, nil))
-				if !conn.proxyConnectPending {
-					waitSocketEvent(t, raw.waiting)(nil)
-				}
+				waitSocketEvent(t, raw.waiting)(nil)
+				yield()
 				n, err := conn.Read(buf[:])
 				if n != 14 || err != nil || string(buf[10:14]) != "next" || conn.pendingReadErr != io.EOF {
 					t.Fatalf("received %d, %v, deferred %v", n, err, conn.pendingReadErr)
@@ -502,11 +583,12 @@ func TestPostedPeekOrderReference(t *testing.T) {
 				raw.set(true, first)
 			case "posted_first":
 				raw.set(true, first)
-				conn.FinishProxyConnect()
+				yield()
 			case "pending_read":
 				done := make(chan struct{})
 				go func() { n, err = conn.Read(buf[:]); close(done) }()
 				notify := waitSocketEvent(t, raw.waiting)
+				yield()
 				if !conn.IsConnected() || conn.IsConnectedAndIdle() {
 					t.Fatal("blocking Read lost its pending buffer")
 				}
@@ -524,6 +606,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 					t.Fatalf("ReadIfReady: %d %v", got, err)
 				}
 				notify := waitSocketEvent(t, raw.waiting)
+				yield()
 				if !conn.IsConnected() || !conn.IsConnectedAndIdle() {
 					t.Fatal("ReadIfReady callback counted as a pending user buffer")
 				}
@@ -540,6 +623,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 						t.Fatal("closed TLS socket reported connected")
 					}
 					notify(nil)
+					yield()
 					conn.mu.Lock()
 					retained := conn.userReadCallback != nil
 					conn.mu.Unlock()
@@ -572,16 +656,17 @@ func TestPostedPeekOrderReference(t *testing.T) {
 				t.Fatalf("first record: %d %v", n, err)
 			}
 			checkMetadata(t, buf[:n], bssl.TLS13, 0x1301, bssl.GroupX25519, false, false, false, false)
-			if conn.proxyConnectPending != syncRead || conn.peekComplete == syncRead {
-				t.Fatalf("after first read: callback pending=%v, peek complete=%v", conn.proxyConnectPending, conn.peekComplete)
+			if conn.peekComplete == syncRead {
+				t.Fatalf("after first read: peek complete=%v, synchronous=%v", conn.peekComplete, syncRead)
 			}
 			// Returning from the callback only runs the posted task if
 			// the first SSL_read never yielded to a pending operation.
-			conn.FinishProxyConnect()
+			yield()
 			if syncRead {
 				notify := waitSocketEvent(t, raw.waiting)
 				raw.set(true, second)
 				notify(nil)
+				yield()
 				if !conn.peekComplete || conn.bio.hasPendingReadData() {
 					t.Fatal("post-handshake peek did not consume the second ciphertext")
 				}
@@ -718,8 +803,12 @@ func TestObserveIdleTransportReference(t *testing.T) {
 // Begin the second half of Connect with a preconfigured test SSL.
 func (c *Conn) connectAndWait(ctx context.Context) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.connectAndWaitLocked(ctx)
+	c.connecting = true
+	c.tls.SetConnectState()
+	c.nextHandshakeState = stateHandshake
+	c.onHandshakeIOComplete(nil)
+	c.mu.Unlock()
+	return c.waitForConnect(ctx)
 }
 
 // These socket tests drive the posted task and each transport callback in

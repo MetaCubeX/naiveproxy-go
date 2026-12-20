@@ -11,9 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/peer"
 )
 
@@ -22,7 +24,7 @@ type referenceHTTPTransport struct {
 	raw *captureSocket
 }
 
-func (t referenceHTTPTransport) ConnectTCP(context.Context, *socket.ConnectState) (net.Conn, error) {
+func (t referenceHTTPTransport) ConnectTCP(context.Context, *socket.ConnectState, *chromium.SingleThreadTaskRunner, func(net.Conn, error)) (net.Conn, error) {
 	return t.raw, nil
 }
 
@@ -32,7 +34,7 @@ func referenceCONNECT(d *proxyDelegate, raw *captureSocket, dst base.HostPortPai
 	cfg := mustParseOptions(Options{
 		Proxy: base.ProxyURI("http", base.HostPortPair{Host: "proxy.test", Port: 8443}, username, password),
 	})
-	hc := buildURLRequestContext(cfg, normalSocketPoolLimits(), http.NetworkSessionContext{ClientSocketFactory: referenceHTTPTransport{raw: raw}})
+	hc := buildURLRequestContext(cfg, normalSocketPoolLimits(), http.NetworkSessionContext{Runner: testutil.NewTaskRunner(), ClientSocketFactory: referenceHTTPTransport{raw: raw}})
 	defer hc.session.Close()
 	hc.delegate, hc.session.ProxyDelegate = d, d
 	c := connection{proxy: &Proxy{urlRequestContext: hc}, nak: base.CreateTransient()}
@@ -40,13 +42,15 @@ func referenceCONNECT(d *proxyDelegate, raw *captureSocket, dst base.HostPortPai
 	if err != nil {
 		return err
 	}
-	defer c.serverSocketHandle.Reset()
+	defer hc.session.Runner.Call(c.serverSocketHandle.Reset)
 	ready := make(chan error, 1)
-	rv := c.connect(context.Background(), dstURL, func(rv error) { ready <- rv })
-	if rv == base.ERR_IO_PENDING {
-		return <-ready
-	}
-	return rv
+	hc.session.Runner.PostTask(func() {
+		c.dial = &dialRequest{ctx: context.Background(), endpoint: dstURL}
+		if rv := c.connect(func(_ *connection, rv error) { ready <- rv }); rv != base.ERR_IO_PENDING {
+			ready <- rv
+		}
+	})
+	return <-ready
 }
 
 func projectNaive(input string) []string {
@@ -59,7 +63,7 @@ func projectNaive(input string) []string {
 		return []string{string(data)}
 	case 'P':
 		raw := &captureSocket{limit: 137}
-		conn := newPaddingSocket(raw, paddingVariant1, serverSide)
+		conn := inlinePaddingSocket(raw, paddingVariant1, serverSide)
 		source := sequenceReader(binary.LittleEndian.Uint64([]byte(s[:8])))
 		conn.entropy = &source
 		n, err := conn.writePaddingV1([]byte(s[8:]))

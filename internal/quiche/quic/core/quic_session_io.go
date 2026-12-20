@@ -8,19 +8,110 @@ package core
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
+	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/naiveproxy-go/internal/base"
 )
 
+// sessionIO is owned by the client sequence. UDP workers only publish
+// their result and signal. Socket completions can share a pending pump.
+// Alarm callbacks run as separate tasks on the same sequence.
+type sessionIO struct {
+	runner       *base.SingleThreadTaskRunner
+	scheduled    atomic.Bool
+	woken        atomic.Bool
+	ctx          context.Context
+	initial      *chromiumPacketReader
+	pending      sessionCompletions
+	onConnect    func(error)
+	stopWatching func()
+}
+
 func (s *Session) signal() {
-	select {
-	case s.wake <- struct{}{}:
-	default:
+	if events := s.events.Load(); events != nil {
+		events.woken.Store(true)
+		if events.scheduled.CompareAndSwap(false, true) {
+			events.runner.PostTask(s.pumpIO)
+		}
 	}
 }
 
+// While processing a burst keep the pump scheduled. A worker that wakes
+// us in the middle of a packet cannot get ahead of that packet's tasks.
+func (s *Session) yieldIO(io *sessionIO) {
+	io.scheduled.Store(false)
+	if io.woken.Load() {
+		s.signal()
+	}
+}
+
+// Slot changes within one synchronous packet burst are deferred until
+// the flusher yields. Socket writers and connection IDs own their timers.
+func (conn *quicConnection) alarmDeadlinesForWriter(writeBlocked bool) [alarmSlotCount]time.Time {
+	deadlines := conn.alarmDeadlines()
+	if writeBlocked {
+		// OnCanWrite handles overdue ACKs once the socket unblocks.
+		deadlines[sendSlot], deadlines[ackSlot] = time.Time{}, time.Time{}
+	}
+	return deadlines
+}
+
+// An alarm fires on its own selected turn, even when a socket completion
+// has already queued the next packet pump.
+func (s *Session) onAlarm() {
+	s.mu.Lock()
+	if s.err == nil {
+		if err := s.fireAlarms(time.Now(), s.writer, s.writer.buffer[:]); err != nil {
+			s.fail(err, s.silent)
+		}
+	}
+	s.mu.Unlock()
+	s.resumeIO()
+}
+
+func (s *Session) onRetireConnectionIDAlarm() {
+	s.mu.Lock()
+	if s.err == nil {
+		s.onPeerIssuedConnectionIDRetired()
+	}
+	s.mu.Unlock()
+	s.resumeIO()
+}
+
+func (s *Session) onPathValidationRetry() {
+	s.mu.Lock()
+	if s.err == nil {
+		s.migration.validator.onRetryTimeout(time.Now())
+	}
+	s.mu.Unlock()
+	s.resumeIO()
+}
+
+func (s *Session) resumeIO() {
+	if io := s.events.Load(); io != nil && io.scheduled.CompareAndSwap(false, true) {
+		s.pumpIO()
+	}
+}
+
+// SetOnClosed installs the protocol callback before starting I/O. It
+// runs at connection teardown, before the current packet task yields.
+// Done is separate and joins the host socket after the final write.
+func (s *Session) SetOnClosed(callback func()) {
+	s.onClosed = callback
+}
+
 func (s *Session) closeLocal(e *ConnectionError) error {
+	reader := s.requestClose(e)
+	if reader != nil {
+		_ = reader.socket.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	}
+	<-s.done
+	return nil
+}
+
+func (s *Session) requestClose(e *ConnectionError) *chromiumPacketReader {
 	s.mu.Lock()
 	s.fail(e, false)
 	if s.cancel == nil && s.reader != nil {
@@ -36,19 +127,28 @@ func (s *Session) closeLocal(e *ConnectionError) error {
 			_ = s.cryptoStream.Close()
 		}
 		s.mu.Unlock()
-		reader.closeSocket()
-		reader.stopReading()
-		close(s.done)
+		cleanup := func() {
+			reader.closeSocket()
+			reader.stopReading()
+			close(s.done)
+		}
+		if s.onClosed != nil {
+			s.pool.Runner.PostTask(s.onClosed)
+			s.pool.Runner.RunBlocking(cleanup)
+		} else {
+			go cleanup()
+		}
 		return nil
 	}
 	reader := s.reader
 	s.mu.Unlock()
-	// Interrupt a blocked write without retaining a user goroutine.
-	if reader != nil {
-		_ = reader.socket.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-	}
-	<-s.done
-	return nil
+	return reader
+}
+
+// RequestClose never waits for this sequence's next packet pump or for
+// the host to close the socket. The close watchdog bounds blocked writes.
+func (s *Session) RequestClose(code uint32, reason string) {
+	s.requestClose(NewConnectionError(code, reason))
 }
 
 func (s *Session) CloseWithQuicError(code uint32, reason string) error {
@@ -73,118 +173,99 @@ func signalChannel(ch *chan struct{}) {
 	}
 }
 
-// WaitForStream joins a pending TryCreateStream after the caller has
-// released its application lock. Under the transport lock a completed
-// callback wins over simultaneous Go context cancellation.
-func (s *Session) WaitForStream(ctx context.Context, request *StreamRequest) (*Stream, error) {
-	select {
-	case <-request.done:
-		return request.stream, request.err
-	case <-ctx.Done():
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if request.stream != nil || request.err != nil {
-			return request.stream, request.err
-		}
-		s.cancelRequest(request)
-		return nil, ctx.Err()
-	}
+// Call while holding mu on the network sequence. The initial pump cannot
+// run until CryptoConnect has returned, even if the first datagram is ready.
+func (s *Session) startIO(events *sessionIO) {
+	events.initial = s.reader
+	events.scheduled.Store(true)
+	s.events.Store(events)
+	s.reader.startReadLoop(s.signal)
+	s.writer = newChromiumPacketWriter(s.reader.socket, events.runner, s.signal)
+	events.runner.PostTask(s.pumpIO)
 }
 
-// Wait for QuicChromiumClientSession::CryptoConnect's completion callback.
-// The session loop owns the transport even if the caller stops waiting.
-func (s *Session) startCryptoConnect(ctx context.Context, ready <-chan struct{}) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	if s.err != nil {
-		err := s.err
-		s.mu.Unlock()
-		return err
-	}
-	if s.cancel != nil {
-		s.mu.Unlock()
-		return errors.New("quic: handshake already started")
-	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	s.mu.Unlock()
-	go s.run(runCtx)
-	select {
-	case <-ready:
-		if ctx.Err() == nil {
-			return s.Err()
-		}
-	case <-s.done:
-		return s.Err()
-	case <-ctx.Done():
-	}
-	// QuicSessionAttempt::Cancel requests a silent close. The packet
-	// reader owns the socket until OnConnectionClosed.
-	err := ctx.Err()
+func (s *Session) cancelCryptoConnect(err error) {
 	s.mu.Lock()
 	s.fail(err, true)
 	s.mu.Unlock()
-	cancel()
-	return err
 }
 
-func (s *Session) run(ctx context.Context) {
-	s.mu.Lock()
-	s.reader.startReadLoop(nil)
-	// The initial reader always owns the completion channel selected by
-	// waitForCompletions. Readers added during migration wake the loop.
-	initial := s.reader
-	s.writer = newChromiumPacketWriter(initial.socket)
-	if s.err == nil {
-		s.fail(s.cryptoStream.cryptoConnect(ctx), false)
+// The attempt can immediately activate the session and allocate streams.
+func (s *Session) runConnectCallback() {
+	io := s.events.Load()
+	if io == nil || io.onConnect == nil {
+		return
 	}
+	done := io.onConnect
+	io.onConnect = nil
+	io.stopWatching()
+	io.stopWatching = nil
 	s.mu.Unlock()
+	done(nil)
+	s.mu.Lock()
+}
 
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
-	var alarms alarmMultiplexer
-	var completed sessionCompletions
+// Run a synchronous read burst on the current stack. The next pending
+// operation, packet/time budget or blocked writer returns control to the
+// same task queue used by the other sessions and the tunnel callbacks.
+func (s *Session) pumpIO() {
+	io := s.events.Load()
+	if io == nil {
+		return
+	}
+	io.woken.Store(false)
+	completed := io.pending
+	io.pending = sessionCompletions{}
+	if !completed.readReady && !completed.writeReady && !completed.proofReady && !completed.probeDialReady && !completed.probeWriteReady {
+		completed = s.pollCompletions(io.initial, s.writer, s.cryptoStream.proofVerifyCallback)
+	}
 	for {
 		s.mu.Lock()
-		s.dispatchCompletions(ctx, initial, &completed)
+		completed.cancelErr = io.ctx.Err()
+		s.dispatchCompletions(io.ctx, io.initial, &completed)
 		now := time.Now()
 		if s.migration != nil {
 			s.finishMigrationEvents(now)
 		}
 		if s.err == nil {
-			if err := s.firePendingAlarms(now, &alarms); err != nil {
-				s.fail(err, s.silent)
-			}
-		}
-		if s.err == nil {
-			// A successful write already resumed its delegate. A proof
-			// callback on this turn can have produced more CRYPTO data.
 			s.resumePacketWrites(now, !completed.writeReady || completed.proofReady)
 		}
 		if s.err != nil {
-			s.closeSessionAndUnlock(now)
+			s.events.Store(nil)
+			s.closeSessionAndUnlock(now, io)
 			return
 		}
 		writer := s.writer
-		deadline := s.nextAlarmForWriter(&alarms, time.Now(), writer.isWriteBlocked(), writer.retryAt)
-		deadline = s.migration.nextDeadline(deadline)
+		s.alarms.rescheduleUnderlyingAlarms(time.Now(), s.alarmDeadlinesForWriter(writer.isWriteBlocked()))
 		continuing := s.flusher.continuing || !s.bufferedPackets.Empty()
-		proofCompleted := s.cryptoStream.proofVerifyCallback
+		proof := s.cryptoStream.proofVerifyCallback
 		s.mu.Unlock()
 
-		completed = s.waitForCompletions(ctx, timer, deadline, continuing, initial, writer, proofCompleted)
+		completed = s.pollCompletions(io.initial, writer, proof)
+		if completed.readReady {
+			reader := completed.packetReader
+			if reader == nil {
+				reader = io.initial
+			}
+			if reader.numPacketsRead != 0 {
+				continue
+			}
+		}
+		if completed.readReady || completed.writeReady || completed.proofReady || completed.probeDialReady || completed.probeWriteReady {
+			io.pending = completed
+			s.signal()
+		} else if continuing && !writer.isWriteBlocked() {
+			s.signal()
+		}
+		s.yieldIO(io)
+		return
 	}
 }
 
 func (s *Session) resumePacketWrites(now time.Time, writable bool) {
 	writer := s.writer
-	if !writer.retryAt.IsZero() {
+	if writer.retryTimer.IsRunning() {
 		s.pauseStreamWrites()
-		if expired(writer.retryAt, now) {
-			writer.retryPacketAfterNoBuffers()
-		}
 	} else if writable {
 		if err := s.writeIfNotBlocked(writer, writer.buffer[:], now); err != nil {
 			s.fail(err, s.silent)
@@ -194,21 +275,41 @@ func (s *Session) resumePacketWrites(now time.Time, writable bool) {
 
 // Copy the active writer before CloseConnection clears connection state.
 // Finish all blocking socket operations after releasing the transport lock.
-func (s *Session) closeSessionAndUnlock(now time.Time) {
+func (s *Session) closeSessionAndUnlock(now time.Time, io *sessionIO) {
+	// Failed attempts must not publish their result while the host can
+	// still send the Initial flight or hold the abandoned UDP socket.
+	done, err := io.onConnect, s.err
+	if done != nil {
+		io.stopWatching()
+	}
 	writer := s.writer
 	closing := s.closeConnection(writer.buffer[:], now)
+	writer.retryTimer.Stop()
+	writer.runner = nil
+	if s.migration != nil && s.migration.validator.path != nil {
+		s.migration.validator.retryTimer.cancel()
+		s.migration.validator.path.writer.retryTimer.Stop()
+	}
 	s.cancel()
 	reader, watchdog, migration := s.reader, s.closeWatchdog, s.migration
 	s.migration = nil
 	s.reader, s.closeWatchdog, s.cancel = nil, nil, nil
 	s.mu.Unlock()
-	writer.writeClosingPackets(reader.socket, closing)
-	watchdog.Stop()
-	migration.close()
-	reader.closeSocket()
-	writer.onSocketClosed()
-	reader.stopReading()
-	close(s.done)
+	if s.onClosed != nil {
+		s.onClosed()
+	}
+	io.runner.RunBlocking(func() {
+		writer.writeClosingPackets(reader.socket, closing)
+		watchdog.Stop()
+		migration.close()
+		reader.closeSocket()
+		writer.onSocketClosed()
+		reader.stopReading()
+		close(s.done)
+		if done != nil {
+			io.runner.PostTask(func() { done(err) })
+		}
+	})
 }
 
 // A write completion can arrive alongside a read or certificate result.
@@ -253,17 +354,13 @@ func (s *Session) dispatchCompletions(ctx context.Context, reader *chromiumPacke
 	}
 }
 
-func (s *Session) waitForCompletions(ctx context.Context, timer *time.Timer, deadline time.Time, continuing bool,
-	reader *chromiumPacketReader, writer *chromiumPacketWriter, proofCompleted <-chan error) (completed sessionCompletions) {
+func (s *Session) pollCompletions(reader *chromiumPacketReader, writer *chromiumPacketWriter, proofCompleted <-chan error) (completed sessionCompletions) {
 	// A completion already available on this turn can resume a
 	// ConsumeData call immediately. Otherwise keep dispatching reads,
 	// alarms and cancellation while the socket owns the packet.
 	select {
 	case completed.written = <-writer.completed:
 		completed.writeReady = true
-		if continuing {
-			return completed
-		}
 	default:
 	}
 	// Do not starve the TLS callback if the socket is continuously readable.
@@ -293,47 +390,8 @@ func (s *Session) waitForCompletions(ctx context.Context, timer *time.Timer, dea
 		default:
 		}
 		completed.packetReader, completed.incoming, completed.readReady = m.readIfReady(now, reader)
-		if completed.readReady {
-			reader = completed.packetReader
-		}
 	} else {
 		completed.incoming, completed.readReady = reader.readIfReady(now)
-	}
-	// StartReading dispatches synchronous reads on the same stack. A
-	// pending read or a yield (numPacketsRead reset) returns control to
-	// Chromium's task runner before the next packet can be processed.
-	if s.application != nil && (!completed.readReady || reader.numPacketsRead == 0) {
-		s.application.RunPostedTasks()
-	}
-	if completed.readReady || completed.writeReady {
-		return completed
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	var wakeup <-chan time.Time
-	if !deadline.IsZero() {
-		timer.Reset(time.Until(deadline))
-		wakeup = timer.C
-	}
-	select {
-	case completed.written = <-writer.completed:
-		completed.writeReady = true
-	case completed.proofResult = <-proofCompleted:
-		completed.proofReady = true
-	case completed.probeDialed = <-probeDial:
-		completed.probeDialReady = true
-	case completed.probeWritten = <-probeWrite:
-		completed.probeWriteReady = true
-	case completed.incoming = <-reader.completed:
-		completed.readReady = true
-	case <-s.wake:
-	case <-wakeup:
-	case <-ctx.Done():
-		completed.cancelErr = ctx.Err()
 	}
 	return completed
 }
@@ -345,7 +403,7 @@ func (s *Session) fail(err error, silent bool) {
 	s.err = err
 	s.silent = silent
 	// The active socket may need the pending dial canceled to close.
-	// The dialer owns any late result until the unbuffered handoff.
+	// The dialer owns any result not yet handed to the sequence.
 	if m := s.migration; m != nil && m.cancelDial != nil {
 		m.cancelDial()
 	}
@@ -358,9 +416,8 @@ func (s *Session) fail(err error, silent bool) {
 	s.signal()
 }
 
-func (s *Session) Done() <-chan struct{}              { return s.done }
-func (s *Session) HandshakeComplete() <-chan struct{} { return s.complete }
-func (s *Session) RemoteAddr() net.Addr               { return s.remote }
+func (s *Session) Done() <-chan struct{} { return s.done }
+func (s *Session) RemoteAddr() net.Addr  { return s.remote }
 
 func (s *Session) LocalAddr() net.Addr {
 	s.mu.Lock()
@@ -402,7 +459,6 @@ type ClientApplication interface {
 	OnDatagramReceived(datagram []byte) error
 	OnStreamReset(stream *Stream)
 	ProcessReadUnidirectionalPendingStream(streamType uint64, pending *Stream) (onDataAvailable func() error, err error)
-	RunPostedTasks()
 	MaybeBundleOpportunistically()
 	SendInitialData() error
 }

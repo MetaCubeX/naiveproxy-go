@@ -94,7 +94,7 @@ func (a *socketBIOAdapter) readIfReady(out []byte, epoch uint64) (int, error) {
 		return 0, base.ERR_READ_IF_READY_NOT_IMPLEMENTED
 	}
 	n, err := socket.ReadIfReady(out, func(err error) {
-		a.onSocketReadIfReadyComplete(epoch, err)
+		a.owner.dispatch(func() { a.onSocketReadIfReadyComplete(epoch, err) })
 	})
 	if n == 0 && err == nil {
 		if _, client := socket.(ClientSocket); !client {
@@ -117,7 +117,7 @@ func (a *socketBIOAdapter) read(buf *socketBuffer, size int, epoch uint64) (int,
 	}
 	go func() {
 		n, err := a.Conn.Read(buf[:size:size])
-		a.onSocketReadComplete(buf, size, epoch, n, err)
+		a.owner.dispatch(func() { a.onSocketReadComplete(buf, size, epoch, n, err) })
 	}()
 	return 0, bssl.ErrWantRead
 }
@@ -128,16 +128,16 @@ func (a *socketBIOAdapter) write(in []byte, epoch uint64) (int, error) {
 	size := len(in)
 	if socket, ok := a.Conn.(asyncWriteSocket); ok {
 		written, err := socket.WriteAsync(in, func(n int, err error) {
-			a.onSocketWriteComplete(size, epoch, n, err)
+			a.owner.dispatch(func() { a.onSocketWriteComplete(size, epoch, n, err) })
 		})
-		if written == 0 && err == nil {
+		if written == 0 && err == nil || err == base.ERR_IO_PENDING {
 			return 0, bssl.ErrWantWrite
 		}
 		return written, err
 	}
 	go func() {
 		written, err := a.Conn.Write(in)
-		a.onSocketWriteComplete(size, epoch, written, err)
+		a.owner.dispatch(func() { a.onSocketWriteComplete(size, epoch, written, err) })
 	}()
 	return 0, bssl.ErrWantWrite
 }
@@ -158,8 +158,14 @@ func (a *socketBIOAdapter) completeCloseWrite() {
 	if c.userWrite.pending && c.userWrite.closeWrite {
 		n, err := c.flushCloseWrite()
 		if !bssl.WantsIO(err) {
+			done := c.userWrite.complete
 			c.doWriteCallback(n, err)
 			c.changed.Broadcast()
+			if done != nil {
+				c.mu.Unlock()
+				done(n, err)
+				c.mu.Lock()
+			}
 		}
 	}
 }

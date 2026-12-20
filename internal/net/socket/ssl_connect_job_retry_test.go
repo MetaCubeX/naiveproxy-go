@@ -11,6 +11,7 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 // Exercise the actual SSLClientSocket, including its asynchronous BIO.
@@ -69,17 +70,17 @@ func TestSSLConnectJobHandshakeRetry(t *testing.T) {
 				Resolve: func(context.Context) (ServiceEndpoint, error) {
 					resolved++
 					if resolved > tc.attempts || len(attempts) != resolved-1 {
-						t.Fatalf("unexpected resolve %d after %d dials", resolved, len(attempts))
+						t.Errorf("unexpected resolve %d after %d dials", resolved, len(attempts))
 					}
 					if resolved > 1 && attempts[0].closes != 1 {
-						t.Fatal("still owns old transport at restart")
+						t.Error("still owns old transport at restart")
 					}
 					endpoint = netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(resolved)}), 443)
 					return ServiceEndpoint{AddrPort: endpoint}, nil
 				},
 				Dial: func(_ context.Context, network string, addr netip.AddrPort) (net.Conn, error) {
 					if network != "tcp" || addr != endpoint || len(attempts) != resolved-1 {
-						t.Fatal("unexpected dial", network, addr)
+						t.Error("unexpected dial", network, addr)
 					}
 					c := &handshakeTransport{peer: addr, reply: tc.reply, err: tc.err}
 					attempts = append(attempts, c)
@@ -87,7 +88,12 @@ func TestSSLConnectJobHandshakeRetry(t *testing.T) {
 				},
 			}
 			params := SSLSocketParams{HostAndPort: base.HostPortPair{Host: "proxy.example", Port: 443}}
-			socket, err := network.ConnectSSL(context.Background(), nil, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), params)
+			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil)
+			client.Runner = testRunner(t)
+			socket, err := testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
+				return network.ConnectSSL(context.Background(), nil, client, params, done)
+			})
+			client.Runner.Close()
 			if socket != nil || !errors.Is(err, tc.result) || resolved != tc.attempts || len(attempts) != tc.attempts {
 				t.Fatalf("socket=%v err=%v want=%v resolve=%d dial=%d", socket, err, tc.result, resolved, len(attempts))
 			}

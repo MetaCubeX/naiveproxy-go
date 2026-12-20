@@ -72,7 +72,7 @@ func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool) error {
 		s.flusher.push(st)
 	}
 	if fin {
-		signalChannel(&st.writeReady)
+		st.notifyWriteReady()
 	}
 	return nil
 }
@@ -145,7 +145,7 @@ func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool)
 			st.session.flusher.push(st)
 		}
 		if finConsumed {
-			signalChannel(&st.writeReady)
+			st.notifyWriteReady()
 		}
 	}
 	return consumed, finConsumed, nil
@@ -249,7 +249,7 @@ func (st *Stream) writeBufferedData(p *packetBuilder, w *streamWrite) bool {
 		st.onHandleCanWrite()
 	}
 	if st.canWriteNewData() {
-		signalChannel(&st.writeReady)
+		st.notifyWriteReady()
 	}
 	if consumed < writeLength {
 		return false

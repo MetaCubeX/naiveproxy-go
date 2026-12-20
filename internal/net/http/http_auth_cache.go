@@ -8,7 +8,6 @@ import (
 	"container/list"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
@@ -66,15 +65,12 @@ type authCacheRecord struct {
 
 type entryMap []authCacheRecord
 
+// The network sequence owns all entries, including nonce increments.
 type AuthCache struct {
 	tickClock                                 func() time.Time
 	clock                                     func() time.Time
 	keyServerEntriesByNetworkAnonymizationKey bool
 	entries                                   entryMap
-
-	// The Go client runs multiple CONNECT jobs concurrently. Hold mu across
-	// lookup, nonce increment and identity copy, as on Chromium's sequence.
-	mu sync.Mutex
 }
 
 func NewAuthCache(keyServerEntriesByNetworkAnonymizationKey bool) *AuthCache {
@@ -85,7 +81,6 @@ func NewAuthCache(keyServerEntriesByNetworkAnonymizationKey bool) *AuthCache {
 	}
 }
 
-// lookup and lookupByPath require the caller to hold mu while using an entry.
 func (c *AuthCache) lookup(schemeHostPort url.SchemeHostPort, target AuthTarget, realm string, scheme AuthScheme, networkAnonymizationKey base.NetworkAnonymizationKey) *authEntry {
 	i := c.lookupEntryIt(schemeHostPort, target, realm, scheme, networkAnonymizationKey)
 	if i == len(c.entries) {
@@ -116,8 +111,6 @@ func (c *AuthCache) lookupByPath(schemeHostPort url.SchemeHostPort, target AuthT
 }
 
 func (c *AuthCache) Add(schemeHostPort url.SchemeHostPort, target AuthTarget, realm string, scheme AuthScheme, networkAnonymizationKey base.NetworkAnonymizationKey, authChallenge string, credentials base.AuthCredentials, path string) *authEntry {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	nowTicks := c.tickClock()
 	entry := c.lookup(schemeHostPort, target, realm, scheme, networkAnonymizationKey)
 	if entry == nil {
@@ -179,8 +172,6 @@ func (e *authEntry) hasEnclosingPath(dir string, pathLen *int) bool {
 }
 
 func (c *AuthCache) remove(schemeHostPort url.SchemeHostPort, target AuthTarget, realm string, scheme AuthScheme, networkAnonymizationKey base.NetworkAnonymizationKey, credentials base.AuthCredentials) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	i := c.lookupEntryIt(schemeHostPort, target, realm, scheme, networkAnonymizationKey)
 	if i == len(c.entries) {
 		return false
@@ -194,8 +185,6 @@ func (c *AuthCache) remove(schemeHostPort url.SchemeHostPort, target AuthTarget,
 }
 
 func (c *AuthCache) updateStaleChallenge(schemeHostPort url.SchemeHostPort, target AuthTarget, realm string, scheme AuthScheme, networkAnonymizationKey base.NetworkAnonymizationKey, authChallenge string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	entry := c.lookup(schemeHostPort, target, realm, scheme, networkAnonymizationKey)
 	if entry == nil {
 		return false

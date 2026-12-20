@@ -5,9 +5,7 @@
 package http3
 
 import (
-	"context"
 	"fmt"
-	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
@@ -93,9 +91,7 @@ func (s *Session) ProcessReadUnidirectionalPendingStream(streamType uint64, pend
 		if s.err != nil {
 			return s.err
 		}
-		s.posting = true
 		stream.OnDataAvailable()
-		s.posting = false
 		return s.receiveStreamError()
 	}, nil
 }
@@ -118,7 +114,7 @@ func (s *Session) MaybeBundleOpportunistically() {
 	}
 }
 
-// Application calls can wait for a close once the HTTP/3 lock is released.
+// An application callback cannot wait for its own packet pump to stop.
 // Packet callbacks propagate receiveStreamError to the transport instead.
 func (s *Session) finishCallbacks() {
 	e := s.h3.Err
@@ -129,7 +125,7 @@ func (s *Session) finishCallbacks() {
 	}
 	s.mu.Unlock()
 	if closeConn {
-		_ = s.conn.CloseWithQuicError(uint32(e.Code), e.Detail)
+		s.conn.RequestClose(uint32(e.Code), e.Detail)
 	}
 }
 
@@ -140,100 +136,47 @@ func protocolError(err error) error {
 	return fmt.Errorf("%w: %w", base.ERR_QUIC_PROTOCOL_ERROR, err)
 }
 
-// RequestStream bridges Handle::RequestStream to the blocking Go caller.
-// Only a pending request releases its reservation before DoSendRequest.
-func (h *SessionHandle) RequestStream(ctx context.Context, onQueued func()) error {
-	if !h.IsConnected() {
-		return base.ERR_CONNECTION_CLOSED
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+// The transport grants stream credit under its lock. Cancellation can
+// still win before the posted completion transfers the stream to the handle.
+func (r *streamRequest) postComplete(raw *core.Stream, err error) {
+	h := r.session
 	s := h.session
-	s.mu.Lock()
-	rv := h.requestStream()
-	if rv == base.ERR_IO_PENDING {
-		rv = h.waitForStream(ctx, onQueued)
-		onQueued = nil
-	}
-	defer s.finishCallbacks()
-	if rv != nil {
-		return rv
-	}
-
-	stream := h.streamRequest.stream
-	if err := ctx.Err(); err != nil {
-		// The transport granted credit before observing the cancellation.
-		h.streamRequest.releaseStream().reset(err, qh.StreamCancelled)
-		return err
-	}
-	if stream.err != nil {
-		return stream.err
-	}
-	if s.h3.Err != nil {
-		return protocolError(s.h3.Err)
-	}
-	stream.onQueued = onQueued
-	return nil
-}
-
-func (h *SessionHandle) waitForStream(ctx context.Context, onQueued func()) error {
-	s, r := h.session, h.streamRequest
-	s.mu.Unlock()
-	if onQueued != nil {
-		onQueued()
-	}
-	raw, err := s.conn.WaitForStream(ctx, &r.transport)
-	s.mu.Lock()
-	if err != nil {
-		if err == ctx.Err() {
-			return err
+	s.runner.PostTask(func() {
+		if h.streamRequest != r {
+			if raw != nil {
+				raw.Reset(qh.StreamCancelled)
+			}
+			return
 		}
-		return base.ERR_CONNECTION_CLOSED
-	}
-	if s.err != nil || s.conn.Err() != nil {
-		return base.ERR_CONNECTION_CLOSED
-	}
-	// OnRequestCompleteSuccess transfers the stream directly to the
-	// pending request. Only immediate success runs DoRequestStreamComplete.
-	r.stream = s.createOutgoingReliableStreamImpl(raw).createHandle()
-	return nil
+		s.mu.Lock()
+		if err != nil || s.err != nil || s.conn.Err() != nil {
+			s.finishCallbacks()
+			r.onRequestCompleteFailure(base.ERR_CONNECTION_CLOSED)
+			return
+		}
+		handle := s.createOutgoingReliableStreamImpl(raw).createHandle()
+		rv := handle.err
+		if rv == nil && s.h3.Err != nil {
+			rv = protocolError(s.h3.Err)
+		}
+		s.finishCallbacks()
+		if rv != nil {
+			r.onRequestCompleteFailure(rv)
+			return
+		}
+		r.onRequestCompleteSuccess(handle)
+	})
 }
 
-// The QUIC packet loop is the single-thread task runner for network
-// callbacks. Go callers outside that loop hold mu until their operation
-// returns, so they can complete a waiting goroutine directly.
-type streamTask struct {
-	stream *Stream
-	run    func(*Stream)
-}
-
+// All notifications share the network queue, including callbacks posted
+// while draining the last packet of a session.
 func (st *Stream) postTask(run func(*Stream)) {
 	s := st.session
-	if !s.posting {
+	s.runner.PostTask(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		run(st)
-		return
-	}
-	s.postedTasks = append(s.postedTasks, streamTask{st, run})
-}
-
-func (s *Session) RunPostedTasks() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.runPostedTasks()
-}
-
-func (s *Session) runPostedTasks() {
-	// DeliverInitialHeaders and the trailer notification can themselves
-	// post a body notification. Keep these behind previously posted work.
-	s.posting = true
-	for i := 0; i < len(s.postedTasks); i++ {
-		task := s.postedTasks[i]
-		s.postedTasks[i] = streamTask{}
-		task.run(task.stream)
-	}
-	s.postedTasks = s.postedTasks[:0]
-	s.posting = false
+	})
 }
 
 func (s *Session) OnDatagramReceived(datagram []byte) error {
@@ -252,9 +195,4 @@ func (s *Session) getActiveStream(id uint64) *qh.SpdyStream {
 		return stream.h3
 	}
 	return nil
-}
-
-// Close is also used to abandon a session that was never activated.
-func (s *Session) Close() error {
-	return s.closeSessionOnError(net.ErrClosed, core.QUICConnectionCancelled)
 }

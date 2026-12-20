@@ -47,7 +47,7 @@ func TestVerificationClock(t *testing.T) {
 			}
 			verify := func() (bool, error) {
 				done := make(chan error, 1)
-				_, result := v.VerifyCachedCertificateAsync(context.Background(), peer, "proxy.example",
+				_, result := v.Verify(context.Background(), peer, "proxy.example",
 					tc.ocsp, nil, now, func(_ CertVerifyResult, err error) { done <- err })
 				if result == base.ERR_IO_PENDING {
 					return false, <-done
@@ -94,7 +94,7 @@ func TestJoinedVerificationClock(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err = v.VerifyCachedCertificateAsync(ctx, peer, "proxy.example", nil, nil, now,
+	_, err = v.Verify(ctx, peer, "proxy.example", nil, nil, now,
 		func(CertVerifyResult, error) { t.Error("canceled request ran its callback") })
 	if err != base.ERR_IO_PENDING {
 		close(resume)
@@ -108,7 +108,7 @@ func TestJoinedVerificationClock(t *testing.T) {
 	}
 
 	done := make(chan error, 1)
-	_, err = v.VerifyCachedCertificateAsync(context.Background(), peer, "proxy.example", nil, nil,
+	_, err = v.Verify(context.Background(), peer, "proxy.example", nil, nil,
 		fixedVerificationTime(expired), func(_ CertVerifyResult, err error) { done <- err })
 	cancel()
 	close(resume)

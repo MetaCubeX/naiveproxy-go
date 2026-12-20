@@ -34,9 +34,15 @@ func paddedDataIR(streamID uint32, data []byte, fin bool, padding int) *wire.Dat
 	return ir
 }
 
+func testSessionPool(t *testing.T, properties *serverproperties.ServerProperties) *SessionPool {
+	runner := testutil.NewTaskRunner()
+	t.Cleanup(runner.Close)
+	return NewSessionPool(runner, properties)
+}
+
 // Most wire tests need a single session without a controlling client.
-func CreateAvailableSessionFromSocket(key SessionKey, conn ssl.ClientSocket, properties *serverproperties.ServerProperties) (*Session, error) {
-	entry, err := NewSessionPool(properties).CreateAvailableSessionFromSocket(key, conn)
+func createTestSession(t *testing.T, key SessionKey, conn ssl.ClientSocket, properties *serverproperties.ServerProperties) (*Session, error) {
+	entry, err := testSessionPool(t, properties).CreateAvailableSessionFromSocket(key, conn)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +57,7 @@ func pipeSession(t *testing.T, alps []byte) (*Session, net.Conn) {
 func pipeSessionWithProperties(t *testing.T, key SessionKey, properties *serverproperties.ServerProperties, alps []byte) (*Session, net.Conn) {
 	t.Helper()
 	client, server := net.Pipe()
-	s, err := CreateAvailableSessionFromSocket(key, &testutil.SSLClientSocket{Conn: client, ALPS: alps}, properties)
+	s, err := createTestSession(t, key, &testutil.SSLClientSocket{Conn: client, ALPS: alps}, properties)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +107,7 @@ func sendFrames(t *testing.T, w io.Writer, frames ...[]byte) {
 }
 
 type openResult struct {
-	st  spdy.Stream
+	st  testutil.Stream
 	err error
 }
 
@@ -110,7 +116,7 @@ func startOpen(ctx context.Context, s *Session, r testutil.Request) <-chan openR
 	go func() { st, err := testutil.OpenRequest(ctx, s, r); done <- openResult{st, err} }()
 	return done
 }
-func expectOpen(t *testing.T, c <-chan openResult) spdy.Stream {
+func expectOpen(t *testing.T, c <-chan openResult) testutil.Stream {
 	t.Helper()
 	select {
 	case o := <-c:
@@ -123,7 +129,7 @@ func expectOpen(t *testing.T, c <-chan openResult) spdy.Stream {
 		return nil
 	}
 }
-func openStream(t *testing.T, s *Session, server net.Conn, id uint32) spdy.Stream {
+func openStream(t *testing.T, s *Session, server net.Conn, id uint32) testutil.Stream {
 	t.Helper()
 	done := startOpen(context.Background(), s, connectRequest)
 	b := frame(t, server)
@@ -132,7 +138,7 @@ func openStream(t *testing.T, s *Session, server net.Conn, id uint32) spdy.Strea
 	}
 	return expectOpen(t, done)
 }
-func readResponse(t *testing.T, st spdy.Stream, want int) *testutil.Response {
+func readResponse(t *testing.T, st testutil.Stream, want int) *testutil.Response {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -160,7 +166,7 @@ func checkPaddedReset(t *testing.T, r io.Reader, id uint32, code decoder.ErrorCo
 func TestNaiveCapture(t *testing.T) {
 	s, server := pipeSession(t, nil)
 	var f wire.Framer
-	freeze := func(h common.Headers, p spdy.Priority, end bool, want string) spdy.Stream {
+	freeze := func(h common.Headers, p spdy.Priority, end bool, want string) testutil.Stream {
 		c := startOpen(context.Background(), s, testutil.Request{Headers: h, Priority: p, EndStream: end})
 		checkFrame(t, server, want)
 		return expectOpen(t, c)
@@ -315,15 +321,50 @@ func (s *Session) CanOpenStream() bool {
 func (s *Session) Close() error {
 	s.mu.Lock()
 	s.abort(net.ErrClosed)
-	s.mu.Unlock()
 	s.closeTransport()
+	s.mu.Unlock()
 	return nil
 }
 
-func (s *Session) RequestStream(ctx context.Context, onQueued func()) (spdy.RequestStream, error) {
-	req := s.NewStreamRequest()
-	if err := req.StartRequest(ctx, spdy.DefaultPriority, onQueued); err != nil {
+func (r *streamRequest) startRequest(s *Session, priority spdy.Priority) error {
+	r.session = s
+	return r.StartRequest(context.Background(), priority, nil)
+}
+
+func (s *Session) RequestStream(ctx context.Context, onQueued func()) (testutil.RequestStream, error) {
+	req := s.NewStreamRequest().(*streamRequest)
+	done := make(chan error, 1)
+	err := req.StartRequest(ctx, spdy.DefaultPriority, func(err error) { done <- err })
+	if err == base.ERR_IO_PENDING {
+		if onQueued != nil {
+			onQueued()
+		}
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+		}
+	}
+	s.mu.Lock()
+	if ctx.Err() != nil {
+		if req.stream != nil {
+			req.stream.cancel(base.ERR_ABORTED)
+		}
+		if req.session != nil {
+			s.cancelStreamRequest(req)
+			req.reset()
+		}
+		s.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	defer s.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	return req.ReleaseStream(), nil
+	if req.stream == nil || req.stream.isClosed() {
+		if req.stream != nil && req.stream.err != nil {
+			return nil, req.stream.err
+		}
+		return nil, base.ERR_CONNECTION_CLOSED
+	}
+	return req.ReleaseStream().(*Stream), nil
 }

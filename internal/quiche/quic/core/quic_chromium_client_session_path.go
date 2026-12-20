@@ -57,7 +57,12 @@ func (s *Session) SetPortMigrationDialer(endpoint netip.AddrPort, redial func(co
 		socketAddress(s.local).Port() == 0 {
 		return
 	}
-	s.migration = &clientMigration{peer: endpoint, redial: redial, dialReady: make(chan net.Conn), validator: pathValidator{conn: &s.quicConnection}}
+	s.migration = &clientMigration{
+		peer:      endpoint,
+		redial:    redial,
+		dialReady: make(chan net.Conn, 1),
+		validator: newPathValidator(&s.quicConnection),
+	}
 }
 
 func (s *Session) onServerPreferredAddressAvailable(address netip.AddrPort) {
@@ -95,12 +100,17 @@ func (s *Session) startProbing(preferred bool) {
 			wire.Close()
 			wire = nil
 		}
-		select {
-		case ready <- wire:
-		case <-ctx.Done():
-			if wire != nil {
-				wire.Close()
-			}
+		// Serialize the handoff with cancellation. Once queued, shutdown
+		// owns even a dial result that has not yet reached the sequence.
+		s.mu.Lock()
+		if ctx.Err() == nil {
+			ready <- wire
+			s.signal()
+			wire = nil
+		}
+		s.mu.Unlock()
+		if wire != nil {
+			_ = wire.Close()
 		}
 	}()
 }
@@ -115,11 +125,11 @@ func (s *Session) finishStartProbing(wire net.Conn, now time.Time) {
 	self := socketAddress(wire.LocalAddr())
 	if s.err != nil || socketAddress(wire.RemoteAddr()) != m.peer || !self.IsValid() || self.Port() == 0 ||
 		self.Addr() != s.selfAddress.Addr() || self.Port() == s.selfAddress.Port() {
-		wire.Close()
+		s.pool.closeSocket(wire)
 		return
 	}
 	path := &pathValidationContext{self: self, preferred: m.preferred}
-	path.writer = newChromiumPacketWriter(wire)
+	path.writer = newChromiumPacketWriter(wire, s.alarmFactory.taskRunner, s.signal)
 	path.reader = newChromiumPacketReader(wire)
 	path.reader.startReadLoop(s.signal)
 	s.validatePath(path, now)
@@ -158,6 +168,9 @@ func (s *Session) migrateToSocket(path *pathValidationContext, now time.Time) {
 		s.onPathValidationFailureAtClient(path)
 		s.fail(err, false)
 		return
+	}
+	if oldWriter != nil {
+		oldWriter.retryTimer.Stop()
 	}
 	if m.original == nil {
 		m.original = &pathValidationContext{reader: s.reader, writer: oldWriter}
@@ -203,20 +216,6 @@ func (s *Session) onProbeEvents(now time.Time) {
 		s.onPathValidationSuccess(path, now)
 		return
 	}
-	if expired(path.writer.retryAt, now) {
-		path.writer.retryPacketAfterNoBuffers()
-	}
-	if expired(m.validator.retryTimer, now) {
-		m.validator.onRetryTimeout(now)
-	}
-}
-
-func (m *clientMigration) nextDeadline(deadline time.Time) time.Time {
-	if m != nil && m.validator.path != nil {
-		deadline = earlier(deadline, m.validator.retryTimer)
-		deadline = earlier(deadline, m.validator.path.writer.retryAt)
-	}
-	return deadline
 }
 
 func (m *clientMigration) readIfReady(now time.Time, initial *chromiumPacketReader) (*chromiumPacketReader, datagramRead, bool) {
@@ -253,12 +252,19 @@ func (m *clientMigration) readIfReady(now time.Time, initial *chromiumPacketRead
 func (p *pathValidationContext) close() {
 	p.reader.closeSocket()
 	p.writer.onSocketClosed()
-	p.reader.stopReading()
+	p.reader.join()
 }
 
 func (m *clientMigration) close() {
 	if m == nil {
 		return
+	}
+	select {
+	case wire := <-m.dialReady:
+		if wire != nil {
+			_ = wire.Close()
+		}
+	default:
 	}
 	if m.validator.path != nil {
 		m.validator.path.close()

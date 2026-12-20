@@ -40,7 +40,7 @@ func dialWrappedMigrationSession(t *testing.T, p *interopServer, wrap func(net.C
 	s.StartReading()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	if err := s.CryptoConnect(ctx); err != nil {
+	if err := <-s.startCryptoConnect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -319,13 +319,19 @@ func TestProbeFlushBeforeCheckingWriter(t *testing.T) {
 	}
 }
 
+func (v *pathValidator) fireRetryTimer() {
+	now := v.retryTimer.deadline
+	v.retryTimer.cancel()
+	v.onRetryTimeout(now)
+}
+
 func TestPathValidationResponses(t *testing.T) {
 	s, c := pathTestSession(t, true)
 	s.finishStartProbing(c, s.start)
 	m := s.migration
 	v := &m.validator
 	path := v.path
-	if path == nil || m.alternative.connectionID != "new" || s.creator.serverID != "old" || v.retryTimer != s.start.Add(300*time.Millisecond) {
+	if path == nil || m.alternative.connectionID != "new" || s.creator.serverID != "old" || v.retryTimer.deadline != s.start.Add(300*time.Millisecond) {
 		t.Fatal("probe did not reserve a separate CID and deadline")
 	}
 	first := v.probingData[0]
@@ -334,13 +340,13 @@ func TestPathValidationResponses(t *testing.T) {
 	bad[0] ^= 1
 	v.onPathResponse(bad[:], path.reader)
 	v.onPathResponse(first[:], s.reader)
-	if path.validated || v.retryTimer.IsZero() {
+	if path.validated || !v.retryTimer.isSet() {
 		t.Fatal("wrong reader or mismatched nonce accepted")
 	}
 	for i := 1; i <= 2; i++ {
-		now := v.retryTimer
-		s.onProbeEvents(now)
-		if v.retryCount != i || v.retryTimer != now.Add(300*time.Millisecond) {
+		now := v.retryTimer.deadline
+		v.fireRetryTimer()
+		if v.retryCount != i || v.retryTimer.deadline != now.Add(300*time.Millisecond) {
 			t.Fatal("retry schedule", v.retryCount, v.retryTimer)
 		}
 		finishProbeWrite(t, path)
@@ -349,7 +355,7 @@ func TestPathValidationResponses(t *testing.T) {
 		t.Fatal("retry count or original nonce lost")
 	}
 	v.onPathResponse(first[:], path.reader)
-	if !path.validated || !v.retryTimer.IsZero() || s.creator.serverID != "old" {
+	if !path.validated || v.retryTimer.isSet() || s.creator.serverID != "old" {
 		t.Fatal("late response did not validate original challenge")
 	}
 	s.onProbeEvents(s.start.Add(time.Second))
@@ -373,7 +379,7 @@ func TestPathValidationCurrentRound(t *testing.T) {
 	s.finishStartProbing(c, s.start)
 	first := v.path
 	finishProbeWrite(t, first)
-	s.onProbeEvents(v.retryTimer)
+	v.fireRetryTimer()
 	finishProbeWrite(t, first)
 	v.cancelPathValidation()
 	if !c.closed || v.path != nil {
@@ -398,7 +404,7 @@ func TestPathValidationCurrentRound(t *testing.T) {
 		t.Fatal("old challenge or old reader validated the next path")
 	}
 	finishProbeWrite(t, second)
-	s.onProbeEvents(v.retryTimer)
+	v.fireRetryTimer()
 	finishProbeWrite(t, second)
 	v.onPathResponse([]byte("oldretry"), second.reader)
 	if second.validated || secondSocket.writes.Load() != 2 || string(v.probingData[1][:]) != "newretry" {
@@ -504,7 +510,7 @@ func TestPathValidationCIDReplacement(t *testing.T) {
 			t.Fatal(dup, err)
 		}
 	}
-	s.onPeerIssuedConnectionIDRetired()
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.creator.serverID != "second" || s.peerResetToken[0] != 3 || m.alternative.connectionID != "first" || m.alternative.statelessResetToken[0] != 2 || s.sent.stats.numRetireConnectionIDSent != 2 {
 		t.Fatal("default and probing paths must rotate independently")
 	}
@@ -583,7 +589,7 @@ func startMigrationProbe(t *testing.T, s *Session, alternate connectionID) (*pat
 	path := &pathValidationContext{preferred: true, reader: newChromiumPacketReader(&probeConn{}), writer: &chromiumPacketWriter{pending: make(chan []byte, 1)}}
 	s.migration = &clientMigration{
 		receiving:   path.reader,
-		validator:   pathValidator{conn: &s.quicConnection},
+		validator:   newPathValidator(&s.quicConnection),
 		alternative: connectionIDData{connectionID: alternate},
 	}
 	s.migration.validator.startPathValidation(path, s.start)
@@ -760,7 +766,7 @@ func TestPathValidationRetiresBothIDsWithOneReplacement(t *testing.T) {
 	if dup || err != nil {
 		t.Fatal("rotation", dup, err)
 	}
-	s.onPeerIssuedConnectionIDRetired()
+	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.creator.serverID != "fresh" || !m.alternative.connectionID.isEmpty() || s.sent.stats.numRetireConnectionIDSent != 2 {
 		t.Fatal("replacement ID did not go to the default path")
 	}

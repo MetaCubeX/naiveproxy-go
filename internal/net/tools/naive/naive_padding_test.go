@@ -61,7 +61,7 @@ func newTestHeaders() *preambleGetter {
 func TestPaddingWriteRead(t *testing.T) {
 	for _, limit := range []int{0, 1, 17, 255, 1000} {
 		raw := &captureSocket{limit: limit}
-		conn := newPaddingSocket(raw, paddingVariant1, serverSide)
+		conn := inlinePaddingSocket(raw, paddingVariant1, serverSide)
 		source := sequenceReader(123)
 		conn.entropy = &source
 		var expected []byte
@@ -88,7 +88,7 @@ func TestPaddingWriteRead(t *testing.T) {
 			}
 		}
 		for _, stride := range []int{1, 2, 3, 17, 137, 1024, 65536} {
-			peer := newPaddingSocket(&captureSocket{reads: bytes.NewReader(raw.data.Bytes())}, paddingVariant1, clientSide)
+			peer := inlinePaddingSocket(&captureSocket{reads: bytes.NewReader(raw.data.Bytes())}, paddingVariant1, clientSide)
 			var got bytes.Buffer
 			b := make([]byte, stride)
 			for {
@@ -110,7 +110,7 @@ func TestPaddingWriteRead(t *testing.T) {
 
 func TestPaddingPartialWrite(t *testing.T) {
 	wire := &captureSocket{limit: 7, err: os.ErrDeadlineExceeded}
-	c := newPaddingSocket(wire, paddingVariant1, serverSide)
+	c := inlinePaddingSocket(wire, paddingVariant1, serverSide)
 	n, err := push(c.write, []byte("12345678"))
 	if n != 4 || !errors.Is(err, os.ErrDeadlineExceeded) || wire.closed {
 		t.Fatal(n, err, wire)
@@ -188,4 +188,15 @@ func joinWrites(sizes []int) string {
 		b.WriteByte(',')
 	}
 	return b.String()
+}
+
+// Reference fixtures complete every operation inline, including short writes.
+type inlineStream struct{ net.Conn }
+
+func (s inlineStream) ReadAsync(b []byte, _ func(int, error)) (int, error)  { return s.Read(b) }
+func (s inlineStream) WriteAsync(b []byte, _ func(int, error)) (int, error) { return s.Write(b) }
+func (s inlineStream) CloseWriteAsync(func(int, error)) error               { return base.ERR_NOT_IMPLEMENTED }
+
+func inlinePaddingSocket(conn net.Conn, typ paddingType, side direction) *paddingSocket {
+	return newPaddingSocket(inlineStream{conn}, typ, side)
 }

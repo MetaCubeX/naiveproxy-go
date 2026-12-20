@@ -64,8 +64,6 @@ func (a *authController) selectPreemptiveAuth() bool {
 		return false
 	}
 	c := a.httpAuthCache
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	entry := c.lookupByPath(a.authSchemeHostPort, a.target, a.networkAnonymizationKey, a.authPath)
 	if entry == nil {
 		return false
@@ -167,8 +165,6 @@ func (a *authController) invalidateRejectedAuthFromCache() {
 func (a *authController) selectNextAuthIdentityToTry() bool {
 	// AUTH_PROXY excludes embedded origin-server credentials.
 	c := a.httpAuthCache
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	entry := c.lookup(a.authSchemeHostPort, a.target, a.handler.realm(), a.handler.authScheme(), a.networkAnonymizationKey)
 	if entry != nil {
 		a.identity.source = identSrcRealmLookup

@@ -5,16 +5,11 @@
 package http
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"sync"
-	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
 
 // The two proxy sockets use std::optional<bool> read_headers_pending_.
@@ -27,116 +22,50 @@ const (
 	optionalTrue
 )
 
-// fastOpenConn implements STATE_OPEN with read_headers_pending_. Writes may
-// start now. The response is processed independently even when the caller
-// only writes. A non-200 response body must never become tunnel data.
-type fastOpenConn struct {
-	spdy.RequestStream
-	ready     chan struct{}
-	cancel    context.CancelFunc
-	err       error // published by closing ready
-	closeOnce sync.Once
-	mu        sync.Mutex
-	deadline  time.Time
-	changed   chan struct{}
+// The proxy socket owns the header callback. A Go body read can arrive
+// during Fast Open and must keep its buffer until that callback runs.
+type proxySocketIO struct {
+	base.StreamSocket
+	readHeadersPending optionalBool
+	readBuf            []byte
+	readCallback       func(int, error)
+	err                error
+	closed             bool
 }
 
-func newFastOpenConn(stream spdy.RequestStream, onHeaders responseCallback) *fastOpenConn {
-	ctx, cancel := context.WithCancel(context.Background())
-	c := &fastOpenConn{
-		RequestStream: stream,
-		ready:         make(chan struct{}),
-		changed:       make(chan struct{}),
-		cancel:        cancel,
+// Publish the result before invoking a callback that can disconnect us.
+func (s *proxySocketIO) completeHeaders(err error) {
+	s.err = err
+	if done := s.readCallback; done != nil {
+		buf := s.readBuf
+		s.readCallback, s.readBuf = nil, nil
+		if err != nil {
+			done(0, err)
+		} else if n, rv := s.StreamSocket.ReadAsync(buf, done); rv != base.ERR_IO_PENDING {
+			done(n, rv)
+		}
 	}
-	go func() {
-		defer cancel()
-		resp, err := stream.ReadResponse(ctx)
-		if ctx.Err() != nil {
-			err = net.ErrClosed
-		}
-		c.err = onHeaders(ctx, resp, err)
-		// OnIOComplete disconnects the socket and delivers the pending
-		// read before releasing the stream. Close may itself block.
-		close(c.ready)
-		if c.err != nil {
-			c.closeTransport()
-		}
-	}()
-	return c
-}
-
-func (c *fastOpenConn) closeTransport() (err error) {
-	c.closeOnce.Do(func() { err = c.RequestStream.Close() })
-	return
-}
-
-func (c *fastOpenConn) Close() error {
-	c.cancel()
-	err := c.closeTransport()
-	<-c.ready
-	return err
-}
-
-func (c *fastOpenConn) waitForHeaders() error {
-	// OnIOComplete delivers the response error directly to a pending
-	// read. Updating a deadline cannot turn it into a new read.
-	for {
-		select {
-		case <-c.ready:
-			return c.err
-		default:
-		}
-		c.mu.Lock()
-		deadline, changed := c.deadline, c.changed
-		c.mu.Unlock()
-		var timeout <-chan time.Time
-		var timer *time.Timer
-		if !deadline.IsZero() {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return os.ErrDeadlineExceeded
-			}
-			timer = time.NewTimer(d)
-			timeout = timer.C
-		}
-		select {
-		case <-c.ready:
-			if timer != nil {
-				timer.Stop()
-			}
-			return c.err
-		case <-changed:
-			if timer != nil {
-				timer.Stop()
-			}
-		case <-timeout:
-			// Re-read the deadline in case it changed as the timer fired.
-		}
+	if err != nil {
+		_ = s.Close()
 	}
 }
 
-func (c *fastOpenConn) Read(b []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, nil
+func (s *proxySocketIO) Close() error {
+	if s.closed {
+		return nil
 	}
-	select {
-	case <-c.ready:
-		if err := c.completedError(true); err != nil {
-			return 0, err
-		}
-		return c.RequestStream.Read(b)
-	default:
-		// SPDY remembers the first DATA callback. QUIC distinguishes a
-		// pending read from a fresh ReadBody after RESET_STREAM.
-		return c.RequestStream.ReadWithPendingHeaders(b, c.waitForHeaders)
+	if s.err == nil {
+		s.err = net.ErrClosed
 	}
+	s.readCallback, s.readBuf = nil, nil
+	s.closed = true
+	return s.StreamSocket.Close()
 }
 
 // Both proxy sockets reject new I/O in STATE_DISCONNECTED. Keep the
 // response error as a cause so a Go caller can still diagnose the refusal.
 // A closed SPDY stream continues returning EOF to readers.
-func (c *fastOpenConn) completedError(read bool) error {
+func (c *proxySocketIO) completedError(read bool) error {
 	if c.err == nil || c.err == net.ErrClosed {
 		return c.err
 	}
@@ -149,49 +78,27 @@ func (c *fastOpenConn) completedError(read bool) error {
 	return fmt.Errorf("%w: %w", base.ERR_SOCKET_NOT_CONNECTED, c.err)
 }
 
-func (c *fastOpenConn) writeError() error {
-	select {
-	case <-c.ready:
-		return c.completedError(false)
-	default:
-		return nil
-	}
-}
-
-func (c *fastOpenConn) Write(b []byte) (int, error) {
-	if err := c.writeError(); err != nil {
+func (s *proxySocketIO) ReadAsync(buf []byte, done func(int, error)) (int, error) {
+	if err := s.completedError(true); err != nil {
 		return 0, err
 	}
-	return c.RequestStream.Write(b)
+	if s.readHeadersPending == optionalTrue {
+		s.readBuf, s.readCallback = buf, done
+		return 0, base.ERR_IO_PENDING
+	}
+	return s.StreamSocket.ReadAsync(buf, done)
 }
 
-func (c *fastOpenConn) CloseWrite() error {
-	if err := c.writeError(); err != nil {
+func (s *proxySocketIO) WriteAsync(buf []byte, done func(int, error)) (int, error) {
+	if err := s.completedError(false); err != nil {
+		return 0, err
+	}
+	return s.StreamSocket.WriteAsync(buf, done)
+}
+
+func (s *proxySocketIO) CloseWriteAsync(done func(int, error)) error {
+	if err := s.completedError(false); err != nil {
 		return err
 	}
-	return c.RequestStream.CloseWrite()
+	return s.StreamSocket.CloseWriteAsync(done)
 }
-
-func (c *fastOpenConn) setDeadline(t time.Time, alsoWrite bool) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var err error
-	if alsoWrite {
-		err = c.RequestStream.SetDeadline(t)
-	} else {
-		err = c.RequestStream.SetReadDeadline(t)
-	}
-	if err != nil {
-		return err
-	}
-	c.deadline = t
-	close(c.changed)
-	c.changed = make(chan struct{})
-	return nil
-}
-
-func (c *fastOpenConn) SetDeadline(t time.Time) error { return c.setDeadline(t, true) }
-
-func (c *fastOpenConn) SetReadDeadline(t time.Time) error { return c.setDeadline(t, false) }
-
-var _ net.Conn = (*fastOpenConn)(nil)

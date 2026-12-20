@@ -11,6 +11,7 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 )
 
@@ -52,13 +53,13 @@ func TestSessionAttemptCreationFailure(t *testing.T) {
 		}
 		return nil, refused
 	})
-	if err := a.start(ctx); err != refused || calls != 1 {
+	if err := a.run(ctx); err != refused || calls != 1 {
 		t.Fatal(err, calls)
 	}
 	checkAttemptClosed(t, a, nil)
 	cancel()
 	a = testSessionAttempt(t, proxyEndpoint, a.delegate.pool.network.Dial)
-	if err := a.start(ctx); err != context.Canceled || calls != 1 {
+	if err := a.run(ctx); err != context.Canceled || calls != 1 {
 		t.Fatal(err, calls)
 	}
 	checkAttemptClosed(t, a, nil)
@@ -69,9 +70,24 @@ func TestSessionAttemptErrorWithSocket(t *testing.T) {
 	defer remote.Close()
 	refused := errors.New("UDP connect failed after socket creation")
 	a := testSessionAttempt(t, proxyEndpoint, func(context.Context, string, netip.AddrPort) (net.Conn, error) { return udp, refused })
-	if err := a.start(context.Background()); err != refused {
+	if err := a.run(context.Background()); err != refused {
 		t.Fatal(err)
 	}
+	checkAttemptClosed(t, a, remote)
+}
+
+func TestSessionAttemptStrictECHBeforeCryptoConnect(t *testing.T) {
+	udp, remote := net.Pipe()
+	defer remote.Close()
+	a := testSessionAttempt(t, proxyEndpoint, func(context.Context, string, netip.AddrPort) (net.Conn, error) { return udp, nil })
+	client := ssl.NewClientContext(ssl.NewNaiveConfigServiceWithECHMode(base.EchStrict), nil)
+	a.delegate.cryptoConfigHandle.owner.config = client.NewQUICCryptoConfig(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := a.run(ctx); err != base.ERR_STRICT_ECH_REQUIRED {
+		t.Fatal(err)
+	}
+	// No ClientHello may reach an endpoint with missing ECH metadata.
 	checkAttemptClosed(t, a, remote)
 }
 
@@ -84,7 +100,7 @@ func TestSessionAttemptCancelDuringDial(t *testing.T) {
 		cancel()
 		return udp, nil
 	})
-	if err := a.start(ctx); err != context.Canceled {
+	if err := a.run(ctx); err != context.Canceled {
 		t.Fatal(err)
 	}
 	checkAttemptClosed(t, a, remote)
@@ -98,7 +114,7 @@ func TestSessionAttemptCancelDuringCryptoConnect(t *testing.T) {
 
 	a := testSessionAttempt(t, proxyEndpoint, func(context.Context, string, netip.AddrPort) (net.Conn, error) { return udp, nil })
 	result := make(chan error, 1)
-	go func() { result <- a.start(ctx) }()
+	go func() { result <- a.run(ctx) }()
 	_ = remote.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if n, err := remote.Read(make([]byte, 2048)); err != nil || n < 1200 {
 		t.Fatalf("initial flight: %d %v", n, err)
@@ -140,7 +156,7 @@ func TestSessionAttemptCloseBeforeCryptoConnect(t *testing.T) {
 			ctx := context.Background()
 
 			a := testSessionAttempt(t, proxyEndpoint, func(context.Context, string, netip.AddrPort) (net.Conn, error) { return udp, nil })
-			if err := a.doCreateSession(ctx); err != nil {
+			if err := a.createSession(ctx); err != nil {
 				t.Fatal(err)
 			}
 			if test.startReader {
@@ -151,7 +167,7 @@ func TestSessionAttemptCloseBeforeCryptoConnect(t *testing.T) {
 			if err := a.session.conn.CloseWithQuicError(core.QUICProofInvalid, "invalid proof"); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.doLoop(ctx, nil); err != test.want {
+			if err := a.doLoop(nil); err != test.want {
 				t.Fatal(err)
 			}
 			checkAttemptClosed(t, a, remote)
@@ -168,7 +184,7 @@ func TestSessionAttemptCancelBeforeActivation(t *testing.T) {
 		return p.openSocket(ctx, nil)
 	})
 	a.delegate.cryptoConfigHandle.owner.config = p.client
-	if err := a.doCreateSession(ctx); err != nil || a.nextState != attemptCreateSessionComplete {
+	if err := a.createSession(ctx); err != nil || a.nextState != attemptCreateSessionComplete {
 		t.Fatal(err, a.nextState)
 	}
 	session := a.session
@@ -176,17 +192,53 @@ func TestSessionAttemptCancelBeforeActivation(t *testing.T) {
 	if err := a.doCreateSessionComplete(nil); err != nil || a.nextState != attemptCryptoConnect {
 		t.Fatal(err, a.nextState)
 	}
-	if err := a.doCryptoConnect(ctx, nil); err != nil || a.nextState != attemptConfirmConnection {
+	if err := session.cryptoConnectAndWait(ctx); err != nil {
 		t.Fatal(err, a.nextState)
 	}
 	cancel()
-	if err := a.doLoop(ctx, nil); err != context.Canceled {
+	a.nextState = attemptConfirmConnection
+	if err := a.doLoop(nil); err != context.Canceled {
 		t.Fatal(err)
 	}
 	checkAttemptClosed(t, a, nil)
 	select {
 	case <-session.Done():
-	default:
-		t.Fatal("attempt returned before HTTP/3 cleanup")
+	case <-time.After(time.Second):
+		t.Fatal("attempt did not finish HTTP/3 cleanup")
 	}
+}
+
+// Drive the actual sequence while a test waits outside its callbacks.
+func (a *sessionAttempt) run(ctx context.Context) error {
+	done := make(chan error, 1)
+	a.delegate.pool.Runner.PostTask(func() {
+		if rv := a.start(ctx, func(rv error) { done <- rv }); rv != base.ERR_IO_PENDING {
+			done <- rv
+		}
+	})
+	return <-done
+}
+
+// Stop between creation and StartReading to exercise the close paths.
+func (a *sessionAttempt) createSession(ctx context.Context) error {
+	done := make(chan error, 1)
+	a.delegate.pool.Runner.PostTask(func() {
+		a.ctx = ctx
+		a.nextState = attemptCreateSessionComplete
+		a.delegate.pool.createSessionAsync(ctx, a.delegate.key, a.wasAlternativeServiceRecentlyBroken, a.endpoint, func(session *Session, rv error) {
+			a.session = session
+			done <- rv
+		})
+	})
+	return <-done
+}
+
+func (s *Session) cryptoConnectAndWait(ctx context.Context) error {
+	done := make(chan error, 1)
+	s.runner.PostTask(func() {
+		if rv := s.conn.CryptoConnect(ctx, func(rv error) { done <- rv }); rv != base.ERR_IO_PENDING {
+			done <- rv
+		}
+	})
+	return <-done
 }

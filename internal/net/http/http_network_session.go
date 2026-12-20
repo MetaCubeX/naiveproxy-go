@@ -7,8 +7,8 @@ package http
 import (
 	"context"
 	"net"
-	"sync"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
@@ -23,6 +23,7 @@ import (
 // NetworkSessionContext holds the services of one client. Its single
 // configured chain replaces the browser proxy resolution service.
 type NetworkSessionContext struct {
+	Runner               *chromium.SingleThreadTaskRunner
 	ClientSocketFactory  ClientSocketFactory
 	CertVerifier         *cert.Verifier
 	ProxyDelegate        ProxyDelegate
@@ -32,8 +33,8 @@ type NetworkSessionContext struct {
 }
 
 type ClientSocketFactory interface {
-	ConnectTCP(context.Context, *socket.ConnectState) (net.Conn, error)
-	ConnectSSL(context.Context, *socket.ConnectState, *ssl.ClientContext, socket.SSLSocketParams) (ssl.ClientSocket, error)
+	ConnectTCP(context.Context, *socket.ConnectState, *chromium.SingleThreadTaskRunner, func(net.Conn, error)) (net.Conn, error)
+	ConnectSSL(context.Context, *socket.ConnectState, *ssl.ClientContext, socket.SSLSocketParams, func(ssl.ClientSocket, error)) (ssl.ClientSocket, error)
 	DatagramNetwork() socket.Network
 }
 
@@ -60,7 +61,6 @@ type NetworkSession struct {
 	NormalSocketPoolManager *socket.PoolManager
 	NetworkSessionContext
 
-	mu     sync.Mutex
 	closed bool
 }
 
@@ -73,14 +73,15 @@ func NewNetworkSession(limits socket.PoolLimits, context NetworkSessionContext) 
 	}
 	if s.Chain.Length() > 0 && s.Chain.Last().IsSecureHTTPLike() {
 		s.sslClientContext = ssl.NewClientContext(context.SSLConfigService, context.CertVerifier)
+		s.sslClientContext.Runner = s.Runner
 	}
 	var network socket.Network
 	if s.Chain.Length() > 0 && s.Chain.Last().IsQUIC() && context.ClientSocketFactory != nil {
 		network = context.ClientSocketFactory.DatagramNetwork()
 	}
-	s.quicSessionPool = http3.NewSessionPool(network, s.sslClientContext, s.httpServerProperties, context.OriginsToForceQUICOn)
-	s.SpdySessionPool = http2.NewSessionPool(s.httpServerProperties)
-	s.NormalSocketPoolManager = socket.NewPoolManager(limits)
+	s.quicSessionPool = http3.NewSessionPool(s.Runner, network, s.sslClientContext, s.httpServerProperties, context.OriginsToForceQUICOn)
+	s.SpdySessionPool = http2.NewSessionPool(s.Runner, s.httpServerProperties)
+	s.NormalSocketPoolManager = socket.NewPoolManager(s.Runner, limits)
 	// Both HTTP/2 and kAlpsForHttp2 are enabled in the pinned build.
 	s.nextProtos = append(s.nextProtos, "h2")
 	s.applicationSettings = map[string][]byte{"h2": {}}
@@ -89,12 +90,13 @@ func NewNetworkSession(limits socket.PoolLimits, context NetworkSessionContext) 
 }
 
 func (s *NetworkSession) Close() {
-	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
-	s.SpdySessionPool.CloseAllSessions()
+	s.Runner.Call(func() {
+		s.closed = true
+		s.SpdySessionPool.CloseAllSessions()
+	})
 	s.quicSessionPool.Close()
 	s.NormalSocketPoolManager.Close()
+	s.Runner.Close()
 }
 
 func (s *NetworkSession) GetSocketPool() *socket.Pool {
@@ -103,7 +105,5 @@ func (s *NetworkSession) GetSocketPool() *socket.Pool {
 
 func (s *NetworkSession) CloseIdleConnections() {
 	s.NormalSocketPoolManager.CloseIdleSockets()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.SpdySessionPool.CloseCurrentIdleSessions()
 }

@@ -39,11 +39,11 @@ type Stream struct {
 // as its stream, but clear the live reference at Handle::OnError. Only the
 // fields queried by the proxy client survive detachment.
 type streamHandle struct {
+	owner              *Session
 	stream             *Stream
-	onQueued           func()
 	response           *common.HttpHeaderBlock
 	responseErr        error
-	responseReady      chan struct{}
+	headersReceived    spdy.HeadersCallback
 	readHeadersPending bool
 	doneReading        bool
 	cleanFin           bool
@@ -68,8 +68,8 @@ func (h *streamHandle) onInitialHeadersAvailable() {
 	h.completeReadHeaders(h.stream.deliverInitialHeaders())
 }
 
-// Only the waiting Go reader owns the destination buffer. It resumes
-// this callback under Session.mu and can see a spurious notification.
+// OnDataAvailable resumes a pending body read. A notification may
+// arrive before the decoder has enough bytes to complete it.
 func (h *streamHandle) onDataAvailable(buffer []byte) (int, error) {
 	st := h.stream
 	n, rv := st.read(buffer)
@@ -98,7 +98,6 @@ func (h *streamHandle) onError(err error) {
 	st := h.stream
 	h.saveState()
 	h.stream = nil
-	h.onQueued = nil
 	st.postTask((*Stream).invokeCallbacksOnClose)
 }
 
@@ -324,10 +323,7 @@ func (st *Stream) onClose() {
 }
 
 func (st *Stream) writeHeaders(headers *common.HttpHeaderBlock, fin bool) error {
-	// TlsClientHandshaker::one_rtt_keys_available checks HANDSHAKE_COMPLETE.
-	select {
-	case <-st.session.conn.HandshakeComplete():
-	default:
+	if !st.session.conn.OneRTTKeysAvailable() {
 		if !headers.Contains(":method") {
 			panic("missing :method in 0-RTT request")
 		}
@@ -353,9 +349,8 @@ func (st *Stream) createHandle() *quicProxyClientSocket {
 	if st.stream != nil {
 		panic("QUIC stream already has a handle")
 	}
-	st.owner = st.session
 	st.transport = st.raw
-	st.streamHandle = streamHandle{stream: st, responseReady: make(chan struct{})}
+	st.streamHandle = streamHandle{owner: st.session, stream: st}
 	st.saveState()
 	if st.initialHeadersArrived {
 		st.onInitialHeadersAvailable()

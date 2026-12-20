@@ -5,9 +5,7 @@
 package http
 
 import (
-	"context"
 	"strings"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
@@ -34,8 +32,7 @@ const (
 )
 
 type quicProxyClientSocket struct {
-	spdy.Stream
-	mu                   sync.Mutex // Fast Open response, connection queries and Close
+	proxySocketIO
 	nextState            quicProxySocketState
 	stream               spdy.QUICClientStream
 	request              requestInfo
@@ -48,14 +45,14 @@ type quicProxyClientSocket struct {
 	proxyChainIndex      int
 	proxyDelegate        ProxyDelegate
 
-	useFastOpen        bool
-	readHeadersPending optionalBool
-	preambleIndex      int
+	connectCallback func(error)
+	useFastOpen     bool
+	preambleIndex   int
 }
 
 func newQuicProxyClientSocket(stream spdy.QUICClientStream, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
 	s := &quicProxyClientSocket{
-		Stream:          stream,
+		proxySocketIO:   proxySocketIO{StreamSocket: stream},
 		stream:          stream,
 		endpoint:        endpoint,
 		auth:            auth,
@@ -80,31 +77,25 @@ func newQuicProxyClientSocket(stream spdy.QUICClientStream, chain base.ProxyChai
 	return s
 }
 
-func (s *quicProxyClientSocket) connect(ctx context.Context) error {
+func (s *quicProxyClientSocket) connect(callback func(error)) error {
 	if !s.stream.IsOpen() {
 		return base.ERR_CONNECTION_CLOSED
 	}
 	s.nextState = quicGenerateAuthToken
-	rv := s.doLoop(ctx, nil)
+	rv := s.doLoop(nil)
 	if rv == base.ERR_IO_PENDING {
-		return waitForStreamHeaders(ctx, s.stream, s.onReadResponseHeadersComplete)
-	}
-	if rv == nil && s.readHeadersPending == optionalTrue {
-		s.Stream = newFastOpenConn(s.stream, s.onReadResponseHeadersComplete)
+		s.connectCallback = callback
 	}
 	return rv
 }
 
 func (s *quicProxyClientSocket) Close() error {
-	s.mu.Lock()
+	s.connectCallback = nil
 	s.nextState = quicDisconnected
-	s.mu.Unlock()
-	return s.Stream.Close()
+	return s.proxySocketIO.Close()
 }
 
 func (s *quicProxyClientSocket) IsConnected() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.nextState == quicConnectComplete && s.stream.IsOpen()
 }
 
@@ -112,17 +103,24 @@ func (s *quicProxyClientSocket) IsConnectedAndIdle() bool {
 	return s.IsConnected() && !s.stream.HasBytesToRead()
 }
 
-func (s *quicProxyClientSocket) onIOComplete(ctx context.Context, result error) error {
-	rv := s.doLoop(ctx, result)
-	if rv != base.ERR_IO_PENDING && s.useFastOpen && s.readHeadersPending == optionalFalse {
+func (s *quicProxyClientSocket) onIOComplete(result error) {
+	rv := s.doLoop(result)
+	if rv == base.ERR_IO_PENDING {
+		return
+	}
+	if s.useFastOpen && s.readHeadersPending == optionalFalse {
 		if rv != nil {
 			s.nextState = quicDisconnected
 		}
+		s.completeHeaders(rv)
+		return
 	}
-	return rv
+	callback := s.connectCallback
+	s.connectCallback = nil
+	callback(rv)
 }
 
-func (s *quicProxyClientSocket) doLoop(ctx context.Context, lastIOResult error) error {
+func (s *quicProxyClientSocket) doLoop(lastIOResult error) error {
 	rv := lastIOResult
 	for {
 		state := s.nextState
@@ -142,7 +140,7 @@ func (s *quicProxyClientSocket) doLoop(ctx context.Context, lastIOResult error) 
 				s.nextState = quicDisconnected
 			}
 		case quicSendRequest:
-			rv = s.doSendRequest(ctx)
+			rv = s.doSendRequest()
 		case quicSendRequestComplete:
 			rv = s.doSendRequestComplete(rv)
 		case quicReadReply:
@@ -236,16 +234,16 @@ func (s *quicProxyClientSocket) doCalculateHeadersComplete(result error) error {
 	return result
 }
 
-func (s *quicProxyClientSocket) doSendRequest(ctx context.Context) error {
+func (s *quicProxyClientSocket) doSendRequest() error {
 	s.nextState = quicSendRequestComplete
 	var requestLine string
 	buildTunnelRequest(s.endpoint, s.authorizationHeaders, "", &requestLine, &s.request.extraHeaders)
 	headers := new(common.HttpHeaderBlock)
 	createSpdyHeadersFromHttpRequest(&s.request, s.request.extraHeaders, headers)
 	if s.preambleIndex >= 0 {
-		return s.stream.SendRequestHeaders(ctx, headers, true)
+		return s.stream.WriteHeaders(headers, true)
 	}
-	return s.stream.SendRequestHeaders(ctx, headers, false)
+	return s.stream.WriteHeaders(headers, false)
 }
 
 func (s *quicProxyClientSocket) doSendRequestComplete(result error) error {
@@ -257,7 +255,7 @@ func (s *quicProxyClientSocket) doSendRequestComplete(result error) error {
 
 func (s *quicProxyClientSocket) doReadReply() error {
 	s.nextState = quicReadReplyComplete
-	headers, rv := s.stream.ReadInitialHeaders()
+	headers, rv := s.stream.ReadInitialHeaders(s.onReadResponseHeadersComplete)
 	if s.useFastOpen && rv == base.ERR_IO_PENDING {
 		s.readHeadersPending = optionalTrue
 		s.nextState = quicConnectComplete
@@ -321,13 +319,11 @@ func (s *quicProxyClientSocket) doProcessResponseCode() error {
 	}
 }
 
-func (s *quicProxyClientSocket) onReadResponseHeadersComplete(ctx context.Context, headers *common.HttpHeaderBlock, result error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *quicProxyClientSocket) onReadResponseHeadersComplete(headers *common.HttpHeaderBlock, result error) {
 	if s.useFastOpen && s.readHeadersPending != optionalUnset {
 		s.readHeadersPending = optionalFalse
 		if s.nextState == quicDisconnected {
-			return result
+			return
 		}
 		if s.nextState == quicConnectComplete {
 			s.nextState = quicReadReplyComplete
@@ -337,9 +333,8 @@ func (s *quicProxyClientSocket) onReadResponseHeadersComplete(ctx context.Contex
 		result = s.processResponseHeaders(headers)
 	}
 	if result != base.ERR_IO_PENDING {
-		return s.onIOComplete(ctx, result)
+		s.onIOComplete(result)
 	}
-	return result
 }
 
 func (s *quicProxyClientSocket) processResponseHeaders(headers *common.HttpHeaderBlock) error {

@@ -6,6 +6,7 @@
 package http3
 
 import (
+	"context"
 	"crypto/rand"
 	"sync"
 
@@ -35,8 +36,7 @@ type Session struct {
 
 	acceptCHEntriesReceivedViaALPS map[url.SchemeHostPort]string
 	receivedOrigins                map[url.SchemeHostPort]struct{}
-	posting                        bool
-	postedTasks                    []streamTask
+	runner                         interface{ PostTask(func()) bool }
 }
 
 // SessionHandle belongs to one tunnel request. Each handle can have one
@@ -58,21 +58,36 @@ func (h *SessionHandle) IsConnected() bool {
 	return h != nil && h.session != nil && !h.session.conn.HandlesClosed()
 }
 
-func (h *SessionHandle) requestStream() error {
+func (h *SessionHandle) RequestStream(ctx context.Context, callback func(error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if h.streamRequest != nil {
 		panic("QUIC stream request already pending")
 	}
-	if h.session == nil || h.session.conn.GoingAway() {
+	if !h.IsConnected() || h.session.conn.GoingAway() {
 		return base.ERR_CONNECTION_CLOSED
 	}
+
 	h.streamRequest = &streamRequest{session: h}
-	return h.streamRequest.startRequest()
+	return h.streamRequest.startRequest(callback)
 }
 
 func (h *SessionHandle) ReleaseStream() *quicProxyClientSocket {
 	stream := h.streamRequest.releaseStream()
 	h.streamRequest = nil
 	return stream
+}
+
+func (h *SessionHandle) CancelRequest() {
+	if r := h.streamRequest; r != nil {
+		h.streamRequest = nil
+		r.callback = nil
+		h.session.conn.CancelStreamRequest(&r.transport)
+		if r.stream != nil {
+			_ = r.stream.Close()
+		}
+	}
 }
 
 func (h *SessionHandle) tryCreateStream(request *streamRequest) error {
@@ -91,6 +106,9 @@ func newClientSession(conn *core.Session, pool *SessionPool, key quic.SessionAli
 		sessionAliasKey:    key,
 		sessionPool:        pool,
 		cryptoConfigHandle: handle,
+	}
+	if pool != nil {
+		s.runner = pool.Runner
 	}
 	s.h3.ControlStreamVisitor = s
 	return s
@@ -189,7 +207,6 @@ func (s *Session) GetAcceptCHViaALPS(schemeHostPort url.SchemeHostPort) string {
 func (s *Session) OnApplicationState(data []byte) { s.conn.SetApplicationState(data) }
 
 func (s *Session) onConnectionClosed() {
-	<-s.conn.Done()
 	s.mu.Lock()
 	if s.err == nil {
 		s.err = protocolError(s.conn.Err())
@@ -206,34 +223,33 @@ func (s *Session) onConnectionClosed() {
 		return true
 	})
 
-	// The transport can stop before its next turn. Detached handles
-	// may still have InvokeCallbacksOnClose queued alongside stale
-	// header notifications. Run them after all streams have closed.
-	s.runPostedTasks()
 	s.h3.Close()
 	s.mu.Unlock()
-	s.notifyFactoryOfSessionClosed()
-	close(s.done)
+	// InvokeCallbacksOnClose was posted by the streams. Release the
+	// session only after those callbacks have run on the same sequence.
+	s.runner.PostTask(func() {
+		s.notifyFactoryOfSessionClosed()
+		close(s.done)
+	})
 }
 
-// CloseSessionOnError runs the attached stream callbacks before the
-// connection close. The packet loop calls OnConnectionClosed, closes
-// handles and notifies the pool before the Go waiter resumes.
-func (s *Session) closeSessionOnError(netError error, quicError uint32) error {
+// Record the local error for stream callbacks before starting shutdown.
+func (s *Session) closeSessionOnError(netError error, quicError uint32) {
 	s.mu.Lock()
 	if s.err == nil && s.conn.Err() == nil {
 		s.err = netError
 		s.notifyAllStreamsOfError(netError)
+		s.notifyFactoryOfSessionGoingAway()
 	}
 	s.mu.Unlock()
-	err := s.conn.CloseWithQuicError(quicError, "net error")
-	<-s.done
-	return err
+	s.conn.RequestClose(quicError, "net error")
 }
 
 // The transport handles CanOpenNextOutgoingBidirectionalStream, the
 // pending request queue and CancelRequest under its own connection lock.
 func (s *Session) tryCreateStream(request *streamRequest) error {
+	s.mu.Lock()
+	defer s.finishCallbacks()
 	if s.h3.GoAwayReceived {
 		return base.ERR_CONNECTION_CLOSED
 	}
@@ -243,7 +259,14 @@ func (s *Session) tryCreateStream(request *streamRequest) error {
 
 	raw, rv := s.conn.TryCreateStream(&request.transport)
 	if rv == nil {
-		request.stream = s.createOutgoingReliableStreamImpl(raw).createHandle()
+		handle := s.createOutgoingReliableStreamImpl(raw).createHandle()
+		if handle.err != nil {
+			return handle.err
+		}
+		if s.h3.Err != nil {
+			return protocolError(s.h3.Err)
+		}
+		request.onRequestCompleteSuccess(handle)
 		return nil
 	}
 	if rv != base.ERR_IO_PENDING {

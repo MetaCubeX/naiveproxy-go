@@ -26,16 +26,17 @@ DNS `ServerName` for certificate verification and preamble requests.
 
 ## Preamble requests
 
-The [proxy](../../internal/net/tools/naive/naive_proxy.go) assigns dials
-to partitions using the connection ID modulo `InsecureConcurrency`.
-Selection and initial preamble handling run in sequence. Once the actual
-CONNECT has been submitted, the next dial can start. The 32-bit connection
-counter skips live IDs when it wraps.
+The [proxy](../../internal/net/tools/naive/naive_proxy.go) accepts one
+`DialContext` request at a time. It selects a partition using the
+connection ID modulo `InsecureConcurrency`. The 32-bit counter skips live
+IDs when it wraps.
 
 Cleartext HTTP goes straight to CONNECT. On first use of an HTTPS or QUIC
 partition, the [preamble getter](../../internal/net/tools/naive/preamble_getter.go)
-requests the proxy home page. A failed preamble still allows an attempt to
-open the requested tunnel.
+requests the proxy home page. The next dial waits for this initial
+request to finish. A failed preamble still allows the tunnel attempt.
+Once the proxy submits CONNECT, it can accept the next dial while the
+previous tunnel is still connecting.
 
 | Negotiated protocol | First preamble request |
 | --- | --- |
@@ -56,8 +57,9 @@ it keeps resources with the same normalized hostname and effective port,
 preserves query strings, strips fragments and removes duplicates.
 
 Later dials can revisit the home page or a randomly chosen resource.
-Stylesheets and scripts use GET. Supported images use HEAD. A revisit
-can proceed in the background once submitted or queued. For HTTP/1.1,
+Stylesheets and scripts use GET. Supported images use HEAD. The proxy
+starts the revisit before CONNECT and lets it finish in the background.
+For HTTP/1.1,
 the timing of [TLS read-ahead](tls.md#read-ahead-and-reuse) can affect
 whether a preamble connection is reusable.
 
@@ -118,6 +120,9 @@ provides bounded queues and independent read and write deadlines. The
 [relay](../../internal/net/tools/naive/naive_connection.go) processes up
 to 64 KiB at a time. A short write advances the cursor within the current
 frame. The relay finishes any remaining padded bytes before moving on.
+Both directions run on the client's network queue. When a read or write
+would block, the relay saves its position and returns. The application
+or transport resumes that direction when the operation can progress.
 
 On failure, the padding layer reports the payload bytes already written
 and the [I/O adapter](../../internal/net/tools/naive/naive_connection_io.go)

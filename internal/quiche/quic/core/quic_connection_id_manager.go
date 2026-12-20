@@ -23,13 +23,14 @@ func findConnectionIDData(ids []connectionIDData, cid connectionID) *connectionI
 
 type peerIssuedConnectionIDManager struct {
 	limit                    uint
-	retireConnectionIDAlarm  time.Time
+	retireConnectionIDAlarm  quicChromeAlarm
 	active, unused, retiring []connectionIDData
 	recent                   intervalSet
 	retirePrior              uint64
 }
 
-func (m *peerIssuedConnectionIDManager) initialize(server connectionID, limit uint) {
+func (m *peerIssuedConnectionIDManager) initialize(server connectionID, limit uint, factory quicChromiumAlarmFactory, onAlarm func()) {
+	m.retireConnectionIDAlarm = factory.createAlarm(onAlarm)
 	m.limit = limit
 	m.active = append(m.active, connectionIDData{connectionID: server, sequenceNumber: 0})
 	m.recent.add(0, 1)
@@ -55,8 +56,8 @@ func (m *peerIssuedConnectionIDManager) prepareToRetireConnectionIDPriorTo(retir
 			keep = append(keep, data)
 		} else {
 			m.retiring = append(m.retiring, data)
-			if m.retireConnectionIDAlarm.IsZero() {
-				m.retireConnectionIDAlarm = time.Now()
+			if !m.retireConnectionIDAlarm.isSet() {
+				m.retireConnectionIDAlarm.set(time.Now())
 			}
 		}
 	}
@@ -81,8 +82,8 @@ func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(f newConnectionID
 
 	if f.sequenceNumber < m.retirePrior {
 		m.retiring = append(m.retiring, connectionIDData{f.connectionID, f.sequenceNumber, f.statelessResetToken})
-		if m.retireConnectionIDAlarm.IsZero() {
-			m.retireConnectionIDAlarm = time.Now()
+		if !m.retireConnectionIDAlarm.isSet() {
+			m.retireConnectionIDAlarm.set(time.Now())
 		}
 		return false, nil
 	}
@@ -120,8 +121,8 @@ func (m *peerIssuedConnectionIDManager) prepareToRetireActiveConnectionID(cid co
 		last := len(m.active) - 1
 		m.active[last] = connectionIDData{}
 		m.active = m.active[:last]
-		if m.retireConnectionIDAlarm.IsZero() {
-			m.retireConnectionIDAlarm = time.Now()
+		if !m.retireConnectionIDAlarm.isSet() {
+			m.retireConnectionIDAlarm.set(time.Now())
 		}
 		return
 	}

@@ -118,7 +118,7 @@ func (j *proofVerifierJob) doVerifyCert(ctx context.Context) error {
 	if j.proof.verifier == nil {
 		return errors.New("naive: missing certificate verifier")
 	}
-	result, err := j.proof.verifier.VerifyCachedCertificateAsync(ctx, j.certificate, j.hostname, j.ocspResponse, j.certSCT, j.proof.certificateTime,
+	result, err := j.proof.verifier.Verify(ctx, j.certificate, j.hostname, j.ocspResponse, j.certSCT, j.proof.certificateTime,
 		func(result cert.CertVerifyResult, err error) {
 			j.result = result
 			j.onIOComplete(ctx, err)

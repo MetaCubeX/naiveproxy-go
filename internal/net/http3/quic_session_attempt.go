@@ -23,14 +23,13 @@ const (
 	attemptConfirmConnection
 )
 
-// The direct pool job owns a single attempt. Go blocks its goroutine while
-// the host dials or verifies the proof. It does not observe the intermediate
-// session_creation_finished_ flag or attach Chromium DNS aliases.
 type sessionAttempt struct {
 	delegate                            *directJob
 	endpoint                            socket.ServiceEndpoint
 	wasAlternativeServiceRecentlyBroken bool
 
+	ctx       context.Context
+	callback  func(error)
 	nextState sessionAttemptState
 	inLoop    bool
 	session   *Session
@@ -44,15 +43,21 @@ func newSessionAttempt(delegate *directJob, endpoint socket.ServiceEndpoint) *se
 	}
 }
 
-func (a *sessionAttempt) start(ctx context.Context) error {
+func (a *sessionAttempt) start(ctx context.Context, done func(error)) error {
 	if a.nextState != attemptNone {
 		panic("QUIC session attempt already started")
 	}
+	a.ctx = ctx
 	a.nextState = attemptCreateSession
-	return a.doLoop(ctx, nil)
+	rv := a.doLoop(nil)
+	if rv != base.ERR_IO_PENDING {
+		return rv
+	}
+	a.callback = done
+	return rv
 }
 
-func (a *sessionAttempt) doLoop(ctx context.Context, rv error) error {
+func (a *sessionAttempt) doLoop(rv error) error {
 	if a.inLoop {
 		panic("recursive QUIC session attempt")
 	}
@@ -69,13 +74,13 @@ func (a *sessionAttempt) doLoop(ctx context.Context, rv error) error {
 		a.nextState = attemptNone
 		switch state {
 		case attemptCreateSession:
-			rv = a.doCreateSession(ctx)
+			rv = a.doCreateSession()
 		case attemptCreateSessionComplete:
 			rv = a.doCreateSessionComplete(rv)
 		case attemptCryptoConnect:
-			rv = a.doCryptoConnect(ctx, rv)
+			rv = a.doCryptoConnect(rv)
 		case attemptConfirmConnection:
-			rv = a.doConfirmConnection(ctx, rv)
+			rv = a.doConfirmConnection(rv)
 		default:
 			panic("invalid QUIC session attempt state")
 		}
@@ -85,14 +90,11 @@ func (a *sessionAttempt) doLoop(ctx context.Context, rv error) error {
 	}
 }
 
-func (a *sessionAttempt) doCreateSession(ctx context.Context) error {
+func (a *sessionAttempt) doCreateSession() error {
 	a.nextState = attemptCreateSessionComplete
-	// DirectJob resolved the only proxy. No stale DNS result or existing
-	// proxy stream can be passed to this direct attempt.
+	// DirectJob has one fresh endpoint and no proxy stream.
 	requireConfirmation := a.wasAlternativeServiceRecentlyBroken
-	var rv error
-	a.session, rv = a.delegate.pool.createSessionSync(ctx, a.delegate.key, requireConfirmation, a.endpoint)
-	return rv
+	return a.delegate.pool.createSessionAsync(a.ctx, a.delegate.key, requireConfirmation, a.endpoint, a.onCreateSessionComplete)
 }
 
 func (a *sessionAttempt) doCreateSessionComplete(rv error) error {
@@ -113,13 +115,13 @@ func (a *sessionAttempt) doCreateSessionComplete(rv error) error {
 	return nil
 }
 
-func (a *sessionAttempt) doCryptoConnect(ctx context.Context, rv error) error {
+func (a *sessionAttempt) doCryptoConnect(rv error) error {
 	if rv != nil {
 		a.resetSession()
 		return rv
 	}
 	a.nextState = attemptConfirmConnection
-	rv = a.session.conn.CryptoConnect(ctx)
+	rv = a.session.conn.CryptoConnect(a.ctx, a.onCryptoConnectComplete)
 	var err *core.ConnectionError
 	if errors.As(a.session.conn.Err(), &err) && err.InternalCode() == core.QUICProofInvalid {
 		return base.ERR_QUIC_HANDSHAKE_FAILED
@@ -127,11 +129,11 @@ func (a *sessionAttempt) doCryptoConnect(ctx context.Context, rv error) error {
 	return rv
 }
 
-func (a *sessionAttempt) doConfirmConnection(ctx context.Context, rv error) error {
+func (a *sessionAttempt) doConfirmConnection(rv error) error {
 	// The host exposes one network. The pool serializes attempts per key
 	// and never aliases a different proxy by IP or certificate.
 	if rv == nil {
-		rv = ctx.Err()
+		rv = a.ctx.Err()
 	}
 	if rv != nil {
 		a.resetSession()
@@ -144,13 +146,42 @@ func (a *sessionAttempt) doConfirmConnection(ctx context.Context, rv error) erro
 	return nil
 }
 
+func (a *sessionAttempt) onCreateSessionComplete(session *Session, rv error) {
+	if a.nextState != attemptCreateSessionComplete {
+		panic("unexpected QUIC session creation callback")
+	}
+	if rv == nil {
+		a.session = session
+	}
+	rv = a.doLoop(rv)
+	a.maybeInvokeCallback(rv)
+}
+
+func (a *sessionAttempt) onCryptoConnectComplete(rv error) {
+	// A close before handshake completion can invalidate the session.
+	if a.session == nil {
+		return
+	}
+	if a.nextState != attemptConfirmConnection {
+		panic("unexpected QUIC handshake callback")
+	}
+	rv = a.doLoop(rv)
+	a.maybeInvokeCallback(rv)
+}
+
+func (a *sessionAttempt) maybeInvokeCallback(rv error) {
+	if rv != base.ERR_IO_PENDING && a.callback != nil {
+		callback := a.callback
+		a.callback = nil
+		callback(rv)
+	}
+}
+
 func (a *sessionAttempt) resetSession() {
 	if a.session == nil {
 		panic("missing QUIC session")
 	}
-	// Errors retain the connection details. The Go owner also joins
-	// the reader and the application close callback before returning.
 	session := a.session
 	a.session = nil
-	_ = session.Close()
+	session.closeSessionOnError(base.ERR_ABORTED, core.QUICConnectionCancelled)
 }

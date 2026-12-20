@@ -23,7 +23,7 @@ func fixedVerificationTime(at time.Time) func() time.Time {
 func (v *Verifier) VerifyCachedCertificate(ctx context.Context, cert *X509Certificate, hostname string,
 	ocspResponse, sctList []byte, now time.Time) (CertVerifyResult, error) {
 	done := make(chan cachedResult, 1)
-	result, err := v.VerifyCachedCertificateAsync(ctx, cert, hostname, ocspResponse, sctList, fixedVerificationTime(now),
+	result, err := v.Verify(ctx, cert, hostname, ocspResponse, sctList, fixedVerificationTime(now),
 		func(result CertVerifyResult, err error) { done <- cachedResult{err, result} })
 	if err != base.ERR_IO_PENDING {
 		return result, err
@@ -57,10 +57,10 @@ func TestIncompleteVerificationNeverReportsGoodOCSP(t *testing.T) {
 	check(result, err, context.Canceled)
 	result, err = v.VerifyCachedCertificate(context.Background(), nil, "proxy.example", nil, nil, now)
 	check(result, err, base.ERR_CERT_INVALID)
-	result, err = v.VerifyCachedCertificateAsync(context.Background(), cert, "proxy.example", nil, nil, fixedVerificationTime(now), nil)
+	result, err = v.Verify(context.Background(), cert, "proxy.example", nil, nil, fixedVerificationTime(now), nil)
 	check(result, err, base.ERR_INVALID_ARGUMENT)
 	done := make(chan error, 1)
-	result, err = v.VerifyCachedCertificateAsync(context.Background(), cert, "proxy.example", nil, nil, fixedVerificationTime(now),
+	result, err = v.Verify(context.Background(), cert, "proxy.example", nil, nil, fixedVerificationTime(now),
 		func(_ CertVerifyResult, err error) { done <- err })
 	check(result, err, base.ERR_IO_PENDING)
 	if err := <-done; err != nil {

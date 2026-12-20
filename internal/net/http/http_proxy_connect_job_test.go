@@ -32,7 +32,7 @@ type jobTransport struct {
 	connect func(context.Context) (ssl.ClientSocket, error)
 }
 
-func (t *jobTransport) ConnectSSL(ctx context.Context, _ *socket.ConnectState, _ *ssl.ClientContext, _ socket.SSLSocketParams) (ssl.ClientSocket, error) {
+func (t *jobTransport) ConnectSSL(ctx context.Context, _ *socket.ConnectState, _ *ssl.ClientContext, _ socket.SSLSocketParams, _ func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
 	return t.connect(ctx)
 }
 
@@ -71,13 +71,13 @@ type testNetwork struct {
 }
 
 func newTestNetwork(chain base.ProxyChain, transport ClientSocketFactory) *testNetwork {
-	return &testNetwork{NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Chain: chain, ClientSocketFactory: transport}), base.CreateTransient()}
+	return &testNetwork{NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: chain, ClientSocketFactory: transport}), base.CreateTransient()}
 }
 
 // Exercise both pool lookups and acquire a real stream. Stop before sending HEADERS.
-func acquire(ctx context.Context, s *testNetwork, queued func()) (net.Conn, spdy.ClientStream, error) {
+func acquire(ctx context.Context, s *testNetwork) (net.Conn, spdy.ClientStream, error) {
 	params := s.createProxyParams(base.HostPortPair{}, s.Chain.Length()-1, s.networkAnonymizationKey)
-	job := newHTTPProxyConnectJob(s.NetworkSession, params, nil, queued)
+	job := newHTTPProxyConnectJob(s.NetworkSession, params, nil)
 	job.Context = ctx
 	defer job.ResetTimer(0)
 	if err := job.doBeginConnect(); err != nil {
@@ -99,10 +99,10 @@ func acquire(ctx context.Context, s *testNetwork, queued func()) (net.Conn, spdy
 	return job.nestedSocket, nil, nil
 }
 
-func acquireAsync(ctx context.Context, s *testNetwork, queued func()) <-chan acquired {
+func acquireAsync(ctx context.Context, s *testNetwork) <-chan acquired {
 	done := make(chan acquired, 1)
 	go func() {
-		c, e, err := acquire(ctx, s, queued)
+		c, e, err := acquire(ctx, s)
 		done <- acquired{c, e, err}
 	}()
 	return done
@@ -119,9 +119,14 @@ func TestNestedSSLSocketOnTransportError(t *testing.T) {
 	p := newTestNetwork(testChain(base.SchemeHTTPS, 443), transport)
 	defer p.Close()
 	dst := url.SchemeHostPort{Scheme: "http", Host: "target.test", Port: 443}
-	conn, err := p.connect(context.Background(), dst, p.networkAnonymizationKey, nil, nil)
+	conn, err := p.connect(context.Background(), dst, p.networkAnonymizationKey, nil)
 	if conn != nil || !errors.Is(err, base.ERR_PROXY_CERTIFICATE_INVALID) || !errors.Is(err, base.ERR_CERT_AUTHORITY_INVALID) {
 		t.Fatalf("unexpected certificate failure %v %v", conn, err)
+	}
+	select {
+	case <-sock.done:
+	case <-time.After(time.Second):
+		t.Fatal("failed transport was not closed")
 	}
 	if sock.closed.Load() != 1 || sock.prefaces.Load() != 0 {
 		t.Fatalf("closed %d times, sent %d prefaces", sock.closed.Load(), sock.prefaces.Load())
@@ -159,9 +164,9 @@ func TestParallelTLSJobs(t *testing.T) {
 				sockets[i].protocol = protocol
 				return &sockets[i], nil
 			}
-			slow := acquireAsync(ctx, pool, nil)
+			slow := acquireAsync(ctx, pool)
 			<-started
-			fast, stream, err := acquire(ctx, pool, nil)
+			fast, stream, err := acquire(ctx, pool)
 			close(unblock)
 			first := <-slow
 			if err != nil || first.err != nil || calls.Load() != 2 {
@@ -177,6 +182,11 @@ func TestParallelTLSJobs(t *testing.T) {
 			}
 			if stream == nil || first.stream == nil || first.stream == stream {
 				t.Fatal("expected two independent streams")
+			}
+			select {
+			case <-sockets[0].done:
+			case <-ctx.Done():
+				t.Fatal("redundant transport was not closed")
 			}
 			if sockets[0].closed.Load() != 1 || sockets[1].closed.Load() != 0 {
 				t.Fatal("wrong TLS connection discarded after second pool check")
@@ -202,6 +212,8 @@ func TestParallelTLSJobs(t *testing.T) {
 
 func TestAuthChallengeStopsConnectTimer(t *testing.T) {
 	var j httpProxyConnectJob
+	j.Runner = testutil.NewTaskRunner()
+	defer j.Runner.Close()
 	ctx := context.Background()
 	j.Context = ctx
 	j.ResetTimer(time.Minute)
@@ -221,7 +233,15 @@ type pendingTLSJob struct {
 	unblock chan struct{}
 }
 
-func (t *pendingTLSJob) ConnectSSL(ctx context.Context, _ *socket.ConnectState, _ *ssl.ClientContext, params socket.SSLSocketParams) (ssl.ClientSocket, error) {
+func (t *pendingTLSJob) ConnectSSL(ctx context.Context, _ *socket.ConnectState, client *ssl.ClientContext, params socket.SSLSocketParams, done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
+	go func() {
+		conn, err := t.connect(ctx, params)
+		client.Runner.PostTask(func() { done(conn, err) })
+	}()
+	return nil, base.ERR_IO_PENDING
+}
+
+func (t *pendingTLSJob) connect(ctx context.Context, params socket.SSLSocketParams) (ssl.ClientSocket, error) {
 	select {
 	case t.started <- params:
 	case <-ctx.Done():
@@ -239,14 +259,14 @@ func TestNetworkKeyRotationDuringTLSJob(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	transport := &pendingTLSJob{started: make(chan socket.SSLSocketParams), unblock: make(chan struct{})}
-	s := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Chain: testChain(base.SchemeHTTPS, 443), ClientSocketFactory: transport})
+	s := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: testChain(base.SchemeHTTPS, 443), ClientSocketFactory: transport})
 	defer s.Close()
 	endpoint := url.SchemeHostPort{Scheme: "http", Host: "example.test", Port: 443}
 	result := make(chan error, 2)
 	old, newKey := base.CreateTransient(), base.CreateTransient()
 	for _, key := range []base.NetworkAnonymizationKey{old, newKey} {
 		go func(key base.NetworkAnonymizationKey) {
-			_, err := s.connect(ctx, endpoint, key, nil, nil)
+			_, err := s.connect(ctx, endpoint, key, nil)
 			result <- err
 		}(key)
 		select {
@@ -268,7 +288,21 @@ func TestNetworkKeyRotationDuringTLSJob(t *testing.T) {
 		}
 	}
 	s.Close()
-	if _, err := s.connect(ctx, endpoint, old, nil, nil); !errors.Is(err, net.ErrClosed) {
+	if _, err := s.connect(ctx, endpoint, old, nil); !errors.Is(err, net.ErrClosed) {
 		t.Fatal("late TLS job accepted after shutdown", err)
 	}
+}
+
+func (s *NetworkSession) connect(ctx context.Context, endpoint url.SchemeHostPort, key base.NetworkAnonymizationKey, state *socket.ConnectState) (conn socket.StreamSocket, rv error) {
+	done := make(chan struct{})
+	if !s.Runner.PostTask(func() {
+		s.startConnect(ctx, endpoint, key, state, func(c socket.StreamSocket, err error) {
+			conn, rv = c, err
+			close(done)
+		})
+	}) {
+		return nil, net.ErrClosed
+	}
+	<-done
+	return conn, rv
 }

@@ -608,11 +608,12 @@ func (conn *quicConnection) maybeSendInResponseToPacket(now time.Time) error {
 
 func (conn *quicConnection) replaceInitialServerConnectionID(newServerConnectionID connectionID) {
 	if newServerConnectionID.isEmpty() {
+		conn.peerIssuedCIDManager.retireConnectionIDAlarm.cancel()
 		conn.peerIssuedCIDManager = peerIssuedConnectionIDManager{}
 	} else if conn.peerIssuedCIDManager.limit != 0 {
 		conn.peerIssuedCIDManager.replaceConnectionID(conn.creator.serverID, newServerConnectionID)
 	} else {
-		conn.peerIssuedCIDManager.initialize(newServerConnectionID, minNumOfActiveConnectionIDs)
+		conn.peerIssuedCIDManager.initialize(newServerConnectionID, minNumOfActiveConnectionIDs, conn.alarmFactory, conn.visitor.onRetireConnectionIDAlarm)
 	}
 	conn.creator.setServerConnectionID(newServerConnectionID)
 }

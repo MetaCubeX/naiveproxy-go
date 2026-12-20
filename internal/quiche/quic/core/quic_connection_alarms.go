@@ -51,17 +51,28 @@ func (conn *quicConnection) alarmDeadlines() [alarmSlotCount]time.Time {
 	}
 }
 
-// QuicAlarmMultiplexer keeps the two platform deadlines independent.
-// Session.run waits for the earlier of the two on a single Go timer.
+// Both underlying alarms invoke FireAlarms. Arming an immediate wake-up
+// leaves an existing later task in its original position on the sequence.
 type alarmMultiplexer struct {
-	nowAlarm, laterAlarm time.Time
+	nowAlarm, laterAlarm quicChromeAlarm
+	permanentlyCancelled bool
+}
+
+func newAlarmMultiplexer(factory quicChromiumAlarmFactory, fireAlarms func()) alarmMultiplexer {
+	return alarmMultiplexer{
+		nowAlarm:   factory.createAlarm(fireAlarms),
+		laterAlarm: factory.createAlarm(fireAlarms),
+	}
 }
 
 // The underlying alarm uses quic_multiplexer_alarm_granularity_us,
 // separate from the granularity used to update an individual slot.
 const multiplexerAlarmGranularity = 1000 * time.Microsecond
 
-func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time, deadlines [alarmSlotCount]time.Time) time.Time {
+func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time, deadlines [alarmSlotCount]time.Time) {
+	if m.permanentlyCancelled {
+		return
+	}
 	scheduleNow := false
 	var laterDeadline time.Time
 	for _, deadline := range deadlines {
@@ -74,52 +85,30 @@ func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time, deadlines [
 			laterDeadline = earlier(laterDeadline, deadline)
 		}
 	}
-	if scheduleNow && m.nowAlarm.IsZero() {
-		m.nowAlarm = now
+	if scheduleNow && !m.nowAlarm.isSet() {
+		m.nowAlarm.set(now)
 	}
-	if !scheduleNow {
-		m.nowAlarm = time.Time{}
+	if !scheduleNow && m.nowAlarm.isSet() {
+		m.nowAlarm.cancel()
 	}
-	updateAlarm(&m.laterAlarm, laterDeadline, multiplexerAlarmGranularity)
-	return earlier(m.nowAlarm, m.laterAlarm)
+	if !laterDeadline.IsZero() {
+		m.laterAlarm.update(laterDeadline, multiplexerAlarmGranularity)
+	} else {
+		m.laterAlarm.cancel()
+	}
 }
 
-// QuicAlarm::Fire clears the firing alarm before invoking the delegate.
-// A retained deadline may fire early, in which case FireAlarms finds no
-// expired slots and the next reschedule arms the remaining delay.
-func (m *alarmMultiplexer) fire(now time.Time) bool {
-	if expired(m.nowAlarm, now) {
-		m.nowAlarm = time.Time{}
-		return true
-	}
-	if expired(m.laterAlarm, now) {
-		m.laterAlarm = time.Time{}
-		return true
-	}
-	return false
-}
-
-func (conn *quicConnection) nextAlarmForWriter(alarms *alarmMultiplexer, now time.Time, writeBlocked bool, retryAt time.Time) time.Time {
-	deadlines := conn.alarmDeadlines()
-	if writeBlocked {
-		// QuicConnection::OnCanWrite sends any overdue ACKs after the
-		// writer unblocks. An expired ACK or pacing deadline must not
-		// spin the protocol loop during an ENOBUFS backoff.
-		deadlines[sendSlot], deadlines[ackSlot] = time.Time{}, time.Time{}
-	}
-	at := alarms.rescheduleUnderlyingAlarms(now, deadlines)
-	at = earlier(at, conn.peerIssuedCIDManager.retireConnectionIDAlarm)
-	if writeBlocked {
-		return earlier(at, retryAt)
-	}
-	return at
+func (m *alarmMultiplexer) cancelAllAlarms() {
+	m.permanentlyCancelled = true
+	m.nowAlarm.permanentCancel()
+	m.laterAlarm.permanentCancel()
 }
 
 // QuicAlarmMultiplexer::FireAlarms collects expired slots, then invokes
 // their callbacks in deadline order. An earlier callback can cancel a later
 // slot, e.g. a loss timeout can remove the last in-flight packet.
 func (conn *quicConnection) fireAlarms(now time.Time, writer *chromiumPacketWriter, dst []byte) error {
-	if conn.err != nil {
+	if conn.alarms.permanentlyCancelled || conn.err != nil {
 		return nil
 	}
 	deadlines := conn.alarmDeadlines()
@@ -178,17 +167,6 @@ func (conn *quicConnection) fireAlarm(slot alarmSlot, now time.Time, writer *chr
 	case pingSlot:
 		conn.pingManager.alarm = time.Time{}
 		return conn.pingManager.onAlarm(writer, dst, now)
-	}
-	return nil
-}
-
-func (conn *quicConnection) firePendingAlarms(now time.Time, alarms *alarmMultiplexer) error {
-	// RetirePeerIssuedConnectionIdAlarm runs outside the multiplexer.
-	if expired(conn.peerIssuedCIDManager.retireConnectionIDAlarm, now) {
-		conn.onPeerIssuedConnectionIDRetired()
-	}
-	if alarms.fire(now) {
-		return conn.fireAlarms(now, conn.writer, conn.writer.buffer[:])
 	}
 	return nil
 }

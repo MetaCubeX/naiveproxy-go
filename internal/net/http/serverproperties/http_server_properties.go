@@ -5,7 +5,6 @@
 package serverproperties
 
 import (
-	"sync"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
@@ -70,7 +69,6 @@ func (m serverInfoMap) eraseIfEmpty(it *base.LRUEntry[serverInfoMapKey, serverIn
 // ServerProperties is shared by the HTTP/2 and QUIC pools of one network
 // session. The outbound uses HTTPS origins and no persistent preferences.
 type ServerProperties struct {
-	mu                        sync.Mutex
 	serverInfoMap             serverInfoMap
 	serversRequiringHTTP11    *base.LRUCache[serverInfoMapKey, struct{}]
 	brokenAlternativeServices brokenAlternativeServices
@@ -85,8 +83,6 @@ func NewServerProperties() *ServerProperties {
 }
 
 func (p *ServerProperties) RequiresHTTP11(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.serversRequiringHTTP11.Empty() {
 		return false
 	}
@@ -94,8 +90,6 @@ func (p *ServerProperties) RequiresHTTP11(server url.SchemeHostPort, key netbase
 }
 
 func (p *ServerProperties) SetHTTP11Required(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.setHTTP11RequiredInternal(normalizeSchemeHostPort(server), key)
 }
 
@@ -106,38 +100,26 @@ func (p *ServerProperties) MaybeForceHTTP11(server url.SchemeHostPort, key netba
 }
 
 func (p *ServerProperties) MarkAlternativeServiceRecentlyBroken(service netbase.HostPortPair, key netbase.NetworkAnonymizationKey) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.brokenAlternativeServices.markRecentlyBroken(brokenAlternativeService{service, key})
 }
 
 func (p *ServerProperties) WasAlternativeServiceRecentlyBroken(service netbase.HostPortPair, key netbase.NetworkAnonymizationKey) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	return p.brokenAlternativeServices.wasRecentlyBroken(brokenAlternativeService{service, key})
 }
 
 func (p *ServerProperties) ConfirmAlternativeService(service netbase.HostPortPair, key netbase.NetworkAnonymizationKey) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.brokenAlternativeServices.confirm(brokenAlternativeService{service, key})
 }
 
 func (p *ServerProperties) SetServerNetworkStats(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey, stats ServerNetworkStats) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.setServerNetworkStatsInternal(normalizeSchemeHostPort(server), key, stats)
 }
 
 func (p *ServerProperties) ClearServerNetworkStats(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.clearServerNetworkStatsInternal(normalizeSchemeHostPort(server), key)
 }
 
 func (p *ServerProperties) GetServerNetworkStats(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey) *ServerNetworkStats {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	return p.getServerNetworkStatsInternal(normalizeSchemeHostPort(server), key)
 }
 

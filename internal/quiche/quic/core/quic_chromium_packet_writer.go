@@ -9,6 +9,7 @@ import (
 	"net"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
@@ -22,7 +23,8 @@ type chromiumPacketWriter struct {
 	buffer     [maxOutgoingPacketSize]byte
 	packet     []byte
 	retryCount int32
-	retryAt    time.Time
+	retryTimer chromium.OneShotTimer
+	runner     *chromium.SingleThreadTaskRunner
 	pending    chan []byte
 	completed  chan datagramWrite
 
@@ -36,16 +38,17 @@ type datagramWrite struct {
 
 // net.Conn.Write can block. Its single worker models Chromium's
 // ERR_IO_PENDING completion without a goroutine per datagram.
-func newChromiumPacketWriter(udp net.Conn) *chromiumPacketWriter {
-	w := &chromiumPacketWriter{pending: make(chan []byte, 1), completed: make(chan datagramWrite, 1)}
-	go w.writePackets(udp)
+func newChromiumPacketWriter(udp net.Conn, runner *chromium.SingleThreadTaskRunner, wake func()) *chromiumPacketWriter {
+	w := &chromiumPacketWriter{runner: runner, pending: make(chan []byte, 1), completed: make(chan datagramWrite, 1)}
+	go w.writePackets(udp, wake)
 	return w
 }
 
-func (w *chromiumPacketWriter) writePackets(udp net.Conn) {
+func (w *chromiumPacketWriter) writePackets(udp net.Conn, wake func()) {
 	defer close(w.completed)
 	for packet := range w.pending {
 		w.completed <- writePacketToSocketImpl(udp, packet)
+		wake()
 	}
 }
 
@@ -81,13 +84,12 @@ func (w *chromiumPacketWriter) writePacket(packet []byte) {
 }
 
 func (w *chromiumPacketWriter) retryPacketAfterNoBuffers() {
-	w.retryAt = time.Time{}
 	w.pending <- w.packet
 }
 
 func (w *chromiumPacketWriter) isWriteBlocked() bool { return w.forceWriteBlocked || w.packet != nil }
 
-func (w *chromiumPacketWriter) maybeRetryAfterWriteError(err error, packet []byte, now time.Time) bool {
+func (w *chromiumPacketWriter) maybeRetryAfterWriteError(err error, packet []byte) bool {
 	if base.MapSystemError(err) != base.ERR_NO_BUFFER_SPACE {
 		return false
 	}
@@ -95,7 +97,11 @@ func (w *chromiumPacketWriter) maybeRetryAfterWriteError(err error, packet []byt
 		return false
 	}
 	w.packet = packet
-	w.retryAt = now.Add(time.Millisecond << w.retryCount)
+	// The final CONNECTION_CLOSE is written after the runner detaches.
+	// A failed close datagram cannot be resubmitted on a later turn.
+	if w.runner != nil {
+		w.retryTimer.Start(w.runner, time.Millisecond<<w.retryCount, w.retryPacketAfterNoBuffers)
+	}
 	w.retryCount++
 	return true
 }
@@ -112,18 +118,17 @@ func writePacketToSocketImpl(udp net.Conn, packet []byte) datagramWrite {
 // Complete its bounded write synchronously before closing the socket.
 func (w *chromiumPacketWriter) writePacketToSocket(udp net.Conn, packet []byte) error {
 	w.packet = packet
-	w.retryAt = time.Time{}
+	w.retryTimer.Stop()
 	return w.onWriteComplete(writePacketToSocketImpl(udp, packet))
 }
 
 func (w *chromiumPacketWriter) onWriteComplete(result datagramWrite) error {
 	packet := w.packet
 	w.packet = nil
-	if result.err != nil && result.n == 0 && w.maybeRetryAfterWriteError(result.err, packet, time.Now()) {
+	if result.err != nil && result.n == 0 && w.maybeRetryAfterWriteError(result.err, packet) {
 		return nil
 	}
 	w.retryCount = 0
-	w.retryAt = time.Time{}
 	return result.err
 }
 
@@ -132,7 +137,7 @@ func (w *chromiumPacketWriter) onWriteComplete(result datagramWrite) error {
 // blocking the protocol loop on an outstanding send or ENOBUFS backoff.
 func (conn *quicConnection) takeWriteCompletion() {
 	writer := conn.writer
-	if writer == nil || writer.forceWriteBlocked || writer.packet == nil || !writer.retryAt.IsZero() {
+	if writer == nil || writer.forceWriteBlocked || writer.packet == nil || writer.retryTimer.IsRunning() {
 		return
 	}
 	// A newly promoted writer must run its first OnWriteUnblocked on

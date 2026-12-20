@@ -6,7 +6,6 @@ package socket
 
 import (
 	"context"
-	"sync/atomic"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
@@ -17,7 +16,8 @@ type StreamSocket interface {
 	IsConnectedAndIdle() bool
 }
 
-type ConnectFunc func(context.Context, *ConnectState) (StreamSocket, error)
+type ConnectCallback func(StreamSocket, error)
+type ConnectFunc func(context.Context, *ConnectState, ConnectCallback)
 
 // One owner initializes and releases a handle. An asynchronous completion
 // transfers ownership of its socket to the callback. CancelRequest returns
@@ -25,11 +25,9 @@ type ConnectFunc func(context.Context, *ConnectState) (StreamSocket, error)
 type ClientSocketHandle struct {
 	initialized bool
 	Socket      StreamSocket
-	// An asynchronous failure can clear the pool while its caller is
-	// trying to cancel. All other pending state is protected by pool.mu.
-	pool     atomic.Pointer[Pool]
-	group    *group
-	callback func(error)
+	pool        *Pool
+	group       *group
+	callback    func(error)
 }
 
 func (h *ClientSocketHandle) passSocket() StreamSocket {
@@ -38,7 +36,7 @@ func (h *ClientSocketHandle) passSocket() StreamSocket {
 	return socket
 }
 
-func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, priority spdy.Priority, respectLimits bool, connect ConnectFunc, onQueued func(), callback func(error)) error {
+func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, priority spdy.Priority, respectLimits bool, connect ConnectFunc, callback func(error)) error {
 	if !id.destination.IsValid() {
 		panic("invalid socket group destination")
 	}
@@ -47,11 +45,9 @@ func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, p
 	}
 	h.Reset()
 
-	// The pool must not post a completion between RequestSocket and
-	// registration of the caller's callback.
-	pool.mu.Lock()
-	h.pool.Store(pool)
-	rv, stalled := pool.requestSocket(id, &Request{
+	// A posted result cannot overtake callback registration on this sequence.
+	h.pool = pool
+	rv := pool.requestSocket(id, &Request{
 		handle: h, priority: priority, respectLimits: respectLimits, ctx: ctx, connect: connect,
 	})
 	if rv == base.ERR_IO_PENDING {
@@ -59,23 +55,14 @@ func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, p
 	} else {
 		h.handleInitCompletion(rv)
 	}
-	pool.unlock()
-	if stalled && onQueued != nil {
-		onQueued()
-	}
+	pool.closeRetiredSockets()
 	return rv
 }
 
-// CancelRequest may race the asynchronous completion after Init returns.
-// When cancellation loses, wait for the callback before reusing the handle.
+// CancelRequest and completion run on the same sequence. A callback
+// already in the queue can still be invalidated before it runs.
 func (h *ClientSocketHandle) CancelRequest(cancelConnectJob bool) bool {
-	p := h.pool.Load()
-	if p == nil {
-		return false
-	}
-	p.mu.Lock()
-	defer p.unlock()
-	if h.pool.Load() != p || h.initialized {
+	if h.pool == nil || h.initialized {
 		return false
 	}
 	return h.resetInternal(true, cancelConnectJob)
@@ -84,17 +71,12 @@ func (h *ClientSocketHandle) CancelRequest(cancelConnectJob bool) bool {
 // NaiveConnection disconnects the socket before releasing it. A preamble
 // may instead return a connected socket for another Start on the same key.
 func (h *ClientSocketHandle) Reset() {
-	if p := h.pool.Load(); p != nil {
-		p.mu.Lock()
-		if h.pool.Load() == p {
-			h.resetInternal(true, false)
-		}
-		p.unlock()
+	if h.pool != nil {
+		h.resetInternal(true, false)
 	}
 }
 
-// onIOComplete consumes the pending callback before committing the result.
-// The pool runs the returned callback after unlocking so it can reuse h.
+// Commit the result before the callback can reuse this handle.
 func (h *ClientSocketHandle) onIOComplete(result error) func(error) {
 	callback := h.callback
 	h.callback = nil
@@ -119,7 +101,8 @@ func (h *ClientSocketHandle) handleInitCompletion(result error) {
 
 func (h *ClientSocketHandle) resetInternal(cancel, cancelConnectJob bool) bool {
 	canceled := false
-	if pool := h.pool.Load(); pool != nil {
+	pool := h.pool
+	if pool != nil {
 		if h.initialized {
 			if h.Socket != nil {
 				pool.releaseSocket(h.group, h.passSocket(), false)
@@ -132,6 +115,9 @@ func (h *ClientSocketHandle) resetInternal(cancel, cancelConnectJob bool) bool {
 	h.Socket = nil
 	h.group = nil
 	h.callback = nil
-	h.pool.Store(nil)
+	h.pool = nil
+	if pool != nil {
+		pool.closeRetiredSockets()
+	}
 	return canceled
 }

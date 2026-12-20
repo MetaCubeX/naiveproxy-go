@@ -6,7 +6,6 @@ package http
 
 import (
 	"io"
-	"runtime"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/url"
@@ -50,12 +49,13 @@ type streamParser struct {
 	responseBodyLength        int64
 	responseIsKeepAlive       bool
 	hasSeenStatusLine         bool
-	streamSocket              io.ReadWriter
+	streamSocket              base.AsyncStream
+	callback                  func(error)
 	connectionIsReused        bool
 	pendingReadErr            error
 }
 
-func newStreamParser(streamSocket io.ReadWriter, connectionIsReused bool, requestURL url.GURL, method string, readBuffer *base.GrowableIOBuffer) *streamParser {
+func newStreamParser(streamSocket base.AsyncStream, connectionIsReused bool, requestURL url.GURL, method string, readBuffer *base.GrowableIOBuffer) *streamParser {
 	return &streamParser{
 		url:                       requestURL,
 		method:                    method,
@@ -76,7 +76,7 @@ func (p *streamParser) sendRequest(requestLine string, headers RequestHeaders, r
 	// No upload data can be merged with CONNECT.
 	headersIOBuf := base.NewDrainableIOBuffer([]byte(request))
 	p.requestHeaders = &headersIOBuf
-	return p.doLoop(0)
+	return p.doLoop(0, nil)
 }
 
 func (p *streamParser) readResponseHeaders() error {
@@ -92,11 +92,20 @@ func (p *streamParser) readResponseHeaders() error {
 	if result > 0 {
 		p.ioState = parserReadHeadersComplete
 	}
-	return p.doLoop(result)
+	return p.doLoop(result, nil)
 }
 
-func (p *streamParser) doLoop(result int) error {
-	var err error
+func (p *streamParser) onIOComplete(result int, err error) {
+	// A partial host write may complete after its CONNECT was canceled.
+	if p.callback == nil {
+		return
+	}
+	if rv := p.doLoop(result, err); rv != base.ERR_IO_PENDING {
+		p.callback(rv)
+	}
+}
+
+func (p *streamParser) doLoop(result int, err error) error {
 	for {
 		state := p.ioState
 		p.ioState = parserNone
@@ -123,14 +132,14 @@ func (p *streamParser) doLoop(result int) error {
 func (p *streamParser) doSendHeaders() (int, error) {
 	bytesRemaining := p.requestHeaders.BytesRemaining()
 	p.ioState = parserSendHeadersComplete
-	n, err := p.streamSocket.Write(p.requestHeaders.Data()[:bytesRemaining])
-	if err == nil && (n <= 0 || n > bytesRemaining) {
-		return 0, io.ErrShortWrite
-	}
-	return n, err
+	buf := p.requestHeaders.Data()[:bytesRemaining]
+	return p.streamSocket.WriteAsync(buf, p.onIOComplete)
 }
 
 func (p *streamParser) doSendHeadersComplete(result int, err error) error {
+	if err == nil && (result <= 0 || result > p.requestHeaders.BytesRemaining()) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		p.ioState = parserSendRequestComplete
 		return err
@@ -165,23 +174,18 @@ func (p *streamParser) readFromSocket(buf []byte) (int, error) {
 		p.pendingReadErr = nil
 		return 0, err
 	}
-	for {
-		n, err := p.streamSocket.Read(buf)
-		if n < 0 || n > len(buf) {
-			return 0, io.ErrUnexpectedEOF
-		}
-		if n > 0 {
-			p.pendingReadErr = err
-			return n, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		runtime.Gosched()
-	}
+	return p.streamSocket.ReadAsync(buf, p.onIOComplete)
 }
 
 func (p *streamParser) doReadHeadersComplete(result int, readErr error) error {
+	if result < 0 || result > p.readBuf.RemainingCapacity() {
+		result, readErr = 0, io.ErrUnexpectedEOF
+	} else if result > 0 && readErr != nil {
+		p.pendingReadErr, readErr = readErr, nil
+	} else if result == 0 && readErr == nil {
+		p.ioState = parserReadHeaders
+		return nil
+	}
 	rv := p.handleReadHeaderResult(result, readErr)
 	if p.ioState == parserReadHeaders {
 		return rv

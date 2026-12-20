@@ -108,14 +108,13 @@ func runRelay(t *testing.T, typ paddingType, now func() time.Time) (*connection,
 		p.now = now
 		p.nullTicks = time.Time{}
 	}
-	c := &connection{proxy: p, createdAt: p.now(),
-		clientSocket: newClientSocket(), server: newPaddingSocket(peer, typ, serverSide)}
+	c := &connection{proxy: p,
+		clientSocket: newClientSocket(), server: newPaddingSocket(base.HostStream{Conn: peer, Runner: p.session.Runner}, typ, serverSide)}
 	c.serverSocketHandle.Socket = peer
-	p.mu.Lock()
-	p.connectionByID[c.id] = c
-	p.wg.Add(1)
-	c.run(p.onRunComplete)
-	p.mu.Unlock()
+	p.session.Runner.Call(func() {
+		p.connectionByID[c.id] = c
+		p.doRun(c)
+	})
 	return c, peer
 }
 
@@ -209,8 +208,12 @@ func TestRelayReadBudgetAndDeadline(t *testing.T) {
 		t.Fatal(buf, err)
 	}
 	stamp := now()
-	if !c.getLastWriteTime().Equal(stamp) {
-		t.Fatal(c.getLastWriteTime())
+	lastWrite := func() (w time.Time) {
+		c.proxy.session.Runner.Call(func() { w = c.getLastWriteTime() })
+		return
+	}
+	if !lastWrite().Equal(stamp) {
+		t.Fatal(lastWrite())
 	}
 	elapsed.Add(int64(10 * time.Second))
 	if _, err := c.Read(buf[:]); buf[0] != 'b' || err != nil {
@@ -219,16 +222,16 @@ func TestRelayReadBudgetAndDeadline(t *testing.T) {
 	if size := receive(t, peer.reads); size != maxBufferSize {
 		t.Fatal(size)
 	}
-	if !c.getLastWriteTime().Equal(stamp) {
+	if !lastWrite().Equal(stamp) {
 		t.Fatal("application read changed Push timestamp")
 	}
-	c.proxy.cleanUpIdleConnections(stamp.Add(c.proxy.idleTimeout))
+	c.proxy.sweep(stamp.Add(c.proxy.idleTimeout))
 	select {
 	case <-peer.closed:
 		t.Fatal("idle expired at equality")
 	default:
 	}
-	c.proxy.cleanUpIdleConnections(stamp.Add(c.proxy.idleTimeout + time.Microsecond))
+	c.proxy.sweep(stamp.Add(c.proxy.idleTimeout + time.Microsecond))
 	receive(t, peer.closed)
 }
 
@@ -303,9 +306,8 @@ func (e *relayEndpoint) Close() error             { return nil }
 func (e *relayEndpoint) connection(now func() time.Time) *connection {
 	p := &Proxy{now: now}
 	c := newConnection(0, p, base.NetworkAnonymizationKey{})
-	p.wg.Add(1)
 	c.serverSocketHandle.Socket = e
-	c.server = newPaddingSocket(e, paddingNone, serverSide)
+	c.server = inlinePaddingSocket(e, paddingNone, serverSide)
 	return c
 }
 
@@ -382,7 +384,7 @@ func TestRelayPaddingWriteErrorClosesTransportOnce(t *testing.T) {
 	peer.writeErr = io.ErrUnexpectedEOF
 	peer.release <- struct{}{}
 	receive(t, peer.closed)
-	c.workers.Wait()
+	c.proxy.session.Runner.Call(func() {})
 	if n, err := c.Read(make([]byte, 1)); n != 0 || err != peer.writeErr {
 		t.Fatalf("Read after partial padding write = %d, %v", n, err)
 	}

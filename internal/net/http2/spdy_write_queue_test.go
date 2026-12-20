@@ -5,10 +5,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
@@ -16,6 +16,41 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 )
+
+// Wire tests step immediate work by hand. The PING tests use the
+// real timer queue and cancel each check before advancing their clock.
+type manualRunner struct {
+	*chromium.SingleThreadTaskRunner
+	tasks []func()
+}
+
+// Keep the pump stopped. Tests advance immediate and delayed tasks by hand.
+func newManualRunner() *manualRunner {
+	return &manualRunner{SingleThreadTaskRunner: chromium.NewSingleThreadTaskExecutor().TaskRunner()}
+}
+
+func (r *manualRunner) PostTask(f func()) bool {
+	r.tasks = append(r.tasks, f)
+	return true
+}
+func (s *Session) manual() *manualRunner { return s.runner.(*manualRunner) }
+func (s *Session) runNextTask() {
+	r := s.manual()
+	f := r.tasks[0]
+	r.tasks = r.tasks[1:]
+	f()
+}
+func (s *Session) runPostedTasks() {
+	for len(s.manual().tasks) > 0 {
+		s.runNextTask()
+	}
+}
+
+type synchronousFrameSocket struct{ testutil.SSLClientSocket }
+
+func (c *synchronousFrameSocket) WriteAsync(b []byte, _ func(int, error)) (int, error) {
+	return c.Write(b)
+}
 
 type shortFrameConn struct {
 	net.Conn
@@ -40,8 +75,8 @@ func (c *shortFrameConn) Close() error { return nil }
 
 func writeTestSession(t *testing.T, conn net.Conn, window int) *Session {
 	t.Helper()
-	s := &Session{conn: &testutil.SSLClientSocket{Conn: conn}, done: make(chan struct{}), sessionSendWindowSize: window, activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
-	s.writeReady = sync.NewCond(&s.mu)
+	s := &Session{conn: &synchronousFrameSocket{testutil.SSLClientSocket{Conn: conn}}, done: make(chan struct{}), sessionSendWindowSize: window, activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
+	s.runner = newManualRunner()
 	s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
 	s.bufferedSpdyFramer.SetVisitor(s)
 	t.Cleanup(func() { _ = s.Close() })
@@ -68,7 +103,7 @@ func TestDoWriteCompleteConsumesShortWritePrefix(t *testing.T) {
 		stream := queueTestData(s, 1, window, data)
 		pending := stream.pendingSendData
 		s.mu.Lock()
-		s.doWriteLoop()
+		s.doWriteLoop(0, nil)
 		s.mu.Unlock()
 		if s.writeState != writeStateIdle || s.inFlightWrite != nil || s.inFlightWriteFrameSize != 0 || !s.writeQueue.isEmpty() {
 			t.Fatalf("failAt=%d: incomplete write loop", failAt)
@@ -121,7 +156,7 @@ func TestDoWriteCompleteDrainsByNetError(t *testing.T) {
 		s.writeState = writeStateDoWriteComplete
 		s.mu.Lock()
 		s.completeSocketWrite(0, tt.err)
-		s.doWriteLoop()
+		s.doWriteLoop(0, nil)
 		s.mu.Unlock()
 		if s.errorOnClose != tt.err || !bytes.Equal(conn.sent.Bytes(), tt.want) {
 			t.Fatalf("%v: drain error %v, sent %x", tt.err, s.errorOnClose, conn.sent.Bytes())
@@ -188,7 +223,7 @@ func TestRemoveWritesForStreamsAfter(t *testing.T) {
 }
 
 func TestCappedWritesDeferSessionDrain(t *testing.T) {
-	s := writeTestSession(t, &shortFrameConn{}, 100)
+	s := writeTestSession(t, &shortFrameConn{failAt: -1}, 100)
 	s.mu.Lock()
 	for i := 0; i <= sessionMaxQueuedCappedFrames; i++ {
 		s.enqueueSessionWrite(spdy.Highest, decoder.Ping, []byte{0})
@@ -206,6 +241,7 @@ func TestCappedWritesDeferSessionDrain(t *testing.T) {
 	if !deferred {
 		t.Fatal("overflow failed to make session unavailable before deferred close")
 	}
+	s.runPostedTasks()
 	select {
 	case <-s.Done():
 		if !errors.Is(s.Err(), base.ERR_CONNECTION_CLOSED) {
@@ -255,28 +291,32 @@ func TestGoingAwayDetachesPendingAndCreatedStreams(t *testing.T) {
 		t.Fatal("unexpected stream admission")
 	}
 	st := first.ReleaseStream().(*Stream)
-	ready := second.done
-	cancelled.cancelRequest()
+	ready, written := make(chan error, 1), make(chan error, 1)
+	second.callback = func(err error) { ready <- err }
+	st.SetDelegate(&testStreamDelegate{sent: written})
+	cancelled.CancelRequest()
 
 	if len(s.createdStreams) != 1 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Size() != 1 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Front() != second {
 		t.Fatal("cancelling a queued stream changed the reserved slot")
 	}
+	s.mu.Lock()
 	s.OnGoAway(0, decoder.NoError, "")
+	s.mu.Unlock()
 	if len(s.createdStreams) != 0 || s.getNextPendingStreamRequest() != nil || !s.writeQueue.isEmpty() || s.availabilityState != draining {
 		t.Fatal("GOAWAY retained stream requests")
 	}
 	select {
-	case <-st.requestWritten:
-		if st.err != base.ERR_HTTP2_SERVER_REFUSED_STREAM || st.headersSent {
+	case rv := <-written:
+		if rv != st.err || st.err != base.ERR_HTTP2_SERVER_REFUSED_STREAM || st.headersSent {
 			t.Fatalf("unexpected stream result %v", st.err)
 		}
 	default:
 		t.Fatal("created stream not woken")
 	}
 	select {
-	case <-ready:
-		if second.err != base.ERR_HTTP2_SERVER_REFUSED_STREAM || second.stream != nil {
-			t.Fatalf("unexpected pending request result %v", second.err)
+	case rv := <-ready:
+		if rv != base.ERR_HTTP2_SERVER_REFUSED_STREAM || second.stream != nil || second.callback != nil {
+			t.Fatalf("unexpected pending request result %v", rv)
 		}
 	default:
 		t.Fatal("pending request not woken")
@@ -292,22 +332,22 @@ func TestLastStreamActivatesBeforePostedRequest(t *testing.T) {
 	if first.startRequest(s, spdy.DefaultPriority) != nil || next.startRequest(s, spdy.DefaultPriority) != base.ERR_IO_PENDING {
 		t.Fatal("unexpected initial admission")
 	}
+	var result error
+	next.callback = func(rv error) { result = rv }
 	last := first.ReleaseStream().(*Stream)
 	last.sendRequestHeaders(headerblock.New(connectRequest.Headers), moreDataToSend)
 	// PumpWriteLoop is already posted when a new slot appears. It
 	// exhausts the session's IDs before CompleteStreamRequest can run.
 	s.handleSetting(decoder.MaxConcurrentStreams, 2)
-	if len(s.postedWriteTasks) != 1 || next.session != s || !s.pendingCreateStreamQueues[spdy.DefaultPriority].Empty() {
+	if len(s.manual().tasks) != 2 || next.session != s || !s.pendingCreateStreamQueues[spdy.DefaultPriority].Empty() {
 		t.Fatal("request was not posted behind the write")
 	}
-	s.mu.Lock()
-	s.doWriteLoop()
-	s.mu.Unlock()
+	s.runPostedTasks()
 	if s.availabilityState != goingAway || last.streamID != lastStreamID || !last.headersSent {
 		t.Fatal("last HEADERS failed to activate the final stream")
 	}
-	if next.stream != nil || next.err != base.ERR_FAILED {
-		t.Fatalf("posted request acquired a stream %v, error %v", next.stream != nil, next.err)
+	if next.stream != nil || result != base.ERR_FAILED {
+		t.Fatalf("posted request acquired a stream %v, error %v", next.stream != nil, result)
 	}
 }
 
@@ -367,6 +407,8 @@ func TestPostedAdmissionFollowsFinCompletion(t *testing.T) {
 	// CloseWrite issued a FIN before the automatic END_STREAM task ran.
 	// The stream closes during its write callback and releases its slot.
 	st.sendData(nil, noMoreDataToSend)
+	// This fixture consumes the posted write pump by hand.
+	s.manual().tasks = s.manual().tasks[1:]
 	pending, ok := s.writeQueue.dequeue()
 	if !ok {
 		t.Fatal("missing pending write")
@@ -376,18 +418,18 @@ func TestPostedAdmissionFollowsFinCompletion(t *testing.T) {
 	buffer.Consume(size)
 	s.writeState = writeStateDoWriteComplete
 	st.onFrameWriteComplete(decoder.Data, size)
-	if !st.isClosed() || next.stream != nil || len(s.postedWriteTasks) != 2 {
+	if !st.isClosed() || next.stream != nil || len(s.manual().tasks) != 2 {
 		t.Fatal("stream admission ran inside FIN completion")
 	}
-	firstTask := s.postedWriteTasks[0]
-	s.postedWriteTasks[0] = func() {
+	firstTask := s.manual().tasks[0]
+	s.manual().tasks[0] = func() {
 		firstTask()
 		if next.stream != nil {
 			t.Fatal("stream admission ran ahead of the posted write completion")
 		}
 	}
-	s.runPostedWriteTasks()
-	if next.stream == nil || len(s.postedWriteTasks) != 0 {
+	s.runPostedTasks()
+	if next.stream == nil || len(s.manual().tasks) != 0 {
 		t.Fatal("stream admission did not resume after completion")
 	}
 }

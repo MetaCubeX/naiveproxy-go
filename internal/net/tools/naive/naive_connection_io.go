@@ -1,30 +1,16 @@
 // Copyright 2018 The Chromium Authors. All rights reserved.
 // Copyright 2018 klzgrad <kizdiv@gmail.com>. All rights reserved.
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go socket ownership and blocking relay loops for net/tools/naive/naive_connection.cc.
+// Go socket ownership and completion callbacks for net/tools/naive/naive_connection.cc.
 
 package naive
 
 import (
-	"context"
 	"io"
 	"net"
-	"time"
-)
 
-// A posted callback owns the handle. If cancellation loses that race,
-// wait for the callback before disconnecting or releasing the handle.
-func (c *connection) waitForConnect(ctx context.Context, ready <-chan error) error {
-	select {
-	case result := <-ready:
-		return result
-	case <-ctx.Done():
-		if !c.serverSocketHandle.CancelRequest(true) {
-			<-ready
-		}
-		return ctx.Err()
-	}
-}
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
+)
 
 func (c *connection) LocalAddr() net.Addr  { return c.server.transportSocket.LocalAddr() }
 func (c *connection) RemoteAddr() net.Addr { return c.server.transportSocket.RemoteAddr() }
@@ -34,41 +20,30 @@ func (c *connection) Close() error {
 		// The client-side Pull owns the remaining drain and disconnect.
 		return nil
 	}
-	return c.abort(net.ErrClosed)
-}
-
-func (c *connection) abort(reason error) error {
-	err := c.disconnect(reason)
-	c.workers.Wait()
-	return err
-}
-
-// Serialize terminal callbacks from the two goroutines and invalidate
-// both Pulls before the first socket wakes up the opposite direction.
-// DeleteSoon destroys the handle after the owner removes its connection.
-func (c *connection) finishOnce(f func()) {
-	c.closeOnce.Do(func() {
-		defer c.proxy.wg.Done()
-		c.disconnected.Store(true)
-		f()
-		c.serverSocketHandle.Reset()
-	})
-}
-
-// Keep a null time distinct from a write at the creation tick. Each
-// direction has one writer and the cleanup loop reads both independently.
-func (c *connection) setLastWriteTime(to direction, now time.Time) {
-	c.lastWriteTime[to].Store(int64(now.Sub(c.createdAt)) + 1)
-}
-
-func (c *connection) writeTime(side direction) time.Time {
-	stamp := c.lastWriteTime[side].Load()
-	if stamp == 0 {
-		// TimeTicks() is zero on the system clock, not the connection
-		// creation tick. It can be less than one timeout ago after boot.
-		return c.proxy.nullTicks
+	if c.proxy.session != nil {
+		c.proxy.session.Runner.Call(func() { c.disconnect(net.ErrClosed) })
+	} else {
+		c.disconnect(net.ErrClosed)
 	}
-	return c.createdAt.Add(time.Duration(stamp - 1))
+	return nil
+}
+
+// Invalidate outstanding callbacks before disconnecting either endpoint.
+// A blocking host operation can still own a buffer. Drop that reference
+// without returning it to the pool until the host is done with it.
+func (c *connection) finishOnce(f func()) {
+	if c.disconnected {
+		return
+	}
+	c.disconnected = true
+	f()
+	if c.server != nil {
+		c.server.cancelPendingIO()
+	}
+	c.readBuffers = [numDirections]*relayBuffer{}
+	c.writeBuffers = [numDirections]base.DrainableIOBuffer{}
+	c.serverSocketHandle.Disconnect()
+	c.serverSocketHandle.Reset()
 }
 
 // Go can report both a prefix and a terminal error. Never advance
@@ -94,27 +69,40 @@ func writtenPayload(sent, payloadLen int) int {
 }
 
 func (c *connection) write(to direction, data []byte) (int, error) {
-	var n int
-	var err error
 	if to == serverSide {
-		n, err = c.server.write(data)
-	} else {
-		n, err = c.clientSocket.push(data)
+		return c.server.write(data)
 	}
-	return writeResult(len(data), n, err)
+	return c.clientSocket.push(data, c.resumeClientPush)
 }
 
-// Each direction has a worker. The server reads into the same buffer
-// after each Push. The local queue hands over a fresh one on each Pull.
-func (c *connection) relay(from, to direction) {
-	defer c.proxy.wg.Done()
-	defer c.workers.Done()
-	if from == clientSide {
-		err := c.pull(from, to, nil)
-		c.clientSocket.finishWrite(err)
+// Only the Go caller waits on clientSocket.changed. It arms at most one
+// resumption per direction and never calls protocol code under its lock.
+func (c *connection) resumeClientPull() {
+	c.proxy.session.Runner.PostTask(func() { c.pull(clientSide, serverSide) })
+}
+
+func (c *connection) resumeClientPush() {
+	c.proxy.session.Runner.PostTask(func() {
+		n := c.writeBuffers[clientSide].BytesRemaining()
+		_, _ = c.onPushComplete(serverSide, clientSide, n, nil)
+	})
+}
+
+func (c *connection) onServerRead(n int, err error) {
+	c.onPullComplete(serverSide, clientSide, n, err)
+}
+
+func (c *connection) onServerWrite(n int, err error) {
+	_, _ = c.onPushComplete(clientSide, serverSide, n, err)
+}
+
+func (c *connection) onFinishWrite(_ int, err error) {
+	if c.disconnected {
 		return
 	}
-	buf := relayBuffers.Get().(*relayBuffer)
-	defer recycleBuffer(buf)
-	_ = c.pull(from, to, buf)
+	c.finPending = false
+	c.clientSocket.finishWrite(err)
+	if c.errors[serverSide] == io.EOF {
+		c.onPullError(serverSide, clientSide, io.EOF)
+	}
 }

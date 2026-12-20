@@ -88,16 +88,20 @@ func (j *directJob) doAttemptSession(ctx context.Context) error {
 		return base.ERR_DNS_NO_MATCHING_SUPPORTED_ALPN
 	}
 	j.sessionAttempt = newSessionAttempt(j, j.endpoint)
-	return j.sessionAttempt.start(ctx)
+	return j.sessionAttempt.start(ctx, j.onJobComplete)
 }
 
 func (j *directJob) onResolveHostComplete(ctx context.Context, rv error) {
 	j.ioState = directResolveHostComplete
-	rv = j.doLoop(ctx, rv)
+	if rv = j.doLoop(ctx, rv); rv != base.ERR_IO_PENDING {
+		j.onJobComplete(rv)
+	}
+}
 
-	j.pool.mu.Lock()
-	defer j.pool.mu.Unlock()
-	if rv != base.ERR_IO_PENDING && j.callback != nil {
+func (j *directJob) onJobComplete(rv error) {
+	defer close(j.done)
+	defer j.cancel()
+	if j.callback != nil {
 		callback := j.callback
 		j.callback = nil
 		callback(j.pool, j, rv)

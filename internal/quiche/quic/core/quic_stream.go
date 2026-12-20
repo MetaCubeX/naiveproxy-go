@@ -299,9 +299,9 @@ func (st *Stream) onStopSending(code resetStreamError) error {
 	}
 	st.streamError = code
 	notifyClose := st.readSideClosed && !st.writeSideClosed
-	st.session.flusher.bundleControl = true
+	st.session.flusher.bundleControl = st.session.maybeBundleOpportunistically
 	st.maybeSendRSTStream(code, true)
-	st.session.flusher.bundleControl = false
+	st.session.flusher.bundleControl = nil
 	if st.session.err != nil {
 		return st.session.err
 	}
@@ -352,9 +352,9 @@ func (st *Stream) onStreamReset(f quicFrame) error {
 	st.streamError = f.resetStreamError()
 	st.readErr = &StreamError{ID: st.ID(), Code: f.value, Remote: true}
 	st.notifyReadReset()
-	s.flusher.bundleControl = true
+	s.flusher.bundleControl = s.maybeBundleOpportunistically
 	st.closeReadSide()
-	s.flusher.bundleControl = false
+	s.flusher.bundleControl = nil
 	if st.onDataAvailable != nil && s.err == nil {
 		return st.notifyDataAvailable()
 	}
@@ -399,7 +399,7 @@ func (st *Stream) releaseTransportState() {
 	st.directWrite = false
 	st.finOutstanding, st.finLost = false, false
 	signalChannel(&st.readReady)
-	signalChannel(&st.writeReady)
+	st.notifyWriteReady()
 }
 
 func (st *Stream) resetWithError(code resetStreamError) {
@@ -454,7 +454,7 @@ func (st *Stream) closeReadSide() {
 	signalChannel(&st.readReady)
 	if st.writeSideClosed {
 		// A STOP_SENDING may have left the handle's write callback pending.
-		signalChannel(&st.writeReady)
+		st.notifyWriteReady()
 		st.session.onStreamClosed(st.id)
 		st.onClose()
 	}
@@ -465,7 +465,7 @@ func (st *Stream) closeWriteSide() {
 		return
 	}
 	st.writeSideClosed = true
-	signalChannel(&st.writeReady)
+	st.notifyWriteReady()
 	if st.readSideClosed {
 		st.session.onStreamClosed(st.id)
 		st.onClose()

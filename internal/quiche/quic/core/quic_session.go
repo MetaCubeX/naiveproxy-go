@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
@@ -58,11 +59,13 @@ type Session struct {
 	poolActive                  bool
 
 	// Go datagram transport and completion notifications.
-	mu                          sync.Mutex
-	local, remote               net.Addr
-	cancel                      context.CancelFunc
-	closeWatchdog               *time.Timer
-	done, ready, complete, wake chan struct{}
+	mu            sync.Mutex
+	local, remote net.Addr
+	cancel        context.CancelFunc
+	closeWatchdog *time.Timer
+	done          chan struct{}
+	onClosed      func()
+	events        atomic.Pointer[sessionIO]
 }
 
 const expectedUnidirectionalStaticStreams = 3
@@ -88,6 +91,7 @@ func (s *Session) constructSession(config *quicConfig, numExpectedUnidirectional
 func (s *Session) Initialize(application ClientApplication) error {
 	s.application = application
 	s.visitor = s
+	s.alarms = newAlarmMultiplexer(s.alarmFactory, s.onAlarm)
 	s.sent.unacked.setSessionNotifier(s)
 	s.framer.dataProducer = s
 	// The quic_preallocate_unacked_packets flag defaults to zero.
@@ -312,6 +316,14 @@ func (s *Session) onRSTStream(frame quicFrame, now time.Time) error {
 	return stream.onStreamReset(frame)
 }
 
+// OneRTTKeysAvailable reports the TLS state even when the handshake
+// callback opens a stream before returning to the session.
+func (s *Session) OneRTTKeysAvailable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cryptoStream.oneRTTKeysAvailable()
+}
+
 func (s *Session) getHandshakeState() handshakeState {
 	return s.cryptoStream.state
 }
@@ -509,16 +521,10 @@ func (s *Session) writeControlFrame(p *packetBuilder, frame quicFrame, typ trans
 		return false
 	}
 	if p == nil {
-		// Only the first enqueued control frame enters this path immediately.
-		// Consume the permission before dropping mu. Nested writes from the
-		// application must not reacquire its lock.
-		if s.flusher.bundleControl && s.creator.flusherAttached {
-			s.flusher.bundleControl = false
-			if app := s.application; app != nil {
-				s.bundleForReset(app.MaybeBundleOpportunistically)
-			} else {
-				s.packetForBundledData()
-			}
+		// ConsumeRetransmittableControlFrame gives the decoder a chance
+		// to bundle instructions with the first unbuffered control frame.
+		if s.flusher.bundleControl != nil && (s.creator.flusherAttached || s.flusher.depth != 0) {
+			s.bundleControlFrame()
 			if s.err != nil {
 				return false
 			}
@@ -785,12 +791,12 @@ func (s *Session) onFinalByteOffsetReceived(id uint32, offset uint64, now time.T
 		}
 	}
 	delete(s.locallyClosedStreamsHighestOffset, id)
-	s.flusher.bundleControl = true
+	s.flusher.bundleControl = s.maybeBundleOpportunistically
 	s.flowController.addBytesConsumed(diff, now)
 	if s.isIncomingStream(id) {
 		s.ietfStreamIDManager.onStreamClosed(id)
 	}
-	s.flusher.bundleControl = false
+	s.flusher.bundleControl = nil
 	return s.err
 }
 

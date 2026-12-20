@@ -5,11 +5,11 @@
 package http
 
 import (
-	"context"
 	"net"
-	"sync/atomic"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -34,14 +34,17 @@ const (
 )
 
 type httpProxyClientSocket struct {
-	nextState httpProxySocketState
-	request   requestInfo
-	response  responseInfo
-	parserBuf *base.GrowableIOBuffer
-	net.Conn
-	disconnected         atomic.Bool
-	pendingReadErr       atomic.Pointer[error]
+	runner               *chromium.SingleThreadTaskRunner
+	nextState            httpProxySocketState
+	request              requestInfo
+	response             responseInfo
+	parserBuf            *base.GrowableIOBuffer
+	Conn                 net.Conn
+	disconnected         bool
+	pendingReadErr       error
 	httpStreamParser     *streamParser
+	async                base.AsyncStream
+	callback             func(error)
 	endpoint             base.HostPortPair
 	auth                 *authController
 	requestLine          string
@@ -68,38 +71,45 @@ func newHTTPProxyClientSocket(socket net.Conn, endpoint base.HostPortPair, proxy
 	return s
 }
 
-func (s *httpProxyClientSocket) connectContext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	stop := WatchSocket(ctx, s)
-	err := s.connect()
-	stop()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
-}
-
-// The auth cache and delegate complete synchronously. Socket reads and
-// writes resume at the corresponding completion state on this goroutine.
-func (s *httpProxyClientSocket) connect() error {
+func (s *httpProxyClientSocket) connect(stream base.AsyncStream, callback func(error)) error {
 	if s.nextState == httpDone {
 		return nil
 	}
+	s.async = stream
 	s.nextState = httpGenerateAuthToken
-	return s.doLoop(nil)
+	rv := s.doLoop(nil)
+	if rv == base.ERR_IO_PENDING {
+		s.callback = callback
+	}
+	return rv
+}
+
+func (s *httpProxyClientSocket) onIOComplete(rv error) {
+	if s.disconnected {
+		return
+	}
+	if rv = s.doLoop(rv); rv != base.ERR_IO_PENDING {
+		callback := s.callback
+		s.callback = nil
+		callback(rv)
+	}
 }
 
 func (s *httpProxyClientSocket) Close() error {
-	if s.disconnected.Swap(true) {
-		return nil
+	if !s.disconnected {
+		s.disconnected = true
+		s.callback = nil
+		if p := s.httpStreamParser; p != nil {
+			p.callback = nil
+			s.httpStreamParser, s.parserBuf = nil, nil
+		}
+		ssl.Disconnect(s.runner, s.Conn)
 	}
-	return s.Conn.Close()
+	return nil
 }
 
 func (s *httpProxyClientSocket) IsConnected() bool {
-	if s.nextState != httpDone || s.disconnected.Load() {
+	if s.nextState != httpDone || s.disconnected {
 		return false
 	}
 	connected, ok := s.Conn.(interface{ IsConnected() bool })
@@ -107,10 +117,10 @@ func (s *httpProxyClientSocket) IsConnected() bool {
 }
 
 func (s *httpProxyClientSocket) IsConnectedAndIdle() bool {
-	if s.nextState != httpDone || s.disconnected.Load() {
+	if s.nextState != httpDone || s.disconnected {
 		return false
 	}
-	if s.pendingReadErr.Load() != nil {
+	if s.pendingReadErr != nil {
 		return false
 	}
 	// A plain net.Conn cannot portably check unread data without consuming it.
@@ -118,26 +128,35 @@ func (s *httpProxyClientSocket) IsConnectedAndIdle() bool {
 	return ok && idle.IsConnectedAndIdle()
 }
 
-func (s *httpProxyClientSocket) Read(buf []byte) (int, error) {
+func (s *httpProxyClientSocket) LocalAddr() net.Addr  { return s.Conn.LocalAddr() }
+func (s *httpProxyClientSocket) RemoteAddr() net.Addr { return s.Conn.RemoteAddr() }
+
+func (s *httpProxyClientSocket) ReadAsync(buf []byte, done func(int, error)) (int, error) {
 	if !s.checkDone() {
 		return 0, base.ERR_TUNNEL_CONNECTION_FAILED
 	}
-	if err := s.pendingReadErr.Load(); err != nil {
-		if len(buf) == 0 {
-			return 0, nil
-		}
-		if s.pendingReadErr.CompareAndSwap(err, nil) {
-			return 0, *err
-		}
+	if len(buf) == 0 {
+		return 0, nil
 	}
-	return s.Conn.Read(buf)
+	if err := s.pendingReadErr; err != nil {
+		s.pendingReadErr = nil
+		return 0, err
+	}
+	return s.async.ReadAsync(buf, done)
 }
 
-func (s *httpProxyClientSocket) CloseWrite() error {
-	if writer, ok := s.Conn.(interface{ CloseWrite() error }); ok {
-		return writer.CloseWrite()
+func (s *httpProxyClientSocket) WriteAsync(buf []byte, done func(int, error)) (int, error) {
+	if !s.checkDone() {
+		return 0, base.ERR_TUNNEL_CONNECTION_FAILED
 	}
-	return base.ERR_NOT_IMPLEMENTED
+	return s.async.WriteAsync(buf, done)
+}
+
+func (s *httpProxyClientSocket) CloseWriteAsync(done func(int, error)) error {
+	if !s.checkDone() {
+		return base.ERR_TUNNEL_CONNECTION_FAILED
+	}
+	return s.async.CloseWriteAsync(done)
 }
 
 func (s *httpProxyClientSocket) ObserveIdleTransport() {
@@ -232,7 +251,8 @@ func (s *httpProxyClientSocket) doSendRequest() error {
 	}
 	s.parserBuf = new(base.GrowableIOBuffer)
 	// No auth restart reuses a transport in the outbound client.
-	s.httpStreamParser = newStreamParser(s.Conn, false, s.request.url, s.request.method, s.parserBuf)
+	s.httpStreamParser = newStreamParser(s.async, false, s.request.url, s.request.method, s.parserBuf)
+	s.httpStreamParser.callback = s.onIOComplete
 	return s.httpStreamParser.sendRequest(s.requestLine, s.requestHeaders, &s.response)
 }
 
@@ -285,10 +305,7 @@ func (s *httpProxyClientSocket) doProcessResponseCode() error {
 		s.nextState = httpDone
 		// A Go Read can report a transport error with the final header
 		// bytes. Deliver it on the next tunnel read, before reading ahead.
-		if s.httpStreamParser.pendingReadErr != nil {
-			err := s.httpStreamParser.pendingReadErr
-			s.pendingReadErr.Store(&err)
-		}
+		s.pendingReadErr = s.httpStreamParser.pendingReadErr
 		// The successful tunnel no longer needs the parser's header buffer.
 		s.httpStreamParser, s.parserBuf = nil, nil
 		return nil
@@ -301,9 +318,9 @@ func (s *httpProxyClientSocket) doProcessResponseCode() error {
 }
 
 // CheckDone prevents the caller from reading a proxy-auth response body
-// as tunnel data. Close may run on another goroutine after the handoff.
+// as tunnel data.
 func (s *httpProxyClientSocket) checkDone() bool {
-	if s.nextState != httpDone || s.disconnected.Load() {
+	if s.nextState != httpDone || s.disconnected {
 		return false
 	}
 	return true

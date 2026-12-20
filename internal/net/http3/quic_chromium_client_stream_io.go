@@ -5,8 +5,6 @@
 package http3
 
 import (
-	"context"
-
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
@@ -37,61 +35,43 @@ func (c *quicProxyClientSocket) SetPriority(priority spdy.Priority) error {
 	return c.setPriority(core.HttpStreamPriority{Urgency: int32(priority.QuicPriority()), Incremental: spdy.DefaultPriorityIncremental})
 }
 
-func (c *quicProxyClientSocket) SendRequestHeaders(ctx context.Context, headers *common.HttpHeaderBlock, endStream bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (c *quicProxyClientSocket) WriteHeaders(headers *common.HttpHeaderBlock, endStream bool) error {
 	s := c.owner
 	s.mu.Lock()
-	if err := c.streamHandle.writeHeaders(headers, endStream); err != nil {
-		s.finishCallbacks()
-		return err
-	}
-	onQueued := c.onQueued
-	c.onQueued = nil
-	s.mu.Unlock()
-	if onQueued != nil {
-		onQueued()
-	}
-	return nil
+	defer s.finishCallbacks()
+	return c.streamHandle.writeHeaders(headers, endStream)
 }
 
-// ReadInitialHeaders starts the proxy's single header read. The caller
-// may check the result again after returning from the packet loop. Only
-// the original callback can finish a pending read, even after OnError.
-func (c *quicProxyClientSocket) ReadInitialHeaders() (*common.HttpHeaderBlock, error) {
-	c.owner.mu.Lock()
-	defer c.owner.mu.Unlock()
-	if c.response != nil || c.responseErr != nil {
-		return c.response, c.responseErr
+// The owner remains valid after Handle::OnError detaches the live stream.
+func (h *streamHandle) ReadInitialHeaders(done spdy.HeadersCallback) (*common.HttpHeaderBlock, error) {
+	h.owner.mu.Lock()
+	defer h.owner.mu.Unlock()
+	if h.response != nil || h.responseErr != nil {
+		return h.response, h.responseErr
 	}
-	if c.readHeadersPending {
+	if h.readHeadersPending {
+		if h.headersReceived == nil {
+			h.headersReceived = done
+		}
 		return nil, base.ERR_IO_PENDING
 	}
-	response, rv := c.readInitialHeaders()
-	if rv != base.ERR_IO_PENDING {
-		c.completeReadHeaders(response, rv)
+	headers, rv := h.readInitialHeaders()
+	if rv == base.ERR_IO_PENDING {
+		h.headersReceived = done
+	} else {
+		h.response, h.responseErr = headers, rv
 	}
-	return response, rv
+	return headers, rv
 }
 
-func (st *streamHandle) completeReadHeaders(response *common.HttpHeaderBlock, err error) {
-	st.readHeadersPending = false
-	st.response, st.responseErr = response, err
-	close(st.responseReady)
-}
-
-func (c *quicProxyClientSocket) ReadResponse(ctx context.Context) (*common.HttpHeaderBlock, error) {
-	if response, rv := c.ReadInitialHeaders(); rv != base.ERR_IO_PENDING {
-		return response, rv
-	}
-	select {
-	case <-c.responseReady:
-		// Rejoin the network sequence after the callback returns.
-		return c.ReadInitialHeaders()
-	case <-ctx.Done():
-		_ = c.Close()
-		return nil, ctx.Err()
+func (h *streamHandle) completeReadHeaders(response *common.HttpHeaderBlock, err error) {
+	h.readHeadersPending = false
+	h.response, h.responseErr = response, err
+	if done := h.headersReceived; done != nil {
+		h.headersReceived = nil
+		h.owner.mu.Unlock()
+		done(response, err)
+		h.owner.mu.Lock()
 	}
 }
 
@@ -124,9 +104,7 @@ func (st *Stream) onTransportDataAvailable() error {
 	if st.streamClosed {
 		return nil
 	}
-	s.posting = true
 	st.processRead()
-	s.posting = false
 	return s.receiveStreamError()
 }
 

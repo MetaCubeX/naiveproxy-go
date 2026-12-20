@@ -59,7 +59,8 @@ func TestDoReadLoopYieldLimits(t *testing.T) {
 				}
 				return start.Add(20 * time.Millisecond)
 			}
-			if s.doReadLoop(nil) || s.readState != readStateDoRead || s.readBuffer != nil || s.availabilityState == draining {
+			s.doReadLoop(0, nil)
+			if s.readState != readStateDoRead || s.readBuffer != nil || s.availabilityState == draining {
 				t.Fatalf("loop did not yield at a read boundary: %v", s.Err())
 			}
 			if r.reads != tc.wantReads || clockCalls != tc.wantClockCalls {
@@ -101,9 +102,10 @@ func TestPrefacePingClock(t *testing.T) {
 			// state in place until CheckPingStatus runs.
 			check := func() {
 				t.Helper()
-				if s.checkPingStatusTimer == nil || !s.checkPingStatusTimer.Stop() {
+				if !s.checkPingStatusTimer.IsValid() {
 					t.Fatal("missing pending status check")
 				}
+				s.checkPingStatusTimer.CancelTask()
 				s.checkPingStatus(lastCheck)
 				lastCheck = now
 			}
@@ -180,7 +182,9 @@ func (r *readyPipe) wait(t *testing.T, s *Session) func(error) {
 	t.Helper()
 	select {
 	case cb := <-r.pending:
-		return cb
+		return func(err error) {
+			s.runner.PostTask(func() { cb(err) })
+		}
 	case <-s.done:
 		t.Fatalf("ended before ReadIfReady: %v", s.Err())
 	case <-time.After(2 * time.Second):
@@ -198,7 +202,8 @@ func (s *eofReadySocket) ReadIfReady([]byte, func(error)) (int, error) {
 func TestSynchronousReadIfReadyEOF(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{}, 100)
 	s.conn = &eofReadySocket{testutil.SSLClientSocket{Conn: s.conn}}
-	if s.doReadLoop(nil) || s.Err() != base.ERR_CONNECTION_CLOSED || s.readBuffer != nil {
+	s.doReadLoop(0, nil)
+	if s.Err() != base.ERR_CONNECTION_CLOSED || s.readBuffer != nil {
 		t.Fatalf("a zero result must drain the session without waiting for a callback, got %v", s.Err())
 	}
 }
@@ -213,7 +218,7 @@ func TestDoReadLoopIfReady(t *testing.T) {
 				r.syncResult = f.SerializePing(wire.NewPingIR(10))
 				r.fallback = true
 			}
-			s, err := CreateAvailableSessionFromSocket(SessionKey{}, r, serverproperties.NewServerProperties())
+			s, err := createTestSession(t, SessionKey{}, r, serverproperties.NewServerProperties())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -307,10 +312,7 @@ func TestEndStreamAndWriteTaskOrder(t *testing.T) {
 		}
 		s.readBuffer = new([readBufferSize]byte)
 		s.doReadComplete(copy(s.readBuffer[:], bytes.Join(input, nil)))
-		s.runPostedReadTasks()
-		s.mu.Lock()
-		s.doWriteLoop()
-		s.mu.Unlock()
+		s.runPostedTasks()
 		if !bytes.Equal(conn.sent.Bytes(), bytes.Join(want, nil)) {
 			t.Fatalf("END_STREAM first %t, sent %x, want %x", endFirst, conn.sent.Bytes(), want)
 		}
@@ -323,14 +325,12 @@ func TestPostedDrainKeepsReadTaskOrder(t *testing.T) {
 	s.writeState = writeStateDoWriteComplete // A blocked write cannot dispatch tasks.
 	var before, after availabilityState
 	s.mu.Lock()
-	s.inReadCallback = true
 	s.postTask(func() { before = s.availabilityState })
 	s.OnPing(42, false) // The ACK exceeds the cap and posts DoDrainSession.
 	s.postTask(func() { after = s.availabilityState })
-	s.inReadCallback = false
 	s.mu.Unlock()
 
-	s.runPostedReadTasks()
+	s.runPostedTasks()
 	if before != goingAway || after != draining {
 		t.Fatalf("states around posted drain = %v, %v", before, after)
 	}
@@ -353,18 +353,12 @@ func TestPostedAdmissionRechecksConcurrentLimit(t *testing.T) {
 	n := copy(s.readBuffer[:], allow)
 	n += copy(s.readBuffer[n:], hold)
 	s.doReadComplete(n)
-	s.runPostedReadTasks()
-	s.mu.Lock()
-	s.doWriteLoop()
-	s.mu.Unlock()
+	s.runPostedTasks()
 	if len(s.createdStreams) != 0 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Size() != 1 {
 		t.Fatal("stream admitted despite the second SETTINGS")
 	}
 	s.doReadComplete(copy(s.readBuffer[:], allow))
-	s.runPostedReadTasks()
-	s.mu.Lock()
-	s.doWriteLoop()
-	s.mu.Unlock()
+	s.runPostedTasks()
 	stream := request.ReleaseStream().(*Stream)
 	if _, created := s.createdStreams[stream]; !created || s.getNextPendingStreamRequest() != nil {
 		t.Fatal("stream did not resume")
@@ -396,15 +390,12 @@ func TestCancelPostedStreamRequest(t *testing.T) {
 	var f wire.Framer
 	settings := f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.MaxConcurrentStreams: 1}})
 	s.doReadComplete(copy(s.readBuffer[:], settings))
-	if len(s.postedReadTasks) != 1 || request.session != s || !s.pendingCreateStreamQueues[spdy.DefaultPriority].Empty() {
+	if len(s.manual().tasks) != 2 || request.session != s || !s.pendingCreateStreamQueues[spdy.DefaultPriority].Empty() {
 		t.Fatal("missing posted request")
 	}
-	request.cancelRequest()
-	s.runPostedReadTasks()
-	s.mu.Lock()
-	s.doWriteLoop()
-	s.mu.Unlock()
-	if request.stream != nil || request.session != nil || len(s.createdStreams) > 0 || len(s.postedReadTasks) > 0 {
+	request.CancelRequest()
+	s.runPostedTasks()
+	if request.stream != nil || request.session != nil || len(s.createdStreams) > 0 || len(s.manual().tasks) > 0 {
 		t.Fatal("cancelled request was reactivated")
 	}
 	if !bytes.Equal(conn.sent.Bytes(), f.SerializeSettings(&wire.SettingsIR{IsAck: true})) || !s.writeQueue.isEmpty() {
@@ -420,25 +411,23 @@ func TestPendingAfterSettingsReducesLimitBelowActive(t *testing.T) {
 	if first.startRequest(s, spdy.Low) != nil || second.startRequest(s, spdy.Low) != base.ERR_IO_PENDING || third.startRequest(s, spdy.Highest) != base.ERR_IO_PENDING {
 		t.Fatal("initial admission")
 	}
-	s.inReadCallback = true
 	s.handleSetting(decoder.MaxConcurrentStreams, 0)
-	s.inReadCallback = false
-	if len(s.postedReadTasks) != 2 {
+	if len(s.manual().tasks) != 2 {
 		t.Fatal("expected both waiters to be posted")
 	}
-	firstTask := s.postedReadTasks[0]
-	s.postedReadTasks[0] = func() {
+	firstTask := s.manual().tasks[0]
+	s.manual().tasks[0] = func() {
 		firstTask()
 		if s.pendingCreateStreamQueues[spdy.Highest].Empty() || s.pendingCreateStreamQueues[spdy.Highest].Front() != &third || !s.pendingCreateStreamQueues[spdy.Low].Empty() {
 			t.Fatal("waiters not posted in descending priority")
 		}
 	}
-	s.runPostedReadTasks()
+	s.runPostedTasks()
 	if len(s.createdStreams) != 1 || s.pendingCreateStreamQueues[spdy.Highest].Size() != 1 || s.pendingCreateStreamQueues[spdy.Low].Size() != 1 {
 		t.Fatal("admitted a stream above the new limit")
 	}
-	second.cancelRequest()
-	third.cancelRequest()
+	second.CancelRequest()
+	third.CancelRequest()
 	first.ReleaseStream().(*Stream).cancel(base.ERR_ABORTED)
 }
 
@@ -452,29 +441,28 @@ func TestPendingAfterLimitReductionAndLocalClose(t *testing.T) {
 			low.startRequest(s, spdy.Low) != base.ERR_IO_PENDING || high.startRequest(s, spdy.Highest) != base.ERR_IO_PENDING {
 			t.Fatal("initial stream admission")
 		}
-		s.inReadCallback = true
 		s.handleSetting(decoder.MaxConcurrentStreams, 0)
-		s.inReadCallback = false
-		s.runPostedReadTasks()
+		s.runPostedTasks()
 
 		// Cancel a created stream outside the read loop, while the pool
 		// is still over the new limit. A failed retry queues the request
 		// again but cannot be picked up a second time by this dispatch.
 		s.writeState = state
 		first.ReleaseStream().(*Stream).cancel(base.ERR_ABORTED)
+		s.runPostedTasks()
 		if len(s.createdStreams) != 1 || s.pendingCreateStreamQueues[spdy.Low].Size() != 1 ||
 			s.pendingCreateStreamQueues[spdy.Highest].Size() != 1 || low.stream != nil || high.stream != nil {
 			t.Fatalf("lost or admitted a request after lowering the limit, write state %d", state)
 		}
 		second.ReleaseStream().(*Stream).cancel(base.ERR_ABORTED)
-		s.inReadCallback = true
+		s.runPostedTasks()
 		s.handleSetting(decoder.MaxConcurrentStreams, 1)
-		s.inReadCallback = false
-		s.runPostedReadTasks()
+		s.runPostedTasks()
 		if high.stream == nil || low.stream != nil || len(s.createdStreams) != 1 {
 			t.Fatal("first new slot went to the wrong request")
 		}
 		high.ReleaseStream().(*Stream).cancel(base.ERR_ABORTED)
+		s.runPostedTasks()
 		if low.stream == nil || s.getNextPendingStreamRequest() != nil {
 			t.Fatal("remaining request did not resume")
 		}
@@ -485,7 +473,11 @@ func TestPendingAfterLimitReductionAndLocalClose(t *testing.T) {
 func TestSessionInitialSettingsAndHandshakeState(t *testing.T) {
 	settings := addDefaultHTTP2Settings(wire.SettingsMap{decoder.InitialWindowSize: 12345, decoder.HeaderTableSize: 777, decoder.EnablePush: 1})
 	s := newSession(SessionKey{}, serverproperties.NewServerProperties(), settings)
+	s.runner = newManualRunner()
 	s.initializeWithSocket(&testutil.SSLClientSocket{Conn: &shortFrameConn{}}, nil)
+	if len(s.manual().tasks) != 2 || s.writeState != writeStateDoWrite {
+		t.Fatal("initialization must post the preface write and the first read")
+	}
 	if s.maxHeaderTableSize != 777 || s.initialSettings[decoder.EnablePush] != 0 || s.initialSettings[decoder.MaxHeaderListSize] != maxHeaderListSize {
 		t.Fatal("bad initial settings", s.initialSettings)
 	}
@@ -503,10 +495,10 @@ func TestSessionInitialSettingsAndHandshakeState(t *testing.T) {
 		err   error
 	}{{goingAway, base.ERR_FAILED}, {draining, base.ERR_CONNECTION_CLOSED}} {
 		s.availabilityState = tc.state
-		if err := r.startRequest(s, spdy.DefaultPriority); err != tc.err || r.stream != nil || r.done != nil {
+		if err := r.startRequest(s, spdy.DefaultPriority); err != tc.err || r.stream != nil || r.callback != nil {
 			t.Fatalf("state %v err %v", tc.state, err)
 		}
-		r.cancelRequest()
+		r.CancelRequest()
 	}
 }
 

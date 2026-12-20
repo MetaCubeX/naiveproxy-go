@@ -15,12 +15,12 @@ import (
 const maxCacheEntries = 256
 const verificationTTL = 1800 * time.Second
 
-// VerifyCachedCertificateAsync follows CachingCertVerifier::Verify. Cache hits
+// Verify follows CachingCertVerifier::Verify. Cache hits
 // and synchronous errors complete inline. Only ERR_IO_PENDING arranges a
 // callback. Cancellation detaches this request without canceling other callers
 // of the same job. A nil clock uses base::Time::Now. A test clock is
 // also read by the worker, even if the initiating request is canceled.
-func (v *Verifier) VerifyCachedCertificateAsync(ctx context.Context, cert *X509Certificate, hostname string,
+func (v *Verifier) Verify(ctx context.Context, cert *X509Certificate, hostname string,
 	ocspResponse, sctList []byte, now func() time.Time, callback func(CertVerifyResult, error)) (CertVerifyResult, error) {
 	if err := ctx.Err(); err != nil {
 		return newCertVerifyResult(), err

@@ -7,6 +7,7 @@ package http2
 import (
 	"sync"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
@@ -20,6 +21,7 @@ import (
 // serializes the final lookup and insertion. A read or write callback may
 // unmap a session at any time, so never take a session lock under mu.
 type SessionPool struct {
+	runner               *chromium.SingleThreadTaskRunner
 	httpServerProperties *serverproperties.ServerProperties
 	mu                   sync.Mutex
 	sessions             map[*Session]struct{}
@@ -27,9 +29,10 @@ type SessionPool struct {
 	initialSettings      wire.SettingsMap // Read-only after construction.
 }
 
-func NewSessionPool(properties *serverproperties.ServerProperties) *SessionPool {
+func NewSessionPool(runner *chromium.SingleThreadTaskRunner, properties *serverproperties.ServerProperties) *SessionPool {
 	settings := wire.SettingsMap{decoder.InitialWindowSize: uint32(streamMaxRecvWindowSize)}
 	return &SessionPool{
+		runner:               runner,
 		httpServerProperties: properties,
 		sessions:             make(map[*Session]struct{}),
 		availableSessions:    make(map[SessionKey]*Session),
@@ -42,6 +45,8 @@ func (p *SessionPool) CreateAvailableSessionFromSocket(key SessionKey, conn ssl.
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	session := p.createSession(key)
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	session.initializeWithSocket(conn, p)
 	return p.insertSession(key, session)
 }
@@ -76,11 +81,13 @@ func (p *SessionPool) CloseCurrentIdleSessions() {
 }
 
 // The owner stops new jobs before shutdown. A single snapshot therefore
-// covers all sessions. Interrupt any blocking host I/O before returning.
+// covers all sessions. TaskRunner.Close joins their host cleanup.
 func (p *SessionPool) CloseAllSessions() {
 	currentSessions := p.closeCurrentSessionsHelper(base.ERR_ABORTED, "Closing all sessions.", false)
 	for _, session := range currentSessions {
+		session.mu.Lock()
 		session.closeTransport()
+		session.mu.Unlock()
 	}
 }
 
@@ -118,7 +125,7 @@ func (p *SessionPool) closeCurrentSessionsHelper(err base.NetError, description 
 	currentSessions := p.getCurrentSessions()
 	for _, session := range currentSessions {
 		session.mu.Lock()
-		if idleOnly && (session.startingStreams != 0 || session.isActive()) {
+		if idleOnly && session.isActive() {
 			session.mu.Unlock()
 			continue
 		}
@@ -133,20 +140,17 @@ func (p *SessionPool) closeCurrentSessionsHelper(err base.NetError, description 
 }
 
 func (p *SessionPool) createSession(key SessionKey) *Session {
-	return newSession(key, p.httpServerProperties, p.initialSettings)
+	session := newSession(key, p.httpServerProperties, p.initialSettings)
+	session.runner = p.runner
+	return session
 }
 
 func (p *SessionPool) insertSession(key SessionKey, session *Session) (spdy.Session, error) {
-	session.mu.Lock()
-	defer session.mu.Unlock()
 	p.mu.Lock()
 	p.sessions[session] = struct{}{}
 	p.mapKeyToAvailableSession(key, session)
 	p.mu.Unlock()
 
-	// InitializeInternal posted both pumps. The write pump must flush
-	// the preface and GOAWAY even if a post-insertion check fails.
-	go session.pumpWriteLoop()
 	// kSpdySessionForProxyAdditionalChecks is enabled.
 	if !session.hasAcceptableTransportSecurity() {
 		session.closeSessionOnError(base.ERR_HTTP2_INADEQUATE_TRANSPORT_SECURITY, "")
@@ -154,9 +158,6 @@ func (p *SessionPool) insertSession(key SessionKey, session *Session) (spdy.Sess
 	}
 	if rv := session.parseAlps(); rv != nil {
 		return nil, rv
-	}
-	if session.initialWriter == nil {
-		go session.pumpReadLoop()
 	}
 	return session, nil
 }

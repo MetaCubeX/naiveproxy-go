@@ -54,7 +54,7 @@ func TestEarlyUndecryptablePacketPTO(t *testing.T) {
 			}
 			continue
 		}
-		if err := s.onAlarm(due); err != nil {
+		if err := s.fireAlarms(due, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if s.sent.stats.ptoCount != 1 || s.sent.pendingTimerTransmissionCount == 0 {
@@ -87,12 +87,13 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 			if mode == "buffer-busy" {
 				s.writer.packet = s.writer.buffer[:1]
 			}
-			req := new(StreamRequest)
-			if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || req.done == nil {
+			req := newTestStreamRequest()
+			if _, err := s.TryCreateStream(&req.StreamRequest); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 				t.Fatal("request did not enter stream queue", err)
 			}
 			s.pingManager.alarm = s.start.Add(time.Second)
-			s.peerIssuedCIDManager.retireConnectionIDAlarm = s.start.Add(time.Second)
+			s.peerIssuedCIDManager.retireConnectionIDAlarm = s.alarmFactory.createAlarm(s.onRetireConnectionIDAlarm)
+			s.peerIssuedCIDManager.retireConnectionIDAlarm.set(s.start.Add(time.Second))
 			frame := newConnectionCloseFrame(qInternalError, 0, "first error", 0)
 			frame.Remote = mode == "remote"
 			s.fail(frame, mode == "silent")
@@ -106,7 +107,7 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 			if (len(packets) == 1) != (mode == "send") || len(packets) > 1 {
 				t.Fatal("unexpected number of close datagrams", len(packets))
 			}
-			if s.writer != nil || !s.pingManager.alarm.IsZero() || !s.peerIssuedCIDManager.retireConnectionIDAlarm.IsZero() {
+			if s.writer != nil || !s.pingManager.alarm.IsZero() || s.peerIssuedCIDManager.retireConnectionIDAlarm.isSet() {
 				t.Fatal("connection retained writer or alarms")
 			}
 			select {
@@ -188,7 +189,7 @@ func TestRetryUndecryptablePacket(t *testing.T) {
 		if arrival {
 			// An initial-level connection cannot retry yet. The next successfully
 			// processed datagram must drain the queue even without another alarm.
-			if err := s.onAlarm(now); err != nil || len(s.undecryptablePackets) != 1 || !s.processUndecryptablePacketsAlarm.IsZero() {
+			if err := s.fireAlarms(now, nil, nil); err != nil || len(s.undecryptablePackets) != 1 || !s.processUndecryptablePacketsAlarm.IsZero() {
 				t.Fatal("early alarm consumed pending packet", err)
 			}
 			s.encryptionLevel = application
@@ -198,7 +199,7 @@ func TestRetryUndecryptablePacket(t *testing.T) {
 			}
 		} else {
 			s.encryptionLevel = application
-			if err := s.onAlarm(now); err != nil {
+			if err := s.fireAlarms(now, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1292,7 +1293,7 @@ func TestResetStreamBundlesWindowUpdateBeforeNextFrame(t *testing.T) {
 			t.Fatal("missing response", mask, err)
 		}
 		_, frames := readApplicationFrames(t, s, <-s.writer.pending)
-		if cancelled == late || notified == late || bundled != (offset != 0) || s.flusher.bundleControl ||
+		if cancelled == late || notified == late || bundled != (offset != 0) || s.flusher.bundleControl != nil ||
 			s.controlFrameManager.hasBufferedFrames() || len(frames) < 2 || frames[0].typ != fPadding {
 			t.Fatal("stream reset or control write state", mask, cancelled, notified, bundled, frames)
 		}
@@ -1370,7 +1371,7 @@ func TestNetworkTimeouts(t *testing.T) {
 	check := func(now time.Time, code quicErrorCode, silent bool, detail string) {
 		t.Helper()
 		s.idleNetworkDetector.setAlarm()
-		err := s.onAlarm(now)
+		err := s.fireAlarms(now, nil, nil)
 		var e *ConnectionError
 		if !errors.As(err, &e) || !e.Timeout() || e.Temporary() || s.silent != silent || e.internal != code || e.Reason != detail {
 			t.Fatalf("timeout %v silent %v", err, s.silent)
