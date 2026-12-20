@@ -58,11 +58,12 @@ func (r *rttStats) updateRTT(sendDelta, ackDelay time.Duration, now time.Time) b
 		r.smoothed = rttSample
 		r.meanDeviation = microseconds(rttSample.Microseconds() / 2)
 	} else {
-		// UpdateRtt truncates the weighted sum for mean_deviation_.
+		// Round each float product before adding, as in UpdateRtt.
+		// A fused multiply-add can change the truncated microsecond.
 		// QuicTime::Delta rounds each operand of the smoothed RTT sum.
 		r.meanDeviation = microseconds(int64(
-			rttOneMinusBeta*float32(r.meanDeviation.Microseconds()) +
-				rttBeta*float32((r.smoothed-rttSample).Abs().Microseconds())))
+			float32(rttOneMinusBeta*float32(r.meanDeviation.Microseconds())) +
+				float32(rttBeta*float32((r.smoothed-rttSample).Abs().Microseconds()))))
 		r.smoothed = scaleDelta(r.smoothed, float64(rttOneMinusAlpha)) +
 			scaleDelta(rttSample, float64(rttAlpha))
 	}
