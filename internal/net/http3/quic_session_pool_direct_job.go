@@ -35,7 +35,6 @@ func newDirectJob(pool *SessionPool, key quic.SessionAliasKey, handle cryptoClie
 	return &directJob{quicJob: newQuicJob(pool, key, handle), ioState: directResolveHost}
 }
 
-// The pool lock protects callback registration and request attachment.
 func (j *directJob) run(ctx context.Context, callback func(*SessionPool, *directJob, error)) error {
 	rv := j.doLoop(ctx, nil)
 	if rv == base.ERR_IO_PENDING {

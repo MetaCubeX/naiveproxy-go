@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 )
@@ -35,6 +36,8 @@ const (
 )
 
 type proofVerifierJob struct {
+	runner                *chromium.SingleThreadTaskRunner
+	certVerifierRequest   *cert.Request
 	result                cert.CertVerifyResult
 	proof                 *proofVerifierChromium
 	hostname              string
@@ -52,15 +55,19 @@ func newProofVerifierChromium(verifier *cert.Verifier, allowedHosts map[string]s
 	}
 }
 
-func (p *proofVerifierChromium) verifyCertChain(ctx context.Context, hostname string, certs [][]byte, ocsp, sct []byte, callback func(error)) error {
+func (p *proofVerifierChromium) verifyCertChain(ctx context.Context, runner *chromium.SingleThreadTaskRunner, hostname string, certs [][]byte, ocsp, sct []byte, callback func(error)) (*cert.Request, error) {
 	if callback == nil {
-		return base.ERR_INVALID_ARGUMENT
+		return nil, base.ERR_INVALID_ARGUMENT
 	}
-	job := proofVerifierJob{proof: p}
+	job := proofVerifierJob{proof: p, runner: runner}
 	if err := job.getX509Certificate(certs); err != nil {
-		return err
+		return nil, err
 	}
-	return job.verifyCert(ctx, hostname, ocsp, sct, callback)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rv := job.verifyCert(hostname, ocsp, sct, callback)
+	return job.certVerifierRequest, rv
 }
 
 func (j *proofVerifierJob) getX509Certificate(certs [][]byte) error {
@@ -76,23 +83,25 @@ func (j *proofVerifierJob) getX509Certificate(certs [][]byte) error {
 	return nil
 }
 
-func (j *proofVerifierJob) verifyCert(ctx context.Context, hostname string, ocsp, sct []byte, callback func(error)) error {
+func (j *proofVerifierJob) verifyCert(hostname string, ocsp, sct []byte, callback func(error)) error {
 	j.hostname = hostname
 	j.ocspResponse = bytes.Clone(ocsp)
 	j.certSCT = bytes.Clone(sct)
 	j.nextState = proofVerifyCert
-	// A Go completion goroutine may run before DoLoop returns pending.
-	j.callback = callback
-	return j.doLoop(ctx, nil)
+	rv := j.doLoop(nil)
+	if rv == base.ERR_IO_PENDING {
+		j.callback = callback
+	}
+	return rv
 }
 
-func (j *proofVerifierJob) doLoop(ctx context.Context, err error) error {
+func (j *proofVerifierJob) doLoop(err error) error {
 	for {
 		state := j.nextState
 		j.nextState = proofNone
 		switch state {
 		case proofVerifyCert:
-			err = j.doVerifyCert(ctx)
+			err = j.doVerifyCert()
 		case proofVerifyCertComplete:
 			err = j.doVerifyCertComplete(err)
 		default:
@@ -104,8 +113,8 @@ func (j *proofVerifierJob) doLoop(ctx context.Context, err error) error {
 	}
 }
 
-func (j *proofVerifierJob) onIOComplete(ctx context.Context, result error) {
-	rv := j.doLoop(ctx, result)
+func (j *proofVerifierJob) onIOComplete(result error) {
+	rv := j.doLoop(result)
 	if rv != base.ERR_IO_PENDING {
 		cb := j.callback
 		j.callback = nil
@@ -113,21 +122,14 @@ func (j *proofVerifierJob) onIOComplete(ctx context.Context, result error) {
 	}
 }
 
-func (j *proofVerifierJob) doVerifyCert(ctx context.Context) error {
+func (j *proofVerifierJob) doVerifyCert() error {
 	j.nextState = proofVerifyCertComplete
 	if j.proof.verifier == nil {
 		return errors.New("naive: missing certificate verifier")
 	}
-	result, err := j.proof.verifier.Verify(ctx, j.certificate, j.hostname, j.ocspResponse, j.certSCT, j.proof.certificateTime,
-		func(result cert.CertVerifyResult, err error) {
-			j.result = result
-			j.onIOComplete(ctx, err)
-		})
-	// The completion goroutine owns the verification job after a pending
-	// return, including both its result and its state machine.
-	if err != base.ERR_IO_PENDING {
-		j.result = result
-	}
+	params := cert.NewRequestParams(j.certificate, j.hostname, j.ocspResponse, j.certSCT)
+	var err error
+	j.certVerifierRequest, err = j.proof.verifier.Verify(j.runner, params, &j.result, j.onIOComplete, j.proof.certificateTime)
 	return err
 }
 
@@ -140,6 +142,7 @@ func (j *proofVerifierJob) shouldAllowUnknownRootForHost(hostname string) bool {
 }
 
 func (j *proofVerifierJob) doVerifyCertComplete(result error) error {
+	j.certVerifierRequest = nil
 	if result == nil && !j.result.IsIssuedByKnownRoot && !j.shouldAllowUnknownRootForHost(j.hostname) {
 		result = base.ERR_QUIC_CERT_ROOT_NOT_KNOWN
 	}

@@ -5,8 +5,6 @@
 package http2
 
 import (
-	"sync"
-
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
@@ -16,14 +14,11 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
-// SessionPool owns both available and draining sessions. This proxy does
-// not pool by IP or create aliases for WebSockets. HttpNetworkSession
-// serializes the final lookup and insertion. A read or write callback may
-// unmap a session at any time, so never take a session lock under mu.
+// SessionPool and its sessions run on the same network sequence.
+// A session can be unavailable for new streams while existing ones drain.
 type SessionPool struct {
 	runner               *chromium.SingleThreadTaskRunner
 	httpServerProperties *serverproperties.ServerProperties
-	mu                   sync.Mutex
 	sessions             map[*Session]struct{}
 	availableSessions    map[SessionKey]*Session
 	initialSettings      wire.SettingsMap // Read-only after construction.
@@ -45,15 +40,11 @@ func (p *SessionPool) CreateAvailableSessionFromSocket(key SessionKey, conn ssl.
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	session := p.createSession(key)
-	session.mu.Lock()
-	defer session.mu.Unlock()
 	session.initializeWithSocket(conn, p)
 	return p.insertSession(key, session)
 }
 
 func (p *SessionPool) FindAvailableSession(key SessionKey) spdy.Session {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	session := p.lookupAvailableSessionByKey(key)
 	if session == nil {
 		return nil
@@ -65,14 +56,10 @@ func (p *SessionPool) FindAvailableSession(key SessionKey) spdy.Session {
 }
 
 func (p *SessionPool) makeSessionUnavailable(session *Session) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.unmapKey(session.spdySessionKey, session)
 }
 
 func (p *SessionPool) removeUnavailableSession(session *Session) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	delete(p.sessions, session)
 }
 
@@ -85,9 +72,7 @@ func (p *SessionPool) CloseCurrentIdleSessions() {
 func (p *SessionPool) CloseAllSessions() {
 	currentSessions := p.closeCurrentSessionsHelper(base.ERR_ABORTED, "Closing all sessions.", false)
 	for _, session := range currentSessions {
-		session.mu.Lock()
 		session.closeTransport()
-		session.mu.Unlock()
 	}
 }
 
@@ -112,8 +97,6 @@ func (p *SessionPool) unmapKey(key SessionKey, expected *Session) {
 }
 
 func (p *SessionPool) getCurrentSessions() []*Session {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	currentSessions := make([]*Session, 0, len(p.sessions))
 	for session := range p.sessions {
 		currentSessions = append(currentSessions, session)
@@ -124,17 +107,13 @@ func (p *SessionPool) getCurrentSessions() []*Session {
 func (p *SessionPool) closeCurrentSessionsHelper(err base.NetError, description string, idleOnly bool) []*Session {
 	currentSessions := p.getCurrentSessions()
 	for _, session := range currentSessions {
-		session.mu.Lock()
 		if idleOnly && session.isActive() {
-			session.mu.Unlock()
 			continue
 		}
 		if session.availabilityState == draining {
-			session.mu.Unlock()
 			continue
 		}
 		session.closeSessionOnError(err, description)
-		session.mu.Unlock()
 	}
 	return currentSessions
 }
@@ -146,10 +125,8 @@ func (p *SessionPool) createSession(key SessionKey) *Session {
 }
 
 func (p *SessionPool) insertSession(key SessionKey, session *Session) (spdy.Session, error) {
-	p.mu.Lock()
 	p.sessions[session] = struct{}{}
 	p.mapKeyToAvailableSession(key, session)
-	p.mu.Unlock()
 
 	// kSpdySessionForProxyAdditionalChecks is enabled.
 	if !session.hasAcceptableTransportSecurity() {

@@ -24,16 +24,16 @@ const (
 )
 
 type Conn struct {
-	userReadCallback    func(error)
-	userRead, userWrite socketOperation
-	pendingReadErr      error
+	userReadCallback, userWriteCallback func(int, error)
+	userReadBuf, userWriteBuf           []byte
+	pendingReadErr                      error
 
 	serverCertSeen                      bool
 	completedConnect                    bool
 	wasEverUsed                         bool
 	context                             *ClientContext
 	initialSessionCacheGenerationNumber uint64
-	certVerifierRequest                 context.CancelFunc
+	certVerifierRequest                 *cert.Request
 	certVerificationResult              error
 
 	tls                                *bssl.Conn
@@ -49,7 +49,7 @@ type Conn struct {
 	socketIO
 }
 
-var _ net.Conn = (*Conn)(nil)
+var _ ClientSocket = (*Conn)(nil)
 
 const ErrClientAuthCertNeeded = base.ERR_SSL_CLIENT_AUTH_CERT_NEEDED
 
@@ -81,14 +81,11 @@ func newSSLClientSocket(clientContext *ClientContext, conn net.Conn, hostAndPort
 		panic("SSLClientSocketImpl: missing context")
 	}
 	c := &Conn{context: clientContext, hostAndPort: hostAndPort, sslConfig: config}
-	c.changed.L = &c.mu
 	c.bio = &socketBIOAdapter{Conn: conn, owner: c}
 	return c
 }
 
 func (c *Conn) Connect(ctx context.Context, callback func(error)) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
 		return net.ErrClosed
 	}
@@ -105,7 +102,6 @@ func (c *Conn) Connect(ctx context.Context, callback func(error)) error {
 		return err
 	}
 
-	c.connecting = true
 	c.tls.SetConnectState()
 	c.nextHandshakeState = stateHandshake
 	rv := c.doHandshakeLoop(nil)
@@ -114,67 +110,50 @@ func (c *Conn) Connect(ctx context.Context, callback func(error)) error {
 	}
 	if rv == base.ERR_IO_PENDING && callback != nil {
 		c.connectCallback = callback
-		c.stopWatching = c.context.Runner.WatchCancellation(ctx, c.onConnectCanceled)
+		c.stopWatching = c.context.Runner.WatchCancellation(ctx, c.doConnectCallback)
 	}
 	return rv
 }
 
 // GetECHRetryConfigs is only called on ERR_ECH_NOT_NEGOTIATED.
 func (c *Conn) GetECHRetryConfigs() []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	return append([]byte{}, c.tls.GetECHRetryConfigs()...)
 }
 
 func (c *Conn) disconnect() {
 	c.closed = true
-	c.cancelConnectCallback()
 	if c.certVerifierRequest != nil {
-		c.certVerifierRequest()
+		c.certVerifierRequest.Cancel()
 		c.certVerifierRequest = nil
 	}
 	c.bio.discardBuffers()
-	if c.connecting {
-		c.connectErr = net.ErrClosed
-		c.connecting = false
-	}
-	c.alertPending = false
-	c.cancelReadIfReady()
-	if c.userRead.pending {
-		c.userRead = socketOperation{err: net.ErrClosed}
-	}
-	// A previous peek or timed-out write may still own a TLS record.
-	// The BIO's in-flight host buffer has a separate lifetime.
-	var written int
+
+	c.cancelConnectCallback()
+	c.userReadCallback, c.userWriteCallback = nil, nil
+	c.userReadBuf, c.userWriteBuf = nil, nil
+	c.closeWrite = false
+	// The host still owns any in-flight ciphertext until its callback.
 	if c.tls != nil {
-		written = c.tls.Abort()
+		c.tls.Abort()
 	}
-	if c.userWrite.pending {
-		c.userWrite = socketOperation{n: written, err: net.ErrClosed}
-	}
-	c.changed.Broadcast()
 }
 
 func (c *Conn) IsConnected() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.completedConnect || c.closed {
 		return false
 	}
-	if c.userRead.pending || c.userWrite.pending {
+	if c.userReadBuf != nil || c.userWriteBuf != nil || c.closeWrite {
 		return true
 	}
 	return c.bio.isConnected()
 }
 
 func (c *Conn) IsConnectedAndIdle() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.completedConnect || c.closed {
 		return false
 	}
 	// ReadIfReady retains only a callback, not a user buffer.
-	if c.userRead.pending || c.userWrite.pending {
+	if c.userReadBuf != nil || c.userWriteBuf != nil || c.closeWrite {
 		return false
 	}
 	// Check unread ciphertext in the transport adapter. SSL_peek may
@@ -186,16 +165,12 @@ func (c *Conn) IsConnectedAndIdle() bool {
 }
 
 func (c *Conn) WasEverUsed() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	return c.wasEverUsed
 }
 
 func (c *Conn) NegotiatedProtocol() string { return c.negotiatedProtocol }
 
 func (c *Conn) PeerApplicationSettings() []byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.tls.HasApplicationSettings() {
 		return nil
 	}
@@ -207,8 +182,7 @@ func (c *Conn) PeerApplicationSettings() []byte {
 	return settings
 }
 
-// getSSLInfo is called with the socket lock held.
-func (c *Conn) getSSLInfo(info *Info) bool {
+func (c *Conn) GetSSLInfo(info *Info) bool {
 	*info = Info{}
 	if !c.serverCertSeen {
 		return false
@@ -222,43 +196,59 @@ func (c *Conn) getSSLInfo(info *Info) bool {
 	return true
 }
 
-func (c *Conn) read(buf []byte) (int, error) {
-	n, err := c.readIfReady(buf, nil)
-	if bssl.WantsIO(err) {
-		c.userRead = socketOperation{buf: buf, pending: true}
+func (c *Conn) ReadAsync(buf []byte, callback func(int, error)) (int, error) {
+	n, rv := c.readIfReady(buf, callback)
+	if rv == base.ERR_IO_PENDING {
+		c.userReadBuf = buf
 	}
-	return n, err
+	return n, rv
 }
 
-// Read retains the buffer on ERR_IO_PENDING. ReadIfReady retains only
-// the completion callback and leaves the caller free to reuse buf.
-func (c *Conn) readIfReady(buf []byte, callback func(error)) (int, error) {
-	n, err := c.doPayloadRead(buf)
-	if bssl.WantsIO(err) {
+// ReadIfReady retains only the callback, leaving the caller free to reuse buf.
+func (c *Conn) readIfReady(buf []byte, callback func(int, error)) (int, error) {
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.userReadCallback != nil {
+		return 0, base.ERR_UNEXPECTED
+	}
+	c.observeIdle = false
+	n, rv := c.doPayloadRead(buf)
+	if bssl.WantsIO(rv) {
 		c.userReadCallback = callback
-	} else if n > 0 {
+		return 0, base.ERR_IO_PENDING
+	}
+	if n > 0 {
 		c.wasEverUsed = true
 	}
-	return n, err
+	return n, rv
 }
 
-// Other pending operations may still depend on the same BIO read.
-func (c *Conn) cancelReadIfReady() {
+func (c *Conn) CancelReadIfReady() error {
+	// Other pending operations may still depend on the same BIO read.
 	c.userReadCallback = nil
+	return nil
 }
 
-func (c *Conn) write(buf []byte, closeWrite bool) (int, error) {
-	c.userWrite = socketOperation{buf: buf, closeWrite: closeWrite}
-	n, err := c.doPayloadWrite()
-	if bssl.WantsIO(err) {
-		c.userWrite.pending = true
-	} else {
-		if err == nil && n > 0 {
-			c.wasEverUsed = true
-		}
-		c.userWrite = socketOperation{}
+func (c *Conn) WriteAsync(buf []byte, callback func(int, error)) (int, error) {
+	if c.closed {
+		return 0, net.ErrClosed
 	}
-	return n, err
+	if c.userWriteCallback != nil {
+		return 0, base.ERR_UNEXPECTED
+	}
+	c.observeIdle = false
+	c.userWriteBuf = buf
+	n, rv := c.doPayloadWrite()
+	if bssl.WantsIO(rv) {
+		c.userWriteCallback = callback
+		return 0, base.ERR_IO_PENDING
+	}
+	if rv == nil && n > 0 {
+		c.wasEverUsed = true
+	}
+	c.userWriteBuf = nil
+	return n, rv
 }
 
 func (c *Conn) onReadReady()  { c.retryAllOperations() }
@@ -289,11 +279,11 @@ func (c *Conn) init(ctx context.Context, defaults *bssl.Context) (*bssl.Config, 
 	}
 
 	if c.isCachingEnabled() {
-		session, generation := c.context.cache.lookup(c.getSessionCacheKey(""))
-		c.initialSessionCacheGenerationNumber = generation
+		c.initialSessionCacheGenerationNumber = c.context.cache.generationNumber
+		session := c.context.cache.lookup(c.getSessionCacheKey(""))
 		if session == nil {
 			if peerAddress := peerIP(c.bio.Conn); peerAddress != "" {
-				session, _ = c.context.cache.lookup(c.getSessionCacheKey(peerAddress))
+				session = c.context.cache.lookup(c.getSessionCacheKey(peerAddress))
 			}
 		}
 		if session != nil {
@@ -353,23 +343,25 @@ func (c *Conn) init(ctx context.Context, defaults *bssl.Context) (*bssl.Config, 
 	return config, nil
 }
 
-func (c *Conn) doReadCallback(n int, err error) func(error) {
+func (c *Conn) doReadCallback(n int, err error) {
 	if n > 0 {
 		c.wasEverUsed = true
 	}
-	if c.userRead.pending {
-		c.userRead = socketOperation{n: n, err: err}
-	}
-	ready := c.userReadCallback
+	c.userReadBuf = nil
+	callback := c.userReadCallback
 	c.userReadCallback = nil
-	return ready
+	callback(n, err)
 }
 
 func (c *Conn) doWriteCallback(n int, err error) {
 	if err == nil && n > 0 {
 		c.wasEverUsed = true
 	}
-	c.userWrite = socketOperation{n: n, err: err}
+	c.userWriteBuf = nil
+	c.closeWrite = false
+	callback := c.userWriteCallback
+	c.userWriteCallback = nil
+	callback(n, err)
 }
 
 func (c *Conn) doHandshake() error {
@@ -401,14 +393,14 @@ func (c *Conn) doHandshakeComplete(result error) error {
 	c.tls.SetRenegotiateMode(bssl.RenegotiateNever)
 	// GetSSLInfo requires the peer certificate and the current cipher.
 	var info Info
-	if !c.getSSLInfo(&info) {
+	if !c.GetSSLInfo(&info) {
 		panic("SSLClientSocketImpl: incomplete session after handshake")
 	}
 	c.falseStart = c.tls.Version() < bssl.TLS13 && !c.tls.DidResume() && c.tls.InFalseStart()
 	c.completedConnect = true
 	c.nextHandshakeState = stateNone
 	if !c.disablePostHandshakePeekForTesting {
-		c.postTask(c.postHandshakePeek)
+		c.context.Runner.PostTask(c.postHandshakePeek)
 	}
 	return nil
 }
@@ -438,18 +430,12 @@ func (c *Conn) verifyCert(ctx context.Context, chain [][]byte, ocsp, scts []byte
 	// Keep the presence bit for GetSSLInfo. The TLS session already owns
 	// the DER chain, and callers do not request a second copy of its fields.
 	c.serverCertSeen = true
-	verifyCtx, cancel := context.WithCancel(ctx)
-	c.certVerifierRequest = cancel
-	_, c.certVerificationResult = c.context.verifier.Verify(verifyCtx, peer, hostname, ocsp, scts, c.context.certificateTime,
-		func(_ cert.CertVerifyResult, err error) {
-			c.dispatch(func() {
-				c.mu.Lock()
-				defer c.mu.Unlock()
-				if !c.closed && verifyCtx.Err() == nil {
-					c.onVerifyComplete(err)
-				}
-			})
-		})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	params := cert.NewRequestParams(peer, hostname, ocsp, scts)
+	c.certVerifierRequest, c.certVerificationResult = c.context.verifier.Verify(
+		c.context.Runner, params, new(cert.CertVerifyResult), c.onVerifyComplete, c.context.certificateTime)
 	return c.handleVerifyResult()
 }
 
@@ -464,7 +450,6 @@ func (c *Conn) handleVerifyResult() error {
 	}
 	result := c.certVerificationResult
 	c.certVerificationResult = nil
-	c.certVerifierRequest()
 	c.certVerifierRequest = nil
 	var code base.NetError
 	if errors.As(result, &code) && base.IsCertificateError(code) && c.tls.GetECHNameOverride() != "" {
@@ -476,9 +461,7 @@ func (c *Conn) handleVerifyResult() error {
 func (c *Conn) doConnectCallback(rv error) {
 	if callback := c.connectCallback; callback != nil {
 		c.cancelConnectCallback()
-		c.mu.Unlock()
 		callback(rv)
-		c.mu.Lock()
 	}
 }
 
@@ -540,9 +523,6 @@ func (c *Conn) doPayloadRead(buf []byte) (int, error) {
 		if sslErr == io.ErrUnexpectedEOF || errors.Is(c.pendingReadErr, base.ERR_CONNECTION_CLOSED) {
 			c.pendingReadErr = io.EOF
 		}
-		if isTimeout(c.pendingReadErr) {
-			c.bio.readErr = nil
-		}
 	}
 
 	if len(availableBuffer) < len(buf) {
@@ -558,12 +538,12 @@ func (c *Conn) doPayloadRead(buf []byte) (int, error) {
 }
 
 func (c *Conn) doPayloadWrite() (int, error) {
-	if c.userWrite.closeWrite {
+	if c.closeWrite {
 		return c.flushCloseWrite()
 	}
-	rv, sslErr := c.tls.Write(c.userWrite.buf)
+	rv, sslErr := c.tls.Write(c.userWriteBuf)
 	if sslErr == nil {
-		if rv > len(c.userWrite.buf) {
+		if rv > len(c.userWriteBuf) {
 			panic("SSLClientSocketImpl: excess bytes written")
 		}
 		return rv, nil
@@ -602,43 +582,24 @@ func (c *Conn) retryAllOperations() {
 
 	rvRead, errRead := 0, error(bssl.ErrWantRead)
 	rvWrite, errWrite := 0, error(bssl.ErrWantWrite)
-	if c.userRead.pending {
-		rvRead, errRead = c.doPayloadRead(c.userRead.buf)
+	if c.userReadBuf != nil {
+		rvRead, errRead = c.doPayloadRead(c.userReadBuf)
 	} else if c.userReadCallback != nil {
 		errRead = nil
 	}
-	if c.userWrite.pending {
+	if c.userWriteBuf != nil || c.closeWrite {
 		rvWrite, errWrite = c.doPayloadWrite()
 	}
 
-	var ready func(error)
-	var readDone, writeDone func(int, error)
 	if !bssl.WantsIO(errRead) {
-		readDone = c.userRead.complete
-		ready = c.doReadCallback(rvRead, errRead)
+		c.doReadCallback(rvRead, errRead)
+	}
+	// The read callback may have disconnected the socket.
+	if c.closed {
+		return
 	}
 	if !bssl.WantsIO(errWrite) {
-		writeDone = c.userWrite.complete
 		c.doWriteCallback(rvWrite, errWrite)
-	}
-	c.changed.Broadcast()
-
-	// SSLClientSocketImpl::RetryAllOperations delivers the read first.
-	// Detach both results before the delegate can submit its next operation.
-	if ready != nil || readDone != nil || writeDone != nil {
-		c.mu.Unlock()
-		if ready != nil {
-			ready(errRead)
-		}
-		if readDone != nil {
-			readDone(rvRead, errRead)
-		}
-		c.mu.Lock()
-		if writeDone != nil && !c.closed {
-			c.mu.Unlock()
-			writeDone(rvWrite, errWrite)
-			c.mu.Lock()
-		}
 	}
 }
 

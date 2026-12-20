@@ -137,9 +137,7 @@ func TestQUICClosedBeforeActivation(t *testing.T) {
 	if pool.hasActiveSession(key.SessionKey) || len(pool.allSessions) != 1 {
 		t.Fatal("unconfirmed session must be registered without an alias")
 	}
-	session.mu.Lock()
-	session.h3.OnHttp3GoAway(0)
-	session.mu.Unlock()
+	session.call(func() { session.h3.OnHttp3GoAway(0) })
 	if err := pool.activateSession(key, session); err != base.ERR_CONNECTION_CLOSED {
 		t.Fatal(err)
 	}
@@ -153,9 +151,7 @@ func TestCloseAllSessionsKeepsPool(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
 	retired := activateTestSession(t, pool, key)
-	retired.mu.Lock()
-	retired.h3.OnHttp3GoAway(4)
-	retired.mu.Unlock()
+	retired.call(func() { retired.h3.OnHttp3GoAway(4) })
 	active := activateTestSession(t, pool, key)
 	owner := active.cryptoConfigHandle.owner
 	pool.closeAllSessions(base.ERR_CONNECTION_CLOSED, core.QUICConnectionCancelled)
@@ -249,8 +245,6 @@ func TestQUICSessionUnmapsBeforeCloseCallbacks(t *testing.T) {
 	called := false
 	onStreamClose(t, s, func() {
 		called = true
-		pool.mu.Lock()
-		defer pool.mu.Unlock()
 		if pool.activeSessions[key.SessionKey] == s {
 			t.Error("alias still active in close callback")
 		}
@@ -270,9 +264,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 		key := testSessionAliasKey(443)
 		old := activateTestSession(t, pool, key)
 		attached := old.createHandle()
-		old.mu.Lock()
-		old.h3.OnHttp3GoAway(4)
-		old.mu.Unlock()
+		old.call(func() { old.h3.OnHttp3GoAway(4) })
 		if pool.hasActiveSession(key.SessionKey) || !attached.IsConnected() {
 			t.Fatal("GOAWAY must only unmap the alias")
 		}
@@ -384,9 +376,7 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	if first.callback != nil || second.callback != nil {
 		t.Fatal("retained completed callback")
 	}
-	session.mu.Lock()
-	session.h3.OnHttp3GoAway(4)
-	session.mu.Unlock()
+	session.call(func() { session.h3.OnHttp3GoAway(4) })
 	if session.CanOpenStream() || pool.hasActiveSession(key.SessionKey) {
 		t.Fatal("GOAWAY did not remove stream eligibility")
 	}
@@ -452,10 +442,9 @@ func TestQUICSessionCompletionBeforeCancellation(t *testing.T) {
 		request := NewSessionRequest(pool)
 		k := key.SessionKey
 		err := request.requestAndWait(ctx, key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), func() {
-			// Wait for publication under the job lock before canceling.
-			pool.mu.Lock()
-			job := pool.activeJobs[k]
-			pool.mu.Unlock()
+			// Observe the published job on its sequence before canceling.
+			var job *directJob
+			pool.Runner.Call(func() { job = pool.activeJobs[k] })
 			if job != nil {
 				<-job.done
 			}
@@ -536,11 +525,11 @@ func TestDirectJobStartResult(t *testing.T) {
 		if rv != base.ERR_NAME_NOT_RESOLVED || queued != want || int(resolved.Load()) != want || request.wasAddedToJob != pending {
 			t.Errorf("pending=%v: result=%v, queued=%d, resolutions=%d, added=%v", pending, rv, queued, resolved.Load(), request.wasAddedToJob)
 		}
-		pool.mu.Lock()
-		if request.callback != nil || request.pool != nil || len(pool.activeJobs) != 0 || len(pool.activeCryptoConfigMap) != 0 {
-			t.Error("completed request retained an active job, callback or configuration")
-		}
-		pool.mu.Unlock()
+		pool.Runner.Call(func() {
+			if request.callback != nil || request.pool != nil || len(pool.activeJobs) != 0 || len(pool.activeCryptoConfigMap) != 0 {
+				t.Error("completed request retained an active job, callback or configuration")
+			}
+		})
 	}
 }
 
@@ -610,9 +599,8 @@ func TestQUICJobCompletion(t *testing.T) {
 			case <-deadline.Done():
 				t.Fatal(deadline.Err())
 			}
-			pool.mu.Lock()
-			job := pool.activeJobs[key.SessionKey]
-			pool.mu.Unlock()
+			var job *directJob
+			pool.Runner.Call(func() { job = pool.activeJobs[key.SessionKey] })
 			if job == nil || job.key != key {
 				t.Fatal("wrong QUIC destination or key")
 			}
@@ -621,9 +609,10 @@ func TestQUICJobCompletion(t *testing.T) {
 				if a := <-one; !errors.Is(a.err, context.Canceled) || a.s != nil {
 					t.Fatalf("cancel: %+v", a)
 				}
-				pool.mu.Lock()
-				alive := pool.activeJobs[key.SessionKey] == job && len(job.requests) == 0 && len(pool.activeSessions) == 0
-				pool.mu.Unlock()
+				var alive bool
+				pool.Runner.Call(func() {
+					alive = pool.activeJobs[key.SessionKey] == job && len(job.requests) == 0 && len(pool.activeSessions) == 0
+				})
 				if !alive {
 					t.Fatal("CancelRequest stopped the shared connection attempt")
 				}

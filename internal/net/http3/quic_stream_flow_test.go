@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"os"
 	"testing"
 	"time"
 
@@ -17,81 +16,43 @@ import (
 func TestHTTP3WriteOrBufferBody(t *testing.T) {
 	p := startPeer(t, "accept")
 	s := p.dial(t)
-	body, err := p.connect(s, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := body.(*Stream)
-	defer st.Close()
-	// Keep the packet writer outside this batch until both deadlines
-	// expire. No scheduling assumption about the UDP writer is necessary.
-	flush := s.conn.ScopedPacketFlusher()
-	defer func() {
-		if flush != nil {
-			flush()
+	for _, size := range []int{65536, 65543} {
+		body, err := p.connect(s, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	payload := bytes.Repeat([]byte("0123456789abcdef"), 4096)
-	want := len(payload) + len(qh.SerializeDataFrameHeader(uint64(len(payload))))
-	st.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	n, err := st.Write(payload)
-	if n != len(payload) || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("first DATA admission %d: %v", n, err)
-	}
-	st.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	n, err = st.Write([]byte("next"))
-	if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("write behind blocked batch %d: %v", n, err)
-	}
-	if got := st.raw.BufferedDataBytes(); int(got) != want {
-		t.Fatalf("buffered %d, want header and body (%d)", got, want)
-	}
-	flush()
-	flush = nil
-	st.SetDeadline(time.Now().Add(8 * time.Second))
-	if n, err = st.Write([]byte("next")); n != 4 || err != nil {
-		t.Fatal(n, err)
-	}
-	if err := st.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := io.ReadAll(st); err != nil || !bytes.Equal(got, append(payload, "next"...)) {
-		t.Fatalf("received %d bytes: %v", len(got), err)
-	}
-}
-
-func TestHTTP3WriteResumeCrossesFrameBoundary(t *testing.T) {
-	p := startPeer(t, "accept")
-	s := p.dial(t)
-	body, err := p.connect(s, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := body.(*Stream)
-	defer st.Close()
-	const first = 64 * 1024
-	payload := append(bytes.Repeat([]byte{'x'}, first), "1234567"...)
-	flush := s.conn.ScopedPacketFlusher()
-	st.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	n, err := st.Write(payload)
-	flush()
-	if n != first || !errors.Is(err, os.ErrDeadlineExceeded) || st.remaining != 7 || st.writeBufLen != 0 {
-		t.Fatalf("partial DATA n=%d err=%v remaining=%d pending=%d", n, err, st.remaining, st.writeBufLen)
-	}
-	st.SetDeadline(time.Now().Add(8 * time.Second))
-	if n, err = st.Write(payload[first : first+2]); err != nil || n != 2 || st.remaining != 5 {
-		t.Fatalf("short retry n=%d err=%v remaining=%d", n, err, st.remaining)
-	}
-	want := append(payload, "next frame"...)
-	retry := want[first+2:]
-	if n, err = st.Write(retry); err != nil || n != len(retry) || st.remaining != 0 || st.writeBufLen != 0 {
-		t.Fatalf("cross-frame retry n=%d err=%v remaining=%d pending=%d", n, err, st.remaining, st.writeBufLen)
-	}
-	if err := st.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := io.ReadAll(st); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("echo after retry %d of %d bytes: %v", len(got), len(want), err)
+		st := body.(*testStream)
+		payload := bytes.Repeat([]byte("x"), size)
+		want := len(payload) + len(qh.SerializeDataFrameHeader(uint64(size)))
+		done := make(chan error, 1)
+		s.call(func() {
+			flush := s.conn.ScopedPacketFlusher()
+			defer flush()
+			if rv := st.WriteStreamData(payload, false, func(err error) { done <- err }); rv != base.ERR_IO_PENDING {
+				t.Errorf("WriteStreamData = %v", rv)
+			}
+			if got := st.raw.BufferedDataBytes(); int(got) != want || len(done) != 0 {
+				t.Errorf("buffered %d, want a complete DATA frame of %d bytes before OnCanWrite", got, want)
+			}
+		})
+		select {
+		case err = <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("write completion missing")
+		}
+		if n, err := st.Write([]byte("next")); n != 4 || err != nil {
+			t.Fatal(n, err)
+		}
+		if err := st.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(st); err != nil || !bytes.Equal(got, append(payload, "next"...)) {
+			t.Fatalf("received %d bytes: %v", len(got), err)
+		}
+		_ = st.Close()
 	}
 }
 
@@ -102,29 +63,26 @@ func TestHTTP3GoAwayDetachesPendingWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := stream.(*Stream)
+	st := stream.(*testStream)
 	defer st.Close()
 	// Hold a real writer pending while delivering GOAWAY at its ID.
 	// Handle::OnError completes the caller, leaving the transport queue
 	// intact and sending neither RESET_STREAM nor QPACK cancellation.
 	flush := s.conn.ScopedPacketFlusher()
 	defer flush()
-	s.mu.Lock()
-	sendDecoder := s.h3.QpackDecoderSendStream
-	s.mu.Unlock()
-	last := sendDecoder.NumBytesBuffered()
+	var last uint64
+	s.call(func() { last = uint64(s.h3.QpackDecoderSendStream.NumBytesBuffered()) })
 	payload := bytes.Repeat([]byte{'A'}, 128)
 	want := uint64(len(payload) + len(qh.SerializeDataFrameHeader(uint64(len(payload)))))
 	result := make(chan error, 1)
 	go func() { _, err := st.Write(payload); result <- err }()
 	waitForStream(t, st, func(*qh.SpdyStream) bool { return st.raw.BufferedDataBytes() == want })
-	s.mu.Lock()
-	id := st.ID()
-	if !s.h3.OnHttp3GoAway(id) {
-		s.mu.Unlock()
-		t.Fatal("invalid GOAWAY")
-	}
-	s.finishCallbacks()
+	s.call(func() {
+		if !s.h3.OnHttp3GoAway(st.ID()) {
+			t.Error("invalid GOAWAY")
+		}
+		s.finishCallbacks()
+	})
 	select {
 	case err := <-result:
 		if !errors.Is(err, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
@@ -140,7 +98,9 @@ func TestHTTP3GoAwayDetachesPendingWrite(t *testing.T) {
 	if got := st.raw.BufferedDataBytes(); got != want {
 		t.Fatalf("transport DATA dropped at GOAWAY: %d, want %d", got, want)
 	}
-	if got := sendDecoder.NumBytesBuffered(); got != last {
+	var got uint64
+	s.call(func() { got = uint64(s.h3.QpackDecoderSendStream.NumBytesBuffered()) })
+	if got != last {
 		t.Fatalf("unexpected QPACK cancellation: %d -> %d", last, got)
 	}
 }
@@ -153,14 +113,13 @@ func TestHTTP3GoAwayKeepsDecoder(t *testing.T) {
 		t.Run(order, func(t *testing.T) {
 			p := startPeer(t, "accept")
 			s := p.dial(t)
-			open := func(op string) *Stream {
+			open := func(op string) *testStream {
 				t.Helper()
 				response, err := testutil.RoundTrip(p.ctx, s, p.request(op))
 				if err != nil {
 					t.Fatal(err)
 				}
-				st := response.Body.(*Stream)
-				_ = st.SetDeadline(time.Now().Add(6 * time.Second))
+				st := response.Body.(*testStream)
 				return st
 			}
 			monitor := open("goaway-monitor")
@@ -186,7 +145,7 @@ func TestHTTP3GoAwayKeepsDecoder(t *testing.T) {
 						return target.h3.BlockedOnDecodingHeaders()
 					})
 				case 'G':
-					if n, err := target.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+					if n, err := target.Read(make([]byte, 1)); n != 0 || !errors.Is(err, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
 						t.Fatalf("GOAWAY read %d: %v", n, err)
 					}
 					checkProxyState(t, target, false, false)
@@ -197,9 +156,8 @@ func TestHTTP3GoAwayKeepsDecoder(t *testing.T) {
 			expect(0x03, 0x84) // decoder stream type, Section Acknowledgement
 			command('R')
 			expect(0x44) // Stream Cancellation on the subsequent RESET_STREAM
-			s.mu.Lock()
-			readOnly := target.readEOF && !target.streamClosed && target.h3.TrailersDecompressed()
-			s.mu.Unlock()
+			var readOnly bool
+			s.call(func() { readOnly = target.readEOF && !target.streamClosed && target.h3.TrailersDecompressed() })
 			if !readOnly {
 				t.Fatal("detaching the handle closed the transport write side")
 			}
@@ -310,50 +268,44 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 		t.Fatal("HTTP/3 cleanup blocked")
 	}
 
-	s.mu.Lock()
 	active := len(s.active)
-	decoding := blocked.(*Stream).h3.BlockedOnDecodingHeaders()
-	unread := resp.Body.(*Stream).h3.HasBytesToRead()
-	s.mu.Unlock()
+	decoding := blocked.(*testStream).h3.BlockedOnDecodingHeaders()
+	unread := resp.Body.(*testStream).h3.HasBytesToRead()
 	if active != 0 || decoding || unread {
 		t.Fatalf("active=%d blocked=%t unread=%t", active, decoding, unread)
 	}
 	if _, err = blocked.ReadResponse(p.ctx); !errors.Is(err, base.ERR_QUIC_PROTOCOL_ERROR) {
 		t.Fatalf("blocked read: %v", err)
 	}
-	if n, err := resp.Body.Read(make([]byte, 10)); n != 0 || err != io.EOF {
+	if n, err := resp.Body.Read(make([]byte, 10)); n != 0 || !errors.Is(err, base.ERR_QUIC_PROTOCOL_ERROR) {
 		t.Fatalf("stale body: %d %v", n, err)
 	}
 }
 
-func TestHTTP3IncompleteDataClose(t *testing.T) {
+func TestHTTP3CloseWhileDataBuffered(t *testing.T) {
 	p := startPeer(t, "accept")
 	s := p.dial(t)
 	stream, err := p.connect(s, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := stream.(*Stream)
-	// The first chunk is buffered. Closing the write side cannot put
-	// FIN in the middle of the DATA payload declared by the caller.
+	st := stream.(*testStream)
 	flush := s.conn.ScopedPacketFlusher()
-	st.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	n, writeErr := st.Write(make([]byte, 64*1024+1))
-	err = st.CloseWrite()
-	buffered := st.raw.BufferedDataBytes()
-	flush()
-	if n != 64*1024 || !errors.Is(writeErr, os.ErrDeadlineExceeded) {
-		t.Fatalf("partial write %d: %v", n, writeErr)
-	}
-	if err != io.ErrUnexpectedEOF || buffered != 0 {
-		t.Fatalf("incomplete DATA close %v, retained %d bytes", err, buffered)
-	}
+	s.call(func() {
+		if rv := st.WriteStreamData(make([]byte, 65537), false, func(error) { t.Error("callback after disconnect") }); rv != base.ERR_IO_PENDING {
+			t.Errorf("WriteStreamData %v", rv)
+		}
+	})
 	_ = st.Close()
+	flush()
+	if got := st.raw.BufferedDataBytes(); got != 0 {
+		t.Fatalf("retained %d bytes after reset", got)
+	}
 	good, err := p.connect(s, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = echo(good, []byte("survives incomplete DATA")); err != nil {
+	if err = echo(good, []byte("survives reset during DATA")); err != nil {
 		t.Fatal(err)
 	}
 }

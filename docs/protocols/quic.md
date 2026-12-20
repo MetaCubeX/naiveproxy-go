@@ -94,7 +94,13 @@ packet processing, encryption levels and timers. The
 [session](../../internal/quiche/quic/core/quic_session.go) owns stream
 lifetime, connection events and send scheduling. The
 [request queue](../../internal/quiche/quic/core/quic_chromium_client_session.go)
-assigns bidirectional streams in order as credit becomes available.
+assigns bidirectional streams in order as credit becomes available. Each
+[request](../../internal/net/http3/quic_chromium_client_session_stream_request.go)
+receives its stream handle on the network sequence. An immediate grant
+returns directly. For a queued grant the success callback runs before the
+session selects another request, so it can cancel a later request. Session
+shutdown posts failure callbacks, which remain cancellable until they run.
+
 [HTTP/3 GOAWAY](http.md#goaway) prevents new streams. A request waiting
 for an ID can remain queued until cancellation or closure.
 
@@ -141,6 +147,13 @@ flushes the QPACK decoder stream when writing ordinary streams or control
 frames and when servicing the ACK timer. When writable, the order is ACK,
 decoder instructions, then other data or control frames. The decoder
 stream observes flow control. A pending socket write retains its buffer.
+Stream resets use the same session callback as other control frames.
+
+When the [packet flusher](../../internal/quiche/quic/core/quic_packet_flusher.go)
+finishes a stream write, it removes the completed entry before notifying
+the HTTP/3 handle. The callback runs on the current network task and may
+immediately write again or reset the stream. A blocked writer keeps the
+unfinished entry until it can resume.
 
 ### Probes and close packets
 

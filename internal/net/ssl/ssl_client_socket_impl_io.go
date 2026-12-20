@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"sync"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
@@ -38,55 +36,20 @@ func peerIP(conn net.Conn) string {
 	return ""
 }
 
-// The network sequence runs protocol callbacks. mu also protects the
-// standalone blocking socket API, with one Go caller per direction.
+// Go-specific transport state. All callbacks run on the network sequence.
 type socketIO struct {
-	mu              sync.Mutex
-	changed         sync.Cond
-	readMu, writeMu sync.Mutex
 	connectCallback func(error)
 	stopWatching    func()
 	alertTimer      *chromium.DelayedTaskHandle
 	alertPending    bool
 	connectErr      error
-	connecting      bool
 	observeIdle     bool
-}
-
-// Each direction has at most one pending user operation. The caller retains
-// the application buffer until the operation has completed or disconnected.
-type socketOperation struct {
-	complete            func(int, error)
-	buf                 []byte
-	n                   int
-	err                 error
-	pending, closeWrite bool
-}
-
-func (c *Conn) dispatch(f func()) {
-	if c.context != nil && c.context.Runner != nil {
-		c.context.Runner.PostTask(f)
-		return
-	}
-	f()
-}
-
-func (c *Conn) postTask(f func()) {
-	if c.context != nil && c.context.Runner != nil {
-		c.context.Runner.PostTask(f)
-		return
-	}
-	go f()
-}
-
-func (c *Conn) onConnectCanceled(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.doConnectCallback(err)
+	closeWrite      bool
 }
 
 func (c *Conn) cancelConnectCallback() {
 	c.connectCallback = nil
+	c.alertPending = false
 	if c.stopWatching != nil {
 		c.stopWatching()
 		c.stopWatching = nil
@@ -98,19 +61,13 @@ func (c *Conn) cancelConnectCallback() {
 // A blocking net.Conn may still own a locally generated fatal alert.
 // Give it one second to drain without delaying a peer alert or timeout.
 func (c *Conn) finishHandshake(rv error) error {
-	c.connecting = false
 	c.connectErr = rv
-	c.changed.Broadcast()
 	if alert, ok := rv.(*bssl.AlertError); ok && !alert.Remote && c.bio.writing {
 		if _, async := c.bio.Conn.(asyncWriteSocket); !async {
 			c.alertPending = true
-			if runner := c.context.Runner; runner != nil {
-				c.alertTimer = runner.PostCancelableDelayedTask(func() {
-					c.mu.Lock()
-					defer c.mu.Unlock()
-					c.doConnectCallback(c.connectErr)
-				}, time.Second)
-			}
+			c.alertTimer = c.context.Runner.PostCancelableDelayedTask(func() {
+				c.doConnectCallback(c.connectErr)
+			}, time.Second)
 			return base.ERR_IO_PENDING
 		}
 	}
@@ -118,163 +75,35 @@ func (c *Conn) finishHandshake(rv error) error {
 }
 
 func (c *Conn) postHandshakePeek() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.closed {
 		c.doPeek()
 		c.probeIdleTransport()
 	}
 }
 
-// ReadAsync and WriteAsync run on the network sequence. ERR_IO_PENDING
-// transfers the buffer to the socket until completion or Disconnect.
-func (c *Conn) ReadAsync(b []byte, complete func(int, error)) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return 0, net.ErrClosed
-	}
-	if c.userRead.pending || c.userReadCallback != nil {
-		return 0, base.ERR_UNEXPECTED
-	}
-	c.observeIdle = false
-	n, err := c.read(b)
-	if !bssl.WantsIO(err) {
-		return n, err
-	}
-	c.userRead.complete = complete
-	return 0, base.ERR_IO_PENDING
-}
-
-func (c *Conn) WriteAsync(b []byte, complete func(int, error)) (int, error) {
-	return c.writeAsync(b, false, complete)
-}
-
-func (c *Conn) CloseWriteAsync(complete func(int, error)) error {
-	_, err := c.writeAsync(nil, true, complete)
-	return err
-}
-
-func (c *Conn) writeAsync(b []byte, fin bool, complete func(int, error)) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return 0, net.ErrClosed
-	}
-	if c.userWrite.pending {
-		return 0, base.ERR_UNEXPECTED
-	}
-	if deadlineReached(c.bio.writeDeadline) {
-		return 0, os.ErrDeadlineExceeded
-	}
-	c.observeIdle = false
-	n, err := c.write(b, fin)
-	if !bssl.WantsIO(err) {
-		return n, err
-	}
-	c.userWrite.complete = complete
-	return 0, base.ERR_IO_PENDING
-}
-
-func (c *Conn) Read(b []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, nil
-	}
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for c.userReadCallback != nil && !c.closed {
-		c.changed.Wait()
-	}
-	if c.closed {
-		return 0, net.ErrClosed
-	}
-	c.observeIdle = false
-	if n, err := c.read(b); !bssl.WantsIO(err) {
-		return n, err
-	}
-	for c.userRead.pending {
-		c.changed.Wait()
-	}
-	n, err := c.userRead.n, c.userRead.err
-	c.userRead = socketOperation{}
-	return n, err
-}
-
-func (c *Conn) ReadIfReady(b []byte, ready func(error)) (int, error) {
-	if len(b) == 0 || ready == nil {
+func (c *Conn) ReadIfReady(buf []byte, ready func(error)) (int, error) {
+	if len(buf) == 0 || ready == nil {
 		return 0, base.ERR_INVALID_ARGUMENT
 	}
-	if !c.readMu.TryLock() {
-		return 0, base.ERR_UNEXPECTED
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	defer c.readMu.Unlock()
+	return c.readIfReady(buf, func(_ int, err error) { ready(err) })
+}
+
+// CloseWriteAsync drains close_notify after all accepted application data.
+func (c *Conn) CloseWriteAsync(callback func(int, error)) error {
 	if c.closed {
-		return 0, net.ErrClosed
+		return net.ErrClosed
 	}
-	if c.userReadCallback != nil {
-		return 0, base.ERR_UNEXPECTED
+	if c.userWriteCallback != nil {
+		return base.ERR_UNEXPECTED
 	}
 	c.observeIdle = false
-	n, err := c.readIfReady(b, ready)
-	if bssl.WantsIO(err) {
-		return 0, base.ERR_IO_PENDING
+	_, rv := c.flushCloseWrite()
+	if bssl.WantsIO(rv) {
+		c.closeWrite = true
+		c.userWriteCallback = callback
+		return base.ERR_IO_PENDING
 	}
-	return n, err
-}
-
-// CancelReadIfReady drops the user callback. Other pending operations may
-// still need the same lower-layer read, so it is never canceled here.
-func (c *Conn) CancelReadIfReady() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cancelReadIfReady()
-	c.changed.Broadcast()
-	return nil
-}
-
-func (c *Conn) Write(p []byte) (int, error) { return c.writeOperation(p, false, nil) }
-
-// WriteWithPending notifies the caller if SSL_write actually yields.
-// The callback may schedule work, but must not call back into the socket.
-func (c *Conn) WriteWithPending(p []byte, pending func()) (int, error) {
-	return c.writeOperation(p, false, pending)
-}
-
-func (c *Conn) writeOperation(p []byte, closeWrite bool, pending func()) (int, error) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return 0, net.ErrClosed
-	}
-	if deadlineReached(c.bio.writeDeadline) {
-		return 0, os.ErrDeadlineExceeded
-	}
-	c.observeIdle = false
-	if n, err := c.write(p, closeWrite); !bssl.WantsIO(err) {
-		return n, err
-	}
-	if pending != nil {
-		pending()
-	}
-	for c.userWrite.pending {
-		c.changed.Wait()
-	}
-	n, err := c.userWrite.n, c.userWrite.err
-	c.userWrite = socketOperation{}
-	return n, err
-}
-
-// CloseWrite sends close_notify behind all accepted data and waits for the
-// host to drain it. The independent read side may continue to receive data.
-func (c *Conn) CloseWrite() error {
-	_, err := c.writeOperation(nil, true, nil)
-	return err
+	return rv
 }
 
 func (c *Conn) flushCloseWrite() (int, error) {
@@ -290,18 +119,6 @@ func (c *Conn) flushCloseWrite() (int, error) {
 	return 0, nil
 }
 
-// Disconnect tears down a TLS socket on its network sequence before
-// releasing the underlying host connection. HTTP/1 may also pass plain TCP.
-func Disconnect(runner *chromium.SingleThreadTaskRunner, conn net.Conn) {
-	if socket, ok := conn.(*Conn); ok {
-		conn = socket.detach()
-		if conn == nil {
-			return
-		}
-	}
-	base.CloseHost(runner, conn, nil)
-}
-
 // A retry must release its old connection before starting another attempt.
 func (c *Conn) DisconnectForRetry(done func()) error {
 	if conn := c.detach(); conn != nil {
@@ -312,85 +129,27 @@ func (c *Conn) DisconnectForRetry(done func()) error {
 
 func (c *Conn) Close() error {
 	if conn := c.detach(); conn != nil {
-		return conn.Close()
+		base.CloseHost(c.context.Runner, conn, nil)
 	}
 	return nil
 }
 
 func (c *Conn) detach() net.Conn {
-	c.mu.Lock()
 	if c.closed {
-		c.mu.Unlock()
 		return nil
 	}
 	c.disconnect()
-	c.mu.Unlock()
-	// Disconnect aborts a pending host operation without waiting on the
-	// application's readMu or writeMu, or flushing queued ciphertext.
 	return c.bio.Conn
 }
 
-func (c *Conn) GetSSLInfo(info *Info) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.getSSLInfo(info)
-}
-
-func (c *Conn) LocalAddr() net.Addr                { return c.bio.Conn.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr               { return c.bio.Conn.RemoteAddr() }
-func (c *Conn) SetDeadline(t time.Time) error      { return c.setDeadline(t, true, true) }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.setDeadline(t, true, false) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.setDeadline(t, false, true) }
-
-func (c *Conn) setDeadline(t time.Time, read, write bool) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return net.ErrClosed
-	}
-	a := c.bio
-	var err error
-	switch {
-	case read && write:
-		err = a.Conn.SetDeadline(t)
-	case read:
-		err = a.Conn.SetReadDeadline(t)
-	default:
-		err = a.Conn.SetWriteDeadline(t)
-	}
-	if err != nil {
-		return err
-	}
-	if read {
-		a.readEpoch++
-		a.readDeadline = t
-		if isTimeout(a.readErr) {
-			a.readErr = nil
-		}
-		if isTimeout(c.pendingReadErr) {
-			c.pendingReadErr = nil
-		}
-	}
-	if write {
-		a.writeEpoch++
-		a.writeDeadline = t
-		// A timed-out fatal alert has already signaled the Connect
-		// waiter. Do not queue another completion for the same alert.
-		if c.connectErr == nil && isTimeout(a.writeErr) {
-			a.writeErr = nil
-			a.socketWrite()
-		}
-	}
-	return nil
-}
+func (c *Conn) LocalAddr() net.Addr  { return c.bio.Conn.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.bio.Conn.RemoteAddr() }
 
 // ObserveIdleTransport arms a single-byte transport read for a parked
 // socket when the host cannot inspect its receive queue. A subsequent
 // application read can use the same outstanding BIO operation.
 func (c *Conn) ObserveIdleTransport() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.completedConnect || c.closed || c.userRead.pending || c.userReadCallback != nil || c.userWrite.pending {
+	if !c.completedConnect || c.closed || c.userReadCallback != nil || c.userWriteCallback != nil {
 		return
 	}
 	if _, ok := c.bio.Conn.(interface{ IsConnectedAndIdle() bool }); ok {

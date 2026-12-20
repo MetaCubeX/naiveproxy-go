@@ -66,7 +66,7 @@ func projectNaive(input string) []string {
 		conn := inlinePaddingSocket(raw, paddingVariant1, serverSide)
 		source := sequenceReader(binary.LittleEndian.Uint64([]byte(s[:8])))
 		conn.entropy = &source
-		n, err := conn.writePaddingV1([]byte(s[8:]))
+		n, err := conn.Write([]byte(s[8:]), nil)
 		if err != nil {
 			panic(err)
 		}

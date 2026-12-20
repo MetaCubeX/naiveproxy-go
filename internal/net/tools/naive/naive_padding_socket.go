@@ -22,7 +22,6 @@ type paddingSocket struct {
 	transportSocket             netbase.StreamSocket
 	readCallback, writeCallback func(int, error)
 	writeSize                   int
-	closed                      bool
 	paddingType                 paddingType
 	direction                   direction
 
@@ -49,45 +48,46 @@ func (c *paddingSocket) Close() error {
 }
 
 func (c *paddingSocket) cancelPendingIO() {
-	c.closed = true
 	c.readCallback, c.writeCallback = nil, nil
 	c.readUserBuf = nil
 	c.writeBuf = netbase.DrainableIOBuffer{}
 }
 
-func (c *paddingSocket) Read(buf []byte) (int, error) {
+func (c *paddingSocket) Read(buf []byte, callback func(int, error)) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
 	switch c.paddingType {
 	case paddingNone:
-		return c.readNoPadding(buf)
+		return c.readNoPadding(buf, callback)
 	case paddingVariant1:
 		if c.framer.numReadFrames < firstPaddings {
-			return c.readPaddingV1(buf)
+			return c.readPaddingV1(buf, callback)
 		}
-		return c.readNoPadding(buf)
+		return c.readNoPadding(buf, callback)
 	default:
 		return 0, netbase.ERR_INVALID_RESPONSE
 	}
 }
 
-func (c *paddingSocket) readNoPadding(buf []byte) (int, error) {
-	return c.transportSocket.ReadAsync(buf, c.readCallback)
+func (c *paddingSocket) readNoPadding(buf []byte, callback func(int, error)) (int, error) {
+	return c.transportSocket.ReadAsync(buf, callback)
 }
 
-func (c *paddingSocket) readPaddingV1(buf []byte) (int, error) {
+func (c *paddingSocket) readPaddingV1(buf []byte, callback func(int, error)) (int, error) {
 	bufLen := minInt(len(buf), maxBufferSize)
 	c.readUserBuf = buf[:bufLen]
 	rv, err := c.readPaddingV1Payload()
-	if err != netbase.ERR_IO_PENDING {
-		c.readUserBuf = nil
+	if err == netbase.ERR_IO_PENDING {
+		c.readCallback = callback
+		return rv, err
 	}
+	c.readUserBuf = nil
 	return rv, err
 }
 
 func (c *paddingSocket) onReadPaddingV1Complete(n int, err error) {
-	if c.closed {
+	if c.readCallback == nil {
 		return
 	}
 	if n > 0 {
@@ -100,7 +100,9 @@ func (c *paddingSocket) onReadPaddingV1Complete(n int, err error) {
 		}
 	}
 	c.readUserBuf = nil
-	c.readCallback(n, err)
+	callback := c.readCallback
+	c.readCallback = nil
+	callback(n, err)
 }
 
 // The destination can be decoded in place. Its write cursor never
@@ -119,25 +121,25 @@ func (c *paddingSocket) readPaddingV1Payload() (int, error) {
 }
 
 // Write returns the number of payload bytes consumed by one frame.
-func (c *paddingSocket) write(buf []byte) (int, error) {
+func (c *paddingSocket) Write(buf []byte, callback func(int, error)) (int, error) {
 	switch c.paddingType {
 	case paddingNone:
-		return c.writeNoPadding(buf)
+		return c.writeNoPadding(buf, callback)
 	case paddingVariant1:
 		if c.framer.numWrittenFrames < firstPaddings {
-			return c.writePaddingV1(buf)
+			return c.writePaddingV1(buf, callback)
 		}
-		return c.writeNoPadding(buf)
+		return c.writeNoPadding(buf, callback)
 	default:
 		return 0, netbase.ERR_INVALID_RESPONSE
 	}
 }
 
-func (c *paddingSocket) writeNoPadding(buf []byte) (int, error) {
-	return c.transportSocket.WriteAsync(buf, c.writeCallback)
+func (c *paddingSocket) writeNoPadding(buf []byte, callback func(int, error)) (int, error) {
+	return c.transportSocket.WriteAsync(buf, callback)
 }
 
-func (c *paddingSocket) writePaddingV1(buf []byte) (int, error) {
+func (c *paddingSocket) writePaddingV1(buf []byte, callback func(int, error)) (int, error) {
 	var paddingSize int
 	var err error
 	if c.direction == serverSide {
@@ -161,13 +163,14 @@ func (c *paddingSocket) writePaddingV1(buf []byte) (int, error) {
 
 	rv, err := c.writePaddingV1Drain()
 	if err == netbase.ERR_IO_PENDING {
+		c.writeCallback = callback
 		return 0, err
 	}
 	return c.finishPaddingWrite(rv, err)
 }
 
 func (c *paddingSocket) onWritePaddingV1Complete(n int, err error) {
-	if c.closed {
+	if c.writeCallback == nil {
 		return
 	}
 	n, err = writeResult(c.writeSize, n, err)
@@ -179,7 +182,9 @@ func (c *paddingSocket) onWritePaddingV1Complete(n int, err error) {
 		}
 	}
 	n, err = c.finishPaddingWrite(n, err)
-	c.writeCallback(n, err)
+	callback := c.writeCallback
+	c.writeCallback = nil
+	callback(n, err)
 }
 
 func (c *paddingSocket) finishPaddingWrite(rv int, err error) (int, error) {

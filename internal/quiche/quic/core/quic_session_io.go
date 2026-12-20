@@ -159,20 +159,6 @@ func (s *Session) Close() error {
 	return s.closeLocal(newConnectionCloseFrame(qNoError, 0, "Connection closed by application", 0))
 }
 
-func waitChannel(ch *chan struct{}) chan struct{} {
-	if *ch == nil {
-		*ch = make(chan struct{})
-	}
-	return *ch
-}
-
-func signalChannel(ch *chan struct{}) {
-	if *ch != nil {
-		close(*ch)
-		*ch = nil
-	}
-}
-
 // Call while holding mu on the network sequence. The initial pump cannot
 // run until CryptoConnect has returned, even if the first datagram is ready.
 func (s *Session) startIO(events *sessionIO) {
@@ -216,19 +202,19 @@ func (s *Session) pumpIO() {
 	io.woken.Store(false)
 	completed := io.pending
 	io.pending = sessionCompletions{}
-	if !completed.readReady && !completed.writeReady && !completed.proofReady && !completed.probeDialReady && !completed.probeWriteReady {
-		completed = s.pollCompletions(io.initial, s.writer, s.cryptoStream.proofVerifyCallback)
+	if !completed.readReady && !completed.writeReady && !completed.probeDialReady && !completed.probeWriteReady {
+		completed = s.pollCompletions(io.initial, s.writer)
 	}
 	for {
 		s.mu.Lock()
 		completed.cancelErr = io.ctx.Err()
-		s.dispatchCompletions(io.ctx, io.initial, &completed)
+		s.dispatchCompletions(io.initial, &completed)
 		now := time.Now()
 		if s.migration != nil {
 			s.finishMigrationEvents(now)
 		}
 		if s.err == nil {
-			s.resumePacketWrites(now, !completed.writeReady || completed.proofReady)
+			s.resumePacketWrites(now, !completed.writeReady)
 		}
 		if s.err != nil {
 			s.events.Store(nil)
@@ -238,10 +224,9 @@ func (s *Session) pumpIO() {
 		writer := s.writer
 		s.alarms.rescheduleUnderlyingAlarms(time.Now(), s.alarmDeadlinesForWriter(writer.isWriteBlocked()))
 		continuing := s.flusher.continuing || !s.bufferedPackets.Empty()
-		proof := s.cryptoStream.proofVerifyCallback
 		s.mu.Unlock()
 
-		completed = s.pollCompletions(io.initial, writer, proof)
+		completed = s.pollCompletions(io.initial, writer)
 		if completed.readReady {
 			reader := completed.packetReader
 			if reader == nil {
@@ -251,7 +236,7 @@ func (s *Session) pumpIO() {
 				continue
 			}
 		}
-		if completed.readReady || completed.writeReady || completed.proofReady || completed.probeDialReady || completed.probeWriteReady {
+		if completed.readReady || completed.writeReady || completed.probeDialReady || completed.probeWriteReady {
 			io.pending = completed
 			s.signal()
 		} else if continuing && !writer.isWriteBlocked() {
@@ -312,20 +297,20 @@ func (s *Session) closeSessionAndUnlock(now time.Time, io *sessionIO) {
 	})
 }
 
-// A write completion can arrive alongside a read or certificate result.
+// A write completion can arrive alongside a read or a path probe.
 // The protocol loop dispatches callbacks under the session lock.
 type sessionCompletions struct {
-	incoming                          datagramRead
-	written                           datagramWrite
-	packetReader                      *chromiumPacketReader
-	probeDialed                       net.Conn
-	probeWritten                      datagramWrite
-	probeDialReady, probeWriteReady   bool
-	proofResult, cancelErr            error
-	readReady, writeReady, proofReady bool
+	incoming                        datagramRead
+	written                         datagramWrite
+	packetReader                    *chromiumPacketReader
+	probeDialed                     net.Conn
+	probeWritten                    datagramWrite
+	probeDialReady, probeWriteReady bool
+	cancelErr                       error
+	readReady, writeReady           bool
 }
 
-func (s *Session) dispatchCompletions(ctx context.Context, reader *chromiumPacketReader, completed *sessionCompletions) {
+func (s *Session) dispatchCompletions(reader *chromiumPacketReader, completed *sessionCompletions) {
 	if completed.packetReader != nil {
 		reader = completed.packetReader
 	}
@@ -340,9 +325,6 @@ func (s *Session) dispatchCompletions(ctx context.Context, reader *chromiumPacke
 	if completed.writeReady {
 		s.writer.dispatchWriteComplete(s, completed.written)
 	}
-	if completed.proofReady && s.err == nil && ctx.Err() == nil {
-		s.fail(s.cryptoStream.runProofVerifierCallback(completed.proofResult), false)
-	}
 	if completed.probeDialReady {
 		s.finishStartProbing(completed.probeDialed, time.Now())
 	}
@@ -354,7 +336,7 @@ func (s *Session) dispatchCompletions(ctx context.Context, reader *chromiumPacke
 	}
 }
 
-func (s *Session) pollCompletions(reader *chromiumPacketReader, writer *chromiumPacketWriter, proofCompleted <-chan error) (completed sessionCompletions) {
+func (s *Session) pollCompletions(reader *chromiumPacketReader, writer *chromiumPacketWriter) (completed sessionCompletions) {
 	// A completion already available on this turn can resume a
 	// ConsumeData call immediately. Otherwise keep dispatching reads,
 	// alarms and cancellation while the socket owns the packet.
@@ -362,15 +344,6 @@ func (s *Session) pollCompletions(reader *chromiumPacketReader, writer *chromium
 	case completed.written = <-writer.completed:
 		completed.writeReady = true
 	default:
-	}
-	// Do not starve the TLS callback if the socket is continuously readable.
-	if proofCompleted != nil {
-		select {
-		case completed.proofResult = <-proofCompleted:
-			completed.proofReady = true
-			return completed
-		default:
-		}
 	}
 	var probeDial <-chan net.Conn
 	var probeWrite <-chan datagramWrite

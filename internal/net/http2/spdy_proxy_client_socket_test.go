@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,11 +18,14 @@ import (
 
 func checkProxyState(t *testing.T, st testutil.Stream, wantConnected, wantIdle bool) {
 	t.Helper()
-	stream := st.(spdy.ClientStream)
-	connected := !stream.IsClosed()
-	idle := connected && stream.ReadBufferEmpty() && stream.IsOpen()
+	stream := st.(*testStream)
+	var connected, idle bool
+	stream.session.call(func() {
+		connected = !stream.IsClosed()
+		idle = connected && stream.ReadBufferEmpty() && stream.IsOpen()
+	})
 	if connected != wantConnected || idle != wantIdle {
-		t.Fatalf("stream %d: connected=%t idle=%t, want %t %t", st.(*Stream).ID(), connected, idle, wantConnected, wantIdle)
+		t.Fatalf("stream %d: connected=%t idle=%t, want %t %t", stream.ID(), connected, idle, wantConnected, wantIdle)
 	}
 }
 
@@ -78,16 +80,19 @@ func TestTunnelSocketState(t *testing.T) {
 	checkProxyState(t, st, true, true)
 	// net.Pipe withholds the client's FIN, keeping the stream in the
 	// remote half-closed state until we read that frame.
-	stream := st.(*Stream)
+	stream := st.(*testStream)
 	read := make(chan writeResult, 1)
 	go func() { n, err := st.Read(b[:]); read <- writeResult{n, err} }()
 	waitForPendingRead(t, stream)
 	sendFrames(t, server, f.SerializeData(&wire.DataIR{StreamID: 1, Data: nil, Fin: true}))
 	expectWrite(t, read, 0, io.EOF)
 	// A later ReadIfReady has no data and the local FIN is still in flight.
-	s.mu.Lock()
-	n, err := stream.readIfReady(b[:])
-	s.mu.Unlock()
+	var n int
+	var err error
+	s.call(func() {
+		n, err = stream.readIfReady(b[:], func(int, error) {})
+		stream.cancelReadIfReady()
+	})
 	if n != 0 || err != base.ERR_IO_PENDING {
 		t.Fatal("read after remote FIN", n, err)
 	}
@@ -119,15 +124,14 @@ func TestTunnelSocketState(t *testing.T) {
 func TestResetWhileFastOpenWriteIsPending(t *testing.T) {
 	var f wire.Framer
 	s, server := pipeSession(t, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 0}}))
-	st := openStream(t, s, server, 1).(*Stream)
+	st := openStream(t, s, server, 1).(*testStream)
 	// A fast-open tunnel can already be writing while its response header
 	// callback is pending. Hold the write on stream flow control.
 	written := startWrite(st, []byte("early"))
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		s.mu.Lock()
-		blocked := st.sendStalledByFlowControl
-		s.mu.Unlock()
+		var blocked bool
+		s.call(func() { blocked = st.sendStalledByFlowControl })
 		if blocked {
 			break
 		}
@@ -182,12 +186,11 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 		{"complete", nil},
 		{"reset", base.ERR_HTTP2_PROTOCOL_ERROR},
 		{"transport error", io.ErrUnexpectedEOF},
-		{"deadline", os.ErrDeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var f wire.Framer
 			s, server := pipeSession(t, nil)
-			st := openStream(t, s, server, 1).(*Stream)
+			st := openStream(t, s, server, 1).(*testStream)
 			sendFrames(t, server, f.SerializeUnknown(wire.NewUnknownIR(1, decoder.Headers, 4, []byte{0x88})))
 			readResponse(t, st, 200)
 			read := make(chan writeResult, 1)
@@ -201,37 +204,30 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 			fin := make(chan writeResult, 1)
 			go func() { fin <- writeResult{0, st.CloseWrite()} }()
 			// Hold DoWriteComplete behind the last byte of the outbound FIN.
-			// The peer's END_STREAM can reach the session lock first.
+			// The peer's END_STREAM can reach the session first.
 			var header [9]byte
 			if _, err := io.ReadFull(server, header[:8]); err != nil {
 				t.Fatal(err)
 			}
-			s.mu.Lock()
-			s.OnStreamEnd(1)
-			pending := st.userBuffer != nil && st.readCount == int(base.ERR_IO_PENDING)
-			switch tc.want {
-			case base.ERR_HTTP2_PROTOCOL_ERROR:
-				s.OnRstStream(1, decoder.Cancel)
-			case io.ErrUnexpectedEOF:
-				s.abort(io.ErrUnexpectedEOF)
-			}
-			s.mu.Unlock()
+			var pending bool
+			s.call(func() {
+				s.OnStreamEnd(1)
+				pending = st.userBuffer != nil && st.readCallback != nil
+				switch tc.want {
+				case base.ERR_HTTP2_PROTOCOL_ERROR:
+					s.OnRstStream(1, decoder.Cancel)
+				case io.ErrUnexpectedEOF:
+					s.abort(io.ErrUnexpectedEOF)
+				}
+			})
 			if !pending {
 				t.Fatal("delivered EOF before the FIN write completed")
-			}
-			if tc.want == os.ErrDeadlineExceeded {
-				// A timed-out in-flight frame is still owned by the shared
-				// transport. Complete it only after the caller has returned.
-				_ = st.SetWriteDeadline(time.Now())
-				expectWrite(t, fin, 0, tc.want)
 			}
 			if _, err := io.ReadFull(server, header[8:]); err != nil || header != [9]byte{4: 1, 8: 1} {
 				t.Fatalf("FIN %x: %v", header, err)
 			}
 			expectWrite(t, read, 0, io.EOF)
-			if tc.want != os.ErrDeadlineExceeded {
-				expectWrite(t, fin, 0, tc.want)
-			}
+			expectWrite(t, fin, 0, tc.want)
 
 			if tc.want != io.ErrUnexpectedEOF {
 				// A clean shutdown must not queue RST_STREAM or another FIN.
@@ -241,27 +237,29 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 	}
 }
 
-func (st *Stream) ID() uint64 {
-	st.session.mu.Lock()
-	defer st.session.mu.Unlock()
-	return uint64(st.streamID)
+func (st *Stream) ID() (id uint64) {
+	st.session.call(func() { id = uint64(st.streamID) })
+	return
 }
 
 type earlyResponseDelegate struct {
-	stream      *Stream
-	closeOnSent bool
-	events      []string
+	onSent  func()
+	onReply func()
+	events  []string
 }
 
 func (d *earlyResponseDelegate) OnHeadersSent() {
 	d.events = append(d.events, "sent")
-	if d.closeOnSent {
-		_ = d.stream.Close()
+	if d.onSent != nil {
+		d.onSent()
 	}
 }
 
 func (d *earlyResponseDelegate) OnHeadersReceived(*common.HttpHeaderBlock) {
 	d.events = append(d.events, "received")
+	if d.onReply != nil {
+		d.onReply()
+	}
 }
 func (d *earlyResponseDelegate) OnClose(error) { d.events = append(d.events, "closed") }
 
@@ -272,18 +270,95 @@ func TestResponseBeforeHeadersWriteCompletion(t *testing.T) {
 		st.streamID = 1
 		s.activeStreams[1] = st
 		s.inFlightWriteStream, s.inFlightWriteFrameType = st, decoder.Headers
-		d := &earlyResponseDelegate{stream: st, closeOnSent: closeOnSent}
+		d := new(earlyResponseDelegate)
+		if closeOnSent {
+			d.onSent = func() { _ = st.Close() }
+		}
 		st.SetDelegate(d)
-		s.mu.Lock()
 		st.onHeadersReceived(statusBlock("200"))
 		st.onFrameWriteComplete(decoder.Headers, 10)
-		s.mu.Unlock()
 		want := "sent received"
 		if closeOnSent {
 			want = "sent"
 		}
 		if got := strings.Join(d.events, " "); got != want {
 			t.Fatalf("close on sent %t: events %q, want %q", closeOnSent, got, want)
+		}
+	}
+}
+
+func TestFastOpenBufferedResponseBeforeHeadersWriteCompletion(t *testing.T) {
+	for _, status := range []string{"200", "403"} {
+		t.Run(status, func(t *testing.T) {
+			s := writeTestSession(t, &shortFrameConn{}, 100)
+			st := newStream(s, spdy.DefaultPriority, 100, 100)
+			st.streamID = 1
+			s.activeStreams[1] = st
+			s.inFlightWriteStream, s.inFlightWriteFrameType = st, decoder.Headers
+			d := new(earlyResponseDelegate)
+			var buf [4]byte
+			var result error
+			d.onSent = func() {
+				if _, rv := st.ReadAsync(buf[:], func(n int, rv error) {
+					d.events = append(d.events, "read")
+					result = rv
+					if (rv == nil && n != len(buf)) || st.userBuffer != nil || st.readCallback != nil {
+						t.Fatalf("read completed with %d, %v, pending buffer %v", n, rv, st.userBuffer)
+					}
+				}); rv != base.ERR_IO_PENDING {
+					t.Fatalf("DATA returned before response headers: %v", rv)
+				}
+			}
+			d.onReply = func() {
+				if status != "200" {
+					st.FailPendingRead(base.ERR_TUNNEL_CONNECTION_FAILED)
+				}
+			}
+			st.SetDelegate(d)
+			st.onHeadersReceived(statusBlock(status))
+			st.onDataReceived(spdy.NewBuffer([]byte("body")))
+			st.onFrameWriteComplete(decoder.Headers, 10)
+			if got := strings.Join(d.events, " "); got != "sent received read" {
+				t.Fatal(got)
+			}
+			if status == "200" {
+				if result != nil || string(buf[:]) != "body" {
+					t.Fatalf("read %q, %v", buf, result)
+				}
+			} else if result != base.ERR_TUNNEL_CONNECTION_FAILED || buf != [4]byte{} {
+				t.Fatalf("refused read %q, %v", buf, result)
+			}
+			st.Close()
+		})
+	}
+}
+
+func TestReadConsumeCallbackDisconnectsSocket(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		s := writeTestSession(t, &shortFrameConn{}, 100)
+		st := newStream(s, spdy.DefaultPriority, 100, 100)
+		st.streamID, st.headersSent, st.ioState = 1, true, stateOpen
+		s.activeStreams[1] = st
+		st.onHeadersReceived(statusBlock("200"))
+
+		data := spdy.NewBuffer([]byte("body"))
+		data.AddConsumeCallback(func(int, spdy.ConsumeSource) { _ = st.Close() })
+		if !pending {
+			st.onDataReceived(data)
+		}
+		n, rv := st.ReadAsync(make([]byte, 4), func(int, error) {
+			t.Fatal("read callback ran after disconnect")
+		})
+		if pending {
+			if n != 0 || rv != base.ERR_IO_PENDING {
+				t.Fatalf("read = %d, %v, want pending", n, rv)
+			}
+			st.onDataReceived(data)
+		} else if n != 0 || rv != base.ERR_CONNECTION_CLOSED {
+			t.Fatalf("read = %d, %v, want connection closed", n, rv)
+		}
+		if !st.disconnected || st.userBuffer != nil || st.readCallback != nil {
+			t.Fatal("read retained after disconnect")
 		}
 	}
 }
@@ -295,20 +370,15 @@ func TestFastOpenCancelsReadIfReadyBeforeData(t *testing.T) {
 	s.activeStreams[1] = st
 
 	var buf [4]byte
-	n, err := st.ReadWithPendingHeaders(buf[:], func() error {
-		if !st.readCallback || st.userBuffer != nil {
-			t.Fatal("ReadIfReady must wait without retaining the caller's buffer")
-		}
-		return os.ErrDeadlineExceeded
-	})
-	if n != 0 || err != os.ErrDeadlineExceeded || st.readCallback {
-		t.Fatalf("failed to cancel readiness: %d %v %t", n, err, st.readCallback)
+	if _, rv := st.readIfReady(buf[:], func(int, error) { t.Fatal("cancelled readiness callback") }); rv != base.ERR_IO_PENDING || st.readCallback == nil || st.userBuffer != nil {
+		t.Fatal("ReadIfReady must wait without retaining the caller's buffer")
 	}
+	st.cancelReadIfReady()
 	st.spdyProxyClientSocket.onDataReceived(spdy.NewBuffer([]byte("data")))
 	if buf != [4]byte{} || st.readBufferQueue.TotalSize() != 4 {
 		t.Fatalf("late data reached a cancelled read: %q", buf)
 	}
-	if n, err := st.Read(buf[:]); n != 4 || err != nil || string(buf[:]) != "data" {
+	if n, err := st.ReadAsync(buf[:], nil); n != 4 || err != nil || string(buf[:]) != "data" {
 		t.Fatalf("retry returned %q, %v", buf[:n], err)
 	}
 }
@@ -320,25 +390,20 @@ func TestFastOpenResetBeforeHeadersCompletesPendingRead(t *testing.T) {
 	s.activeStreams[1] = st
 
 	var buf [1]byte
-	n, err := st.ReadWithPendingHeaders(buf[:], func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if !st.readCallback || st.userBuffer != nil {
-			t.Fatal("expected a pending Fast Open read")
+	var called int
+	if _, rv := st.ReadAsync(buf[:], func(n int, err error) {
+		called++
+		if n != 0 || err != io.EOF {
+			t.Fatal(n, err)
 		}
-		s.closeActiveStream(1, base.ERR_HTTP2_SERVER_REFUSED_STREAM)
-		if st.readCallback || st.readCount != 0 {
-			t.Fatalf("OnClose left a pending read before HEADERS: callback=%t count=%d", st.readCallback, st.readCount)
-		}
-		if st.endStreamState != endStreamReceived || len(s.manual().tasks) != 0 {
-			t.Fatal("OnClose must complete the read with EOF without scheduling another FIN")
-		}
-		return io.EOF
-	})
-	if n != 0 || err != io.EOF {
-		t.Fatalf("pending read: %d, %v", n, err)
+	}); rv != base.ERR_IO_PENDING {
+		t.Fatal("expected a pending Fast Open read")
 	}
-	if _, err := st.ReadResponse(context.Background()); err != base.ERR_HTTP2_SERVER_REFUSED_STREAM {
+	s.closeActiveStream(1, base.ERR_HTTP2_SERVER_REFUSED_STREAM)
+	if called != 1 || st.readCallback != nil || st.userBuffer != nil || st.endStreamState != endStreamReceived || len(s.manual().tasks) != 0 {
+		t.Fatal("OnClose must complete the read with EOF without scheduling another FIN")
+	}
+	if _, err := (&testStream{Stream: st}).ReadResponse(context.Background()); err != base.ERR_HTTP2_SERVER_REFUSED_STREAM {
 		t.Fatalf("response callback lost the stream error: %v", err)
 	}
 }
@@ -361,10 +426,7 @@ func TestSocketDrainsReadBufferAfterStreamClose(t *testing.T) {
 	if !s.writeQueue.isEmpty() {
 		t.Fatal("detached socket sent a late END_STREAM")
 	}
-	if err := socket.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if body, err := io.ReadAll(socket); err != nil || string(body) != "body" {
+	if body, err := io.ReadAll(&testStream{Stream: st}); err != nil || string(body) != "body" {
 		t.Fatalf("read after stream close: %q, %v", body, err)
 	}
 	if err := socket.Close(); err != nil {

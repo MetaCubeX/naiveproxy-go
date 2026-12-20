@@ -12,7 +12,6 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 )
 
 // The backup timer and nested job observe the same network sequence.
@@ -89,7 +88,7 @@ func (j *ConnectJob[S]) SetSocket(socket S) {
 	var empty S
 	if old != empty {
 		if transport, ok := any(old).(net.Conn); ok {
-			ssl.Disconnect(j.Runner, transport)
+			base.CloseHost(j.Runner, transport, nil)
 		} else {
 			_ = old.Close()
 		}

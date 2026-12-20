@@ -32,6 +32,21 @@ type HostStream struct {
 	Runner *base.SingleThreadTaskRunner
 }
 
+func (s HostStream) Close() error {
+	CloseHost(s.Runner, s.Conn, nil)
+	return nil
+}
+
+func (s HostStream) IsConnected() bool {
+	socket, ok := s.Conn.(interface{ IsConnected() bool })
+	return ok && socket.IsConnected()
+}
+
+func (s HostStream) IsConnectedAndIdle() bool {
+	socket, ok := s.Conn.(interface{ IsConnectedAndIdle() bool })
+	return ok && socket.IsConnectedAndIdle()
+}
+
 func (s HostStream) ReadAsync(buf []byte, done func(int, error)) (int, error) {
 	go func() {
 		n, err := s.Read(buf)

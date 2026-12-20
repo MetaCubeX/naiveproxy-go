@@ -20,8 +20,7 @@ import (
 // callbacks run on the connection sequence.
 type TLSClientHandshaker struct {
 	// TlsHandshaker
-	proofVerifyCallback            <-chan error
-	proofVerifyCancel              context.CancelFunc
+	proofVerifyCallback            *proofVerifierCallbackImpl
 	verifyResult                   error
 	expectedSSLError               error
 	parserError                    *ConnectionError
@@ -422,9 +421,8 @@ func (h *TLSClientHandshaker) SetServerApplicationStateForResumption(application
 // Close also covers cancellation between construction and CryptoConnect.
 func (h *TLSClientHandshaker) Close() error {
 	if h.proofVerifyCallback != nil {
-		h.proofVerifyCancel()
+		h.proofVerifyCallback.cancel()
 		h.proofVerifyCallback = nil
-		h.proofVerifyCancel = nil
 	}
 	h.proofVerifier = nil
 	h.verifyResult = nil

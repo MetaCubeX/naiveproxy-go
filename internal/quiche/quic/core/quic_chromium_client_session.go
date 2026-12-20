@@ -135,7 +135,7 @@ func (s *Session) onChromiumConnectionClosed() {
 	s.notifyFactoryOfSessionGoingAway()
 	s.onConnectionClosed()
 	s.handlesClosed = true
-	s.cancelAllRequests(s.err)
+	s.cancelAllRequests(base.ERR_CONNECTION_CLOSED)
 }
 
 // QuicChromiumClientSession::OnCryptoHandshakeComplete. This is separate
@@ -162,22 +162,15 @@ func (s *Session) HandlesClosed() bool {
 	return s.handlesClosed
 }
 
-// StreamRequest is the transport part of one Chromium StreamRequest.
-type StreamRequest struct {
-	// PostComplete enqueues a task without reentering the transport.
-	// It is called only for a pending request that was not canceled.
-	PostComplete func(*Stream, error)
+// StreamRequest is the request owned by the HTTP/3 session handle.
+// Success runs on the network sequence and may reenter the transport.
+// Failure posts its callback so session teardown can finish first.
+type StreamRequest interface {
+	OnRequestCompleteSuccess(*Stream)
+	OnRequestCompleteFailure(error)
 }
 
-func (r *StreamRequest) onRequestCompleteSuccess(stream *Stream) {
-	r.PostComplete(stream, nil)
-}
-
-func (r *StreamRequest) onRequestCompleteFailure(err error) {
-	r.PostComplete(nil, err)
-}
-
-func (s *Session) TryCreateStream(request *StreamRequest) (*Stream, error) {
+func (s *Session) TryCreateStream(request StreamRequest) (*Stream, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
@@ -200,22 +193,23 @@ func (s *Session) TryCreateStream(request *StreamRequest) (*Stream, error) {
 	return nil, base.ERR_IO_PENDING
 }
 
-func (s *Session) CancelStreamRequest(request *StreamRequest) {
+func (s *Session) CancelStreamRequest(request StreamRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancelRequest(request)
 }
 
-func (s *Session) cancelRequest(request *StreamRequest) {
+func (s *Session) cancelRequest(request StreamRequest) bool {
 	for i, pending := range s.streamRequests {
 		if pending == request {
 			copy(s.streamRequests[i:], s.streamRequests[i+1:])
 			last := len(s.streamRequests) - 1
 			s.streamRequests[last] = nil
 			s.streamRequests = s.streamRequests[:last]
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (s *Session) cancelAllRequests(err error) {
@@ -223,7 +217,7 @@ func (s *Session) cancelAllRequests(err error) {
 		request := s.streamRequests[0]
 		s.streamRequests[0] = nil
 		s.streamRequests = s.streamRequests[1:]
-		request.onRequestCompleteFailure(err)
+		request.OnRequestCompleteFailure(err)
 	}
 	s.streamRequests = nil
 }
@@ -275,7 +269,10 @@ func (s *Session) onCanCreateNewOutgoingStream(unidirectional bool) {
 		request := s.streamRequests[0]
 		s.streamRequests[0] = nil
 		s.streamRequests = s.streamRequests[1:]
-		request.onRequestCompleteSuccess(s.createOutgoingReliableStreamImpl())
+		stream := s.createOutgoingReliableStreamImpl()
+		s.mu.Unlock()
+		request.OnRequestCompleteSuccess(stream)
+		s.mu.Lock()
 	}
 }
 

@@ -88,7 +88,7 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 				s.writer.packet = s.writer.buffer[:1]
 			}
 			req := newTestStreamRequest()
-			if _, err := s.TryCreateStream(&req.StreamRequest); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
+			if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 				t.Fatal("request did not enter stream queue", err)
 			}
 			s.pingManager.alarm = s.start.Add(time.Second)
@@ -112,7 +112,7 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 			}
 			select {
 			case <-req.done:
-				if req.err != frame {
+				if req.err != base.ERR_CONNECTION_CLOSED || s.err != frame {
 					t.Fatal("lost original failure", req.err)
 				}
 			default:
@@ -224,7 +224,7 @@ func TestStopSendingOnZombie(t *testing.T) {
 	if err := st.onStreamFrame(quicFrame{typ: fStream, fin: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Read(make([]byte, 1)); err != io.EOF {
+	if _, err := st.PeekRegion(0); err != io.EOF {
 		t.Fatal(err)
 	}
 	if err := st.WriteOrBufferData([]byte("reply"), true); err != nil {
@@ -1161,10 +1161,11 @@ func TestSplitStreamType(t *testing.T) {
 	if st.sequencer.levelTriggered {
 		t.Fatal("QPACK receive stream uses edge-triggered notifications")
 	}
-	b := make([]byte, 4)
-	if n, err := st.Read(b); err != nil || n != 2 || b[0] != 3 || b[1] != 4 {
-		t.Fatal(n, b, err)
+	b := st.GetReadableRegion()
+	if len(b) != 2 || b[0] != 3 || b[1] != 4 {
+		t.Fatal(b)
 	}
+	st.MarkConsumed(uint64(len(b)))
 }
 
 func TestUnknownStreamBundlesBeforeNextFrame(t *testing.T) {
@@ -1271,7 +1272,7 @@ func TestResetStreamBundlesWindowUpdateBeforeNextFrame(t *testing.T) {
 			st.AttachProxyHandle(func() error {
 				notified = st.readSideClosed && st.rstReceived
 				return nil
-			})
+			}, nil)
 		}
 		s.application = &bundleApplication{reset: func(stream *Stream) {
 			cancelled = stream == st && !st.rstReceived && !st.readSideClosed
@@ -1293,7 +1294,7 @@ func TestResetStreamBundlesWindowUpdateBeforeNextFrame(t *testing.T) {
 			t.Fatal("missing response", mask, err)
 		}
 		_, frames := readApplicationFrames(t, s, <-s.writer.pending)
-		if cancelled == late || notified == late || bundled != (offset != 0) || s.flusher.bundleControl != nil ||
+		if cancelled == late || notified == late || bundled != (offset != 0) ||
 			s.controlFrameManager.hasBufferedFrames() || len(frames) < 2 || frames[0].typ != fPadding {
 			t.Fatal("stream reset or control write state", mask, cancelled, notified, bundled, frames)
 		}

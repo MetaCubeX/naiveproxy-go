@@ -45,7 +45,7 @@ func (b *flowBuffer) state(s *Session) {
 		if st.pendingSendData == nil {
 			b.u32(-1)
 		} else {
-			b.u32(st.pendingSendData.buffer.BytesRemaining())
+			b.u32(st.pendingSendData.BytesRemaining())
 		}
 	}
 	for i := range s.streamSendUnstallQueue {

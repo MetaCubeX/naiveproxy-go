@@ -2,28 +2,25 @@ package core
 
 import (
 	"errors"
-	"os"
-	"runtime"
 	"testing"
-	"time"
 )
 
 func TestProxyStopSendingAfterDrain(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	st.AttachProxyHandle(nil)
+	st.AttachProxyHandle(nil, nil)
 	if err := st.onStopSending(resetErrorFromIETF(0x10c)); err != nil {
 		t.Fatal(err)
 	}
 	// QuicChromiumClientStream::WriteStreamData returns !HasBufferedData.
 	// Neither the DATA header nor its body can enter the closed write side.
-	data := make([]byte, maxWriteSpan+1)
+	data := make([]byte, (64<<10)+1)
 	n, err := st.WriteOrBufferBody([]byte{0, 0x80, 1, 0, 1}, data, false)
-	if err != nil || n != len(data) || !st.TakeWriteCompletion() || st.TakeWriteCompletion() {
+	if err != nil || n != len(data) || st.hasBufferedData() {
 		t.Fatal("missing immediate completion", n, err)
 	}
-	if n, err := st.Write(data[1:]); n != len(data)-1 || err != nil {
-		t.Fatal("continued DATA", n, err)
+	if err := st.WriteOrBufferData(data[1:], false); err != nil {
+		t.Fatal("continued DATA", err)
 	}
 	if err := st.CloseWrite(); err != nil {
 		t.Fatal(err)
@@ -41,14 +38,13 @@ func TestProxyStopSendingAfterDrain(t *testing.T) {
 
 func TestProxyWriteDuringStopSending(t *testing.T) {
 	s, _, st := decoderWriteSession(t)
-	st.AttachProxyHandle(nil)
+	st.AttachProxyHandle(nil, nil)
 	if err := st.WriteOrBufferData([]byte("sent"), false); err != nil {
 		t.Fatal(err)
 	}
 	decoderPacket(t, s, false)
 
-	// Bundling QPACK instructions releases the session lock. Run the
-	// application write in that window, before RESET_STREAM is serialized.
+	// Reenter the stream during QPACK bundling, before RESET_STREAM is serialized.
 	s.application = &bundleApplication{write: func() {
 		if n, err := st.WriteOrBufferBody([]byte{0, 4}, []byte("late"), false); err != nil || n != 4 {
 			t.Fatal(n, err)
@@ -63,7 +59,7 @@ func TestProxyWriteDuringStopSending(t *testing.T) {
 	if reset.typ != fRSTStream || reset.id != st.id || reset.offset != 4 || st.sendBuffer.streamBytesWritten != reset.offset {
 		t.Fatalf("sent %d bytes, reset %+v", st.sendBuffer.streamBytesWritten, reset)
 	}
-	if !st.TakeWriteCompletion() || st.hasBufferedData() || st.readSideClosed {
+	if st.hasBufferedData() || st.readSideClosed {
 		t.Fatal("late proxy write must complete without queuing data or closing the response")
 	}
 }
@@ -73,43 +69,16 @@ func TestProxyStopSendingDuringWrite(t *testing.T) {
 		t.Run(end, func(t *testing.T) {
 			s := activeTestSession(t)
 			st := s.createStream(0)
-			st.AttachProxyHandle(nil)
-			body := make([]byte, maxWriteSpan+1)
-			if n, err := st.WriteOrBufferBody([]byte{0, 0x80, 1, 0, 1}, body, false); err != nil || n != maxWriteSpan {
-				t.Fatal("expected a partial admission", n, err)
+			st.AttachProxyHandle(nil, func() { t.Error("cancelled write completed successfully") })
+			body := make([]byte, (64<<10)+1)
+			if n, err := st.WriteOrBufferBody([]byte{0, 0x80, 1, 0, 1}, body, false); err != nil || n != len(body) {
+				t.Fatal("expected the complete DATA frame", n, err)
 			}
 			if err := st.onStopSending(resetErrorFromIETF(0x100)); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.WaitForWriteDrain(); err != os.ErrDeadlineExceeded {
-				t.Fatal("outstanding handle callback finished on STOP_SENDING", err)
-			}
-			if n, err := st.Write(body[maxWriteSpan:]); n != 0 || err != os.ErrDeadlineExceeded {
-				t.Fatal("continued a blocked DATA frame", n, err)
-			}
-			if st.TakeWriteCompletion() || st.readSideClosed || !st.hasBufferedData() {
-				t.Fatal("discarded pending callback or body")
-			}
-			if err := st.SetWriteDeadline(time.Time{}); err != nil {
-				t.Fatal(err)
-			}
-			result := make(chan error, 1)
-			go func() { result <- st.WaitForWriteDrain() }()
-			until := time.Now().Add(time.Second)
-			for {
-				s.mu.Lock()
-				blocked := st.writeReady != nil
-				s.mu.Unlock()
-				if blocked {
-					break
-				}
-				if time.Now().After(until) {
-					t.Fatal("pending callback did not wait")
-				}
-				runtime.Gosched()
+			if st.readSideClosed || !st.hasBufferedData() {
+				t.Fatal("STOP_SENDING discarded pending data or closed the read side")
 			}
 			want := st.WriteErr()
 			switch end {
@@ -126,15 +95,7 @@ func TestProxyStopSendingDuringWrite(t *testing.T) {
 			case "cancel":
 				st.CancelRead(0x10c)
 			}
-			select {
-			case got := <-result:
-				if got != want {
-					t.Fatal("pending write", got, want)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("handle closure did not notify the waiting writer")
-			}
-			if want == nil || st.TakeWriteCompletion() || st.WaitForWriteDrain() != want {
+			if want == nil || st.WriteErr() != want {
 				t.Fatal("lost terminal handle error", want)
 			}
 		})
@@ -148,10 +109,10 @@ func TestNonProxyStopSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := st.WriteErr()
-	if n, err := st.Write([]byte{1}); n != 0 || err != want || want == nil {
-		t.Fatal(n, err)
+	if err := st.WriteOrBufferData([]byte{1}, false); err != want || want == nil {
+		t.Fatal(err)
 	}
-	if st.CloseWrite() != want || st.WaitForWriteDrain() != want {
+	if st.CloseWrite() != want {
 		t.Fatal("raw stream lost STOP_SENDING")
 	}
 }

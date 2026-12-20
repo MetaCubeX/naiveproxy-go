@@ -52,15 +52,15 @@ func (c *negotiatedSocket) Close() error {
 	return c.Conn.Close()
 }
 
-func (c *negotiatedSocket) Write(buf []byte) (int, error) {
+func (c *negotiatedSocket) WriteAsync(buf []byte, done func(int, error)) (int, error) {
 	if bytes.HasPrefix(buf, []byte(wire.ConnectionHeaderPrefix)) {
 		c.prefaces.Add(1)
 	}
-	return c.Conn.Write(buf)
+	return c.SSLClientSocket.WriteAsync(buf, done)
 }
 
 type acquired struct {
-	socket net.Conn
+	socket base.StreamSocket
 	stream spdy.ClientStream
 	err    error
 }
@@ -74,38 +74,33 @@ func newTestNetwork(chain base.ProxyChain, transport ClientSocketFactory) *testN
 	return &testNetwork{NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: chain, ClientSocketFactory: transport}), base.CreateTransient()}
 }
 
-// Exercise both pool lookups and acquire a real stream. Stop before sending HEADERS.
-func acquire(ctx context.Context, s *testNetwork) (net.Conn, spdy.ClientStream, error) {
+// Stop each job between its first lookup and the ALPN completion so
+// the two handshakes can be delivered in either order on the sequence.
+func beginTLS(ctx context.Context, s *testNetwork) (*httpProxyConnectJob, error) {
 	params := s.createProxyParams(base.HostPortPair{}, s.Chain.Length()-1, s.networkAnonymizationKey)
 	job := newHTTPProxyConnectJob(s.NetworkSession, params, nil)
 	job.Context = ctx
-	defer job.ResetTimer(0)
 	if err := job.doBeginConnect(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	err := job.doTransportConnect()
-	if job.nextState == jobTransportConnectComplete {
-		err = job.doTransportConnectComplete(err)
+	return job, job.doTransportConnect()
+}
+
+func finishTLS(job *httpProxyConnectJob, err error) acquired {
+	if job == nil {
+		return acquired{err: err}
 	}
-	if err != nil {
-		return nil, nil, err
+	defer job.ResetTimer(0)
+	if err = job.doTransportConnectComplete(err); err != nil {
+		return acquired{err: err}
 	}
 	if job.nextState == jobSpdyProxyCreateStream {
 		if err = job.doSpdyProxyCreateStream(); err != nil {
-			return nil, nil, err
+			return acquired{err: err}
 		}
-		return nil, job.spdyStreamRequest.ReleaseStream(), nil
+		return acquired{stream: job.spdyStreamRequest.ReleaseStream()}
 	}
-	return job.nestedSocket, nil, nil
-}
-
-func acquireAsync(ctx context.Context, s *testNetwork) <-chan acquired {
-	done := make(chan acquired, 1)
-	go func() {
-		c, e, err := acquire(ctx, s)
-		done <- acquired{c, e, err}
-	}()
-	return done
+	return acquired{socket: job.nestedSocket}
 }
 
 func TestNestedSSLSocketOnTransportError(t *testing.T) {
@@ -147,28 +142,22 @@ func TestParallelTLSJobs(t *testing.T) {
 				defer peer.Close()
 				go io.Copy(io.Discard, peer)
 			}
-			started, unblock := make(chan struct{}), make(chan struct{})
 			transport := new(jobTransport)
 			pool := newTestNetwork(testChain(base.SchemeHTTPS, 443), transport)
 			defer pool.Close()
-			transport.connect = func(ctx context.Context) (ssl.ClientSocket, error) {
+			transport.connect = func(context.Context) (ssl.ClientSocket, error) {
 				i := calls.Add(1) - 1
-				if i == 0 {
-					close(started)
-					select {
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					case <-unblock:
-					}
-				}
 				sockets[i].protocol = protocol
+				sockets[i].Runner = pool.Runner
 				return &sockets[i], nil
 			}
-			slow := acquireAsync(ctx, pool)
-			<-started
-			fast, stream, err := acquire(ctx, pool)
-			close(unblock)
-			first := <-slow
+			var first, second acquired
+			pool.Runner.Call(func() {
+				slow, err := beginTLS(ctx, pool)
+				second = finishTLS(beginTLS(ctx, pool))
+				first = finishTLS(slow, err)
+			})
+			fast, stream, err := second.socket, second.stream, second.err
 			if err != nil || first.err != nil || calls.Load() != 2 {
 				t.Fatalf("slow=%v fast=%v handshakes=%d", first.err, err, calls.Load())
 			}
@@ -191,13 +180,11 @@ func TestParallelTLSJobs(t *testing.T) {
 			if sockets[0].closed.Load() != 1 || sockets[1].closed.Load() != 0 {
 				t.Fatal("wrong TLS connection discarded after second pool check")
 			}
-			_ = first.stream.Close()
-			pool.CloseIdleConnections()
+			pool.Runner.Call(func() { _ = first.stream.Close(); pool.CloseIdleConnections() })
 			if sockets[1].closed.Load() != 0 {
 				t.Fatal("session still has a created stream")
 			}
-			_ = stream.Close()
-			pool.CloseIdleConnections()
+			pool.Runner.Call(func() { _ = stream.Close(); pool.CloseIdleConnections() })
 			select {
 			case <-sockets[1].done:
 			case <-ctx.Done():
@@ -279,7 +266,7 @@ func TestNetworkKeyRotationDuringTLSJob(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		s.CloseIdleConnections()
+		s.Runner.Call(s.CloseIdleConnections)
 	}
 	close(transport.unblock)
 	for i := 0; i < 2; i++ {

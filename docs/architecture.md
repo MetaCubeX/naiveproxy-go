@@ -89,7 +89,12 @@ protocol work on that queue can delay other tunnels on the same client.
 The [application connection](../internal/net/tools/naive/client_socket.go)
 provides blocking reads, writes and deadlines. It resumes the relay when
 data or buffer space becomes available. A deadline on one tunnel leaves
-the shared transport and other tunnels alone.
+the shared transport and other tunnels alone. Inside the relay,
+[TLS](../internal/net/ssl/ssl_client_socket_impl.go),
+[HTTP/2](../internal/net/http2/spdy_proxy_client_socket.go) and
+[HTTP/3](../internal/net/http3/quic_chromium_client_stream.go) use the
+network sequence directly. Synchronous results continue the caller's
+state machine. Only a pending operation retains a completion callback.
 
 Closing the client cancels requests and tears down its pools on the
 network queue. The caller waits outside the queue for outstanding jobs

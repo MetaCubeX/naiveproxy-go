@@ -4,8 +4,6 @@ import "testing"
 
 func (c *Conn) Version() uint16 { return c.tls.Version() }
 func (c *Conn) CipherSuite() uint16 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	return c.tls.CipherSuite()
 }
 

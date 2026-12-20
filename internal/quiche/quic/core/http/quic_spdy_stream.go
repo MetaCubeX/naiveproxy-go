@@ -136,7 +136,7 @@ type RequestSequencer interface {
 	PeekRegion(offset uint64) ([]byte, error)
 	MarkConsumed(uint64)
 	ReadState() core.StreamReadState
-	ResetWithError(code uint64, maybeBundle func())
+	ResetWithError(code uint64)
 }
 
 type StreamWriter interface {
@@ -360,7 +360,7 @@ func (s *SpdyStream) ResetWithError(code uint64) {
 	}
 	// ConsumeRetransmittableControlFrame can flush queued QPACK
 	// instructions here while the HTTP/3 callback lock is still held.
-	s.sequencer.ResetWithError(code, s.spdySession.MaybeBundleOpportunistically)
+	s.sequencer.ResetWithError(code)
 	// QuicStream::MaybeSendStopSending calls the virtual CloseReadSide.
 	// The transport released the sequencer, so drop borrowed DATA now.
 	s.CloseReadSide()

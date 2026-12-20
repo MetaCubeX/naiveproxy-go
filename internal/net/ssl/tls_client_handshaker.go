@@ -7,6 +7,7 @@ package ssl
 import (
 	"context"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
@@ -15,11 +16,11 @@ import (
 // VerifyCertChain forwards the chain, OCSP response and SCTs supplied by
 // BoringSSL. The QUIC core owns the pending callback and cancellation.
 func (p *proofVerifierChromium) bindVerifyCertChain(hostname string) qcrypto.VerifyPeerAsync {
-	return func(ctx context.Context, chain [][]byte, ocsp, scts []byte, callback func(error)) error {
-		err := p.verifyCertChain(ctx, hostname, chain, ocsp, scts, callback)
+	return func(ctx context.Context, runner *chromium.SingleThreadTaskRunner, chain [][]byte, ocsp, scts []byte, callback func(error)) (func(), error) {
+		request, err := p.verifyCertChain(ctx, runner, hostname, chain, ocsp, scts, callback)
 		if err == base.ERR_IO_PENDING {
-			return bssl.ErrWantCertificateVerify
+			return request.Cancel, bssl.ErrWantCertificateVerify
 		}
-		return err
+		return nil, err
 	}
 }

@@ -1,7 +1,6 @@
 package cert
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -9,6 +8,7 @@ import (
 )
 
 func TestVerificationClock(t *testing.T) {
+	runner := verifierRunner(t)
 	roots, leaf := testCertificate(t, "proxy")
 	peer := CreateFromDERCertChain([][]byte{leaf})
 	valid := time.Unix(peer.ValidStart+1, 0)
@@ -47,8 +47,8 @@ func TestVerificationClock(t *testing.T) {
 			}
 			verify := func() (bool, error) {
 				done := make(chan error, 1)
-				_, result := v.Verify(context.Background(), peer, "proxy.example",
-					tc.ocsp, nil, now, func(_ CertVerifyResult, err error) { done <- err })
+				params := NewRequestParams(peer, "proxy.example", tc.ocsp, nil)
+				_, result := v.startVerification(runner, params, new(CertVerifyResult), func(err error) { done <- err }, now)
 				if result == base.ERR_IO_PENDING {
 					return false, <-done
 				}
@@ -75,6 +75,7 @@ func TestVerificationClock(t *testing.T) {
 // Joining a job gives each request a separate cache lifetime. It never
 // changes the clock or the validation already running on the worker.
 func TestJoinedVerificationClock(t *testing.T) {
+	runner := verifierRunner(t)
 	roots, leaf := testCertificate(t, "proxy")
 	v, err := NewVerifier(roots)
 	if err != nil {
@@ -92,10 +93,9 @@ func TestJoinedVerificationClock(t *testing.T) {
 		}
 		return time.Unix(peer.ValidStart+1, 0)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	_, err = v.Verify(ctx, peer, "proxy.example", nil, nil, now,
-		func(CertVerifyResult, error) { t.Error("canceled request ran its callback") })
+	params := NewRequestParams(peer, "proxy.example", nil, nil)
+	first, err := v.startVerification(runner, params, new(CertVerifyResult),
+		func(error) { t.Error("canceled request ran its callback") }, now)
 	if err != base.ERR_IO_PENDING {
 		close(resume)
 		t.Fatal(err)
@@ -108,9 +108,8 @@ func TestJoinedVerificationClock(t *testing.T) {
 	}
 
 	done := make(chan error, 1)
-	_, err = v.Verify(context.Background(), peer, "proxy.example", nil, nil,
-		fixedVerificationTime(expired), func(_ CertVerifyResult, err error) { done <- err })
-	cancel()
+	_, err = v.startVerification(runner, params, new(CertVerifyResult), func(err error) { done <- err }, fixedVerificationTime(expired))
+	runner.Call(first.Cancel)
 	close(resume)
 	if err != base.ERR_IO_PENDING {
 		t.Fatal(err)
@@ -123,10 +122,7 @@ func TestJoinedVerificationClock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancellation interrupted the other request")
 	}
-	key := newRequestParams(peer, "proxy.example", nil, nil).key
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if entry := v.cache.entries[key]; !entry.verificationTime.Equal(expired) {
+	if entry := v.cache.entries[params.key]; !entry.verificationTime.Equal(expired) {
 		t.Fatalf("cache entry starts at %v, want %v", entry.verificationTime, expired)
 	}
 }

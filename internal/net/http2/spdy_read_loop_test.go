@@ -45,7 +45,7 @@ func TestDoReadLoopYieldLimits(t *testing.T) {
 	}{{"bytes", false, 5, 10}, {"time", true, 2, 5}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := writeTestSession(t, &shortFrameConn{}, 100)
-			r := &continuousReadyReader{frame: frame, SSLClientSocket: testutil.SSLClientSocket{Conn: s.conn}}
+			r := &continuousReadyReader{frame: frame, SSLClientSocket: testutil.SSLClientSocket{Conn: s.conn.(*synchronousFrameSocket).Conn}}
 			s.conn = r
 			start := time.Unix(0, 0)
 			clockCalls := 0
@@ -185,8 +185,6 @@ func (r *readyPipe) wait(t *testing.T, s *Session) func(error) {
 		return func(err error) {
 			s.runner.PostTask(func() { cb(err) })
 		}
-	case <-s.done:
-		t.Fatalf("ended before ReadIfReady: %v", s.Err())
 	case <-time.After(2 * time.Second):
 		t.Fatal("no ReadIfReady callback")
 	}
@@ -201,7 +199,7 @@ func (s *eofReadySocket) ReadIfReady([]byte, func(error)) (int, error) {
 
 func TestSynchronousReadIfReadyEOF(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{}, 100)
-	s.conn = &eofReadySocket{testutil.SSLClientSocket{Conn: s.conn}}
+	s.conn = &eofReadySocket{testutil.SSLClientSocket{Conn: s.conn.(*synchronousFrameSocket).Conn}}
 	s.doReadLoop(0, nil)
 	if s.Err() != base.ERR_CONNECTION_CLOSED || s.readBuffer != nil {
 		t.Fatalf("a zero result must drain the session without waiting for a callback, got %v", s.Err())
@@ -218,7 +216,9 @@ func TestDoReadLoopIfReady(t *testing.T) {
 				r.syncResult = f.SerializePing(wire.NewPingIR(10))
 				r.fallback = true
 			}
-			s, err := createTestSession(t, SessionKey{}, r, serverproperties.NewServerProperties())
+			pool := testSessionPool(t, serverproperties.NewServerProperties())
+			r.Runner = pool.runner
+			s, err := createTestSession(t, SessionKey{}, r, pool)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -252,13 +252,9 @@ func TestDoReadLoopIfReady(t *testing.T) {
 				}
 				want = net.ErrClosed
 			}
-			select {
-			case <-s.done:
-				if !errors.Is(s.Err(), want) {
-					t.Fatalf("ended with %v, want %v", s.Err(), want)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("read loop did not terminate")
+			// The readiness callback was posted before this sequence barrier.
+			if !errors.Is(s.Err(), want) {
+				t.Fatalf("ended with %v, want %v", s.Err(), want)
 			}
 		})
 	}
@@ -292,7 +288,7 @@ func TestEndStreamAndWriteTaskOrder(t *testing.T) {
 		low := newStream(s, spdy.Low, 0, 100)
 		low.streamID, low.headersSent, low.ioState = 1, true, stateOpen
 		s.activeStreams[1] = low
-		if _, err := low.write([]byte("x")); err != nil {
+		if _, err := low.WriteAsync([]byte("x"), func(int, error) {}); err != base.ERR_IO_PENDING {
 			t.Fatal(err)
 		}
 		high := newStream(s, spdy.Highest, 100, 100)
@@ -324,11 +320,9 @@ func TestPostedDrainKeepsReadTaskOrder(t *testing.T) {
 	s.writeQueue.numQueuedCappedFrames = sessionMaxQueuedCappedFrames + 1
 	s.writeState = writeStateDoWriteComplete // A blocked write cannot dispatch tasks.
 	var before, after availabilityState
-	s.mu.Lock()
-	s.postTask(func() { before = s.availabilityState })
+	s.runner.PostTask(func() { before = s.availabilityState })
 	s.OnPing(42, false) // The ACK exceeds the cap and posts DoDrainSession.
-	s.postTask(func() { after = s.availabilityState })
-	s.mu.Unlock()
+	s.runner.PostTask(func() { after = s.availabilityState })
 
 	s.runPostedTasks()
 	if before != goingAway || after != draining {

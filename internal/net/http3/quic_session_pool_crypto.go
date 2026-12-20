@@ -48,7 +48,7 @@ func (o *quicCryptoClientConfigOwner) releaseRef() {
 }
 
 // Both a pool job and the session it creates retain a handle. All
-// transitions between the active and recent maps run under the pool lock.
+// transitions between the active and recent maps run on the same sequence.
 type cryptoClientConfigHandle struct {
 	owner *quicCryptoClientConfigOwner
 }

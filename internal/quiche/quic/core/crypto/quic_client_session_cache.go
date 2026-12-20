@@ -6,7 +6,6 @@ package crypto
 
 import (
 	"bytes"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 )
@@ -40,16 +39,13 @@ type cacheEntry struct {
 }
 
 // ClientSessionCache retains the two most recent tickets when both the
-// transport parameters and the application state match. Multiple QUIC
-// connections of the same outbound can access it concurrently.
+// transport parameters and the application state match. The owning
+// session pool accesses the cache on its network sequence.
 type ClientSessionCache struct {
 	cache quicLRUCache
-	mu    sync.Mutex
 }
 
 func (c *ClientSessionCache) Insert(serverID ServerID, session *ssl.Session, params TransportParameters, applicationState []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	iter := c.cache.lookup(serverID.cacheKey)
 	if iter == nil {
 		c.createAndInsertEntry(serverID, session, params, applicationState)
@@ -65,8 +61,6 @@ func (c *ClientSessionCache) Insert(serverID ServerID, session *ssl.Session, par
 }
 
 func (c *ClientSessionCache) Lookup(serverID ServerID, now uint64) *ResumptionState {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	iter := c.cache.lookup(serverID.cacheKey)
 	if iter == nil {
 		return nil
@@ -92,8 +86,6 @@ func (c *ClientSessionCache) Lookup(serverID ServerID, now uint64) *ResumptionSt
 }
 
 func (c *ClientSessionCache) ClearEarlyData(serverID ServerID) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	iter := c.cache.lookup(serverID.cacheKey)
 	if iter == nil {
 		return
@@ -110,8 +102,6 @@ func (c *ClientSessionCache) OnNewTokenReceived(serverID ServerID, token []byte)
 	if len(token) == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	iter := c.cache.lookup(serverID.cacheKey)
 	if iter == nil {
 		return

@@ -8,7 +8,6 @@ package http3
 import (
 	"context"
 	"crypto/rand"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
@@ -19,11 +18,8 @@ import (
 
 const quicMaxHeaderListSize = 256 * 1024
 
-// Session owns a single HTTP/3 connection. The session lock serializes
-// QUICHE callbacks and QPACK state. Blocking transport operations, including
-// acquisition of MAX_STREAMS credit, always run outside this lock.
+// Session owns the HTTP/3 streams and QPACK state on the network sequence.
 type Session struct {
-	mu     sync.Mutex
 	conn   *core.Session
 	done   chan struct{}
 	h3     *qh.SpdySession
@@ -73,7 +69,7 @@ func (h *SessionHandle) RequestStream(ctx context.Context, callback func(error))
 	return h.streamRequest.startRequest(callback)
 }
 
-func (h *SessionHandle) ReleaseStream() *quicProxyClientSocket {
+func (h *SessionHandle) ReleaseStream() *streamHandle {
 	stream := h.streamRequest.releaseStream()
 	h.streamRequest = nil
 	return stream
@@ -83,7 +79,7 @@ func (h *SessionHandle) CancelRequest() {
 	if r := h.streamRequest; r != nil {
 		h.streamRequest = nil
 		r.callback = nil
-		h.session.conn.CancelStreamRequest(&r.transport)
+		h.session.conn.CancelStreamRequest(r)
 		if r.stream != nil {
 			_ = r.stream.Close()
 		}
@@ -195,8 +191,6 @@ func (s *Session) addHandle(handle *SessionHandle) {
 }
 
 func (s *Session) GetAcceptCHViaALPS(schemeHostPort url.SchemeHostPort) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	value, found := s.acceptCHEntriesReceivedViaALPS[schemeHostPort]
 	if !found {
 		return ""
@@ -207,7 +201,6 @@ func (s *Session) GetAcceptCHViaALPS(schemeHostPort url.SchemeHostPort) string {
 func (s *Session) OnApplicationState(data []byte) { s.conn.SetApplicationState(data) }
 
 func (s *Session) onConnectionClosed() {
-	s.mu.Lock()
 	if s.err == nil {
 		s.err = protocolError(s.conn.Err())
 	}
@@ -224,7 +217,6 @@ func (s *Session) onConnectionClosed() {
 	})
 
 	s.h3.Close()
-	s.mu.Unlock()
 	// InvokeCallbacksOnClose was posted by the streams. Release the
 	// session only after those callbacks have run on the same sequence.
 	s.runner.PostTask(func() {
@@ -235,21 +227,17 @@ func (s *Session) onConnectionClosed() {
 
 // Record the local error for stream callbacks before starting shutdown.
 func (s *Session) closeSessionOnError(netError error, quicError uint32) {
-	s.mu.Lock()
 	if s.err == nil && s.conn.Err() == nil {
 		s.err = netError
 		s.notifyAllStreamsOfError(netError)
 		s.notifyFactoryOfSessionGoingAway()
 	}
-	s.mu.Unlock()
 	s.conn.RequestClose(quicError, "net error")
 }
 
 // The transport handles CanOpenNextOutgoingBidirectionalStream, the
 // pending request queue and CancelRequest under its own connection lock.
 func (s *Session) tryCreateStream(request *streamRequest) error {
-	s.mu.Lock()
-	defer s.finishCallbacks()
 	if s.h3.GoAwayReceived {
 		return base.ERR_CONNECTION_CLOSED
 	}
@@ -257,16 +245,9 @@ func (s *Session) tryCreateStream(request *streamRequest) error {
 		return base.ERR_CONNECTION_CLOSED
 	}
 
-	raw, rv := s.conn.TryCreateStream(&request.transport)
+	raw, rv := s.conn.TryCreateStream(request)
 	if rv == nil {
-		handle := s.createOutgoingReliableStreamImpl(raw).createHandle()
-		if handle.err != nil {
-			return handle.err
-		}
-		if s.h3.Err != nil {
-			return protocolError(s.h3.Err)
-		}
-		request.onRequestCompleteSuccess(handle)
+		request.stream = s.createOutgoingReliableStreamImpl(raw).createHandle()
 		return nil
 	}
 	if rv != base.ERR_IO_PENDING {
@@ -291,17 +272,13 @@ func (s *Session) notifyAllStreamsOfError(netError error) {
 func (s *Session) notifyFactoryOfSessionGoingAway() {
 	s.conn.NotifySessionGoingAway()
 	if pool := s.sessionPool; pool != nil {
-		pool.mu.Lock()
 		pool.onSessionGoingAway(s)
-		pool.mu.Unlock()
 	}
 }
 
 func (s *Session) notifyFactoryOfSessionClosed() {
 	if pool := s.sessionPool; pool != nil {
-		pool.mu.Lock()
 		pool.onSessionClosed(s)
-		pool.mu.Unlock()
 	}
 }
 

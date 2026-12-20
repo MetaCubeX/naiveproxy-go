@@ -41,12 +41,6 @@ const (
 	trailersReceived
 )
 
-type pendingSend struct {
-	buffer        netbase.DrainableIOBuffer
-	detached      bool
-	callbackError error
-}
-
 // Stream is the bidirectional SpdyStream used by proxy tunnels.
 type Stream struct {
 	streamID uint32
@@ -63,7 +57,7 @@ type Stream struct {
 	delegate *spdyProxyClientSocket
 
 	requestHeaders    *common.HttpHeaderBlock
-	pendingSendData   *pendingSend
+	pendingSendData   *netbase.DrainableIOBuffer
 	pendingSendStatus spdySendStatus
 	responseHeaders   *common.HttpHeaderBlock
 	responseState     responseState
@@ -329,11 +323,8 @@ func (st *Stream) onHeadersSent() netbase.NetError {
 
 func (st *Stream) onDataSent(frameSize int) netbase.NetError {
 	framePayloadSize := frameSize - wire.DataFrameMinimumSize
-	pending := st.pendingSendData
-	if !pending.detached {
-		pending.buffer.DidConsume(framePayloadSize)
-	}
-	if pending.buffer.BytesRemaining() > 0 {
+	st.pendingSendData.DidConsume(framePayloadSize)
+	if st.pendingSendData.BytesRemaining() > 0 {
 		st.queueNextDataFrame()
 		return netbase.ERR_IO_PENDING
 	}
@@ -357,7 +348,6 @@ func (st *Stream) onClose(status error) {
 	}
 	// The delegate can still look up the stream ID during OnClose.
 	st.streamID = 0
-	// Go's waiting Write still owns its local progress object.
 	st.requestHeaders = nil
 	st.responseHeaders = nil
 	st.pendingSendData = nil
@@ -381,12 +371,11 @@ func (st *Stream) sendRequestHeaders(requestHeaders *common.HttpHeaderBlock, sen
 	return netbase.ERR_IO_PENDING
 }
 
-func (st *Stream) sendData(data []byte, sendStatus spdySendStatus) *pendingSend {
-	pending := &pendingSend{buffer: netbase.NewDrainableIOBuffer(data)}
-	st.pendingSendData = pending
+func (st *Stream) sendData(data []byte, sendStatus spdySendStatus) {
+	pending := netbase.NewDrainableIOBuffer(data)
+	st.pendingSendData = &pending
 	st.pendingSendStatus = sendStatus
 	st.queueNextDataFrame()
-	return pending
 }
 
 // PossiblyResumeIfSendStalled returns true for Requeue. A stream-level
@@ -417,7 +406,7 @@ func (st *Stream) queueNextDataFrame() {
 	if st.pendingSendStatus == noMoreDataToSend {
 		flags = decoder.FlagEndStream
 	}
-	dataBuffer := st.session.createDataBuffer(st.streamID, st.pendingSendData.buffer.Data(), flags)
+	dataBuffer := st.session.createDataBuffer(st.streamID, st.pendingSendData.Data(), flags)
 	if dataBuffer == nil {
 		return
 	}

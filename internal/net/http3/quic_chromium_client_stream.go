@@ -7,7 +7,7 @@ package http3
 import (
 	"errors"
 	"io"
-	"os"
+	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
@@ -17,66 +17,81 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/qpack"
 )
 
-// The stream and proxy socket share an allocation. The socket owns
-// the handle, which can detach while the stream still processes QPACK.
+// A handle may detach while the stream continues to process QPACK.
 type Stream struct {
-	quicProxyClientSocket
+	streamHandle
 	session *Session
 	raw     *core.Stream
 	h3      *qh.SpdyStream
 
 	initialHeadersArrived bool
 	headersDelivered      bool
+	writeClosed           bool
 	readEOF               bool
 	streamClosed          bool
 	initialHeaders        *common.HttpHeaderBlock
 	trailers              *common.HttpHeaderBlock
 	earlyHints            []*common.HttpHeaderBlock
-	readReset             <-chan struct{}
 }
 
 // QuicChromiumClientStream::Handle. Keep the handle in the same allocation
 // as its stream, but clear the live reference at Handle::OnError. Only the
 // fields queried by the proxy client survive detachment.
 type streamHandle struct {
-	owner              *Session
-	stream             *Stream
-	response           *common.HttpHeaderBlock
-	responseErr        error
-	headersReceived    spdy.HeadersCallback
-	readHeadersPending bool
-	doneReading        bool
-	cleanFin           bool
-	err                error
+	stream              *Stream
+	transport           *core.Stream
+	readHeadersCallback spdy.HeadersCallback
+	readBodyCallback    func(int, error)
+	readBodyBuffer      []byte
+	writeCallback       func(error)
+	doneReading         bool
+	cleanFin            bool
+	err                 error
 }
 
-var _ spdy.QUICClientStream = (*quicProxyClientSocket)(nil)
+var _ spdy.QUICClientStream = (*streamHandle)(nil)
 
-func (h *streamHandle) isOpen() bool { return h.stream != nil }
+func (h *streamHandle) IsOpen() bool { return h.stream != nil }
 
 func (h *streamHandle) onEarlyHintsAvailable() {
-	if !h.readHeadersPending {
+	if h.readHeadersCallback == nil {
 		return
 	}
-	h.completeReadHeaders(h.stream.deliverEarlyHints())
+	headers, rv := h.stream.deliverEarlyHints()
+	callback := h.readHeadersCallback
+	h.readHeadersCallback = nil
+	callback(headers, rv)
 }
 
 func (h *streamHandle) onInitialHeadersAvailable() {
-	if !h.readHeadersPending {
+	if h.readHeadersCallback == nil {
 		return
 	}
-	h.completeReadHeaders(h.stream.deliverInitialHeaders())
+	headers, rv := h.stream.deliverInitialHeaders()
+	callback := h.readHeadersCallback
+	h.readHeadersCallback = nil
+	callback(headers, rv)
 }
 
-// OnDataAvailable resumes a pending body read. A notification may
-// arrive before the decoder has enough bytes to complete it.
-func (h *streamHandle) onDataAvailable(buffer []byte) (int, error) {
-	st := h.stream
-	n, rv := st.read(buffer)
-	if rv == base.ERR_IO_PENDING {
-		return 0, rv
+func (h *streamHandle) onDataAvailable() {
+	if h.readBodyCallback == nil {
+		return
 	}
-	return st.onReadComplete(n, rv)
+	n, rv := h.stream.read(h.readBodyBuffer)
+	if rv == base.ERR_IO_PENDING {
+		return
+	}
+	h.readBodyBuffer = nil
+	callback := h.readBodyCallback
+	h.readBodyCallback = nil
+	callback(n, rv)
+}
+
+func (h *streamHandle) onCanWrite() {
+	if callback := h.writeCallback; h.IsOpen() && callback != nil {
+		h.writeCallback = nil
+		callback(nil)
+	}
 }
 
 func (h *streamHandle) onClose() {
@@ -95,22 +110,31 @@ func (h *streamHandle) onClose() {
 
 func (h *streamHandle) onError(err error) {
 	h.err = err
-	st := h.stream
+	runner := h.stream.session.runner
 	h.saveState()
 	h.stream = nil
-	st.postTask((*Stream).invokeCallbacksOnClose)
+	// A packet flusher can close the stream on its caller's stack.
+	runner.PostTask(h.invokeCallbacksOnClose)
 }
 
-func (st *Stream) invokeCallbacksOnClose() {
-	if st.readHeadersPending {
-		st.completeReadHeaders(nil, st.err)
+func (h *streamHandle) invokeCallbacksOnClose() {
+	h.readBodyBuffer = nil
+	// Each callback may disconnect the socket and clear the remaining ones.
+	if callback := h.readHeadersCallback; callback != nil {
+		h.readHeadersCallback = nil
+		callback(nil, h.err)
 	}
-	// Wake body readers next. The transport wakes a blocked writer on
-	// DetachHandle, Reset or connection close.
-	st.notify()
+	if callback := h.readBodyCallback; callback != nil {
+		h.readBodyCallback = nil
+		callback(0, h.err)
+	}
+	if callback := h.writeCallback; callback != nil {
+		h.writeCallback = nil
+		callback(h.err)
+	}
 }
 
-func (h *streamHandle) readInitialHeaders() (*common.HttpHeaderBlock, error) {
+func (h *streamHandle) ReadInitialHeaders(callback spdy.HeadersCallback) (*common.HttpHeaderBlock, error) {
 	if h.stream == nil {
 		return nil, h.err
 	}
@@ -125,13 +149,13 @@ func (h *streamHandle) readInitialHeaders() (*common.HttpHeaderBlock, error) {
 	if rv != base.ERR_IO_PENDING {
 		return response, rv
 	}
-	h.readHeadersPending = true
+	h.readHeadersCallback = callback
 	return nil, base.ERR_IO_PENDING
 }
 
 // The proxy never calls ReadTrailingHeaders. FIN alone does not complete
 // a read when trailing headers are still undelivered.
-func (h *streamHandle) readBody(buffer []byte) (int, error) {
+func (h *streamHandle) ReadBody(buffer []byte, callback func(int, error)) (int, error) {
 	if h.isDoneReading() {
 		return 0, io.EOF
 	}
@@ -139,35 +163,35 @@ func (h *streamHandle) readBody(buffer []byte) (int, error) {
 		return 0, h.err
 	}
 	st := h.stream
-	if st.readSideReset() {
-		// The transport can publish a reset before the decoder callback
-		// acquires Session.mu. Release borrowed DATA before reporting EOF.
-		if !st.readEOF {
-			st.processRead()
-		}
+	if st.raw.ReadState().Reset {
 		return 0, io.EOF
 	}
 	if st.session.err != nil {
 		return 0, st.session.err
 	}
-	if st.readDeadlineExpired() {
-		return 0, os.ErrDeadlineExceeded
-	}
 	if len(buffer) == 0 {
 		return 0, nil
 	}
-	return st.read(buffer)
+
+	n, rv := st.read(buffer)
+	if rv != base.ERR_IO_PENDING {
+		return n, rv
+	}
+	h.readBodyCallback = callback
+	h.readBodyBuffer = buffer
+	return 0, base.ERR_IO_PENDING
 }
 
 // WriteHeaders returns zero on a detached handle. The proxy reads the
 // saved error through ReadInitialHeaders after DoSendRequestComplete.
-func (h *streamHandle) writeHeaders(headers *common.HttpHeaderBlock, fin bool) error {
+func (h *streamHandle) WriteHeaders(headers *common.HttpHeaderBlock, fin bool) error {
 	if h.stream == nil {
 		return nil
 	}
 	if err := h.stream.session.err; err != nil {
 		return err
 	}
+	defer h.stream.session.finishCallbacks()
 	rv := h.stream.writeHeaders(headers, fin)
 	if rv != nil {
 		rv = protocolError(rv)
@@ -176,18 +200,28 @@ func (h *streamHandle) writeHeaders(headers *common.HttpHeaderBlock, fin bool) e
 	return h.handleIOComplete(rv)
 }
 
-func (h *streamHandle) writeStreamData(data []byte, fin bool) (int, error) {
+func (h *streamHandle) WriteStreamData(data []byte, fin bool, callback func(error)) error {
 	if h.stream == nil {
-		return 0, h.err
+		return h.err
 	}
 	if err := h.stream.session.err; err != nil {
-		return 0, err
+		return err
 	}
-	accepted, complete, err := h.stream.writeStreamData(data, fin)
-	if err != nil || complete {
-		return accepted, h.handleIOComplete(err)
+	if h.stream.writeClosed {
+		return net.ErrClosed
 	}
-	return accepted, base.ERR_IO_PENDING
+	if len(data) == 0 && !fin {
+		return nil
+	}
+	complete, err := h.stream.writeStreamData(data, fin)
+	if err != nil {
+		return protocolError(err)
+	}
+	if complete {
+		return h.handleIOComplete(nil)
+	}
+	h.writeCallback = callback
+	return base.ERR_IO_PENDING
 }
 
 func (h *streamHandle) setPriority(priority core.HttpStreamPriority) error {
@@ -209,9 +243,9 @@ func (h *streamHandle) reset(err error, code uint64) {
 	}
 }
 
-func (c *quicProxyClientSocket) ID() uint64 { return c.transport.ID() }
+func (h *streamHandle) ID() uint64 { return h.transport.ID() }
 
-func (h *streamHandle) hasBytesToRead() bool {
+func (h *streamHandle) HasBytesToRead() bool {
 	if h.stream == nil {
 		return false
 	}
@@ -245,6 +279,7 @@ func (h *streamHandle) handleIOComplete(rv error) error {
 func newStream(s *Session, raw *core.Stream) *Stream {
 	st := &Stream{session: s, raw: raw}
 	st.h3 = qh.NewSpdyStream(s.h3, raw.ID(), raw, st)
+	raw.AttachProxyHandle(st.onTransportDataAvailable, st.onCanWrite)
 	return st
 }
 
@@ -273,7 +308,7 @@ func (st *Stream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, fram
 		st.h3.ConsumeHeaderList()
 		if responseCode == 103 {
 			st.earlyHints = append(st.earlyHints, &headerBlock)
-			if st.isOpen() && st.h3.ResetCode == 0 {
+			if st.IsOpen() && st.h3.ResetCode == 0 {
 				st.onEarlyHintsAvailable()
 			}
 		}
@@ -282,15 +317,15 @@ func (st *Stream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, fram
 	st.h3.ConsumeHeaderList()
 	st.initialHeadersArrived = true
 	st.initialHeaders = &headerBlock
-	if st.isOpen() && st.h3.ResetCode == 0 {
-		st.postTask((*Stream).notifyHandleOfInitialHeadersAvailable)
+	if st.IsOpen() && st.h3.ResetCode == 0 {
+		st.session.runner.PostTask(st.notifyHandleOfInitialHeadersAvailable)
 	}
 }
 
 func (st *Stream) OnTrailingHeadersComplete(trailers *common.HttpHeaderBlock, _ uint64) {
 	st.trailers = trailers
-	if st.isOpen() && st.h3.ResetCode == 0 {
-		st.postTask((*Stream).notifyHandleOfTrailingHeadersAvailable)
+	if st.IsOpen() && st.h3.ResetCode == 0 {
+		st.session.runner.PostTask(st.notifyHandleOfTrailingHeadersAvailable)
 	}
 }
 
@@ -301,8 +336,8 @@ func (st *Stream) OnBodyAvailable() {
 	if !st.h3.HasBytesToRead() && (st.raw == nil || !st.h3.FinishedReadingTrailers(st.raw.ReadState().FinReceived)) {
 		return
 	}
-	if st.isOpen() && st.h3.ResetCode == 0 {
-		st.postTask((*Stream).notifyHandleOfDataAvailable)
+	if st.IsOpen() && st.h3.ResetCode == 0 {
+		st.session.runner.PostTask(st.notifyHandleOfDataAvailable)
 	}
 }
 
@@ -310,7 +345,7 @@ func (st *Stream) OnBodyAvailable() {
 // leaves the proxy handle attached because it never calls OnFinRead.
 // A reset closing both halves or a session shutdown ends the stream.
 func (st *Stream) onClose() {
-	if st.isOpen() {
+	if st.IsOpen() {
 		st.streamHandle.onClose()
 	}
 	st.streamClosed = true
@@ -335,32 +370,27 @@ func (st *Stream) writeHeaders(headers *common.HttpHeaderBlock, fin bool) error 
 	return nil
 }
 
-func (st *Stream) writeStreamData(data []byte, fin bool) (int, bool, error) {
-	accepted, err := st.h3.WriteOrBufferBody(st.raw, data, fin)
-	if err != nil {
-		return accepted, false, err
+func (st *Stream) writeStreamData(data []byte, fin bool) (bool, error) {
+	if _, err := st.h3.WriteOrBufferBody(st.raw, data, fin); err != nil {
+		return false, err
 	}
-	// HasBufferedData also includes any unsubmitted suffix of this Go
-	// write. A large DATA frame is admitted in bounded transport spans.
-	return accepted, accepted == len(data) && st.raw.TakeWriteCompletion(), nil
+	return st.raw.BufferedDataBytes() == 0, nil
 }
 
-func (st *Stream) createHandle() *quicProxyClientSocket {
+func (st *Stream) createHandle() *streamHandle {
 	if st.stream != nil {
 		panic("QUIC stream already has a handle")
 	}
-	st.transport = st.raw
-	st.streamHandle = streamHandle{owner: st.session, stream: st}
+	st.streamHandle = streamHandle{stream: st, transport: st.raw}
 	st.saveState()
 	if st.initialHeadersArrived {
 		st.onInitialHeadersAvailable()
 	}
-	st.attachProxyHandle()
-	return &st.quicProxyClientSocket
+	return &st.streamHandle
 }
 
 func (st *Stream) onError(err error) {
-	if st.isOpen() {
+	if st.IsOpen() {
 		st.streamHandle.onError(err)
 	}
 }
@@ -371,12 +401,11 @@ func (st *Stream) read(buffer []byte) (int, error) {
 	}
 	// If a reset has arrived, the sequencer has already discarded its queue.
 	// The transport callback releases borrowed views before publishing EOF.
-	if !st.h3.HasBytesToRead() || st.readSideReset() {
+	if !st.h3.HasBytesToRead() || st.raw.ReadState().Reset {
 		return 0, base.ERR_IO_PENDING
 	}
 	n := st.h3.Readv(buffer)
-	// MarkConsumed can close the sequencer while this handle owns the
-	// HTTP/3 lock. Deliver the final notification here.
+	// MarkConsumed can close the sequencer during Readv.
 	if !st.h3.HasBytesToRead() && st.raw.ReadState().FinReceived && !st.readEOF {
 		st.processRead()
 	}
@@ -384,7 +413,7 @@ func (st *Stream) read(buffer []byte) (int, error) {
 }
 
 func (st *Stream) notifyHandleOfInitialHeadersAvailable() {
-	if !st.isOpen() {
+	if !st.IsOpen() {
 		return
 	}
 	if !st.headersDelivered {
@@ -393,7 +422,7 @@ func (st *Stream) notifyHandleOfInitialHeadersAvailable() {
 }
 
 func (st *Stream) notifyHandleOfTrailingHeadersAvailable() {
-	if !st.isOpen() {
+	if !st.IsOpen() {
 		return
 	}
 	if !st.h3.TrailersDecompressed() {
@@ -402,14 +431,14 @@ func (st *Stream) notifyHandleOfTrailingHeadersAvailable() {
 	if !st.headersDelivered {
 		return
 	}
-	st.postTask((*Stream).notifyHandleOfDataAvailable)
+	st.session.runner.PostTask(st.notifyHandleOfDataAvailable)
 	// QuicProxyClientSocket never calls ReadTrailingHeaders. There is
 	// no header callback to run and the trailers remain unconsumed.
 }
 
 func (st *Stream) notifyHandleOfDataAvailable() {
-	if st.isOpen() {
-		st.notify()
+	if st.IsOpen() {
+		st.onDataAvailable()
 	}
 }
 
@@ -441,7 +470,7 @@ func (st *Stream) deliverInitialHeaders() (*common.HttpHeaderBlock, error) {
 }
 
 func (st *Stream) processRead() {
-	if st.readSideReset() {
+	if st.raw.ReadState().Reset {
 		// A reset interrupts even a decoder blocked on QPACK.
 		_, err := st.raw.PeekRegion(st.h3.SequencerOffset())
 		st.handleReadResult(err)

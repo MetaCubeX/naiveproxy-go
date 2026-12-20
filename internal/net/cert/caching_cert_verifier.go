@@ -5,7 +5,6 @@
 package cert
 
 import (
-	"context"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
@@ -15,49 +14,36 @@ import (
 const maxCacheEntries = 256
 const verificationTTL = 1800 * time.Second
 
-// Verify follows CachingCertVerifier::Verify. Cache hits
-// and synchronous errors complete inline. Only ERR_IO_PENDING arranges a
-// callback. Cancellation detaches this request without canceling other callers
-// of the same job. A nil clock uses base::Time::Now. A test clock is
-// also read by the worker, even if the initiating request is canceled.
-func (v *Verifier) Verify(ctx context.Context, cert *X509Certificate, hostname string,
-	ocspResponse, sctList []byte, now func() time.Time, callback func(CertVerifyResult, error)) (CertVerifyResult, error) {
-	if err := ctx.Err(); err != nil {
-		return newCertVerifyResult(), err
+// Verify and Request.Cancel run on the client's network sequence. Only
+// ERR_IO_PENDING transfers the result slot and callback to a live request.
+// The optional clock is also sampled on the verification worker.
+func (v *Verifier) Verify(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult,
+	callback func(error), now func() time.Time) (*Request, error) {
+	if result == nil || callback == nil {
+		return nil, base.ERR_INVALID_ARGUMENT
 	}
-	if callback == nil {
-		return newCertVerifyResult(), base.ERR_INVALID_ARGUMENT
-	}
-	if cert == nil || len(cert.CertBuffers) == 0 {
-		result := newCertVerifyResult()
+	if params.certificate == nil || len(params.certificate.CertBuffers) == 0 {
 		result.CertStatus = CERT_STATUS_INVALID
-		return result, base.ERR_CERT_INVALID
+		return nil, base.ERR_CERT_INVALID
 	}
-	params := newRequestParams(cert, hostname, ocspResponse, sctList)
 	if now == nil {
 		now = chromium.TimeNow
 	}
-	v.mu.Lock()
 	if cachedEntry, ok := v.cache.get(params.key, now().Truncate(time.Microsecond)); ok {
-		v.mu.Unlock()
-		return cachedEntry.result.clone(), cachedEntry.err
+		*result = cachedEntry.result.clone()
+		return nil, cachedEntry.err
 	}
 
 	startTime := now().Truncate(time.Microsecond)
 	key := params.key
-	cachingCallback := func(result CertVerifyResult, err error) {
-		v.onRequestFinished(ctx, key, startTime, callback, result, err)
+	cachingCallback := func(err error) {
+		v.onRequestFinished(key, startTime, callback, result, err)
 	}
-	result := newCertVerifyResult()
-	request, err := v.verifyCoalesced(ctx, params, now, &result, cachingCallback)
+	request, err := v.verifyCoalesced(runner, params, result, cachingCallback, now)
 	if err != base.ERR_IO_PENDING {
-		v.addResultToCache(key, startTime, result, err)
+		v.addResultToCache(key, startTime, *result, err)
 	}
-	v.mu.Unlock()
-	if request != nil && request.done != nil {
-		go v.watchCancellation(request)
-	}
-	return result, err
+	return request, err
 }
 
 type cachedResult struct {
@@ -73,16 +59,12 @@ func (p cacheValidityPeriod) valid(now time.Time) bool {
 	return !now.Before(p.verificationTime) && now.Before(p.expirationTime)
 }
 
-func (v *Verifier) onRequestFinished(ctx context.Context, key [32]byte, startTime time.Time,
-	callback func(CertVerifyResult, error), result CertVerifyResult, err error) {
-	v.addResultToCache(key, startTime, result, err)
+func (v *Verifier) onRequestFinished(key [32]byte, startTime time.Time,
+	callback func(error), result *CertVerifyResult, err error) {
+	v.addResultToCache(key, startTime, *result, err)
 	// The callback can synchronously use the cached entry or cancel a
 	// different request attached to the same job.
-	v.mu.Unlock()
-	defer v.mu.Lock()
-	if ctx.Err() == nil {
-		callback(result, err)
-	}
+	callback(err)
 }
 
 func (v *Verifier) addResultToCache(key [32]byte, startTime time.Time, verifyResult CertVerifyResult, err error) {

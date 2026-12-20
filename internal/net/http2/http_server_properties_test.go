@@ -65,10 +65,8 @@ func TestHTTP11RequiredBareIPv6(t *testing.T) {
 	s, server := pipeSessionWithProperties(t, key, props, nil)
 	var f wire.Framer
 	sendFrames(t, server, f.SerializeGoAway(wire.NewGoAwayIR(0, decoder.HTTP11Required, "")))
-	select {
-	case <-s.Done():
-	case <-time.After(time.Second):
-		t.Fatal("GOAWAY did not drain the session")
+	if _, err := server.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("GOAWAY did not drain the session", err)
 	}
 	if !errors.Is(s.Err(), base.ERR_HTTP_1_1_REQUIRED) || props.RequiresHTTP11(url.CheckedHTTPSOrigin("[2001:db8::1]", 443), key.NetworkAnonymizationKey) {
 		t.Fatal("bare IPv6 does not produce a canonical origin", s.Err())

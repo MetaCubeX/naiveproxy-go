@@ -172,7 +172,7 @@ func TestSessionDispatchWriteBeforeRead(t *testing.T) {
 		if failed {
 			completed.written = datagramWrite{err: io.ErrShortWrite}
 		}
-		s.dispatchCompletions(context.Background(), s.reader, &completed)
+		s.dispatchCompletions(s.reader, &completed)
 		if s.reader.readPending || s.migration.receiving != nil {
 			t.Fatal("read completion did not release the reader")
 		}
@@ -202,19 +202,18 @@ func TestSessionDispatchReaderAfterMigration(t *testing.T) {
 	s.reader = current
 	s.migration = &clientMigration{}
 	s.prepareStreamForDestruction(s.createStream(0))
-	ctx := context.Background()
-	s.dispatchCompletions(ctx, initial, &sessionCompletions{readReady: true, packetReader: current})
+	s.dispatchCompletions(initial, &sessionCompletions{readReady: true, packetReader: current})
 	if len(s.closedStreams) != 1 || len(current.resume) != 1 || !initial.readPending || s.migration.receiving != nil {
 		t.Fatal("cleaned up a stream during the current socket's read burst")
 	}
 	// The original socket may still return a result via the select case.
 	result := sessionCompletions{readReady: true, incoming: datagramRead{err: io.EOF}}
-	s.dispatchCompletions(ctx, initial, &result)
+	s.dispatchCompletions(initial, &result)
 	if s.err != nil || initial.readPending || !current.readPending || len(s.closedStreams) != 0 {
 		t.Fatal("old socket changed the current socket's state", s.err)
 	}
 	result.packetReader = current
-	s.dispatchCompletions(ctx, initial, &result)
+	s.dispatchCompletions(initial, &result)
 	if !errors.Is(s.err, io.EOF) || current.readPending || s.migration.receiving != nil {
 		t.Fatal("current socket error was lost after migration", s.err)
 	}
@@ -227,7 +226,7 @@ func TestSessionDispatchWriteRetry(t *testing.T) {
 	s.writer = w
 	s.migration = &clientMigration{sendPacketAfterMigration: true}
 	completed := sessionCompletions{writeReady: true, written: datagramWrite{err: noBufferError()}}
-	s.dispatchCompletions(context.Background(), nil, &completed)
+	s.dispatchCompletions(nil, &completed)
 	if !w.retryTimer.IsRunning() || !s.migration.sendPacketAfterMigration || len(w.pending) != 0 {
 		t.Fatal("write unblocked while in backoff")
 	}
@@ -256,7 +255,7 @@ func TestSessionDispatchProbeWriteError(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("missing probe")
 	}
-	s.dispatchCompletions(context.Background(), s.reader, &sessionCompletions{
+	s.dispatchCompletions(s.reader, &sessionCompletions{
 		probeWriteReady: true, probeWritten: datagramWrite{err: io.ErrShortWrite},
 	})
 	if s.err != nil || s.migration.validator.path != nil || !c.closed || s.reader == path.reader {

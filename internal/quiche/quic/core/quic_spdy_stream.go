@@ -6,7 +6,6 @@ package core
 
 import (
 	"bytes"
-	"os"
 	"time"
 )
 
@@ -25,9 +24,6 @@ func (st *Stream) WriteOrBufferBody(header, body []byte, fin bool) (int, error) 
 	s := st.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if expired(st.writeDeadline, time.Now()) {
-		return 0, os.ErrDeadlineExceeded
-	}
 	s.flusher.depth++
 	defer s.endPacketFlusher()
 	if len(header) != 0 {
@@ -35,21 +31,8 @@ func (st *Stream) WriteOrBufferBody(header, body []byte, fin bool) (int, error) 
 			return 0, err
 		}
 	}
-	// The caller may resume a large Go write after a deadline. Keep the
-	// advertised DATA length and queue only its first span under this lock.
-	if !fin && len(body) > maxWriteSpan && !st.proxyWriteStopped() {
-		body = body[:maxWriteSpan]
-	}
 	if err := st.writeOrBufferDataAtLevel(body, fin); err != nil {
 		return 0, err
-	}
-	if st.proxyHandle && len(body) != 0 {
-		st.writeCallback = writeCallbackPending
-		// WriteStreamData checks HasBufferedData after WriteOrBufferBody.
-		// Once the peer has stopped reads, nothing new enters the buffer.
-		if !st.hasBufferedData() {
-			st.writeCallback = writeCallbackOK
-		}
 	}
 	return len(body), nil
 }

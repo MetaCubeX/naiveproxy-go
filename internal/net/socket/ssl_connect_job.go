@@ -79,10 +79,10 @@ func (j *sslConnectJob) takeResult(rv error) (ssl.ClientSocket, error) {
 	if rv != nil {
 		// A rejected certificate leaves the socket on the nested job.
 		if s := j.PassSocket(); s != nil {
-			ssl.Disconnect(j.Runner, s)
+			_ = s.Close()
 		}
 		if j.sslSocket != nil {
-			ssl.Disconnect(j.Runner, j.sslSocket)
+			_ = j.sslSocket.Close()
 		}
 		return nil, rv
 	}

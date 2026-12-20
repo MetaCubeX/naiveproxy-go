@@ -75,14 +75,14 @@ func TestTLSConnect(t *testing.T) {
 				cfg.TrustAnchorIDs = client.SelectAllTrustAnchorIDs()
 			}
 			tls := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, cfg)
-			defer tls.Close()
+			defer client.Runner.Call(func() { _ = tls.Close() })
 			req := testutil.Request{Priority: spdy.DefaultPriority, Headers: common.Headers{
 				{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "127.0.0.1:" + strconv.Itoa(target)},
 				{Name: "proxy-authorization", Value: "Basic ZGVtbzpwYXNz"},
 			}}
 			pool := NewSessionPool(client.Runner, serverproperties.NewServerProperties())
 			var s *Session
-			var first *Stream
+			var first *testStream
 			queued, written := make(chan error, 1), make(chan error, 1)
 			// The first CONNECT queues HEADERS on the TLS callback stack.
 			// A concurrent pool hit must not reserve stream ID 1 ahead of it.
@@ -106,7 +106,7 @@ func TestTLSConnect(t *testing.T) {
 					queued <- err
 					return
 				}
-				first = request.ReleaseStream().(*Stream)
+				first = &testStream{Stream: request.ReleaseStream().(*Stream)}
 				first.SetDelegate(&testStreamDelegate{sent: written})
 				err = first.SendRequestHeaders(headerblock.New(req.Headers), false)
 				if err != base.ERR_IO_PENDING {
@@ -145,10 +145,10 @@ func TestTLSConnect(t *testing.T) {
 						return
 					}
 					st := r.Body
-					if i == 0 && st.(*Stream).ID() != 1 {
-						t.Errorf("first CONNECT acquired stream %d", st.(*Stream).ID())
+					if i == 0 && st.(*testStream).ID() != 1 {
+						t.Errorf("first CONNECT acquired stream %d", st.(*testStream).ID())
 					}
-					st.SetDeadline(time.Now().Add(10 * time.Second))
+
 					sent := make(chan error, 1)
 					data := bytes.Repeat([]byte{0xa5, byte(i)}, 125000+i)
 					go func() {
@@ -160,7 +160,7 @@ func TestTLSConnect(t *testing.T) {
 					}()
 					echoed, err := io.ReadAll(st)
 					if err == nil && !bytes.Equal(echoed, data) {
-						err = fmt.Errorf("stream %d got %d bytes", st.(*Stream).ID(), len(echoed))
+						err = fmt.Errorf("stream %d got %d bytes", st.(*testStream).ID(), len(echoed))
 					}
 					if e := <-sent; err == nil {
 						err = e

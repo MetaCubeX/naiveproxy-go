@@ -23,7 +23,7 @@ func testSessionAttempt(t *testing.T, endpoint netip.AddrPort, dial socket.DialE
 	pool.network.Dial = dial
 	key := testSessionAliasKey(endpoint.Port())
 	handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
-	t.Cleanup(func() { pool.mu.Lock(); handle.release(); pool.mu.Unlock() })
+	t.Cleanup(func() { pool.Runner.Call(handle.release) })
 	return newSessionAttempt(newDirectJob(pool, key, handle), socket.ServiceEndpoint{AddrPort: endpoint})
 }
 
@@ -120,9 +120,10 @@ func TestSessionAttemptCancelDuringCryptoConnect(t *testing.T) {
 		t.Fatalf("initial flight: %d %v", n, err)
 	}
 	pool := a.delegate.pool
-	pool.mu.Lock()
-	registered := len(pool.allSessions) == 1 && len(pool.activeSessions) == 0 && a.delegate.cryptoConfigHandle.owner.numRefs == 2
-	pool.mu.Unlock()
+	var registered bool
+	pool.Runner.Call(func() {
+		registered = len(pool.allSessions) == 1 && len(pool.activeSessions) == 0 && a.delegate.cryptoConfigHandle.owner.numRefs == 2
+	})
 	if !registered {
 		t.Fatal("handshake started before registering the session and its configuration")
 	}
@@ -167,7 +168,9 @@ func TestSessionAttemptCloseBeforeCryptoConnect(t *testing.T) {
 			if err := a.session.conn.CloseWithQuicError(core.QUICProofInvalid, "invalid proof"); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.doLoop(nil); err != test.want {
+			var err error
+			a.delegate.pool.Runner.Call(func() { err = a.doLoop(nil) })
+			if err != test.want {
 				t.Fatal(err)
 			}
 			checkAttemptClosed(t, a, remote)
@@ -196,8 +199,12 @@ func TestSessionAttemptCancelBeforeActivation(t *testing.T) {
 		t.Fatal(err, a.nextState)
 	}
 	cancel()
-	a.nextState = attemptConfirmConnection
-	if err := a.doLoop(nil); err != context.Canceled {
+	var err error
+	session.call(func() {
+		a.nextState = attemptConfirmConnection
+		err = a.doLoop(nil)
+	})
+	if err != context.Canceled {
 		t.Fatal(err)
 	}
 	checkAttemptClosed(t, a, nil)

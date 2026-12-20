@@ -5,6 +5,8 @@
 package http2
 
 import (
+	"io"
+
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
@@ -18,129 +20,141 @@ const (
 	endStreamSent
 )
 
-// The stream keeps its DATA queues after OnClose. Forward CONNECT events
-// to the proxy socket in net/http outside the session lock.
+// The CONNECT state machine in net/http receives the header callbacks.
+// DATA and END_STREAM stay with this delegate after the stream detaches.
 type spdyProxyClientSocket struct {
+	session         *Session
 	spdyStream      *Stream
 	headerDelegate  spdy.StreamDelegate
 	disconnected    bool
 	headersSent     bool
-	finComplete     bool // CloseWrite retains its result after OnClose.
-	readCallback    bool
-	writeCallback   *pendingSend
 	response        *common.HttpHeaderBlock
 	readBufferQueue spdy.ReadQueue
 	userBuffer      []byte
+	readCallback    func(int, error)
+	writeCallback   func(int, error)
+	writeBufferLen  int
 	endStreamState  endStreamState
 
-	err error
-	proxySocketIO
+	// The Go relay can also initiate a half-close.
+	finCallback func(int, error)
+	finComplete bool
+	err         error
 }
 
 var _ spdy.ClientStream = (*Stream)(nil)
 
 func (c *spdyProxyClientSocket) init(stream *Stream) {
+	c.session = stream.session
 	c.spdyStream = stream
-	c.proxySocketIO = newProxySocketIO(stream.session)
 	stream.setDelegate(c)
 }
 
 func (c *spdyProxyClientSocket) disconnect() {
-	c.readDone, c.writeDone, c.finDone = nil, nil, nil
-	c.headerDelegate = nil
 	c.readBufferQueue.Clear()
 	c.userBuffer = nil
-	c.readCallback = false
+	c.readCallback = nil
+	c.writeBufferLen = 0
 	c.writeCallback = nil
+	c.finCallback = nil
+	c.headerDelegate = nil
 	c.disconnected = true
 	if c.spdyStream != nil {
 		c.spdyStream.cancel(base.ERR_ABORTED)
 	}
 }
 
-func (c *spdyProxyClientSocket) read(buf []byte) (int, error) {
-	rv, err := c.readIfReady(buf)
-	if err == base.ERR_IO_PENDING {
+func (c *spdyProxyClientSocket) ReadAsync(buf []byte, callback func(int, error)) (int, error) {
+	n, rv := c.readIfReady(buf, callback)
+	if rv == base.ERR_IO_PENDING {
 		c.userBuffer = buf
-		c.readCount = int(base.ERR_IO_PENDING)
 	}
-	return rv, err
+	return n, rv
 }
 
-func (c *spdyProxyClientSocket) readIfReady(buf []byte) (int, error) {
+func (c *spdyProxyClientSocket) readIfReady(buf []byte, callback func(int, error)) (int, error) {
 	if c.disconnected {
 		return 0, base.ERR_SOCKET_NOT_CONNECTED
 	}
 	if c.spdyStream == nil && c.readBufferQueue.IsEmpty() {
-		return 0, nil
+		return 0, io.EOF
 	}
-	result := c.populateUserReadBuffer(buf)
+	// A reply may already be buffered when OnHeadersSent reenters Read
+	// through Fast Open. Deliver its headers before exposing any DATA.
+	var result int
+	if c.headersSent || c.spdyStream == nil {
+		result = c.populateUserReadBuffer(buf)
+		// A consume callback may tear down the session and disconnect us.
+		if c.disconnected {
+			return 0, base.ERR_CONNECTION_CLOSED
+		}
+	}
 	if result == 0 {
-		c.readCallback = true
+		c.readCallback = callback
 		return 0, base.ERR_IO_PENDING
 	}
 	return result, nil
 }
 
 func (c *spdyProxyClientSocket) cancelReadIfReady() {
-	c.readCallback = false
+	c.readCallback = nil
 }
 
 func (c *spdyProxyClientSocket) populateUserReadBuffer(data []byte) int {
 	return c.readBufferQueue.Dequeue(data)
 }
 
-func (c *spdyProxyClientSocket) write(buf []byte) (*pendingSend, error) {
-	if !c.headersSent || c.disconnected || c.spdyStream == nil || c.err != nil {
-		return nil, base.ERR_SOCKET_NOT_CONNECTED
+func (c *spdyProxyClientSocket) WriteAsync(buf []byte, callback func(int, error)) (int, error) {
+	if c.disconnected || c.spdyStream == nil || c.spdyStream.ioState == stateIdle {
+		return 0, c.uploadError(base.ERR_SOCKET_NOT_CONNECTED)
 	}
 	if c.endStreamState == endStreamSent {
-		return nil, base.ERR_CONNECTION_CLOSED
+		return 0, c.uploadError(base.ERR_CONNECTION_CLOSED)
 	}
 	if c.spdyStream.isLocallyClosed() {
-		return nil, c.writeError()
+		return 0, c.writeError()
 	}
 	if len(buf) == 0 {
-		return nil, nil
+		return 0, nil
 	}
-	c.writeCallback = c.spdyStream.sendData(buf, moreDataToSend)
-	return c.writeCallback, nil
+	c.spdyStream.sendData(buf, moreDataToSend)
+	c.writeCallback = callback
+	c.writeBufferLen = len(buf)
+	return 0, base.ERR_IO_PENDING
 }
 
-func (c *spdyProxyClientSocket) runWriteCallback() {
-	// OnDataSent posts this completion after SpdyStream releases its
-	// DATA buffer. OnClose can consume the callback in the meantime.
-	if p := c.writeCallback; p != nil {
+func (c *spdyProxyClientSocket) runWriteCallback(result int) {
+	// OnClose can consume the callback before the posted task runs.
+	if callback := c.writeCallback; callback != nil {
 		c.writeCallback = nil
-		if done := c.writeDone; done != nil {
-			c.writeDone = nil
-			c.runCompletion(done, p.buffer.BytesConsumed(), nil)
-		}
-	} else if c.spdyStream == nil {
+		c.writeBufferLen = 0
+		callback(result, nil)
+	}
+	if c.disconnected || c.spdyStream == nil {
 		return
 	}
-	// A timed-out Go write can still have a DATA frame in flight.
-	// Wake the next writer once that frame has left the stream.
-	c.notifyWaiters()
-	if (c.endStreamState == endStreamReceived || c.finDone != nil) && c.spdyStream != nil {
-		c.session.postTask(c.maybeSendEndStream)
+	if c.endStreamState == endStreamReceived || c.finCallback != nil {
+		c.session.runner.PostTask(c.maybeSendEndStream)
 	}
 }
 
 func (c *spdyProxyClientSocket) onHeadersSent() {
-	// Only a reply received before the write completion needs replaying.
-	// OnHeadersSent can itself close the socket.
-	earlyResponse := c.response
-	c.headersSent = true
+	// A blocking host write can finish after its reply was read. Deliver
+	// callbacks in wire order, unless OnHeadersSent closed the socket.
 	if d := c.headerDelegate; d != nil {
-		c.session.mu.Unlock()
 		d.OnHeadersSent()
-		c.session.mu.Lock()
+		if c.disconnected || c.spdyStream == nil {
+			return
+		}
 	}
-	if earlyResponse != nil && c.headerDelegate != nil {
-		c.onHeadersReceived(earlyResponse)
+	c.headersSent = true
+	if c.response != nil && c.headerDelegate != nil {
+		c.headerDelegate.OnHeadersReceived(c.response)
+		if !c.readBufferQueue.IsEmpty() || c.endStreamState == endStreamReceived {
+			c.completeRead()
+		}
 	}
-	if c.endStreamState == endStreamReceived {
+	if c.endStreamState == endStreamReceived || c.finCallback != nil {
 		c.maybeSendEndStream()
 	}
 }
@@ -148,9 +162,7 @@ func (c *spdyProxyClientSocket) onHeadersSent() {
 func (c *spdyProxyClientSocket) onHeadersReceived(responseHeaders *common.HttpHeaderBlock) {
 	c.response = responseHeaders
 	if d := c.headerDelegate; d != nil && c.headersSent {
-		c.session.mu.Unlock()
 		d.OnHeadersReceived(responseHeaders)
-		c.session.mu.Lock()
 	}
 }
 
@@ -159,75 +171,95 @@ func (c *spdyProxyClientSocket) onDataReceived(buffer *spdy.Buffer) {
 		c.readBufferQueue.Enqueue(buffer)
 	} else if c.endStreamState == endStreamNone {
 		c.endStreamState = endStreamReceived
-		// OnClose already detached the stream. A posted task would have
-		// no active stream on which to send an END_STREAM.
 		if c.spdyStream != nil {
-			c.session.postTask(c.maybeSendEndStream)
+			c.session.runner.PostTask(c.maybeSendEndStream)
 		}
 	}
-	if c.readCallback && c.canCompleteRead(buffer == nil) {
+	c.completeRead()
+}
+
+func (c *spdyProxyClientSocket) completeRead() {
+	if callback := c.readCallback; callback != nil {
+		// Let OnClose report a FIN already in flight before delivering
+		// EOF to a relay that may immediately disconnect the socket.
+		if c.readBufferQueue.IsEmpty() && c.finInFlight() {
+			return
+		}
+		c.readCallback = nil
 		if c.userBuffer != nil {
-			rv := c.populateUserReadBuffer(c.userBuffer)
+			n := c.populateUserReadBuffer(c.userBuffer)
+			if c.disconnected {
+				return
+			}
 			c.userBuffer = nil
-			c.completeRead(rv)
+			if n == 0 {
+				callback(0, io.EOF)
+			} else {
+				callback(n, nil)
+			}
 		} else {
-			c.completeReadIfReady()
+			callback(0, nil)
 		}
 	}
 }
 
-func (c *spdyProxyClientSocket) onDataSent() {
-	if done := c.finDone; done != nil && c.spdyStream.pendingSendStatus == noMoreDataToSend {
-		c.finDone = nil
-		c.finComplete = true
-		c.runCompletion(done, 0, nil)
+// OnIOComplete in the CONNECT state machine invokes only the pending read
+// when a Fast Open response fails. Its callback can disconnect the socket.
+func (c *spdyProxyClientSocket) FailPendingRead(err error) {
+	if callback := c.readCallback; callback != nil {
+		c.readCallback = nil
+		c.userBuffer = nil
+		callback(0, err)
 	}
+}
+
+func (c *spdyProxyClientSocket) onDataSent() {
 	if c.endStreamState == endStreamSent {
+		c.finComplete = true
+		if callback := c.finCallback; callback != nil {
+			c.finCallback = nil
+			callback(0, nil)
+		}
 		return
 	}
-	// Let the stream's completion chain unwind before RunWriteCallback.
-	// The completed count remains on the writer's DrainableIOBuffer.
-	c.session.postTask(c.runWriteCallback)
+	rv := c.writeBufferLen
+	// Unwind SpdyStream's write callback chain before resuming the relay.
+	c.session.runner.PostTask(func() { c.runWriteCallback(rv) })
 }
 
 // SpdyProxyClientSocket::OnTrailers only emits a diagnostic.
 func (*spdyProxyClientSocket) onTrailers(*common.HttpHeaderBlock) {}
 
 func (c *spdyProxyClientSocket) onClose(status error) {
-	c.finComplete = c.spdyStream.pendingSendStatus == noMoreDataToSend && status == nil
+	st := c.spdyStream
 	c.spdyStream = nil
 	c.err = status
 	writeCallback := c.writeCallback
 	c.writeCallback = nil
-	if status == nil {
-		status = base.ERR_CONNECTION_CLOSED
+	written := c.writeBufferLen
+	if st.pendingSendData != nil {
+		written = st.pendingSendData.BytesConsumed()
 	}
+	c.writeBufferLen = 0
+
 	if d := c.headerDelegate; d != nil {
 		c.headerDelegate = nil
-		c.session.mu.Unlock()
+		if status == nil {
+			status = base.ERR_CONNECTION_CLOSED
+		}
 		d.OnClose(status)
-		c.session.mu.Lock()
 	}
-	// Fast Open can already have a pending read before HEADERS. The
-	// header waiter keeps the stream error, the read receives EOF.
-	if c.readCallback {
+	// Report a failed local FIN before a pending EOF can close the relay.
+	if callback := c.finCallback; callback != nil {
+		c.finCallback = nil
+		callback(0, c.writeError())
+	}
+	if c.readCallback != nil {
 		c.onDataReceived(nil)
 	}
-	// OnClose runs a pending write callback with ERR_CONNECTION_CLOSED
-	// even when the response header callback receives a different status.
-	if writeCallback != nil {
-		writeCallback.callbackError = base.ERR_CONNECTION_CLOSED
-		if done := c.writeDone; done != nil {
-			c.writeDone = nil
-			c.runCompletion(done, writeCallback.buffer.BytesConsumed(), c.uploadError(writeCallback.callbackError))
-		}
+	if !c.disconnected && writeCallback != nil {
+		writeCallback(written, c.uploadError(base.ERR_CONNECTION_CLOSED))
 	}
-	if done := c.finDone; done != nil {
-		c.finDone = nil
-		c.runCompletion(done, 0, c.writeError())
-	}
-	c.userBuffer = nil
-	c.notifyWaiters()
 }
 
 func (c *spdyProxyClientSocket) maybeSendEndStream() {

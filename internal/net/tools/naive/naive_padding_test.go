@@ -69,7 +69,7 @@ func TestPaddingWriteRead(t *testing.T) {
 			b := bytes.Repeat([]byte{byte(i + 1)}, size)
 			expected = append(expected, b...)
 			start := raw.data.Len()
-			n, err := push(conn.write, b)
+			n, err := push(conn.writeInline, b)
 			if n != size || err != nil {
 				t.Fatal(n, err)
 			}
@@ -92,7 +92,7 @@ func TestPaddingWriteRead(t *testing.T) {
 			var got bytes.Buffer
 			b := make([]byte, stride)
 			for {
-				n, err := peer.Read(b)
+				n, err := peer.Read(b, nil)
 				got.Write(b[:n])
 				if err == io.EOF {
 					break
@@ -111,11 +111,11 @@ func TestPaddingWriteRead(t *testing.T) {
 func TestPaddingPartialWrite(t *testing.T) {
 	wire := &captureSocket{limit: 7, err: os.ErrDeadlineExceeded}
 	c := inlinePaddingSocket(wire, paddingVariant1, serverSide)
-	n, err := push(c.write, []byte("12345678"))
+	n, err := push(c.writeInline, []byte("12345678"))
 	if n != 4 || !errors.Is(err, os.ErrDeadlineExceeded) || wire.closed {
 		t.Fatal(n, err, wire)
 	}
-	if n, err := push(c.write, nil); n != 0 || err != nil {
+	if n, err := push(c.writeInline, nil); n != 0 || err != nil {
 		t.Fatal(n, err)
 	}
 }
@@ -199,4 +199,8 @@ func (s inlineStream) CloseWriteAsync(func(int, error)) error               { re
 
 func inlinePaddingSocket(conn net.Conn, typ paddingType, side direction) *paddingSocket {
 	return newPaddingSocket(inlineStream{conn}, typ, side)
+}
+
+func (c *paddingSocket) writeInline(b []byte) (int, error) {
+	return c.Write(b, nil)
 }

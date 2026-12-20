@@ -10,68 +10,76 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-// Blocking socket tests submit Connect on the same sequence as SSLConnectJob.
-func (c *Conn) connectForTest(ctx context.Context) error {
-	var rv error
-	start := func() { rv = c.Connect(ctx, nil) }
-	if c.context.Runner == nil {
-		start()
-	} else if !c.context.Runner.Call(start) {
-		return net.ErrClosed
-	}
-	if rv != base.ERR_IO_PENDING {
-		return rv
-	}
-	return c.waitForConnect(ctx)
+// A real network sequence drives both the socket and its BIO. Blocking
+// reads and writes only exist for the reference peers in these tests.
+func (c *Conn) startTestRunner() {
+	ctx := *c.context
+	executor := chromium.NewSingleThreadTaskExecutor()
+	ctx.Runner = executor.TaskRunner()
+	c.context = &ctx
+	go executor.Run()
 }
 
-func (c *Conn) waitForConnect(ctx context.Context) error {
-	c.mu.Lock()
-	if ctx.Done() != nil {
-		stop := make(chan struct{})
-		defer close(stop)
-		go func() {
-			select {
-			case <-ctx.Done():
-				c.mu.Lock()
-				c.changed.Broadcast()
-				c.mu.Unlock()
-			case <-stop:
-			}
-		}()
-	}
-	for c.connecting && ctx.Err() == nil {
-		c.changed.Wait()
-	}
-	if c.alertPending {
-		expired := false
-		timer := time.AfterFunc(time.Second, func() {
-			c.mu.Lock()
-			expired = true
-			c.changed.Broadcast()
-			c.mu.Unlock()
-		})
-		for c.alertPending && !expired && ctx.Err() == nil {
-			c.changed.Wait()
+func (c *Conn) syncEvents() {
+	c.context.Runner.Call(func() {})
+}
+
+func (c *Conn) closeForTest() {
+	c.context.Runner.Call(func() { _ = c.Close() })
+	c.context.Runner.Close()
+}
+
+func (c *Conn) startConnect(ctx context.Context) <-chan error {
+	c.startTestRunner()
+	done := make(chan error, 1)
+	c.context.Runner.Call(func() {
+		if rv := c.Connect(ctx, func(err error) { done <- err }); rv != base.ERR_IO_PENDING {
+			done <- rv
 		}
-		timer.Stop()
+	})
+	return done
+}
+
+func (c *Conn) connectForTest(ctx context.Context) error {
+	err := <-c.startConnect(ctx)
+	c.syncEvents()
+	return err
+}
+
+func (c *Conn) await(start func(func(int, error)) (int, error)) (int, error) {
+	type result struct {
+		n   int
+		err error
 	}
-	rv, interrupt := c.connectErr, c.alertPending
-	c.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		rv, interrupt = err, true
-	}
-	if interrupt && c.bio.Conn.SetDeadline(time.Now()) != nil {
-		_ = c.Close()
-	}
-	return rv
+	done := make(chan result, 1)
+	c.context.Runner.PostTask(func() {
+		n, rv := start(func(n int, err error) { done <- result{n, err} })
+		if rv != base.ERR_IO_PENDING {
+			done <- result{n, rv}
+		}
+	})
+	r := <-done
+	c.syncEvents()
+	return r.n, r.err
+}
+
+func (c *Conn) Read(b []byte) (int, error) {
+	return c.await(func(done func(int, error)) (int, error) { return c.ReadAsync(b, done) })
+}
+
+func (c *Conn) Write(b []byte) (int, error) {
+	return c.await(func(done func(int, error)) (int, error) { return c.WriteAsync(b, done) })
+}
+
+func (c *Conn) CloseWrite() error {
+	_, err := c.await(func(done func(int, error)) (int, error) { return 0, c.CloseWriteAsync(done) })
+	return err
 }
 
 // These helpers reproduce the proxy connect-job inputs in socket-level tests.
@@ -96,7 +104,7 @@ func (c *ClientContext) Connect(ctx context.Context, conn net.Conn, serverName s
 func (c *ClientContext) ConnectWithHTTP11(ctx context.Context, conn net.Conn, serverName string, port int, requireHTTP11 bool) (*Conn, error) {
 	s := c.CreateSSLClientSocket(conn, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
 	if err := s.connectForTest(ctx); err != nil {
-		_ = s.Close()
+		s.closeForTest()
 		return nil, err
 	}
 	return s, nil
@@ -162,8 +170,11 @@ func (c *ClientContext) tlsConfig(conn net.Conn, serverName string, port int, re
 	return f
 }
 
-func newSocket(conn net.Conn) *Conn {
-	return newSSLClientSocket(new(ClientContext), conn, base.HostPortPair{}, SocketConfig{})
+func newSocket(t *testing.T, conn net.Conn) *Conn {
+	c := newSSLClientSocket(new(ClientContext), conn, base.HostPortPair{}, SocketConfig{})
+	c.startTestRunner()
+	t.Cleanup(c.context.Runner.Close)
+	return c
 }
 
 // The handshake uses an ordinary TCP socket. Afterwards the test takes
@@ -223,7 +234,7 @@ func (r *readyTransport) finish(data []byte) {
 
 func TestSSLClientSocketConnectionState(t *testing.T) {
 	raw := &readyTransport{Conn: scriptedTransport()}
-	c := newSocket(raw)
+	c := newSocket(t, raw)
 	check := func(stage string, connected, idle bool) {
 		t.Helper()
 		if got, gotIdle := c.IsConnected(), c.IsConnectedAndIdle(); got != connected || gotIdle != idle {
@@ -246,10 +257,10 @@ func TestSSLClientSocketConnectionState(t *testing.T) {
 	check("drained ciphertext", true, true)
 	raw.finish(nil)
 	check("transport disconnected", false, false)
-	c.userRead = socketOperation{pending: true, buf: buf[:]}
+	c.userReadBuf = buf[:]
 	check("pending Read", true, false)
-	c.userRead = socketOperation{}
-	c.userWrite = socketOperation{pending: true, buf: buf[:]}
+	c.userReadBuf = nil
+	c.userWriteBuf = buf[:]
 	check("pending Write", true, false)
 	_ = c.Close()
 	check("disconnected", false, false)
@@ -257,12 +268,12 @@ func TestSSLClientSocketConnectionState(t *testing.T) {
 
 func TestSSLClientSocketObservedTransportState(t *testing.T) {
 	raw := scriptedTransport()
-	c := newSocket(raw)
+	c := newSocket(t, raw)
 	defer c.Close()
 	c.completedConnect = true
 	c.bio.readErr, c.bio.writeErr = os.ErrDeadlineExceeded, os.ErrDeadlineExceeded
-	if !c.IsConnected() || !c.IsConnectedAndIdle() {
-		t.Fatal("previous deadline treated as disconnect")
+	if c.IsConnected() || c.IsConnectedAndIdle() {
+		t.Fatal("transport error treated as idle")
 	}
 	c.bio.readErr, c.bio.writeErr = nil, nil
 	if n, err := c.bio.Write([]byte{1}); n != 1 || err != nil {
@@ -273,6 +284,7 @@ func TestSSLClientSocketObservedTransportState(t *testing.T) {
 		t.Fatal("BIO flushing ciphertext counted as a pending user write")
 	}
 	write.complete(0, io.ErrClosedPipe)
+	c.syncEvents()
 	if c.IsConnected() || c.IsConnectedAndIdle() {
 		t.Fatal("transport write error ignored")
 	}
@@ -335,9 +347,7 @@ func TestFirstWriteUsageReference(t *testing.T) {
 			}
 			err := waitSocketEvent(t, done)
 			used := c.WasEverUsed()
-			if err := c.Close(); err != nil {
-				t.Fatal(err)
-			}
+			c.closeForTest()
 			if size == 1 {
 				if n != size || err != nil || !used {
 					t.Fatalf("queued write, pending=%v: %d, %v, used=%v", pending, n, err, used)
@@ -352,65 +362,69 @@ func TestFirstWriteUsageReference(t *testing.T) {
 	}
 }
 
-// A full BIO becoming writable also wakes a pending ReadIfReady. Its
-// callback may rearm the read and write again from the completion stack.
+// RetryAllOperations retries both operations, then invokes the read
+// callback first. A disconnect there invalidates the write callback.
 func TestReadIfReadyOnWriteReference(t *testing.T) {
 	referenceDir(t)
 	keys := generateCertificate(t, false)
-	server := launchServer(t, keys, serverSetup{13, bssl.GroupX25519, "0x1301", "h2", "coalesce,abort", 1})
-	client := testClientContext(t, keys.roots)
-	raw := &heldWriteTransport{readyTransport: &readyTransport{Conn: server.dial(t), waiting: make(chan func(error), 1)}}
-	c := client.tlsConfig(raw, "proxy.example", 443, false).Conn
-	if err := c.connectWithoutAutomaticPeek(); err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	var payload [14]byte
-	if _, err := io.ReadFull(c, payload[:]); err != nil {
-		t.Fatal(err)
-	}
-	raw.set(true, nil)
-	raw.writes = make(chan pendingSocketWrite, 1)
-	called := 0
-	ready := func(err error) {
-		called++
-		if err != nil {
-			t.Error(err)
+	server := launchServer(t, keys, serverSetup{13, bssl.GroupX25519, "0x1301", "h2", "coalesce,abort", 2})
+	for _, disconnect := range []bool{false, true} {
+		client := testClientContext(t, keys.roots)
+		raw := &heldWriteTransport{readyTransport: &readyTransport{Conn: server.dial(t), waiting: make(chan func(error), 1)}}
+		c := client.tlsConfig(raw, "proxy.example", 443, false).Conn
+		if err := c.connectWithoutAutomaticPeek(); err != nil {
+			t.Fatal(err)
 		}
-		if n, err := c.ReadIfReady(payload[:], func(error) { t.Error("canceled callback ran") }); n != 0 || err != base.ERR_IO_PENDING {
-			t.Errorf("rearm = %d, %v", n, err)
+		var payload [14]byte
+		if _, err := io.ReadFull(c, payload[:]); err != nil {
+			t.Fatal(err)
 		}
-		if n, err := c.Write([]byte{'a'}); n != 1 || err != nil {
-			t.Errorf("reentrant Write = %d, %v", n, err)
+		raw.set(true, nil)
+		raw.writes = make(chan pendingSocketWrite, 1)
+		var order string
+		ready := func(err error) {
+			order += "r"
+			if err != nil || c.userReadCallback != nil || c.userWriteCallback == nil {
+				t.Errorf("callback lifetime during ReadIfReady: %v", err)
+			}
+			if n, err := c.ReadIfReady(payload[:], func(error) { t.Error("canceled callback ran") }); n != 0 || err != base.ERR_IO_PENDING {
+				t.Errorf("rearm = %d, %v", n, err)
+			}
+			if disconnect {
+				_ = c.Close()
+			}
 		}
-		if err := c.Close(); err != nil {
-			t.Error(err)
+		if n, err := c.ReadIfReady(payload[:], ready); n != 0 || err != base.ERR_IO_PENDING {
+			t.Fatal(n, err)
 		}
-	}
-	if n, err := c.ReadIfReady(payload[:], ready); n != 0 || err != base.ERR_IO_PENDING {
-		t.Fatal(n, err)
-	}
-	wake := waitSocketEvent(t, raw.waiting)
-	done := make(chan int, 1)
-	go func() {
-		n, err := c.Write(make([]byte, defaultOpenSSLBufferSize))
-		if err != nil {
-			t.Error(err)
+		wake := waitSocketEvent(t, raw.waiting)
+		onWrite := func(n int, err error) {
+			order += "w"
+			if n != defaultOpenSSLBufferSize || err != nil || c.userWriteCallback != nil {
+				t.Errorf("write = %d, %v", n, err)
+			}
+			if n, err := c.WriteAsync([]byte{'a'}, nil); n != 1 || err != nil {
+				t.Errorf("reentrant Write = %d, %v", n, err)
+			}
+			_ = c.Close()
 		}
-		done <- n
-	}()
-	first := waitSocketEvent(t, raw.writes)
-	complete := make(chan struct{})
-	go func() {
+		if _, rv := c.WriteAsync(make([]byte, defaultOpenSSLBufferSize), onWrite); rv != base.ERR_IO_PENDING {
+			t.Fatal(rv)
+		}
+		first := waitSocketEvent(t, raw.writes)
 		first.complete(len(first.data), nil)
-		close(complete)
-	}()
-	waitSocketEvent(t, complete)
-	if n := waitSocketEvent(t, done); n != defaultOpenSSLBufferSize || called != 1 {
-		t.Fatalf("write = %d, ready calls = %d", n, called)
+		c.syncEvents()
+		want := "rw"
+		if disconnect {
+			want = "r"
+		}
+		if order != want {
+			t.Fatalf("callbacks %q, want %q", order, want)
+		}
+		waitSocketEvent(t, raw.writes).complete(0, io.ErrClosedPipe)
+		wake(io.EOF)
+		c.closeForTest()
 	}
-	waitSocketEvent(t, raw.writes).complete(0, io.ErrClosedPipe)
-	wake(io.EOF)
 	if err := server.cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
@@ -433,34 +447,40 @@ func TestDisconnectPendingTLSReference(t *testing.T) {
 		}
 		raw.set(true, nil)
 		raw.writes = make(chan pendingSocketWrite, 1)
-		read := make(chan error, 1)
-		go func() { _, err := c.Read(buf[:]); read <- err }()
+		readFailed := false
+		onRead := func(n int, err error) {
+			if c.closed || !timeout || n != 0 || err != os.ErrDeadlineExceeded {
+				t.Errorf("unexpected read completion %d, %v, closed=%v", n, err, c.closed)
+			}
+			readFailed = true
+		}
+		if _, err := c.ReadAsync(buf[:], onRead); err != base.ERR_IO_PENDING {
+			t.Fatal(err)
+		}
 		wake := waitSocketEvent(t, raw.waiting)
-		write := make(chan error, 1)
 		input := bytes.Repeat([]byte{0x36}, 4*16384+1)
 		var written int
-		go func() {
-			var err error
-			written, err = c.Write(input)
-			write <- err
-		}()
+		onWrite := func(n int, err error) {
+			written = n
+			if !timeout || err != os.ErrDeadlineExceeded {
+				t.Errorf("unexpected write completion %d, %v", n, err)
+			}
+		}
+		if _, err := c.WriteAsync(input, onWrite); err != base.ERR_IO_PENDING {
+			t.Fatal(err)
+		}
 		first := waitSocketEvent(t, raw.writes)
 		snapshot := bytes.Clone(first.data)
 		if timeout {
 			first.complete(1, os.ErrDeadlineExceeded)
-			if err := waitSocketEvent(t, write); err != os.ErrDeadlineExceeded {
-				t.Fatal(err)
+			c.syncEvents()
+			if !readFailed || written != 16384 {
+				t.Fatalf("read failed=%v, accepted prefix %d", readFailed, written)
 			}
 		}
-		if err := c.Close(); err != nil {
-			t.Fatal(err)
-		}
+		c.context.Runner.Call(func() { _ = c.Close() })
 		if !timeout {
-			if err := waitSocketEvent(t, write); err != net.ErrClosed {
-				t.Fatal(err)
-			}
-			// The caller can immediately reuse the plaintext. The transport
-			// still owns the sealed record until the delayed completion.
+			// Plaintext can be reused immediately. The host still owns the sealed record.
 			for i := range input {
 				input[i] = 0
 			}
@@ -469,13 +489,8 @@ func TestDisconnectPendingTLSReference(t *testing.T) {
 			}
 			first.complete(1, io.ErrClosedPipe)
 		}
-		if written != 16384 {
-			t.Fatalf("accepted prefix %d", written)
-		}
 		wake(io.EOF)
-		if err := waitSocketEvent(t, read); err != net.ErrClosed {
-			t.Fatal(err)
-		}
+		c.closeForTest()
 		if len(raw.writes) != 0 || c.bio.writeBuffer != nil || c.bio.readBuffer != nil {
 			t.Fatal("disconnected socket retained or resubmitted ciphertext")
 		}
@@ -523,8 +538,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			executor := chromium.NewSingleThreadTaskExecutor()
 			go executor.Run()
 			client.Runner = executor.TaskRunner()
-			defer client.Runner.Close()
-			defer conn.Close()
+			defer conn.closeForTest()
 			// Hold the actual handshake callback until the first application
 			// operation would return control to the network sequence.
 			connected, resume := make(chan error, 1), make(chan struct{})
@@ -578,7 +592,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			switch mode {
 			case "buffered_first":
 				buf := new(socketBuffer)
-				conn.bio.handleSocketReadResult(buf, len(buf), 0, copy(buf[:], first), nil)
+				conn.bio.handleSocketReadResult(buf, len(buf), copy(buf[:], first), nil)
 			case "ready_first":
 				raw.set(true, first)
 			case "posted_first":
@@ -586,11 +600,13 @@ func TestPostedPeekOrderReference(t *testing.T) {
 				yield()
 			case "pending_read":
 				done := make(chan struct{})
-				go func() { n, err = conn.Read(buf[:]); close(done) }()
+				if _, rv := conn.ReadAsync(buf[:], func(got int, rv error) { n, err = got, rv; close(done) }); rv != base.ERR_IO_PENDING {
+					t.Fatal(rv)
+				}
 				notify := waitSocketEvent(t, raw.waiting)
 				yield()
 				if !conn.IsConnected() || conn.IsConnectedAndIdle() {
-					t.Fatal("blocking Read lost its pending buffer")
+					t.Fatal("Read lost its pending buffer")
 				}
 				raw.set(true, first)
 				notify(nil)
@@ -615,18 +631,14 @@ func TestPostedPeekOrderReference(t *testing.T) {
 						t.Fatal(err)
 					}
 					_ = readTLSRecord(t, raw)
-					conn.mu.Lock()
 					pending := conn.userReadCallback
-					conn.mu.Unlock()
 					_ = conn.Close()
 					if conn.IsConnected() || conn.IsConnectedAndIdle() {
 						t.Fatal("closed TLS socket reported connected")
 					}
 					notify(nil)
 					yield()
-					conn.mu.Lock()
 					retained := conn.userReadCallback != nil
-					conn.mu.Unlock()
 					if pending == nil || retained || len(ready) != 0 {
 						t.Fatal("Disconnect must clear a pending ReadIfReady callback without running it")
 					}
@@ -721,7 +733,7 @@ func TestObserveIdleTransportReference(t *testing.T) {
 			if err := conn.connectWithoutAutomaticPeek(); err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
+			defer conn.closeForTest()
 			first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
 			if mode == "before_peek" {
 				raw.set(true, nil)
@@ -745,6 +757,7 @@ func TestObserveIdleTransportReference(t *testing.T) {
 			deliver := func() {
 				raw.set(true, second)
 				notify(nil)
+				conn.syncEvents()
 			}
 			var payload [14]byte
 			switch mode {
@@ -802,13 +815,18 @@ func TestObserveIdleTransportReference(t *testing.T) {
 
 // Begin the second half of Connect with a preconfigured test SSL.
 func (c *Conn) connectAndWait(ctx context.Context) error {
-	c.mu.Lock()
-	c.connecting = true
-	c.tls.SetConnectState()
-	c.nextHandshakeState = stateHandshake
-	c.onHandshakeIOComplete(nil)
-	c.mu.Unlock()
-	return c.waitForConnect(ctx)
+	c.startTestRunner()
+	done := make(chan error, 1)
+	c.context.Runner.Call(func() {
+		c.connectCallback = func(err error) { done <- err }
+		c.stopWatching = c.context.Runner.WatchCancellation(ctx, c.doConnectCallback)
+		c.tls.SetConnectState()
+		c.nextHandshakeState = stateHandshake
+		c.onHandshakeIOComplete(nil)
+	})
+	err := <-done
+	c.syncEvents()
+	return err
 }
 
 // These socket tests drive the posted task and each transport callback in
@@ -816,9 +834,7 @@ func (c *Conn) connectAndWait(ctx context.Context) error {
 func (c *Conn) connectWithoutAutomaticPeek() error {
 	c.disablePostHandshakePeekForTesting = true
 	err := c.connectAndWait(context.Background())
-	c.mu.Lock()
-	c.disablePostHandshakePeekForTesting = false
-	c.mu.Unlock()
+	c.context.Runner.Call(func() { c.disablePostHandshakePeekForTesting = false })
 	return err
 }
 
@@ -829,16 +845,19 @@ func TestSocketUsageAndNextProto(t *testing.T) {
 		}
 	}
 	for _, write := range []bool{false, true} {
-		c := newSocket(nil)
+		c := newSocket(t, nil)
+		done := func(int, error) {}
+		c.userReadCallback, c.userWriteCallback = done, done
 		c.doReadCallback(0, io.EOF)
 		c.doWriteCallback(0, io.ErrClosedPipe)
 		if c.WasEverUsed() {
 			t.Fatal("zero-byte completions counted as traffic")
 		}
 		if write {
+			c.userWriteCallback = done
 			c.doWriteCallback(5, nil)
 		} else {
-			c.userRead.pending = true
+			c.userReadCallback = done
 			c.doReadCallback(2, nil)
 		}
 		if !c.WasEverUsed() {

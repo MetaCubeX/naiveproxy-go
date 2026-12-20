@@ -47,7 +47,10 @@ def run(args):
         ).stdout.strip()
         if not client or not Path(client).samefile(ROOT):
             raise SystemExit("Mihomo's Naive outbound did not select this checkout")
-        go("test", *flags, "-count=1", "-v", "-run", "^TestNaive", "./adapter")
+        go(
+            "test", *flags, "-count=1", "-v",
+            "-run", "^TestInboundNaive_", "./listener/inbound",
+        )
         if not (args.build or args.smoke or args.caddy_test):
             return
 

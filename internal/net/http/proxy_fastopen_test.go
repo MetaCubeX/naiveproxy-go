@@ -117,6 +117,9 @@ func TestFastOpenRejectBeforeStreamClose(t *testing.T) {
 				}
 			}
 			s.st.deliverHeaders(headerblock.New(common.Headers{{Name: ":status", Value: "403"}}), nil)
+			if closes != 0 {
+				t.Fatal("CONNECT refusal closed the stream before Disconnect")
+			}
 			_ = conn.Close()
 			if closes != 1 {
 				t.Fatalf("stream closed %d times", closes)
@@ -138,7 +141,8 @@ func TestSpdyProxyCloseBeforeHeaders(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := setupSession().st
-			socket := spdyProxyClientSocket{nextState: tc.start, proxySocketIO: proxySocketIO{StreamSocket: st}}
+			socket := spdyProxyClientSocket{nextState: tc.start, spdyStream: st}
+			st.SetDelegate(&socket)
 			var got error
 			if tc.start == spdyOpen {
 				socket.useFastOpen, socket.readHeadersPending = true, optionalTrue
@@ -149,7 +153,7 @@ func TestSpdyProxyCloseBeforeHeaders(t *testing.T) {
 			if tc.cancel {
 				socket.Close()
 			} else {
-				socket.OnClose(base.ERR_HTTP2_SERVER_REFUSED_STREAM)
+				st.deliverHeaders(nil, base.ERR_HTTP2_SERVER_REFUSED_STREAM)
 			}
 			if got != tc.err || socket.nextState != tc.want || socket.response.headers != nil {
 				t.Fatalf("got %v in state %d, response %v", got, socket.nextState, socket.response)

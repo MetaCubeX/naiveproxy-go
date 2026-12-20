@@ -67,6 +67,7 @@ func signedBadPrincipal(t *testing.T) (root, leaf []byte) {
 }
 
 func TestCertificateEntryBeforeVerify(t *testing.T) {
+	runner := newProofRunner(t)
 	root, bad := signedBadPrincipal(t)
 	v, err := cert.NewVerifier(root)
 	if err != nil {
@@ -77,8 +78,10 @@ func TestCertificateEntryBeforeVerify(t *testing.T) {
 	const host = "proxy.example"
 	// Pass the raw chain directly to the verifier to isolate the entry check.
 	done := make(chan error, 1)
-	_, err = v.Verify(ctx, &cert.X509Certificate{CertBuffers: [][]byte{bad}}, host, nil, nil, func() time.Time { return now },
-		func(_ cert.CertVerifyResult, err error) { done <- err })
+	runner.Call(func() {
+		params := cert.NewRequestParams(&cert.X509Certificate{CertBuffers: [][]byte{bad}}, host, nil, nil)
+		_, err = v.Verify(runner, params, new(cert.CertVerifyResult), func(err error) { done <- err }, func() time.Time { return now })
+	})
 	if err != base.ERR_IO_PENDING {
 		t.Fatalf("cache miss: %v", err)
 	}
@@ -97,22 +100,63 @@ func TestCertificateEntryBeforeVerify(t *testing.T) {
 		if len(chain) == 0 {
 			want += ". Certs are empty."
 		}
-		if err := waitForProof(quic, ctx, chain, nil, nil); !errors.Is(err, base.ERR_CERT_INVALID) || err.Error() != want {
+		if err := waitForProof(runner, quic, ctx, chain, nil, nil); !errors.Is(err, base.ERR_CERT_INVALID) || err.Error() != want {
 			t.Fatalf("QUIC result: %v", err)
 		}
 	}
 	// A malformed extra issuer must not invalidate a good leaf at this stage.
 	// Wait for the QUIC callback to populate the shared verification
-	// cache. TCP then verifies inline without a socket event loop.
-	if err := waitForProof(quic, ctx, [][]byte{root, {1}}, nil, nil); err != nil {
+	// cache. TCP then verifies inline on the same sequence.
+	if err := waitForProof(runner, quic, ctx, [][]byte{root, {1}}, nil, nil); err != nil {
 		t.Fatalf("QUIC intermediate: %v", err)
 	}
-	if err := tcp(ctx, [][]byte{root, {1}}, nil, nil); err != nil {
+	runner.Call(func() { err = tcp(ctx, [][]byte{root, {1}}, nil, nil) })
+	if err != nil {
 		t.Fatalf("TCP intermediate: %v", err)
 	}
 }
 
+func TestDisconnectDuringSharedVerification(t *testing.T) {
+	runner := newProofRunner(t)
+	root, _ := signedBadPrincipal(t)
+	verifier, err := cert.NewVerifier(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "proxy.example"
+	client := NewClientContext(NewNaiveConfigService(), verifier)
+	client.Runner = runner
+	client.certificateTime = func() time.Time { return time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC) }
+	cfg := client.NewQUICCryptoConfig(map[string]struct{}{host: {}}).ForServer(host, 443)
+	ctx := context.Background()
+	done := make(chan error, 1)
+	runner.Call(func() {
+		// Both requests join the job before its worker reply can run.
+		tcp := client.tlsConfig(nil, host, 443, false)
+		if rv := tcp.VerifyPeer(ctx, [][]byte{root}, nil, nil); rv != bssl.ErrWantCertificateVerify || tcp.certVerifierRequest == nil {
+			t.Errorf("TLS verification: %v", rv)
+		}
+		_, rv := cfg.VerifyPeerAsync(ctx, runner, [][]byte{root}, nil, nil, func(err error) { done <- err })
+		if rv != bssl.ErrWantCertificateVerify {
+			t.Errorf("QUIC verification: %v", rv)
+		}
+		_ = tcp.Conn.Close()
+		if tcp.certVerifierRequest != nil {
+			t.Error("disconnected socket retained its request")
+		}
+	})
+	select {
+	case err = <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("disconnect canceled another verification request")
+	}
+}
+
 func TestQUICProofVerifierForcedOrigin(t *testing.T) {
+	runner := newProofRunner(t)
 	root, _ := signedBadPrincipal(t)
 	v, err := cert.NewVerifier(root)
 	if err != nil {
@@ -141,7 +185,7 @@ func TestQUICProofVerifierForcedOrigin(t *testing.T) {
 			allowedHosts[hostname] = struct{}{}
 		}
 		cfg := client.NewQUICCryptoConfig(allowedHosts).ForServer(tc.name, 443)
-		err := waitForProof(cfg.VerifyPeerAsync, ctx, [][]byte{root}, nil, nil)
+		err := waitForProof(runner, cfg.VerifyPeerAsync, ctx, [][]byte{root}, nil, nil)
 		if tc.want == base.OK {
 			if err != nil {
 				t.Fatal(err)
@@ -151,7 +195,7 @@ func TestQUICProofVerifierForcedOrigin(t *testing.T) {
 		}
 		// The underlying certificate is already cached. The forced-origin
 		// exception still belongs to this particular proof verifier.
-		cached := cfg.VerifyPeerAsync(ctx, [][]byte{root}, nil, nil, func(error) {
+		cached := startProof(runner, cfg.VerifyPeerAsync, ctx, [][]byte{root}, nil, nil, func(error) {
 			t.Error("cached result unexpectedly completed asynchronously")
 		})
 		if (err == nil) != (cached == nil) || cached != nil && cached.Error() != err.Error() {
@@ -161,6 +205,7 @@ func TestQUICProofVerifierForcedOrigin(t *testing.T) {
 }
 
 func TestQUICProofVerifierCallback(t *testing.T) {
+	runner := newProofRunner(t)
 	root, _ := signedBadPrincipal(t)
 	v, err := cert.NewVerifier(root)
 	if err != nil {
@@ -174,11 +219,11 @@ func TestQUICProofVerifierCallback(t *testing.T) {
 		done := make(chan error, 2)
 		callback := func(err error) { done <- err }
 		der := bytes.Clone(root)
-		if err := cfg.VerifyPeerAsync(context.Background(), [][]byte{der}, nil, nil, nil); err != base.ERR_INVALID_ARGUMENT {
+		if err := startProof(runner, cfg.VerifyPeerAsync, context.Background(), [][]byte{der}, nil, nil, nil); err != base.ERR_INVALID_ARGUMENT {
 			t.Fatalf("missing proof callback: %v", err)
 		}
 		ocsp, scts := []byte{1, 2}, []byte{3, 4}
-		err := cfg.VerifyPeerAsync(context.Background(), [][]byte{der}, ocsp, scts, callback)
+		err := startProof(runner, cfg.VerifyPeerAsync, context.Background(), [][]byte{der}, ocsp, scts, callback)
 		if err != bssl.ErrWantCertificateVerify {
 			t.Fatalf("cache miss: %v", err)
 		}
@@ -192,13 +237,13 @@ func TestQUICProofVerifierCallback(t *testing.T) {
 		if host == "proxy.example" && result != nil || host != "proxy.example" && !errors.Is(result, base.ERR_CERT_COMMON_NAME_INVALID) {
 			t.Fatalf("proof: %v", result)
 		}
-		err = cfg.VerifyPeerAsync(context.Background(), [][]byte{root}, []byte{1, 2}, []byte{3, 4}, callback)
+		err = startProof(runner, cfg.VerifyPeerAsync, context.Background(), [][]byte{root}, []byte{1, 2}, []byte{3, 4}, callback)
 		if (err == nil) != (result == nil) || err != nil && err.Error() != result.Error() || len(done) != 0 {
 			t.Fatalf("cache hit: %v, callback: %v", err, result)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err = cfg.VerifyPeerAsync(ctx, [][]byte{root}, nil, nil, callback); !errors.Is(err, context.Canceled) || len(done) != 0 {
+		if err = startProof(runner, cfg.VerifyPeerAsync, ctx, [][]byte{root}, nil, nil, callback); !errors.Is(err, context.Canceled) || len(done) != 0 {
 			t.Fatal("canceled request")
 		}
 	}

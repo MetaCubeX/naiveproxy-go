@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"io"
 	"net"
 	"strconv"
 
@@ -39,7 +40,9 @@ func Await[T any](runner *chromium.SingleThreadTaskRunner, start func(func(T, er
 
 // The peer tests use a blocking view of a single protocol stream.
 type Stream interface {
-	net.Conn
+	io.ReadWriteCloser
+	LocalAddr() net.Addr
+	RemoteAddr() net.Addr
 	CloseWrite() error
 	ReadResponse(context.Context) (*common.HttpHeaderBlock, error)
 }

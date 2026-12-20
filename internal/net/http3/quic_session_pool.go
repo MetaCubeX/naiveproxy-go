@@ -8,7 +8,6 @@ import (
 	"context"
 	"net"
 	"sort"
-	"sync"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -59,7 +58,7 @@ func (r *SessionRequest) removedFromJob() {
 	r.wasRemovedFromJob = true
 }
 
-// QuicSessionRequest::~QuicSessionRequest. The caller holds the pool lock.
+// QuicSessionRequest::~QuicSessionRequest.
 func (r *SessionRequest) reset() {
 	if r.pool != nil && r.callback != nil {
 		r.pool.cancelRequest(r)
@@ -71,15 +70,12 @@ func (r *SessionRequest) reset() {
 
 func (r *SessionRequest) Request(ctx context.Context, destination url.SchemeHostPort, proxyChain base.ProxyChain, key base.NetworkAnonymizationKey, requestURL url.GURL, callback func(error)) error {
 	r.sessionKey = quic.NewSessionKey(base.HostPortPairFromURL(requestURL), proxyChain, key)
-	pool := r.pool
-	pool.mu.Lock()
-	rv := pool.requestSession(ctx, r.sessionKey, destination, r)
+	rv := r.pool.requestSession(ctx, r.sessionKey, destination, r)
 	if rv == base.ERR_IO_PENDING {
 		r.callback = callback
 	} else {
 		r.pool = nil
 	}
-	pool.mu.Unlock()
 	return rv
 }
 
@@ -112,7 +108,6 @@ type SessionPool struct {
 	sslClientContext     *ssl.ClientContext
 	originsToForceQUICOn []url.SchemeHostPort
 
-	mu                    sync.Mutex
 	closed                bool
 	allSessions           map[*Session]struct{}
 	activeSessions        map[quic.SessionKey]*Session
@@ -153,12 +148,9 @@ func (s *SessionPool) findExistingSession(key quic.SessionKey) *Session {
 }
 
 func (s *SessionPool) hasActiveSession(key quic.SessionKey) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.activeSessions[key] != nil
 }
 
-// The caller holds the pool lock until the request has a callback.
 func (s *SessionPool) requestSession(ctx context.Context, sessionKey quic.SessionKey, destination url.SchemeHostPort, request *SessionRequest) error {
 	if s.closed {
 		return net.ErrClosed
@@ -173,8 +165,7 @@ func (s *SessionPool) requestSession(ctx context.Context, sessionKey quic.Sessio
 			request.setSession(handle)
 			return nil
 		}
-		// The transport may already be going away while the HTTP/3
-		// callback is waiting for this lock. Finish removing its alias.
+		// The transport may be going away before OnSessionClosed runs.
 		s.onSessionGoingAway(existingSession)
 	}
 	if activeJob := s.activeJobs[sessionKey]; activeJob != nil {
@@ -237,11 +228,7 @@ func (s *SessionPool) cancelRequest(request *SessionRequest) {
 func (s *SessionPool) Close() {
 	s.cancelAndWaitForJobs()
 	s.closeAllSessions(base.ERR_ABORTED, core.QUICConnectionCancelled)
-	s.Runner.Call(func() {
-		s.mu.Lock()
-		s.recentCryptoConfigMap.Clear()
-		s.mu.Unlock()
-	})
+	s.Runner.Call(s.recentCryptoConfigMap.Clear)
 }
 
 // Initiate every close before waiting for a host socket. Sessions can
@@ -249,7 +236,6 @@ func (s *SessionPool) Close() {
 func (s *SessionPool) closeAllSessions(netError error, quicError uint32) {
 	var current []*Session
 	s.Runner.Call(func() {
-		s.mu.Lock()
 		for _, session := range s.activeSessions {
 			current = append(current, session)
 		}
@@ -258,7 +244,6 @@ func (s *SessionPool) closeAllSessions(netError error, quicError uint32) {
 				current = append(current, session)
 			}
 		}
-		s.mu.Unlock()
 		for _, session := range current {
 			session.closeSessionOnError(netError, quicError)
 		}
@@ -270,7 +255,6 @@ func (s *SessionPool) closeAllSessions(netError error, quicError uint32) {
 }
 
 func (s *SessionPool) onJobComplete(job *directJob, rv error) {
-	s.mu.Lock()
 	key := job.key.SessionKey
 	if s.activeJobs[key] != job {
 		panic("unknown QUIC session job")
@@ -294,7 +278,6 @@ func (s *SessionPool) onJobComplete(job *directJob, rv error) {
 	// Callbacks may request another session or cancel a sibling inline.
 	// All handles are visible and the completed job is no longer reusable.
 	job.cryptoConfigHandle.release()
-	s.mu.Unlock()
 	for request := range job.requests {
 		request.onRequestComplete(rv)
 	}
@@ -330,37 +313,28 @@ func (s *SessionPool) finishCreateSession(key quic.SessionAliasKey, requireConfi
 // CreateSessionHelper takes ownership of a connected datagram socket.
 // The direct job and the connection each own a crypto configuration handle.
 func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfirmation bool, udp net.Conn, echConfigList []byte) (*Session, error) {
-	s.mu.Lock()
 	if s.closed {
-		s.mu.Unlock()
 		if udp != nil {
 			base.CloseHost(s.Runner, udp, nil)
 		}
 		return nil, net.ErrClosed
 	}
 	handle := s.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
-	s.mu.Unlock()
 
 	serverID := key.SessionKey.ServerID
 	cryptoConfig := handle.getConfig().ForEndpoint(serverID.Host, int(serverID.Port), echConfigList)
 	conn, err := s.NewClientSession(udp, key.SessionKey, requireConfirmation, cryptoConfig)
 	if err != nil {
-		s.mu.Lock()
 		handle.release()
-		s.mu.Unlock()
 		return nil, err
 	}
 	session := newClientSession(conn, s, key, handle)
-	s.mu.Lock()
 	s.allSessions[session] = struct{}{}
-	s.mu.Unlock()
 
 	if err := session.initialize(); err != nil || conn.Err() != nil {
 		conn.RequestClose(core.QUICConnectionCancelled, "initialization failed")
 		session.h3.Close()
-		s.mu.Lock()
 		s.onSessionClosed(session)
-		s.mu.Unlock()
 		return nil, base.ERR_CONNECTION_CLOSED
 	}
 	conn.SetOnClosed(session.onConnectionClosed)
@@ -368,12 +342,6 @@ func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfi
 }
 
 func (s *SessionPool) activateSession(key quic.SessionAliasKey, session *Session) error {
-	// The HTTP/3 callback takes these locks in the same order. Never take a
-	// session lock from the pool when closing a connection or removing an alias.
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
 		return net.ErrClosed
 	}
@@ -390,7 +358,7 @@ func (s *SessionPool) activateSession(key quic.SessionAliasKey, session *Session
 	return nil
 }
 
-// The caller holds mu. A clock change affects every key in this pool.
+// A clock change affects every key in this pool.
 func (s *SessionPool) markAllActiveSessionsGoingAway() {
 	for _, session := range s.activeSessions {
 		s.onSessionGoingAway(session)

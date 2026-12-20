@@ -72,9 +72,12 @@ Fast Open.
   resumes the same CONNECT state machine.
 - HTTP/1.1 always waits for the response.
 
-While the proxy socket validates the reply, the [Go I/O adapter](../../internal/net/http/fastopen.go)
-holds a pending application read. An error page from the proxy never
-becomes tunnel data. A pending read receives the validation error.
+A read can start before the response arrives. The HTTP/2 DATA delegate
+or HTTP/3 stream handle keeps the buffer until the read completes.
+Successful CONNECT headers leave that read pending until DATA or EOF.
+A refused CONNECT releases the buffer and reports the error to the read
+callback before the relay can disconnect. The refusal body stays out of
+the tunnel.
 Later operations can report `ERR_SOCKET_NOT_CONNECTED`. The Go error chain
 retains the underlying failure where available. If an HTTP/2 stream closes
 before headers arrive, a socket already returned to the caller can report EOF.
@@ -168,9 +171,10 @@ time, it schedules draining after the active frame callback returns.
   fail with `ERR_CONNECTION_CLOSED` and later writes with
   `ERR_SOCKET_NOT_CONNECTED`. The cause can include a reset or
   `io.ErrClosedPipe`.
-- With fast open, the first read waits for header validation. A successful
-  header callback resumes the read immediately. The stream can combine
-  DATA frames already waiting in its read queue.
+- With fast open, even DATA already buffered when `OnHeadersSent` runs
+  waits for `OnHeadersReceived`. One read can combine several DATA frames.
+  After the last frame of a write, `OnDataSent` posts the write callback
+  so the session can finish handling that frame first.
 - If the peer's END_STREAM arrives while the local `CloseWrite` end frame
   is still being written, the [socket](../../internal/net/http2/spdy_proxy_client_socket.go)
   waits for that write to finish or fail before delivering EOF.
@@ -238,14 +242,16 @@ headers. The 256 KiB response header list limit includes 32 bytes of
 overhead per field.
 
 For a nonempty write, the [request stream](../../internal/quiche/quic/core/http/quic_spdy_stream.go)
-declares the full DATA length. The transport submits the header and first
-body segment in the same flush and passes data to QUIC in chunks of up to
-64 KiB. After a timeout, [write continuation](../../internal/net/http3/quic_proxy_client_socket_io.go)
-finishes the declared length before starting a new DATA frame.
+declares the full DATA length. The [transport](../../internal/quiche/quic/core/quic_spdy_stream.go)
+buffers the header and body in the same packet flush scope. A write can
+span several datagrams. Once the stream has handed off all its buffered
+data, the [handle](../../internal/net/http3/quic_chromium_client_stream.go)
+can complete the write without waiting for an ACK. Application deadlines
+apply at the [relay](../../internal/net/tools/naive/client_socket.go).
 
 ### Responses and half-closes
 
-The [proxy socket](../../internal/net/http3/quic_proxy_client_socket.go)
+The [proxy socket](../../internal/net/http/quic_proxy_client_socket.go)
 issues a single initial header read. A 103 Early Hints response completes
 it immediately. A subsequent final status cannot replace that result.
 The [request stream](../../internal/net/http3/quic_chromium_client_stream.go)
@@ -257,13 +263,14 @@ order after its synchronous read loop yields.
   a later read waiting for a deadline or closure, even after FIN.
 - RESET_STREAM closes the receive side. Before FIN, each reset notifies
   QPACK of cancellation before the transport checks the final offset.
-  New body reads discard unread data and return EOF. Previously pending
-  reads can still wait for the write side to close, cancellation or a
-  timeout. STOP_SENDING then resets the write side and wakes waiters.
+  The decoder discards unread data. New body reads return EOF. A pending
+  read may wait until STOP_SENDING closes the other direction. The handle
+  posts close callbacks in header, body and write order. Disconnecting
+  in one callback cancels the remaining ones.
 - STOP_SENDING on its own closes the write side while the body remains
   readable. A still-attached [handle](../../internal/quiche/quic/core/quic_chromium_client_stream.go)
   with no backlog can complete a later write without sending new data.
-  A backlogged write can wait for closure or a deadline.
+  A buffered write can remain pending until the handle closes.
 - A remote reset and a local disconnect check FIN independently. Both can
   send QPACK cancellation before FIN. Multiple header validation errors
   can also request cancellation, but the transport sends only the first

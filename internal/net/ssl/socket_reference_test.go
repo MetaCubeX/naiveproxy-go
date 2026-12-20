@@ -110,7 +110,7 @@ func traceAlert(t *testing.T, s *testServer, keys serverCertificate, alert byte,
 	if err := c.connectWithoutAutomaticPeek(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer c.closeForTest()
 	if n, err := s.in.Write([]byte{alert}); n != 1 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -164,7 +164,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 	if err := c.connectWithoutAutomaticPeek(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer c.closeForTest()
 	if c.falseStart != (version == 12) || c.tls.InFalseStart() != c.falseStart || c.HandshakeComplete() == c.falseStart {
 		t.Fatal("incorrect early return", version)
 	}
@@ -178,11 +178,15 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 	}
 	raw.set(true, nil)
 	var result [32]byte
+	read := -1
 	if pending {
-		c.mu.Lock()
-		c.read(result[:])
-		c.mu.Unlock()
-		if !c.userRead.pending {
+		_, err := c.ReadAsync(result[:], func(n int, err error) {
+			if err != nil {
+				t.Error(err)
+			}
+			read = n
+		})
+		if err != base.ERR_IO_PENDING {
 			t.Fatal("expected pending SSL_read")
 		}
 	} else {
@@ -201,13 +205,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 			ready := waitSocketEvent(t, raw.waiting)
 			raw.set(true, wire[start:end])
 			ready(nil)
-			read := -1
-			if pending && !c.userRead.pending {
-				if c.userRead.err != nil {
-					t.Fatal(c.userRead.err)
-				}
-				read = c.userRead.n
-			}
+			c.syncEvents()
 			fmt.Fprintf(trace, "P %d %d %d %d %d %d %d %d %d %d %d\n", version, bit(pending), record, wire[0],
 				bit(end == len(wire)), bit(c.HandshakeComplete()), sessions, bit(c.peekComplete), read,
 				bit(c.IsConnected()), bit(c.IsConnectedAndIdle()))
@@ -215,10 +213,9 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 		}
 	}
 	if pending {
-		if c.userRead.n != 10 || c.userRead.pending {
-			t.Fatal("missing application data", c.userRead.n)
+		if read != 10 {
+			t.Fatal("missing application data", read)
 		}
-		c.userRead = socketOperation{}
 	} else if n, err := c.Read(result[:]); n != 10 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -250,7 +247,7 @@ func traceEOF(t *testing.T, s *testServer, keys serverCertificate, limit, cut in
 	if err := c.connectWithoutAutomaticPeek(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer c.closeForTest()
 	first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
 	if err := c.CloseWrite(); err != nil {
 		t.Fatal(err)
@@ -301,7 +298,7 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 	if err := c.connectWithoutAutomaticPeek(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer c.closeForTest()
 	first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
 	first = append(first, second[:cut]...)
 	raw.set(true, nil)
@@ -311,20 +308,14 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 	if pending {
 		// Execute the first Read to its ERR_IO_PENDING boundary, then
 		// resume it from the underlying StreamSocket's notification.
-		c.mu.Lock()
-		c.read(b[:])
-		c.mu.Unlock()
-		if !c.userRead.pending {
+		_, rv := c.ReadAsync(b[:], func(got int, rv error) { n, err = got, rv })
+		if rv != base.ERR_IO_PENDING {
 			t.Fatal("first read did not block")
 		}
 		notify := waitSocketEvent(t, raw.waiting)
 		raw.set(true, first)
 		notify(nil)
-		if c.userRead.pending {
-			t.Fatal("read stayed blocked")
-		}
-		n, err = c.userRead.n, c.userRead.err
-		c.userRead = socketOperation{}
+		c.syncEvents()
 	} else {
 		raw.set(true, first)
 		n, err = c.Read(b[:])
@@ -339,6 +330,7 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 		select {
 		case notify := <-raw.waiting:
 			notify(nil)
+			c.syncEvents()
 		default:
 		}
 	}
@@ -365,6 +357,7 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 	select {
 	case notify := <-raw.waiting:
 		notify(nil)
+		c.syncEvents()
 	default:
 	}
 	if err := c.CloseWrite(); err != nil {
@@ -400,7 +393,7 @@ func traceWrite(t *testing.T, s *testServer, keys serverCertificate, n int, trac
 	if err := c.connectWithoutAutomaticPeek(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer c.closeForTest()
 	c.postHandshakePeek()
 	var head [14]byte
 	if _, err := io.ReadFull(c, head[:]); err != nil {
@@ -408,15 +401,12 @@ func traceWrite(t *testing.T, s *testServer, keys serverCertificate, n int, trac
 	}
 	data := bytes.Repeat([]byte{0x33}, n)
 	raw.control = true
-	c.mu.Lock()
-	written, writeErr := c.write(data, false)
-	c.mu.Unlock()
+	var written int
+	var writeErr error
+	written, writeErr = c.WriteAsync(data, func(n int, err error) { written, writeErr = n, err })
 	for i := 0; ; i++ {
-		if bssl.WantsIO(writeErr) && !c.userWrite.pending {
-			written, writeErr = c.userWrite.n, c.userWrite.err
-		}
 		report := written
-		if bssl.WantsIO(writeErr) {
+		if writeErr == base.ERR_IO_PENDING {
 			report = -1
 		} else if writeErr != nil {
 			t.Fatal(writeErr)
@@ -437,11 +427,11 @@ func traceWrite(t *testing.T, s *testServer, keys serverCertificate, n int, trac
 		}
 		raw.pending = pendingSocketWrite{}
 		p.complete(step, nil)
+		c.syncEvents()
 	}
-	if c.userWrite.pending || written != n {
+	if writeErr != nil || written != n {
 		t.Fatalf("unreported write %d of %d", written, n)
 	}
-	c.userWrite = socketOperation{}
 	raw.control = false
 	if err := c.CloseWrite(); err != nil {
 		t.Fatal(err)

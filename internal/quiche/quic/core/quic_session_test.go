@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,8 +77,8 @@ func TestChromiumStreamCreation(t *testing.T) {
 		t.Fatal("incoming stream", in, err)
 	}
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams = 1
-	request := &StreamRequest{PostComplete: func(*Stream, error) { t.Error("unexpected asynchronous completion") }}
-	if stream, err := s.TryCreateStream(request); err != nil || stream == nil || stream != s.streamMap[0] || s.NumPendingStreamRequests() != 0 || s.numTotalStreams != 2 {
+	request := newTestStreamRequest()
+	if stream, err := s.TryCreateStream(request); err != nil || stream == nil || stream != s.streamMap[0] || request.stream != nil || s.NumPendingStreamRequests() != 0 || s.numTotalStreams != 2 {
 		t.Fatal("outgoing stream", stream, err)
 	}
 	if st, err := s.getOrCreateStream(3, fStream); err != nil || st != in || s.numTotalStreams != 2 {
@@ -187,7 +185,7 @@ func TestStreamRequestFIFO(t *testing.T) {
 	}
 }
 
-func TestStreamBlockingDeadlines(t *testing.T) {
+func TestStreamCancellationWithBufferedData(t *testing.T) {
 	s := activeTestSession(t)
 	s.onMaxStreamsFrame(quicFrame{typ: fMaxStreamsBidirectional, streamCount: 1})
 	st, err := s.OpenStream(context.Background())
@@ -197,45 +195,13 @@ func TestStreamBlockingDeadlines(t *testing.T) {
 	if err = st.WriteOrBufferData(make([]byte, bufferedDataThreshold), false); err != nil {
 		t.Fatal(err)
 	}
-	read, write := make(chan error, 1), make(chan error, 1)
-	start := func() {
-		go func() { _, err := st.Read(make([]byte, 1)); read <- err }()
-		go func() { _, err := st.Write([]byte{1}); write <- err }()
-		until := time.Now().Add(time.Second)
-		for {
-			s.mu.Lock()
-			ready := st.readReady != nil && st.writeReady != nil
-			s.mu.Unlock()
-			if ready {
-				break
-			}
-			if time.Now().After(until) {
-				t.Fatal("readers and writers did not block")
-			}
-			runtime.Gosched()
-		}
-	}
-	start()
-	if err = st.SetDeadline(time.Now().Add(-time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if err = <-read; !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatal(err)
-	}
-	if err = <-write; !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatal(err)
-	}
-	if err = st.SetDeadline(time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	start()
 	st.CancelRead(0x101)
 	st.CancelWrite(0x102)
 	var se *StreamError
-	if err = <-read; !errors.As(err, &se) || se.Code != 0x101 || se.Remote {
+	if _, err = st.PeekRegion(0); !errors.As(err, &se) || se.Code != 0x101 || se.Remote {
 		t.Fatal(err)
 	}
-	if err = <-write; !errors.As(err, &se) || se.Code != 0x102 || se.Remote {
+	if err = st.WriteOrBufferData([]byte{1}, false); !errors.As(err, &se) || se.Code != 0x102 || se.Remote {
 		t.Fatal(err)
 	}
 	if st.BufferedDataBytes() != 0 || len(s.streamMap) != 0 {
@@ -569,31 +535,24 @@ func TestWriteDrainAndReadReset(t *testing.T) {
 		if err := st.WriteOrBufferData([]byte("test"), false); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := st.WaitForWriteDrain(); !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatal(err)
-		}
-		if err := st.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		result := make(chan error, 1)
-		go func() { result <- st.WaitForWriteDrain() }()
+		var calls int
+		st.AttachProxyHandle(nil, func() {
+			calls++
+			if st.BufferedDataBytes() != 0 {
+				t.Error("OnCanWrite before drain")
+			}
+		})
 		s.mu.Lock()
 		_, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), time.Now())
 		s.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := <-result; err != nil {
-			t.Fatal(err)
+		if calls != 1 {
+			t.Fatalf("got %d write completions", calls)
 		}
-		ch := st.ReadReset()
-		select {
-		case <-ch:
+		if st.ReadState().Reset {
 			t.Fatal("early reset")
-		default:
 		}
 		if remote {
 			if err := st.onStreamReset(quicFrame{typ: fRSTStream, value: 0x106}); err != nil {
@@ -602,13 +561,8 @@ func TestWriteDrainAndReadReset(t *testing.T) {
 		} else {
 			st.CancelRead(0x106)
 		}
-		select {
-		case <-ch:
-		default:
+		if !st.ReadState().Reset {
 			t.Fatal("missing reset")
-		}
-		if ch != st.ReadReset() {
-			t.Fatal("read-reset channel replaced")
 		}
 	}
 }
@@ -690,7 +644,6 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 	if err := testStaticStreams(s)[0].WriteOrBufferData(payload, false); err != nil {
 		t.Fatal(err)
 	}
-	writeReady := st.testWriteNotification()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.startCryptoConnect(ctx)
@@ -709,15 +662,8 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	end()
-	select {
-	case <-writeReady:
-	default:
-		t.Fatal("writer not notified")
-	}
-	select {
-	case <-st.ReadReset():
+	if st.ReadState().Reset {
 		t.Fatal("connection closure reported a RESET_STREAM")
-	default:
 	}
 	if s.streamMap != nil || s.writeBlockedStreams.numBlockedStreams() != 0 || s.flusher.direct != nil || s.flusher.depth != 0 || s.controlFrameManager.controlFrames.Capacity() != 0 || s.sent.unacked.packets.Capacity() != 0 {
 		t.Fatal("retained session queues")
@@ -732,10 +678,10 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 		t.Fatal("borrowed view overwritten")
 	}
 	st.MarkConsumed(uint64(len(view)))
-	if n, err := st.Read(make([]byte, 1)); n != 0 || err != s.Err() {
-		t.Fatal("missing connection error after unread FIN", n, err)
+	if data, err := st.PeekRegion(0); len(data) != 0 || err != s.Err() {
+		t.Fatal("missing connection error after unread FIN", data, err)
 	}
-	if err := st.WaitForWriteDrain(); err != s.Err() {
+	if err := st.WriteErr(); err != s.Err() {
 		t.Fatal("drain should fail after discard", err)
 	}
 	if err := s.Close(); err != nil {
@@ -749,19 +695,23 @@ func (s *Session) OpenStream(ctx context.Context) (*Stream, error) {
 
 // Direct transport tests have no HTTP/3 session handle.
 type testStreamRequest struct {
-	StreamRequest
 	stream *Stream
 	err    error
 	done   chan struct{}
 }
 
 func newTestStreamRequest() *testStreamRequest {
-	r := &testStreamRequest{done: make(chan struct{})}
-	r.PostComplete = func(stream *Stream, err error) {
-		r.stream, r.err = stream, err
-		close(r.done)
-	}
-	return r
+	return &testStreamRequest{done: make(chan struct{})}
+}
+
+func (r *testStreamRequest) OnRequestCompleteSuccess(stream *Stream) {
+	r.stream = stream
+	close(r.done)
+}
+
+func (r *testStreamRequest) OnRequestCompleteFailure(err error) {
+	r.err = err
+	close(r.done)
 }
 
 func (r *testStreamRequest) wait(ctx context.Context, s *Session) (*Stream, error) {
@@ -770,13 +720,14 @@ func (r *testStreamRequest) wait(ctx context.Context, s *Session) (*Stream, erro
 		return r.stream, r.err
 	case <-ctx.Done():
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		// A completed request wins over simultaneous cancellation.
-		if r.stream != nil || r.err != nil {
-			return r.stream, r.err
+		cancelled := s.cancelRequest(r)
+		s.mu.Unlock()
+		if cancelled {
+			return nil, ctx.Err()
 		}
-		s.cancelRequest(&r.StreamRequest)
-		return nil, ctx.Err()
+		// A grant already removed from the queue owns completion.
+		<-r.done
+		return r.stream, r.err
 	}
 }
 
@@ -785,7 +736,7 @@ func (s *Session) OpenStreamQueued(ctx context.Context, onQueued func()) (*Strea
 	var raw *Stream
 	rv := ctx.Err()
 	if rv == nil {
-		raw, rv = s.TryCreateStream(&request.StreamRequest)
+		raw, rv = s.TryCreateStream(request)
 	}
 	if rv != nil && onQueued != nil {
 		onQueued()

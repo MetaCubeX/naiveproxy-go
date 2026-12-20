@@ -73,11 +73,10 @@ func sendSourceRequest(t *testing.T, s *Session, st *Stream) *Stream {
 			t.Fatal(err)
 		}
 	}
-	st.SetDeadline(time.Now().Add(4 * time.Second))
 	// HEADERS containing a static-only QPACK GET / for proxy.example.
 	fieldSection := append([]byte{0, 0, 0xd1, 0xd7, 0xc1, 0x50, 13}, []byte("proxy.example")...)
 	frame := append([]byte{1, byte(len(fieldSection))}, fieldSection...)
-	if _, err := st.Write(frame); err != nil {
+	if err := st.WriteOrBufferData(frame, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CloseWrite(); err != nil {
@@ -88,7 +87,7 @@ func sendSourceRequest(t *testing.T, s *Session, st *Stream) *Stream {
 
 func expectSourceReply(t *testing.T, st *Stream, ports ...uint16) {
 	t.Helper()
-	b, err := io.ReadAll(st)
+	b, err := io.ReadAll(newTestStreamReader(st, 4*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

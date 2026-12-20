@@ -100,21 +100,12 @@ func (p *interopServer) dial(t *testing.T, wrap func(net.Conn) net.Conn) *Sessio
 }
 
 func echoStream(st *Stream, data []byte) error {
-	st.SetDeadline(time.Now().Add(40 * time.Second))
-	sent := make(chan error, 1)
-	go func() {
-		_, err := st.Write(data)
-		if err == nil {
-			err = st.CloseWrite()
-		}
-		sent <- err
-	}()
-	echoed, err := io.ReadAll(st)
+	if err := st.WriteOrBufferData(data, true); err != nil {
+		return err
+	}
+	echoed, err := io.ReadAll(newTestStreamReader(st, 40*time.Second))
 	if err != nil {
 		return fmt.Errorf("read %d of %d on #%d: %w", len(echoed), len(data), st.ID(), err)
-	}
-	if err := <-sent; err != nil {
-		return err
 	}
 	if !bytes.Equal(echoed, data) {
 		return fmt.Errorf("bad echo (%d bytes, want %d) on #%d", len(echoed), len(data), st.ID())
@@ -287,9 +278,8 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				echo.SetReadDeadline(time.Now().Add(2 * time.Second))
 				var got [2]byte
-				if _, err := io.ReadFull(echo, got[:]); err != nil || !bytes.Equal(got[:], waiting[echo.ID()]) {
+				if _, err := io.ReadFull(newTestStreamReader(echo, 2*time.Second), got[:]); err != nil || !bytes.Equal(got[:], waiting[echo.ID()]) {
 					t.Fatalf("echo stream %d: %x, %v", echo.ID(), got, err)
 				}
 			}
@@ -465,7 +455,11 @@ func TestQUICInteropControls(t *testing.T) {
 	if r.ID() != 15 || w.ID() != 14 {
 		t.Fatal("bad uni ids")
 	}
-	r.SetReadDeadline(time.Now().Add(time.Second))
+	if err := r.waitForTestState(ctx, func() bool {
+		return r.finReceived && r.sequencer.numBytesBuffered() == uint64(len(data))
+	}); err != nil {
+		t.Fatal(err)
+	}
 	got := peekTestMessage(t, r, len(data))
 
 	if !bytes.Equal(data, got) || !r.ReadState().FinReceived {
@@ -496,9 +490,8 @@ func TestQUICInteropControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	late.SetReadDeadline(time.Now().Add(time.Second))
 	var echo [4]byte
-	if _, err := io.ReadFull(late, echo[:]); err != nil || late.ID() != 3 || string(echo[:]) != "late" {
+	if _, err := io.ReadFull(newTestStreamReader(late, time.Second), echo[:]); err != nil || late.ID() != 3 || string(echo[:]) != "late" {
 		t.Fatal("out-of-order unidirectional stream", late.ID(), echo, err)
 	}
 	w, err = s.openTestUniStream(ctx)
@@ -508,7 +501,7 @@ func TestQUICInteropControls(t *testing.T) {
 	if err = w.WriteOrBufferData([]byte("stop"), false); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.waitForTestWriteClose(ctx); err != nil {
+	if err := w.waitForTestState(ctx, func() bool { return w.writeSideClosed }); err != nil {
 		t.Fatal(err)
 	}
 	var se *StreamError
@@ -519,11 +512,10 @@ func TestQUICInteropControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.SetReadDeadline(time.Now().Add(time.Second))
 	if err = st.WriteOrBufferData([]byte("reset"), true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = st.Read(got); !errors.As(err, &se) || se.Code != 0x113 || !se.Remote {
+	if _, err = newTestStreamReader(st, time.Second).Read(got); !errors.As(err, &se) || se.Code != 0x113 || !se.Remote {
 		t.Fatal("reset", err)
 	}
 	p.echo(t, s, []byte("after resets"))
@@ -612,7 +604,7 @@ func TestQUICInteropBlockedWriteShutdown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocked UDP write hung shutdown")
 	}
-	if err := st.WaitForWriteDrain(); err == nil {
-		t.Fatal("deadline lost during shutdown")
+	if err := st.WriteErr(); err == nil {
+		t.Fatal("transport error lost during shutdown")
 	}
 }

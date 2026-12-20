@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
@@ -32,19 +33,40 @@ func testSSLParams(c *Client) socket.SSLSocketParams {
 	}
 }
 
-func testSSLConnect(t *testing.T, ctx context.Context, c *Client) (conn ssl.ClientSocket, rv error) {
+type testSSLStream struct {
+	ssl.ClientSocket
+	runner *chromium.SingleThreadTaskRunner
+}
+
+func (c *testSSLStream) Read(b []byte) (int, error) {
+	return testutil.Await(c.runner, func(done func(int, error)) (int, error) { return c.ReadAsync(b, done) })
+}
+func (c *testSSLStream) Write(b []byte) (int, error) {
+	return testutil.Await(c.runner, func(done func(int, error)) (int, error) { return c.WriteAsync(b, done) })
+}
+func (c *testSSLStream) CloseWrite() error {
+	_, err := testutil.Await(c.runner, func(done func(int, error)) (int, error) { return 0, c.CloseWriteAsync(done) })
+	return err
+}
+func (c *testSSLStream) Close() error {
+	c.runner.Call(func() { _ = c.ClientSocket.Close() })
+	return nil
+}
+
+func testSSLConnect(t *testing.T, ctx context.Context, c *Client) (*testSSLStream, error) {
 	t.Helper()
 	client := ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier)
 	client.Runner = testutil.NewTaskRunner()
 	t.Cleanup(client.Runner.Close)
 	factory := c.networkSessionContext().ClientSocketFactory
-	conn, rv = testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
+	conn, rv := testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
 		return factory.ConnectSSL(ctx, nil, client, testSSLParams(c), done)
 	})
 	if rv != nil {
 		client.Runner.Close()
+		return nil, rv
 	}
-	return conn, rv
+	return &testSSLStream{ClientSocket: conn, runner: client.Runner}, nil
 }
 
 // Return the scripted TLS response only after receiving ClientHello.
@@ -333,7 +355,11 @@ func TestHTTPSHandshakeRestartReference(t *testing.T) {
 				if dials < attempts {
 					return &handshakeConn{readErr: io.EOF}, nil
 				}
-				return new(net.Dialer).DialContext(ctx, network, addr)
+				raw, err := new(net.Dialer).DialContext(ctx, network, addr)
+				if err == nil {
+					raw.SetDeadline(time.Now().Add(5 * time.Second))
+				}
+				return raw, err
 			})
 			c, err := NewClient(cfg)
 			if err != nil {
@@ -351,9 +377,6 @@ func TestHTTPSHandshakeRestartReference(t *testing.T) {
 				t.Fatalf("resolved %d, dialed %d, want %d", resolves, dials, attempts)
 			}
 			if conn != nil {
-				if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-					t.Fatal(err)
-				}
 				var metadata [10]byte
 				if _, err = io.ReadFull(conn, metadata[:]); err != nil {
 					t.Fatal(err)
@@ -361,7 +384,7 @@ func TestHTTPSHandshakeRestartReference(t *testing.T) {
 				if _, err = io.WriteString(conn, "restart"); err != nil {
 					t.Fatal(err)
 				}
-				if err = conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+				if err = conn.CloseWrite(); err != nil {
 					t.Fatal(err)
 				}
 				if echo, err := io.ReadAll(conn); err != nil || string(echo) != "restart" {

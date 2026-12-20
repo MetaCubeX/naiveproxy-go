@@ -504,8 +504,7 @@ func (p *packetCreator) setRetryToken(token []byte) {
 }
 
 func (p *packetBuilder) consumeRetransmittableControlFrame(frame quicFrame) bool {
-	// The outer packet acquisition invokes MaybeBundleOpportunistically.
-	// A nested reset can already hold the HTTP/3 session lock.
+	p.maybeBundleOpportunistically()
 	if len(p.frames) != 0 && p.addFrame(frame, p.nextTransmissionType) {
 		return true
 	}

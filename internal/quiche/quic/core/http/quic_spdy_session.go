@@ -109,7 +109,7 @@ func (d *alpsFrameDecoder) OnUnknownFrameEnd() bool                            {
 func (d *alpsFrameDecoder) getErrorDetail() string { return d.errorDetail }
 
 // SpdySession is the IETF client part of QuicSpdySession. The Go caller
-// serializes all stream callbacks and QPACK access on the session lock.
+// runs all stream callbacks and QPACK operations on the network sequence.
 type SpdySession struct {
 	WasZeroRTTRejected bool
 

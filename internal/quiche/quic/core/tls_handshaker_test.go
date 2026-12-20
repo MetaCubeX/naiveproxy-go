@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
@@ -25,7 +26,7 @@ func testHandshakerFor(t *testing.T, cfg *qcrypto.ClientConfig) *TLSClientHandsh
 	t.Helper()
 	local, remote := net.Pipe()
 	t.Cleanup(func() { local.Close(); remote.Close() })
-	s, err := newSession(local, nil, quic.SessionKey{}, false, cfg)
+	s, err := newSession(local, newRunningSessionPool(t), quic.SessionKey{}, false, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,10 +227,10 @@ func TestQUICInteropEarlyDataConsumesQueuedMessage(t *testing.T) {
 func TestQUICInteropAsyncVerify(t *testing.T) {
 	p := echoServer(t)
 	type verification struct {
-		ctx    context.Context
-		finish func(error)
+		canceled <-chan struct{}
+		finish   func(error)
 	}
-	for _, mode := range []string{"callback_before_return", "wait", "reject", "close"} {
+	for _, mode := range []string{"async", "wait", "reject", "close"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
@@ -242,26 +243,33 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 			cfg.SessionCache = nil
 			started := make(chan verification, 1)
 			verify := cfg.VerifyPeerAsync
-			cfg.VerifyPeerAsync = func(pending context.Context, chain [][]byte, ocsp, scts []byte, finish func(error)) error {
-				// Control delivery to the handshaker only after proof verification.
-				verified := make(chan error, 1)
-				err := verify(pending, chain, ocsp, scts, func(err error) { verified <- err })
-				if err == bssl.ErrWantCertificateVerify {
-					select {
-					case err = <-verified:
-					case <-pending.Done():
-						return pending.Err()
+			cfg.VerifyPeerAsync = func(ctx context.Context, runner *chromium.SingleThreadTaskRunner, chain [][]byte, ocsp, scts []byte, finish func(error)) (func(), error) {
+				if mode == "async" {
+					return verify(ctx, runner, chain, ocsp, scts, finish)
+				}
+				// Delay the proof reply without blocking the network sequence.
+				canceled := make(chan struct{})
+				verified := func(err error) {
+					if err != nil {
+						finish(err)
+						return
 					}
+					started <- verification{canceled, func(err error) {
+						runner.Call(func() { finish(err) })
+					}}
 				}
-				if err != nil {
-					return err
+				abort, rv := verify(ctx, runner, chain, ocsp, scts, verified)
+				if rv == nil {
+					verified(nil)
+				} else if rv != bssl.ErrWantCertificateVerify {
+					return nil, rv
 				}
-				if mode == "callback_before_return" {
-					finish(nil)
-				} else {
-					started <- verification{pending, finish}
-				}
-				return bssl.ErrWantCertificateVerify
+				return func() {
+					if abort != nil {
+						abort()
+					}
+					close(canceled)
+				}, bssl.ErrWantCertificateVerify
 			}
 			s, err := newSession(udp, newRunningSessionPool(t), testProxyKey(443), false, cfg)
 			if err != nil {
@@ -270,7 +278,7 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 			s.application = initializeTestStreams(s)
 			result := s.startCryptoConnect(ctx)
 			defer s.Close()
-			if mode != "callback_before_return" {
+			if mode != "async" {
 				var verifier verification
 				select {
 				case verifier = <-started:
@@ -279,20 +287,24 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}
-				s.mu.Lock()
-				h := &s.cryptoStream.TLSClientHandshaker
-				pending := h.proofVerifyCallback
-				// A second pass through SSL_do_handshake must keep the same outstanding
-				// verification while the application has not supplied a result.
-				err := h.advanceHandshake()
-				waiting := pending != nil && h.proofVerifyCallback == pending && h.expectedSSLError == bssl.ErrWantCertificateVerify && !h.oneRTTKeysAvailable()
-				s.mu.Unlock()
+				var waiting bool
+				s.pool.Runner.Call(func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					h := &s.cryptoStream.TLSClientHandshaker
+					pending := h.proofVerifyCallback
+					// A second SSL_do_handshake must keep the outstanding request.
+					err = h.advanceHandshake()
+					waiting = pending != nil && h.proofVerifyCallback == pending && h.expectedSSLError == bssl.ErrWantCertificateVerify && !h.oneRTTKeysAvailable()
+				})
 				if err != nil || !waiting || len(started) != 0 {
 					t.Fatalf("pending verification was restarted: %v", err)
 				}
 				if mode == "close" {
 					s.Close()
-					if verifier.ctx.Err() == nil {
+					select {
+					case <-verifier.canceled:
+					default:
 						t.Fatal("closing session did not cancel proof verification")
 					}
 					verifier.finish(nil)

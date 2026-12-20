@@ -8,6 +8,7 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http2"
+	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
@@ -24,7 +25,11 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 	defer job.ResetTimer(0)
 	client, peer := net.Pipe()
 	defer peer.Close()
-	entry, err := p.SpdySessionPool.CreateAvailableSessionFromSocket(job.createSpdySessionKey(), &testutil.SSLClientSocket{Conn: client})
+	var entry spdy.Session
+	var err error
+	p.Runner.Call(func() {
+		entry, err = p.SpdySessionPool.CreateAvailableSessionFromSocket(job.createSpdySessionKey(), &testutil.SSLClientSocket{Conn: client, Runner: p.Runner})
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +49,7 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 	if err != nil || job.spdyStreamRequest == nil {
 		t.Fatalf("stream creation: %v", err)
 	}
-	_ = job.spdyStreamRequest.ReleaseStream().Close()
+	p.Runner.Call(func() { _ = job.spdyStreamRequest.ReleaseStream().Close() })
 }
 
 func TestSessionKeyIncludesProxyAndChain(t *testing.T) {
@@ -54,16 +59,18 @@ func TestSessionKeyIncludesProxyAndChain(t *testing.T) {
 	k := http2.SessionKey{HostPortPair: p.Chain.Last().HostPortPair(), ProxyChain: base.DirectProxyChain(), NetworkAnonymizationKey: p.networkAnonymizationKey}
 	client, peer := net.Pipe()
 	defer peer.Close()
-	if _, err := h2.CreateAvailableSessionFromSocket(k, &testutil.SSLClientSocket{Conn: client}); err != nil {
-		t.Fatal(err)
-	}
-	k.HostPortPair.Port++
-	if got := h2.FindAvailableSession(k); got != nil {
-		t.Fatal("HTTP/2 session reused across ports")
-	}
-	k.HostPortPair.Port--
-	k.NetworkAnonymizationKey = base.CreateTransient()
-	if got := h2.FindAvailableSession(k); got != nil {
-		t.Fatal("HTTP/2 session reused across keys")
-	}
+	p.Runner.Call(func() {
+		if _, err := h2.CreateAvailableSessionFromSocket(k, &testutil.SSLClientSocket{Conn: client, Runner: p.Runner}); err != nil {
+			t.Error(err)
+		}
+		k.HostPortPair.Port++
+		if got := h2.FindAvailableSession(k); got != nil {
+			t.Error("HTTP/2 session reused across ports")
+		}
+		k.HostPortPair.Port--
+		k.NetworkAnonymizationKey = base.CreateTransient()
+		if got := h2.FindAvailableSession(k); got != nil {
+			t.Error("HTTP/2 session reused across keys")
+		}
+	})
 }

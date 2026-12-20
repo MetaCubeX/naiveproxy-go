@@ -59,10 +59,8 @@ func (j *httpProxyConnectJob) takeResult(rv error) (socket.StreamSocket, error) 
 			_ = conn.Close()
 		case j.transportSocket != nil:
 			_ = j.transportSocket.Close()
-		case j.nestedSSLSocket != nil:
-			ssl.Disconnect(j.session.Runner, j.nestedSSLSocket)
 		case j.nestedSocket != nil:
-			ssl.Disconnect(j.session.Runner, j.nestedSocket)
+			_ = j.nestedSocket.Close()
 		}
 		return nil, rv
 	}
@@ -70,17 +68,24 @@ func (j *httpProxyConnectJob) takeResult(rv error) (socket.StreamSocket, error) 
 }
 
 func (j *httpProxyConnectJob) startTransportConnect(factory ClientSocketFactory, scheme base.ProxyScheme) error {
-	var rv error
 	if scheme == base.SchemeHTTP {
-		j.nestedSocket, rv = factory.ConnectTCP(j.Context, j.state, j.session.Runner, func(conn net.Conn, err error) {
-			j.nestedSocket = conn
+		conn, rv := factory.ConnectTCP(j.Context, j.state, j.session.Runner, func(conn net.Conn, err error) {
+			j.setTransportSocket(conn)
 			j.onConnectJobComplete(err)
 		})
-	} else {
-		j.nestedSSLSocket, rv = factory.ConnectSSL(j.Context, j.state, j.session.sslClientContext, j.params.sslParams, func(conn ssl.ClientSocket, err error) {
-			j.nestedSSLSocket = conn
-			j.onConnectJobComplete(err)
-		})
+		j.setTransportSocket(conn)
+		return rv
 	}
+	var rv error
+	j.nestedSocket, rv = factory.ConnectSSL(j.Context, j.state, j.session.sslClientContext, j.params.sslParams, func(conn ssl.ClientSocket, err error) {
+		j.nestedSocket = conn
+		j.onConnectJobComplete(err)
+	})
 	return rv
+}
+
+func (j *httpProxyConnectJob) setTransportSocket(conn net.Conn) {
+	if conn != nil {
+		j.nestedSocket = base.HostStream{Conn: conn, Runner: j.session.Runner}
+	}
 }

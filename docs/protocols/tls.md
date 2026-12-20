@@ -53,10 +53,16 @@ outlive the certificate's expiration time. Resumption runs verification
 again and can use the cache.
 
 [Concurrent checks](../../internal/net/cert/coalescing_cert_verifier.go)
-for identical inputs share one job. Canceling one waiter keeps the job
-available to others. Removing the last waiter detaches the callback, so
-a late result cannot update the cache or complete a new job for the
-same name.
+for identical inputs share one job. Each socket owns a request until the
+check completes or the socket disconnects. Removing the last request
+detaches the worker's reply. A late result cannot update the cache or
+complete a new job for the same name.
+
+Cache hits return synchronously. On a miss, the worker posts its result
+to the client's network sequence. That sequence updates the cache and
+resumes the [TLS socket](../../internal/net/ssl/ssl_client_socket_impl.go)
+or [QUIC handshake](../../internal/quiche/quic/core/tls_handshaker.go)
+directly. A callback can cancel another request for the same job.
 
 The [worker](../../internal/net/cert/multi_threaded_cert_verifier.go)
 samples time when it runs. Cache lookup, the start of a cache entry,
@@ -145,10 +151,12 @@ the name, supported groups and key shares before taking a ticket. An IP
 literal omits SNI. Empty names, names over 255 bytes and embedded NULs fail
 validation.
 
-A first lookup uses the logical proxy host, port and partition key. On a
-miss the client adds the peer IP address to the key. Static RSA sessions
-are tied to the IP. The client skips storing one if the transport's
-`RemoteAddr()` provides no usable IP.
+The socket records the cache generation before the first lookup. A flush
+advances the generation, so tickets from earlier handshakes cannot refill
+the cache. The first lookup uses the logical proxy host, port and partition
+key. On a miss the client adds the peer IP address to the key. Static RSA
+sessions are tied to the IP. The client skips storing one if the
+transport's `RemoteAddr()` provides no usable IP.
 
 The [TCP session cache](../../internal/net/ssl/ssl_client_session_cache.go)
 holds up to 1024 keys per client in least-recently-used order. Each lookup
@@ -195,8 +203,10 @@ acknowledges bytes copied into the ring. Buffers held by the transport
 stay allocated until its callback returns.
 
 While ClientHello is still being written, the BIO can read an early alert
-or EOF. A handshake write timeout wakes the handshake reader. After setup,
-a write timeout leaves an independent application read running.
+or EOF. If a transport write fails while a read is pending, the adapter
+signals read readiness. The BIO delivers buffered input before reporting
+the write error. An application write deadline affects only the relay's
+write operation.
 
 ### When reading begins
 
@@ -219,10 +229,11 @@ current task to return.
 
 A pending peek waits through `WANT_READ` or `WANT_WRITE`. Completion
 advances the handshake, peek, application read and application write in
-that order. The adapter clears each completed operation before invoking
-its callback, which can immediately issue another operation or disconnect
-the socket. A read continues while it has plaintext,
-room in the caller's buffer and buffered ciphertext. If an error follows
+that order. If both operations finish, the [TLS socket](../../internal/net/ssl/ssl_client_socket_impl.go)
+runs the read callback first. That callback can disconnect the socket,
+which cancels the write callback. Each operation releases its buffer and
+callback before invoking user code. A read continues while it has
+plaintext, room in the caller's buffer and buffered ciphertext. If an error follows
 plaintext, the next read reports it.
 
 [TLS writes](../../internal/boringssl/ssl/ssl_lib.go) can advance a pending
@@ -243,7 +254,7 @@ end of stream returns `io.EOF`.
 | `ReadIfReady([]byte, func(error)) (int, error)` | Releases the read buffer. The callback passes `nil` when a retry is possible. |
 | `WriteAsync([]byte, func(int, error)) (int, error)` | Keeps the input read-only until the callback reports the byte count and error. |
 
-Inside the adapter, Chromium's `ClientSocket.ReadIfReady` uses
+On the HTTP/2 side of TLS, `ClientSocket.ReadIfReady` uses
 `ERR_IO_PENDING` for a wait and `(0, nil)` for synchronous EOF.
 Canceling a readiness notification can leave a transport read active for
 a peek or a concurrent write.
@@ -256,8 +267,9 @@ held by `SSL_peek` and pending bytes in the write ring do not independently
 make a connection busy.
 
 A standard `net.Conn` lacks synchronous `MSG_PEEK`. The adapter relies on
-observed errors and visible buffered input. An elapsed deadline by itself
-does not indicate a disconnect. For connections exposing `Reader() *bufio.Reader`
+observed errors and visible buffered input. Application deadlines apply
+to the relay. An I/O error on the host connection, including a timeout,
+can fail the shared TLS transport. For connections exposing `Reader() *bufio.Reader`
 and `Buffered() int`, the adapter inspects the buffer only when no underlying
 read owns it.
 

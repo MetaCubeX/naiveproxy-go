@@ -157,9 +157,9 @@ func TestDataAfterTrailersRestoresConnectionWindow(t *testing.T) {
 	if b, err := io.ReadAll(stream); err != nil || len(b) != 0 {
 		t.Fatalf("unexpected data %q, %v", b, err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sessionRecvWindowSize != sessionMaxRecvWindowSize || len(s.activeStreams) != 0 {
+	var leaked bool
+	s.call(func() { leaked = s.sessionRecvWindowSize != sessionMaxRecvWindowSize || len(s.activeStreams) != 0 })
+	if leaked {
 		t.Fatal("leaked connection credit or stream")
 	}
 }
@@ -182,7 +182,7 @@ func TestRstAfterRemoteEndStream(t *testing.T) {
 		stream.streamID, stream.headersSent, stream.ioState = 1, true, stateOpen
 		s.activeStreams[1] = stream
 		stream.onHeadersReceived(statusBlock(tc.status))
-		response, err := stream.ReadResponse(context.Background())
+		response, err := (&testStream{Stream: stream}).ReadResponse(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +230,7 @@ func TestCloseBeforePostedWriteCallback(t *testing.T) {
 	runner := testutil.NewTaskRunner()
 	defer runner.Close()
 	s.runner = runner
-	expectWrite(t, startWrite(st, payload), len(payload), base.ERR_CONNECTION_CLOSED)
+	expectWrite(t, startWrite(&testStream{Stream: st}, payload), len(payload), base.ERR_CONNECTION_CLOSED)
 	if s.Err() != io.ErrUnexpectedEOF {
 		t.Fatal("lost underlying socket error", s.Err())
 	}
@@ -242,7 +242,7 @@ func TestWriteCallbackPostsEndStreamAfterCompletion(t *testing.T) {
 	st.streamID, st.headersSent, st.ioState = 1, true, stateHalfClosedRemote
 	s.activeStreams[1] = st
 	st.endStreamState = endStreamReceived
-	if _, err := st.write([]byte("data")); err != nil {
+	if _, err := st.WriteAsync([]byte("data"), func(int, error) {}); err != base.ERR_IO_PENDING {
 		t.Fatal(err)
 	}
 	s.manual().tasks = s.manual().tasks[1:]

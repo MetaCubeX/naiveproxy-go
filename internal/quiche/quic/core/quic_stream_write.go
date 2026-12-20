@@ -12,7 +12,7 @@ import (
 // WriteOrBufferData copies the whole fragment and its optional FIN as
 // one operation. As in QuicStream, this path does not enforce the buffered
 // data threshold. The HTTP layer uses it for control streams and headers.
-// HTTP/3 writes bodies through WriteOrBufferBody and WaitForWriteDrain.
+// HTTP/3 writes bodies through WriteOrBufferBody.
 func (st *Stream) WriteOrBufferData(data []byte, fin bool) error {
 	s := st.session
 	s.mu.Lock()
@@ -70,9 +70,6 @@ func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool) error {
 			}
 		}
 		s.flusher.push(st)
-	}
-	if fin {
-		st.notifyWriteReady()
 	}
 	return nil
 }
@@ -143,9 +140,6 @@ func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool)
 		st.finBuffered = finConsumed
 		if (!hadBufferedData || st.directWrite) && (st.hasBufferedData() || st.finBuffered) {
 			st.session.flusher.push(st)
-		}
-		if finConsumed {
-			st.notifyWriteReady()
 		}
 	}
 	return consumed, finConsumed, nil
@@ -244,12 +238,6 @@ func (st *Stream) writeBufferedData(p *packetBuilder, w *streamWrite) bool {
 		// Resume that call after the current datagram. A pacing or writer
 		// block instead moves it to the blocked list in pauseStreamWrites.
 		s.flusher.continuing = true
-	}
-	if !st.hasBufferedData() && st.proxyHandle && st.handleErr == nil && s.err == nil {
-		st.onHandleCanWrite()
-	}
-	if st.canWriteNewData() {
-		st.notifyWriteReady()
 	}
 	if consumed < writeLength {
 		return false

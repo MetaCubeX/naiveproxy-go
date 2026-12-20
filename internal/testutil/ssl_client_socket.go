@@ -3,6 +3,7 @@ package testutil
 import (
 	"net"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 )
@@ -10,7 +11,8 @@ import (
 // SSLClientSocket supplies TLS metadata for in-memory HTTP/2 wire tests.
 type SSLClientSocket struct {
 	net.Conn
-	ALPS []byte
+	ALPS   []byte
+	Runner *chromium.SingleThreadTaskRunner
 }
 
 func (s *SSLClientSocket) IsConnected() bool               { return true }
@@ -24,3 +26,15 @@ func (s *SSLClientSocket) ReadIfReady([]byte, func(error)) (int, error) {
 	return 0, base.ERR_READ_IF_READY_NOT_IMPLEMENTED
 }
 func (s *SSLClientSocket) CancelReadIfReady() error { return nil }
+
+func (s *SSLClientSocket) ReadAsync(b []byte, done func(int, error)) (int, error) {
+	return base.HostStream{Conn: s.Conn, Runner: s.Runner}.ReadAsync(b, done)
+}
+
+func (s *SSLClientSocket) WriteAsync(b []byte, done func(int, error)) (int, error) {
+	return base.HostStream{Conn: s.Conn, Runner: s.Runner}.WriteAsync(b, done)
+}
+
+func (s *SSLClientSocket) CloseWriteAsync(func(int, error)) error {
+	return base.ERR_NOT_IMPLEMENTED
+}

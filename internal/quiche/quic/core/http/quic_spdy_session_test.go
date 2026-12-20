@@ -152,9 +152,9 @@ func (o *headerObserver) onFin() {
 	o.stream.OnDataAvailable()
 }
 
-func (o *headerObserver) OnBodyAvailable()              { o.available++ }
-func (o *headerObserver) MarkConsumed(n uint64)         { o.consumed += n }
-func (o *headerObserver) ResetWithError(uint64, func()) {}
+func (o *headerObserver) OnBodyAvailable()      { o.available++ }
+func (o *headerObserver) MarkConsumed(n uint64) { o.consumed += n }
+func (o *headerObserver) ResetWithError(uint64) {}
 func (o *headerObserver) ReadState() core.StreamReadState {
 	return core.StreamReadState{FinReceived: o.fin, SequencerClosed: o.fin && o.consumed == uint64(len(o.input))}
 }

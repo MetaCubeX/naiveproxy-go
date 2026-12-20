@@ -3,9 +3,7 @@ package core
 import (
 	"bytes"
 	"crypto/sha256"
-	"errors"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 )
@@ -19,18 +17,6 @@ func TestHTTP3WriteOrBufferBody(t *testing.T) {
 	body := make([]byte, 3455)
 	for i := range body {
 		body[i] = byte(len(header) + i)
-	}
-	if err := st.SetWriteDeadline(time.Unix(1, 0)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.WriteOrBufferBody(header, body, true); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("expired admission: %v", err)
-	}
-	if st.BufferedDataBytes() != 0 || st.finBuffered || s.hasStreamWrites() {
-		t.Fatal("partial DATA buffered on admission timeout")
-	}
-	if err := st.SetWriteDeadline(time.Time{}); err != nil {
-		t.Fatal(err)
 	}
 
 	outer := s.ScopedPacketFlusher()
@@ -161,19 +147,17 @@ func TestDecoderWritePreservesFlowWindow(t *testing.T) {
 	}
 }
 
-func TestNestedControlFrameDoesNotReenterApplication(t *testing.T) {
-	s := activeTestSession(t)
-	s.application = &bundleApplication{write: func() {
-		t.Fatal("control frame re-entered the application while its lock may be held")
-	}}
+func TestNestedControlFrameBundlesDecoderStream(t *testing.T) {
+	s, decoder, _ := decoderWriteSession(t)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
 	defer f.clear()
 	p := f.packetAtLevel(application)
 	s.controlFrameManager.writeOrBufferWindowUpdate(4, 100)
-	if p == nil || len(p.frames) != 1 || p.frames[0].typ != fMaxStreamData || p.frames[0].offset != 100 {
-		t.Fatal("control frame was not appended to the pending packet")
+	if p == nil || len(p.frames) != 2 || p.frames[0].typ != fStream || p.frames[0].id != decoder.id ||
+		p.frames[1].typ != fMaxStreamData || p.frames[1].offset != 100 {
+		t.Fatalf("expected decoder instructions before MAX_STREAM_DATA, got %+v", p.frames)
 	}
 }
 

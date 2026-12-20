@@ -162,7 +162,7 @@ func TestDetachedProxyDecoder(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
 	called := false
-	if st.AttachProxyHandle(func() error {
+	st.AttachProxyHandle(func() error {
 		called = true
 		data, err := st.PeekRegion(0)
 		if err != nil || string(data) != "late" || st.ReadState().SequencerClosed {
@@ -173,18 +173,10 @@ func TestDetachedProxyDecoder(t *testing.T) {
 			t.Fatal("final offset not observed synchronously")
 		}
 		return nil
-	}) {
-		t.Fatal("uninitialized stream readable")
-	}
+	}, nil)
 	retry := errors.New("GOAWAY")
 	st.DetachHandle(retry)
-	if _, err := st.Read(make([]byte, 1)); err != retry {
-		t.Fatal(err)
-	}
-	if _, err := st.Write([]byte("x")); err != retry {
-		t.Fatal(err)
-	}
-	if err := st.WaitForWriteDrain(); err != retry {
+	if err := st.WriteOrBufferData([]byte("x"), false); err != retry {
 		t.Fatal(err)
 	}
 	st.Reset(0x10c)
@@ -197,7 +189,7 @@ func TestDetachedProxyDecoder(t *testing.T) {
 	if err != nil || !called {
 		t.Fatal("late STREAM did not reach decoder", err)
 	}
-	st.ResetWithError(0x10d, nil)
+	st.ResetWithError(0x10d)
 	frames := s.controlFrameManager.testFrames()
 	if !st.WriteSideClosed() || len(frames) != 2 || frames[0].typ != fStopSending || frames[1].typ != fRSTStream || frames[0].value != 0x10d || frames[1].value != 0x10d {
 		t.Fatal("decoder reset lost after detachment", frames)
@@ -224,25 +216,25 @@ func TestSpdyResetBundlesControlBeforeClose(t *testing.T) {
 			}
 		}
 		bundled := 0
-		st.AttachProxyHandle(func() error {
-			bundle := func() {
-				bundled++
-				if state == "completed" {
-					writer.completed <- datagramWrite{n: len(writer.packet)}
-				}
-				flush := qpack.ScopedPacketFlusher()
-				defer flush()
-				if err := qpack.WriteOrBufferData([]byte{3}, false); err != nil {
-					t.Fatal(err)
-				}
-				if err := qpack.WriteOrBufferData([]byte{0x44}, false); err != nil {
-					t.Fatal(err)
-				}
+		s.application = &bundleApplication{write: func() {
+			bundled++
+			if state == "completed" {
+				writer.completed <- datagramWrite{n: len(writer.packet)}
 			}
-			st.ResetWithError(0x107, bundle)
-			st.ResetWithError(0x10e, bundle)
+			flush := qpack.ScopedPacketFlusher()
+			defer flush()
+			if err := qpack.WriteOrBufferData([]byte{3}, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := qpack.WriteOrBufferData([]byte{0x44}, false); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		st.AttachProxyHandle(func() error {
+			st.ResetWithError(0x107)
+			st.ResetWithError(0x10e)
 			return newConnectionCloseFrame(qInvalidHeadersStreamData, 0, "Trailers are malformed", 0)
-		})
+		}, nil)
 		packet := peerPacket(t, s, 1, quicFrame{typ: fStream, id: 4, dataLength: 8, data: []byte("trailers")})
 		s.mu.Lock()
 		ok := s.onChromiumPacket(packet, s.start)
@@ -290,16 +282,17 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	s.application = &bundleApplication{write: func() {
+		flush := qpack.ScopedPacketFlusher()
+		defer flush()
+		write([]byte{3})
+		write([]byte{0x44})
+	}}
 	st.AttachProxyHandle(func() error {
-		st.ResetWithError(0x107, func() {
-			flush := qpack.ScopedPacketFlusher()
-			defer flush()
-			write([]byte{3})
-			write([]byte{0x44})
-		})
+		st.ResetWithError(0x107)
 		write([]byte{0x44})
 		return nil
-	})
+	}, nil)
 	packet := peerPacket(t, s, 1, quicFrame{typ: fStream, id: 4, dataLength: 7, data: []byte("headers")})
 	s.mu.Lock()
 	ok := s.onChromiumPacket(packet, s.start)
@@ -311,7 +304,9 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
+		s.mu.Lock()
 		wire, err := s.quicConnection.onCanWrite(writer.buffer[:], s.start)
+		s.mu.Unlock()
 		if err != nil || len(wire) == 0 {
 			t.Fatal(i, err)
 		}
@@ -332,15 +327,20 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 	}
 }
 
-// OnCanWrite runs on the connection sequence. The writer can observe its
-// callback only after a later read has already detached the handle.
+// Only a write drained before the terminal event may complete successfully.
 func TestProxyWriteCompletionOrder(t *testing.T) {
 	for _, closeBy := range []string{"stop", "goaway", "connection"} {
 		for _, order := range []string{"write-first", "close-first", "partial", "continuation"} {
 			t.Run(closeBy+"/"+order, func(t *testing.T) {
 				s := activeTestSession(t)
 				st := s.createStream(0)
-				st.AttachProxyHandle(nil)
+				var calls int
+				st.AttachProxyHandle(nil, func() {
+					calls++
+					if st.BufferedDataBytes() != 0 {
+						t.Error("callback before drain")
+					}
+				})
 				body := []byte("stop now")
 				header := []byte{0, 8}
 				switch order {
@@ -354,7 +354,10 @@ func TestProxyWriteCompletionOrder(t *testing.T) {
 				}
 				flush := func() {
 					t.Helper()
-					if wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start); err != nil || len(wire) == 0 {
+					s.mu.Lock()
+					wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start)
+					s.mu.Unlock()
+					if err != nil || len(wire) == 0 {
 						t.Fatal("missing write", err)
 					}
 				}
@@ -365,8 +368,8 @@ func TestProxyWriteCompletionOrder(t *testing.T) {
 					}
 				}
 				if order == "continuation" {
-					if n, err := st.Write([]byte("more")); err != nil || n != 4 {
-						t.Fatal(n, err)
+					if err := st.WriteOrBufferData([]byte("more"), false); err != nil {
+						t.Fatal(err)
 					}
 				}
 				switch closeBy {
@@ -387,48 +390,98 @@ func TestProxyWriteCompletionOrder(t *testing.T) {
 					s.fail(newConnectionCloseFrame(qInternalError, 0, "closed", 0), false)
 					s.onConnectionClosed()
 				}
-				if order != "write-first" && st.TakeWriteCompletion() {
-					t.Fatal("discarded data completed a write")
+				want := 0
+				if order == "write-first" || order == "continuation" {
+					want = 1
 				}
-				failure := st.WriteErr()
-				if failure == nil {
-					t.Fatal("still writable after close")
-				}
-				want := failure
-				if order == "write-first" {
-					want = nil
-				}
-				if err := st.WaitForWriteDrain(); err != want {
-					t.Fatalf("write callback returned %v, want %v", err, want)
-				}
-				if err := st.WaitForWriteDrain(); err != failure {
-					t.Fatalf("completion delivered twice: %v", err)
+				if calls != want || st.WriteErr() == nil {
+					t.Fatalf("got %d callbacks, want %d, terminal error %v", calls, want, st.WriteErr())
 				}
 			})
 		}
 	}
 }
 
-// The fast check and the blocking wait must consume the same result.
-func TestProxyWriteCompletionOnce(t *testing.T) {
-	s := activeTestSession(t)
-	st := s.createStream(0)
-	st.AttachProxyHandle(nil)
-	if _, err := st.WriteOrBufferBody([]byte{0, 1}, []byte{'a'}, false); err != nil {
-		t.Fatal(err)
+// Resetting the stream from Handle::OnCanWrite flushes the packet that
+// contains its STREAM frame. The next stream needs a fresh packet.
+func TestResetFromOnCanWriteWithAnotherStream(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		s := activeTestSession(t)
+		first, next := s.createStream(0), s.createStream(4)
+		var completed []uint64
+		first.AttachProxyHandle(nil, func() {
+			completed = append(completed, first.ID())
+			first.ResetWithError(0x10c)
+		})
+		next.AttachProxyHandle(nil, func() { completed = append(completed, next.ID()) })
+		for _, st := range []*Stream{first, next} {
+			if err := st.WriteOrBufferData([]byte("body"), false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if blocked {
+			s.pauseStreamWrites()
+		}
+		var delivered []uint32
+		for i := 0; i < 4 && len(completed) < 2; i++ {
+			// The blocked list schedules the next write on the send alarm.
+			if err := s.fireAlarms(s.start, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start)
+			s.mu.Unlock()
+			if err != nil || len(wire) == 0 {
+				t.Fatalf("blocked=%t: datagram %d: %d bytes, %v", blocked, i, len(wire), err)
+			}
+			_, frames := readApplicationFrames(t, s, wire)
+			for _, frame := range frames {
+				if frame.typ == fStream {
+					if string(frame.data) != "body" {
+						t.Fatalf("stream %d: %q", frame.id, frame.data)
+					}
+					delivered = append(delivered, frame.id)
+				}
+			}
+		}
+		if len(completed) != 2 || completed[0] != 0 || completed[1] != 4 || !first.rstSent ||
+			len(delivered) != 2 || delivered[0] != 0 || delivered[1] != 4 {
+			t.Fatalf("blocked=%t: callbacks %v, sent %v, reset %t", blocked, completed, delivered, first.rstSent)
+		}
 	}
-	if st.TakeWriteCompletion() {
-		t.Fatal("callback before drain")
-	}
-	if _, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start); err != nil {
-		t.Fatal(err)
-	}
-	detached := errors.New("detached")
-	st.DetachHandle(detached)
-	if !st.TakeWriteCompletion() || st.TakeWriteCompletion() {
-		t.Fatal("lost or repeated callback")
-	}
-	if err := st.WaitForWriteDrain(); err != detached {
-		t.Fatal(err)
+}
+
+func TestProxyWriteFromOnCanWrite(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		s := activeTestSession(t)
+		st := s.createStream(0)
+		calls := 0
+		st.AttachProxyHandle(nil, func() {
+			calls++
+			if calls == 1 {
+				if _, err := st.WriteOrBufferBody([]byte{0, 1}, []byte{'b'}, false); err != nil {
+					t.Error(err)
+				}
+			} else if calls == 2 {
+				st.ResetWithError(0x10c)
+			}
+		})
+		if _, err := st.WriteOrBufferBody([]byte{0, 1}, []byte{'a'}, false); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			s.pauseStreamWrites()
+		}
+		for i := 0; i < 3 && calls < 2; i++ {
+			s.mu.Lock()
+			_, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start)
+			s.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if calls != 2 || !st.rstSent || st.sendBuffer.streamBytesWritten != 6 {
+			t.Fatalf("blocked=%v: %d callbacks, %d bytes, reset %t", blocked, calls, st.sendBuffer.streamBytesWritten, st.rstSent)
+		}
 	}
 }

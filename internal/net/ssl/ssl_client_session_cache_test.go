@@ -7,9 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
@@ -98,7 +96,7 @@ func TestSessionCacheLRUAndGeneration(t *testing.T) {
 	if c.cache.Size() != maxEntries || c.cache.Peek(testCacheKey(0)) == nil || c.cache.Peek(testCacheKey(1)) != nil {
 		t.Fatal("LRU order")
 	}
-	if got, _ := c.lookup(testCacheKey(0)); got != nil || c.cache.Size() != maxEntries-1 {
+	if got := c.lookup(testCacheKey(0)); got != nil || c.cache.Size() != maxEntries-1 {
 		t.Fatal("expired session retained")
 	}
 	for i := 1; i < expirationCheckCount; i++ {
@@ -108,14 +106,13 @@ func TestSessionCacheLRUAndGeneration(t *testing.T) {
 		t.Fatal("missed expiry sweep")
 	}
 	c.insert(0, testCacheKey(1), s)
-	_, generation := c.lookup(testCacheKey(-1))
+	generation := c.generationNumber
 	c.flush()
 	c.insert(generation, testCacheKey(2), s)
 	if !c.cache.Empty() {
 		t.Fatal("accepted stale session after flush")
 	}
-	_, generation = c.lookup(testCacheKey(-1))
-	c.insert(generation, testCacheKey(3), s)
+	c.insert(c.generationNumber, testCacheKey(3), s)
 	if c.cache.Size() != 1 {
 		t.Fatal("rejected current generation")
 	}
@@ -166,10 +163,10 @@ func TestSessionCacheTicketOrderReference(t *testing.T) {
 		t.Fatal("expiry sweep did not preserve the live pair")
 	}
 	c.insert(0, testCacheKey(2), new(bssl.Session))
-	if got, _ := c.lookup(key); got != tickets[1] || c.cache.Begin().Key != key {
+	if got := c.lookup(key); got != tickets[1] || c.cache.Begin().Key != key {
 		t.Fatal("lookup did not promote the key and pop its newest ticket")
 	}
-	if got, _ := c.lookup(key); got != tickets[0] || c.cache.Peek(key) != nil {
+	if got := c.lookup(key); got != tickets[0] || c.cache.Peek(key) != nil {
 		t.Fatal("final ticket did not erase the key")
 	}
 }
@@ -201,7 +198,7 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 	// must evict the least recently used key from the same 1024-entry LRU.
 	expired := new(bssl.Session)
 	insert := func(conn *Conn) {
-		conn.context.cache.insert(0, conn.getSessionCacheKey(""), expired)
+		conn.context.cache.insert(conn.initialSessionCacheGenerationNumber, conn.getSessionCacheKey(""), expired)
 	}
 	insert(a)
 	insert(b)
@@ -235,37 +232,14 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 	if !cache.cache.Empty() {
 		t.Fatal("flush accepted a stale callback from another partition")
 	}
-}
-
-func TestConcurrentCaches(t *testing.T) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
-	owner := client.NewQUICCryptoConfig(nil)
-	params, err := core.ParseTransportParameters([]byte{4, 1, 1}, true)
-	if err != nil {
+	fresh := bind(first.networkAnonymizationKey)
+	if _, err := fresh.init(context.Background(), clientSSLContext); err != nil {
 		t.Fatal(err)
 	}
-	var group sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			s := new(bssl.Session)
-			for i := 0; i < 200; i++ {
-				k := testCacheKey(i % 9)
-				_, g := client.cache.lookup(k)
-				client.cache.insert(g, k, s)
-				cfg := owner.ForServer(k.server.Host, int(k.server.Port))
-				cfg.SessionCache.Lookup(cfg.ServerID, uint64(time.Now().Unix()))
-				cfg.SessionCache.Insert(cfg.ServerID, s, params, nil)
-				cfg.SessionCache.OnNewTokenReceived(cfg.ServerID, []byte{9})
-				cfg.SessionCache.ClearEarlyData(cfg.ServerID)
-				if i%8 == 0 {
-					client.cache.flush()
-				}
-			}
-		}()
+	insert(fresh)
+	if cache.cache.Peek(first) == nil {
+		t.Fatal("new socket did not capture the current generation")
 	}
-	group.Wait()
 }
 
 func TestConfigureCertificateCompressionPreservesOtherAlgorithms(t *testing.T) {
@@ -322,13 +296,14 @@ func BenchmarkQUICClientInit(b *testing.B) {
 }
 
 func TestConcurrentSSLContextFlights(t *testing.T) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
-	owner := client.NewQUICCryptoConfig(nil)
-	originalAnchors := client.SelectAllTrustAnchorIDs()
 	for i := 0; i < 8; i++ {
 		name := fmt.Sprintf("host-%d.example", i)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			// Clients share the process SSL_CTX but own their ticket caches.
+			client := NewClientContext(NewNaiveConfigService(), nil)
+			owner := client.NewQUICCryptoConfig(nil)
+			originalAnchors := client.SelectAllTrustAnchorIDs()
 			ctx := context.Background()
 			tcp := client.tlsConfig(nil, name, 443, false)
 			wire := new(helloSocket)

@@ -172,8 +172,6 @@ func (c *connection) run(callback func(*connection, error)) {
 	c.yieldAfterTime[clientSide] = c.proxy.now().Add(http2.YieldAfterDuration)
 	c.yieldAfterTime[serverSide] = c.yieldAfterTime[clientSide]
 
-	c.server.readCallback = c.onServerRead
-	c.server.writeCallback = c.onServerWrite
 	c.pull(clientSide, serverSide)
 	c.pull(serverSide, clientSide)
 }
@@ -198,24 +196,23 @@ func (c *connection) pull(from, to direction) {
 		if c.readBuffers[from] == nil {
 			c.readBuffers[from] = relayBuffers.Get().(*relayBuffer)
 		}
-		result, err = c.server.Read(c.readBuffers[from][:])
+		result, err = c.server.Read(c.readBuffers[from][:], c.onServerRead)
 	}
 	if err != base.ERR_IO_PENDING {
 		c.onPullComplete(from, to, result, err)
 	}
 }
 
-func (c *connection) push(from, to direction, data []byte) (int, error) {
+func (c *connection) push(from, to direction, data []byte) {
 	if len(data) == 0 {
-		return 0, nil
+		return
 	}
 	c.writeBuffers[to] = base.NewDrainableIOBuffer(data)
-	c.lastWriteTime[to] = c.proxy.now()
 	rv, err := c.write(to, c.writeBuffers[to].Data())
-	if err == base.ERR_IO_PENDING {
-		return 0, err
+	c.lastWriteTime[to] = c.proxy.now()
+	if err != base.ERR_IO_PENDING {
+		c.onPushComplete(from, to, rv, err)
 	}
-	return c.onPushComplete(from, to, rv, err)
 }
 
 func (c *connection) onBothDisconnected() {
@@ -280,14 +277,16 @@ func (c *connection) onPullComplete(from, to direction, result int, err error) {
 	}
 	// A Go Reader may deliver its terminal error with the last bytes.
 	c.readErrors[from] = err
-	_, _ = c.push(from, to, c.readBuffers[from][:result])
+	c.push(from, to, c.readBuffers[from][:result])
 }
 
-func (c *connection) onPushComplete(from, to direction, result int, err error) (int, error) {
+func (c *connection) onPushComplete(from, to direction, result int, err error) {
 	if c.disconnected {
-		return 0, net.ErrClosed
+		return
 	}
 	buf := &c.writeBuffers[to]
+	// Iterate synchronous short writes so a host accepting a single byte
+	// at a time cannot grow the stack for a whole relay buffer.
 	for {
 		result, err = writeResult(buf.BytesRemaining(), result, err)
 		if err != nil {
@@ -298,15 +297,11 @@ func (c *connection) onPushComplete(from, to direction, result int, err error) (
 		if buf.BytesRemaining() == 0 {
 			break
 		}
-		c.lastWriteTime[to] = c.proxy.now()
 		result, err = c.write(to, buf.Data())
+		c.lastWriteTime[to] = c.proxy.now()
 		if err == base.ERR_IO_PENDING {
-			return 0, err
+			return
 		}
-	}
-	written := buf.BytesConsumed()
-	if err != nil {
-		written += result
 	}
 	*buf = base.DrainableIOBuffer{}
 	if from == clientSide && c.readBuffers[from] != nil {
@@ -315,11 +310,11 @@ func (c *connection) onPushComplete(from, to direction, result int, err error) (
 	}
 	c.onPushError(from, to, err)
 	if err != nil {
-		return written, err
+		return
 	}
 	if readErr := c.readErrors[from]; readErr != nil {
 		c.onPullError(from, to, readErr)
-		return written, nil
+		return
 	}
 	if c.bytesPassedWithoutYielding[from] > http2.YieldAfterBytesRead || c.proxy.now().After(c.yieldAfterTime[from]) {
 		c.bytesPassedWithoutYielding[from] = 0
@@ -330,7 +325,6 @@ func (c *connection) onPushComplete(from, to direction, result int, err error) (
 	} else if c.runCallback != nil {
 		c.pull(from, to)
 	}
-	return written, nil
 }
 
 func (c *connection) getServerPaddingType() (paddingType, bool) {

@@ -14,18 +14,14 @@ import (
 )
 
 func (s *SessionPool) CancelRequest(r *SessionRequest) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	r.reset()
 }
 
-// The host resolver and dialer may be executing outside the pool lock.
+// The host resolver and dialer run outside the network sequence.
 // Stop both and join their jobs before destroying the pool's sessions.
 func (s *SessionPool) cancelAndWaitForJobs() {
 	var jobs []*directJob
 	s.Runner.Call(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		s.closed = true
 		for _, job := range s.activeJobs {
 			job.cancel()

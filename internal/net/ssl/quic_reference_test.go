@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
@@ -127,11 +128,25 @@ func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker,
 	}
 }
 
+func newProofRunner(t *testing.T) *chromium.SingleThreadTaskRunner {
+	t.Helper()
+	executor := chromium.NewSingleThreadTaskExecutor()
+	go executor.Run()
+	runner := executor.TaskRunner()
+	t.Cleanup(runner.Close)
+	return runner
+}
+
+func startProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.VerifyPeerAsync, ctx context.Context, chain [][]byte, ocsp, scts []byte, callback func(error)) (rv error) {
+	runner.Call(func() { _, rv = verify(ctx, runner, chain, ocsp, scts, callback) })
+	return
+}
+
 // The standalone reference exchange has no QUIC session loop to receive
 // pending verification. Wait only in the test driver, using the real callback.
-func waitForProof(verify qcrypto.VerifyPeerAsync, ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
+func waitForProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.VerifyPeerAsync, ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
 	done := make(chan error, 1)
-	err := verify(ctx, chain, ocsp, scts, func(err error) { done <- err })
+	err := startProof(runner, verify, ctx, chain, ocsp, scts, func(err error) { done <- err })
 	if err != bssl.ErrWantCertificateVerify {
 		return err
 	}
@@ -163,6 +178,7 @@ func TestQUICReference(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			features := tc.cfg.features
 			s := launchServer(t, credentials, tc.cfg)
+			runner := newProofRunner(t)
 			contextCache := testClientContext(t, credentials.roots).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}})
 			params := []byte{4, 2, 0x60, 0}
 			peerParams, err := core.ParseTransportParameters(params, true)
@@ -177,8 +193,8 @@ func TestQUICReference(t *testing.T) {
 				_ = contextCache.ForServer("proxy.example", 443)
 				config := contextCache.ForEndpoint("proxy.example", 443, s.echConfigList)
 				verify := config.VerifyPeerAsync
-				config.VerifyPeerAsync = func(ctx context.Context, chain [][]byte, ocsp, scts []byte, _ func(error)) error {
-					return waitForProof(verify, ctx, chain, ocsp, scts)
+				config.VerifyPeerAsync = func(ctx context.Context, _ *chromium.SingleThreadTaskRunner, chain [][]byte, ocsp, scts []byte, _ func(error)) (func(), error) {
+					return nil, waitForProof(runner, verify, ctx, chain, ocsp, scts)
 				}
 				client := new(core.TLSClientHandshaker)
 				tlsConfig, cached, err := initQUICHandshake(client, config, []byte{4, 2, 0x40, 64}, rec)

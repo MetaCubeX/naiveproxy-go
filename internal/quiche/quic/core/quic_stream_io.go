@@ -8,60 +8,16 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"sync"
 	"time"
 )
 
-// Accept at most one Naive relay buffer per batch. Unacknowledged spans
-// from earlier batches remain in the send buffer until ACK or reset.
-const maxWriteSpan = 64 * 1024
-
 type streamIO struct {
-	writeMu                      sync.Mutex
-	postWriteComplete            func(error)
-	readReady, writeReady        chan struct{}
-	readDeadline, writeDeadline  time.Time
-	readReset                    chan struct{}
 	readErr, writeErr, handleErr error
 	pendingConsumed              uint64
 }
 
-func (st *Stream) LocalAddr() net.Addr                { return st.session.LocalAddr() }
-func (st *Stream) RemoteAddr() net.Addr               { return st.session.RemoteAddr() }
-func (st *Stream) SetWriteDeadline(t time.Time) error { return st.setDeadline(t, false, true) }
-
-func (st *Stream) setDeadline(t time.Time, read, write bool) error {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.err != nil {
-		return s.err
-	}
-	if read {
-		st.readDeadline = t
-		signalChannel(&st.readReady)
-	}
-	if write {
-		st.writeDeadline = t
-		st.notifyWriteReady()
-	}
-	return nil
-}
-
-func waitForStream(ch, done <-chan struct{}, deadline time.Time) {
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		timer := time.NewTimer(time.Until(deadline))
-		defer timer.Stop()
-		timeout = timer.C
-	}
-	select {
-	case <-ch:
-	case <-done:
-	case <-timeout:
-	}
-}
+func (st *Stream) LocalAddr() net.Addr  { return st.session.LocalAddr() }
+func (st *Stream) RemoteAddr() net.Addr { return st.session.RemoteAddr() }
 
 // PeekRegion is QuicStreamSequencer::PeekRegion for an HTTP/3 decoder.
 // Like QUICHE, the decoder can advance its own cursor past pending body
@@ -152,9 +108,6 @@ func (st *Stream) transportReadError() error {
 		}
 		return net.ErrClosed
 	}
-	if expired(st.readDeadline, time.Now()) {
-		return os.ErrDeadlineExceeded
-	}
 	return nil
 }
 
@@ -163,40 +116,18 @@ func (st *Stream) transportReadError() error {
 type StreamReadState struct {
 	SequencerClosed bool
 	FinReceived     bool
+	Reset           bool // RESET_STREAM or a local read cancellation
 }
 
 func (st *Stream) ReadState() StreamReadState {
 	s := st.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_, reset := st.readErr.(*StreamError)
 	return StreamReadState{
+		Reset:           reset,
 		SequencerClosed: st.sequencer.isClosed(),
 		FinReceived:     st.finReceived,
-	}
-}
-
-// ReadReset closes only on a RESET_STREAM or a local CancelRead. A
-// blocked QPACK decoder can wait on it without consuming tunnel data.
-func (st *Stream) ReadReset() <-chan struct{} {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if st.readReset == nil {
-		st.readReset = make(chan struct{})
-		if _, reset := st.readErr.(*StreamError); reset {
-			close(st.readReset)
-		}
-	}
-	return st.readReset
-}
-
-func (st *Stream) notifyReadReset() {
-	if st.readReset != nil {
-		select {
-		case <-st.readReset:
-		default:
-			close(st.readReset)
-		}
 	}
 }
 
@@ -207,16 +138,6 @@ func (st *Stream) WriteSideClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return st.writeSideClosed
-}
-
-func (st *Stream) WriteErr() error {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := st.writeError(); err != nil {
-		return err
-	}
-	return s.err
 }
 
 func (st *Stream) BufferedDataBytes() uint64 {
@@ -236,59 +157,6 @@ func (st *Stream) writeError() error {
 		return st.handleErr
 	}
 	return st.writeErr
-}
-
-func (st *Stream) Write(data []byte) (int, error) {
-	st.writeMu.Lock()
-	defer st.writeMu.Unlock()
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	total := 0
-	for {
-		stopped := st.proxyWriteStopped()
-		if err := st.writeError(); err != nil && !stopped {
-			return total, err
-		}
-		if st.writeSideClosed && !stopped || st.finBuffered {
-			return total, net.ErrClosed
-		}
-		if s.err != nil {
-			return total, s.err
-		}
-		if expired(st.writeDeadline, time.Now()) {
-			return total, os.ErrDeadlineExceeded
-		}
-		if len(data) == 0 {
-			return total, nil
-		}
-		if stopped && !st.hasBufferedData() {
-			return total + len(data), nil
-		}
-		if !stopped && st.canWriteNewData() {
-			// The Go caller can supply arbitrarily large buffers. Bound one
-			// admission to avoid holding the connection lock across huge copies.
-			n := len(data)
-			if n > maxWriteSpan {
-				n = maxWriteSpan
-			}
-			if err := st.writeOrBufferDataAtLevel(data[:n], false); err != nil {
-				return total, err
-			}
-			if st.proxyHandle {
-				st.writeCallback = writeCallbackPending
-			}
-			data = data[n:]
-			total += n
-			if len(data) == 0 {
-				return total, nil
-			}
-		}
-		ch, deadline := waitChannel(&st.writeReady), st.writeDeadline
-		s.mu.Unlock()
-		waitForStream(ch, s.done, deadline)
-		s.mu.Lock()
-	}
 }
 
 func (st *Stream) CloseWrite() error {
@@ -328,39 +196,14 @@ func (st *Stream) Reset(code uint64) {
 
 // ResetWithError is called by the HTTP/3 decoder, which can outlive
 // the request handle. Only a live transport stream can send a reset.
-func (st *Stream) ResetWithError(code uint64, maybeBundle func()) {
+func (st *Stream) ResetWithError(code uint64) {
 	s := st.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.streamMap[st.id] != st || st.isZombie() {
 		return
 	}
-	// The HTTP/3 decoder already holds its session lock. Use its visitor
-	// directly if this reset actually writes a control frame.
-	if maybeBundle != nil {
-		s.flusher.bundleControl = func() {
-			s.mu.Unlock()
-			maybeBundle()
-			s.mu.Lock()
-		}
-	}
 	st.resetWithError(resetErrorFromIETF(code))
-	s.flusher.bundleControl = nil
-}
-
-func (st *Stream) CancelRead(code uint64) {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if st.readSideClosed {
-		return
-	}
-	if !st.finReceived && !st.rstReceived {
-		st.sendStopSending(resetErrorFromIETF(code))
-	} else {
-		st.cancelRead(code)
-	}
-	s.signal()
 }
 
 // The protocol loop visits application streams in packet order. Release

@@ -10,18 +10,15 @@ import (
 	"encoding/binary"
 	"hash"
 	"runtime"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 )
 
-// The trust store and verifier configuration are immutable for the lifetime
-// of a client. mu serializes cache access and job completion on behalf of
-// Chromium's verifier sequence.
+// The network sequence owns the cache and coalescing jobs. Workers only
+// read the client's immutable trust stores and verification configuration.
 type Verifier struct {
 	store                *systemTrustStore
 	additionalTrustStore pki.TrustStoreInMemory
-	mu                   sync.Mutex
 	cache                verificationCache
 	joinableJobs         map[[32]byte]*verificationJob
 }
@@ -54,7 +51,7 @@ func sha256UpdateLengthPrefixed(ctx hash.Hash, s []byte) {
 
 const verifyDisableNetworkFetches uint32 = 1 << 0
 
-type requestParams struct {
+type RequestParams struct {
 	certificate  *X509Certificate
 	hostname     string
 	flags        uint32
@@ -63,13 +60,16 @@ type requestParams struct {
 	key          [sha256.Size]byte
 }
 
-func newRequestParams(certificate *X509Certificate, hostname string, ocspResponse, sctList []byte) requestParams {
-	params := requestParams{
+func NewRequestParams(certificate *X509Certificate, hostname string, ocspResponse, sctList []byte) RequestParams {
+	params := RequestParams{
 		certificate:  certificate,
 		hostname:     hostname,
 		flags:        verifyDisableNetworkFetches,
 		ocspResponse: bytes.Clone(ocspResponse),
 		sctList:      bytes.Clone(sctList),
+	}
+	if certificate == nil {
+		return params
 	}
 	ctx := sha256.New()
 	for _, certHandle := range certificate.CertBuffers {

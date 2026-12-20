@@ -23,7 +23,7 @@ func projectRelay(input string) []string {
 	conn.entropy = &source
 	var trace strings.Builder
 	now := time.Unix(0, 0)
-	endpoint := &relayEndpoint{write: conn.write}
+	endpoint := &relayEndpoint{write: conn.writeInline}
 	tx := endpoint.connection(func() time.Time { return now })
 	defer tx.Close()
 	tx.yieldAfterTime[clientSide] = now.Add(http2.YieldAfterDuration)
@@ -37,8 +37,9 @@ func projectRelay(input string) []string {
 		for i := range b {
 			b[i] = byte(i + offset)
 		}
-		n, err := tx.push(clientSide, serverSide, b)
-		if err != nil || n != size {
+		before := endpoint.accepted
+		tx.push(clientSide, serverSide, b)
+		if tx.errors[serverSide] != nil || endpoint.accepted-before != size {
 			panic("unexpected short push")
 		}
 		// All test blocks are nonempty. Only posting the next Pull resets the budget.
@@ -118,7 +119,7 @@ func projectReadRelay(input string) []string {
 	var sizes []int
 	var b [maxBufferSize]byte
 	for {
-		n, err := conn.Read(b[:])
+		n, err := conn.Read(b[:], nil)
 		if err == io.EOF {
 			break
 		}

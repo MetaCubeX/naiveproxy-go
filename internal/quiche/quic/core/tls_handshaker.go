@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 )
 
@@ -42,18 +43,33 @@ func boringLevel(l encryptionLevel) ssl.EncryptionLevel {
 	return ssl.EncryptionInitial
 }
 
-// The callback may be delivered before VerifyCertChain returns. Queue only
-// the result and resume BoringSSL on the session's packet processing sequence.
-func (h *TLSClientHandshaker) runProofVerifierCallback(result error) error {
-	if h.proofVerifyCallback == nil {
-		return nil
+// ProofVerifierCallbackImpl resumes TLS on the same sequence as VerifyCert.
+// The transport lock is released before a user connect callback runs.
+type proofVerifierCallbackImpl struct {
+	parent *TLSClientHandshaker
+	stop   func()
+}
+
+func (c *proofVerifierCallbackImpl) run(result error) {
+	h := c.parent
+	if h == nil {
+		return
 	}
+	s := h.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	h.verifyResult = result
 	h.expectedSSLError = ssl.ErrWantRead
 	h.proofVerifyCallback = nil
-	h.proofVerifyCancel()
-	h.proofVerifyCancel = nil
-	return h.advanceHandshake()
+	c.parent, c.stop = nil, nil
+	s.fail(h.advanceHandshake(), false)
+	s.signal()
+}
+
+func (c *proofVerifierCallbackImpl) cancel() {
+	c.parent = nil
+	c.stop()
+	c.stop = nil
 }
 
 // ErrWantCertificateVerify represents ssl_verify_retry. BoringSSL calls back
@@ -67,26 +83,21 @@ func (h *TLSClientHandshaker) verifyCert(ctx context.Context, chain [][]byte, oc
 	h.matchedTrustAnchorID = h.PeerMatchedTrustAnchor()
 	// BoringSSL has already checked the chain and supplied the OCSP and SCT
 	// bytes. A pending verifier takes its own copy before returning.
-	pending, cancel := context.WithCancel(ctx)
-	completed := make(chan error, 1)
-	result := h.proofVerifier(pending, chain, ocsp, scts, func(err error) {
-		select {
-		case completed <- err:
-			h.session.signal()
-		case <-pending.Done():
-		}
-	})
+	var runner *chromium.SingleThreadTaskRunner
+	if h.session != nil {
+		runner = h.session.pool.Runner
+	}
+	callback := &proofVerifierCallbackImpl{parent: h}
+	stop, result := h.proofVerifier(ctx, runner, chain, ocsp, scts, callback.run)
 	switch result {
 	case nil:
-		cancel()
 		return nil
 	case ssl.ErrWantCertificateVerify:
-		h.proofVerifyCallback = completed
-		h.proofVerifyCancel = cancel
+		callback.stop = stop
+		h.proofVerifyCallback = callback
 		h.expectedSSLError = ssl.ErrWantCertificateVerify
 		return ssl.ErrWantCertificateVerify
 	default:
-		cancel()
 		return result
 	}
 }

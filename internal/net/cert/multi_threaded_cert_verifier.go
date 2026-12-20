@@ -8,12 +8,12 @@ import (
 	"context"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-func (r *internalRequest) doVerifyOnWorkerThread(ctx context.Context, v *Verifier, params requestParams, flags uint32, now func() time.Time) {
-	result, err := v.verify(ctx, params.certificate, params.hostname, params.ocspResponse, params.sctList, flags, now)
-	r.onJobComplete(v, result, err)
+func doVerifyOnWorkerThread(ctx context.Context, v *Verifier, params RequestParams, flags uint32, now func() time.Time) (CertVerifyResult, error) {
+	return v.verify(ctx, params.certificate, params.hostname, params.ocspResponse, params.sctList, flags, now)
 }
 
 // MultiThreadedCertVerifier::InternalRequest. A worker can outlive the
@@ -24,7 +24,7 @@ type internalRequest struct {
 	stop         context.CancelFunc
 }
 
-// detach invalidates the worker's reply under v.mu, in place of destroying
+// detach invalidates the pending reply on the network sequence, like destroying
 // the C++ request and its weak pointers. Go can also stop work cooperatively.
 func (r *internalRequest) detach() {
 	r.callback = nil
@@ -33,19 +33,21 @@ func (r *internalRequest) detach() {
 	r.stop = nil
 }
 
-func (r *internalRequest) start(v *Verifier, params requestParams, now func() time.Time) {
+func (r *internalRequest) start(v *Verifier, runner *chromium.SingleThreadTaskRunner, params RequestParams, now func() time.Time) {
 	var flags uint32
 	if params.flags&verifyDisableNetworkFetches != 0 {
 		flags |= procVerifyDisableNetworkFetches
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stop = cancel
-	go r.doVerifyOnWorkerThread(ctx, v, params, flags, now)
+	// PostTaskAndReplyWithResult returns to the sequence that called Verify.
+	runner.RunBlocking(func() {
+		result, err := doVerifyOnWorkerThread(ctx, v, params, flags, now)
+		runner.PostTask(func() { r.onJobComplete(result, err) })
+	})
 }
 
-func (r *internalRequest) onJobComplete(v *Verifier, result CertVerifyResult, err error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+func (r *internalRequest) onJobComplete(result CertVerifyResult, err error) {
 	if r.callback == nil {
 		return
 	}
@@ -55,9 +57,9 @@ func (r *internalRequest) onJobComplete(v *Verifier, result CertVerifyResult, er
 	callback(err)
 }
 
-// Called with v.mu held. The verifier configuration is immutable, so there
+// The verifier configuration is immutable, so there
 // is no separate list of requests to disconnect on verifier replacement.
-func (v *Verifier) verifyMultiThreaded(params requestParams, result *CertVerifyResult, callback func(error), now func() time.Time) (*internalRequest, error) {
+func (v *Verifier) verifyMultiThreaded(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult, callback func(error), now func() time.Time) (*internalRequest, error) {
 	if params.certificate == nil {
 		panic("missing certificate in verification request")
 	}
@@ -65,6 +67,6 @@ func (v *Verifier) verifyMultiThreaded(params requestParams, result *CertVerifyR
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	request := &internalRequest{callback: callback, callerResult: result}
-	request.start(v, params, now)
+	request.start(v, runner, params, now)
 	return request, base.ERR_IO_PENDING
 }

@@ -18,7 +18,6 @@ type packetFlusher struct {
 	depth         int
 	continuing    bool
 	lossFast      bool
-	bundleControl func() // QPACK visitor for the first control frame
 	direct        []streamWrite
 	beforeControl int         // writes from nested MaybeBundleOpportunistically
 	active        streamWrite // a resumed write from the blocked list
@@ -101,8 +100,6 @@ func (s *Session) pauseStreamWrites() {
 	}
 }
 
-// flushDirectWrites resumes synchronous WriteOrBufferData calls in
-// their original order. Only a blocked write enters the priority list.
 // Finish a suspended ConsumeData and the direct writes queued by
 // WriteOrBufferData before resuming the blocked stream list.
 func (s *Session) resumeStreamWrites(p *packetBuilder) bool {
@@ -116,6 +113,8 @@ func (s *Session) resumeStreamWrites(p *packetBuilder) bool {
 	return f.flushDirectWrites(p)
 }
 
+// Resume synchronous WriteOrBufferData calls in their original order.
+// Only a blocked write enters the priority list.
 func (f *packetFlusher) flushDirectWrites(p *packetBuilder) bool {
 	for len(f.direct) > 0 {
 		w := &f.direct[0]
@@ -131,6 +130,14 @@ func (f *packetFlusher) flushDirectWrites(p *packetBuilder) bool {
 		flush := w.flush || w.fast
 		bundleComplete := f.beforeControl == 1
 		f.pop()
+		// A handle callback can enqueue another write on this stream.
+		// Retire the completed entry before handing back control.
+		st.onHandleCanWrite()
+		// OnStreamReset can flush this packet from the callback. Leave
+		// the next entry queued for a fresh application packet.
+		if p.framer == nil || p.err != nil {
+			return false
+		}
 		if bundleComplete {
 			// Return to ConsumeRetransmittableControlFrame at this boundary.
 			return true
@@ -153,5 +160,6 @@ func (s *Session) resumeBlockedStream(p *packetBuilder) bool {
 	}
 	flush := w.fast
 	*w = streamWrite{}
-	return !flush
+	st.onHandleCanWrite()
+	return !flush && p.framer != nil && p.err == nil
 }

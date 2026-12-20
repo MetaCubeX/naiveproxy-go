@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
@@ -20,23 +21,44 @@ func fixedVerificationTime(at time.Time) func() time.Time {
 	return func() time.Time { return at }
 }
 
-func (v *Verifier) VerifyCachedCertificate(ctx context.Context, cert *X509Certificate, hostname string,
+func verifierRunner(t *testing.T) *chromium.SingleThreadTaskRunner {
+	t.Helper()
+	executor := chromium.NewSingleThreadTaskExecutor()
+	go executor.Run()
+	runner := executor.TaskRunner()
+	t.Cleanup(runner.Close)
+	return runner
+}
+
+// Submit from the test goroutine. Keep immediate and pending results distinct.
+func (v *Verifier) startVerification(runner *chromium.SingleThreadTaskRunner, params RequestParams,
+	result *CertVerifyResult, callback func(error), now func() time.Time) (request *Request, err error) {
+	runner.Call(func() { request, err = v.Verify(runner, params, result, callback, now) })
+	return
+}
+
+func (v *Verifier) VerifyCachedCertificate(ctx context.Context, runner *chromium.SingleThreadTaskRunner, cert *X509Certificate, hostname string,
 	ocspResponse, sctList []byte, now time.Time) (CertVerifyResult, error) {
-	done := make(chan cachedResult, 1)
-	result, err := v.Verify(ctx, cert, hostname, ocspResponse, sctList, fixedVerificationTime(now),
-		func(result CertVerifyResult, err error) { done <- cachedResult{err, result} })
-	if err != base.ERR_IO_PENDING {
+	result := newCertVerifyResult()
+	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	select {
-	case completed := <-done:
-		return completed.result, completed.err
-	case <-ctx.Done():
-		return newCertVerifyResult(), ctx.Err()
+	done := make(chan error, 1)
+	params := NewRequestParams(cert, hostname, ocspResponse, sctList)
+	request, err := v.startVerification(runner, params, &result, func(err error) { done <- err }, fixedVerificationTime(now))
+	if err == base.ERR_IO_PENDING {
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			runner.Call(request.Cancel)
+			return newCertVerifyResult(), ctx.Err()
+		}
 	}
+	return result, err
 }
 
 func TestIncompleteVerificationNeverReportsGoodOCSP(t *testing.T) {
+	runner := verifierRunner(t)
 	roots, leaf := testCertificate(t, "proxy")
 	v, err := NewVerifier(roots)
 	if err != nil {
@@ -53,16 +75,21 @@ func TestIncompleteVerificationNeverReportsGoodOCSP(t *testing.T) {
 			t.Fatalf("incomplete verification returned %v, OCSP %+v, want %v and unchecked/unknown", err, result.OCSPResult, want)
 		}
 	}
-	result, err := v.VerifyCachedCertificate(ctx, cert, "proxy.example", nil, nil, now)
+	result, err := v.VerifyCachedCertificate(ctx, runner, cert, "proxy.example", nil, nil, now)
 	check(result, err, context.Canceled)
-	result, err = v.VerifyCachedCertificate(context.Background(), nil, "proxy.example", nil, nil, now)
+	result, err = v.VerifyCachedCertificate(context.Background(), runner, nil, "proxy.example", nil, nil, now)
 	check(result, err, base.ERR_CERT_INVALID)
-	result, err = v.Verify(context.Background(), cert, "proxy.example", nil, nil, fixedVerificationTime(now), nil)
+	params := NewRequestParams(cert, "proxy.example", nil, nil)
+	result = newCertVerifyResult()
+	_, err = v.startVerification(runner, params, &result, nil, fixedVerificationTime(now))
 	check(result, err, base.ERR_INVALID_ARGUMENT)
 	done := make(chan error, 1)
-	result, err = v.Verify(context.Background(), cert, "proxy.example", nil, nil, fixedVerificationTime(now),
-		func(_ CertVerifyResult, err error) { done <- err })
-	check(result, err, base.ERR_IO_PENDING)
+	var initial CertVerifyResult
+	runner.Call(func() {
+		_, err = v.Verify(runner, params, &result, func(err error) { done <- err }, fixedVerificationTime(now))
+		initial = result
+	})
+	check(initial, err, base.ERR_IO_PENDING)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +278,7 @@ func TestPEMReplacementOwnsItsCertificates(t *testing.T) {
 }
 
 func TestVerifyIsolation(t *testing.T) {
+	runner := verifierRunner(t)
 	a, ca := testCertificate(t, "proxy")
 	b, cb := testCertificate(t, "second")
 	first, err := NewVerifier(a)
@@ -294,7 +322,7 @@ func TestVerifyIsolation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := first.VerifyCachedCertificate(ctx, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, now); err != nil {
+			if _, err := first.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, now); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -304,7 +332,7 @@ func TestVerifyIsolation(t *testing.T) {
 		t.Fatal(n)
 	}
 	for _, at := range []time.Time{now.Add(-time.Second), now.Add(verificationTTL)} {
-		if _, err := first.VerifyCachedCertificate(ctx, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, at); err != nil {
+		if _, err := first.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, at); err != nil {
 			t.Fatal(err)
 		}
 		for _, entry := range first.cache.entries {
@@ -315,10 +343,10 @@ func TestVerifyIsolation(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := first.VerifyCachedCertificate(canceled, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, now); !errors.Is(err, context.Canceled) {
+	if _, err := first.VerifyCachedCertificate(canceled, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, now); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := first.VerifyCachedCertificate(ctx, CreateFromDERCertChain([][]byte{ca}), "proxy.example", []byte{1}, nil, now); err != nil {
+	if _, err := first.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", []byte{1}, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if len(first.cache.entries) != 2 {
@@ -327,6 +355,7 @@ func TestVerifyIsolation(t *testing.T) {
 }
 
 func TestRequestParamsKey(t *testing.T) {
+	runner := verifierRunner(t)
 	seen := map[[32]byte]bool{}
 	for _, v := range []struct {
 		chain           [][]byte
@@ -335,7 +364,7 @@ func TestRequestParamsKey(t *testing.T) {
 		{[][]byte{{1}, {2}}, "x", "", ""}, {[][]byte{{1, 2}}, "x", "", ""}, {[][]byte{{2}, {1}}, "x", "", ""},
 		{[][]byte{{1}, {2}}, "y", "", ""}, {[][]byte{{1}, {2}}, "x", "a", ""}, {[][]byte{{1}, {2}}, "x", "", "a"},
 	} {
-		key := newRequestParams(&X509Certificate{CertBuffers: v.chain}, v.host, []byte(v.ocsp), []byte(v.sct)).key
+		key := NewRequestParams(&X509Certificate{CertBuffers: v.chain}, v.host, []byte(v.ocsp), []byte(v.sct)).key
 		if key == ([32]byte{}) || seen[key] {
 			t.Fatal("missing or duplicate certificate cache key")
 		}
@@ -348,7 +377,7 @@ func TestRequestParamsKey(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	for _, host := range []string{"proxy.example", "bad.example", "proxy.example"} {
-		_, err := v.VerifyCachedCertificate(context.Background(), CreateFromDERCertChain([][]byte{raw}), host, nil, nil, now)
+		_, err := v.VerifyCachedCertificate(context.Background(), runner, CreateFromDERCertChain([][]byte{raw}), host, nil, nil, now)
 		if (err == nil) != (host == "proxy.example") {
 			t.Errorf("hostname %q, err %v", host, err)
 		}
@@ -356,6 +385,7 @@ func TestRequestParamsKey(t *testing.T) {
 }
 
 func TestCertificateCacheOwnsResultContainers(t *testing.T) {
+	runner := verifierRunner(t)
 	roots, leaf := testCertificate(t, "proxy")
 	v, err := NewVerifier(roots)
 	if err != nil {
@@ -364,7 +394,7 @@ func TestCertificateCacheOwnsResultContainers(t *testing.T) {
 	peer := CreateFromDERCertChain([][]byte{leaf})
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 3; i++ {
-		result, err := v.VerifyCachedCertificate(context.Background(), peer, "proxy.example", nil, nil, now)
+		result, err := v.VerifyCachedCertificate(context.Background(), runner, peer, "proxy.example", nil, nil, now)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -75,7 +75,7 @@ func (c *shortFrameConn) Close() error { return nil }
 
 func writeTestSession(t *testing.T, conn net.Conn, window int) *Session {
 	t.Helper()
-	s := &Session{conn: &synchronousFrameSocket{testutil.SSLClientSocket{Conn: conn}}, done: make(chan struct{}), sessionSendWindowSize: window, activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
+	s := &Session{conn: &synchronousFrameSocket{testutil.SSLClientSocket{Conn: conn}}, sessionSendWindowSize: window, activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
 	s.runner = newManualRunner()
 	s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
 	s.bufferedSpdyFramer.SetVisitor(s)
@@ -102,9 +102,7 @@ func TestDoWriteCompleteConsumesShortWritePrefix(t *testing.T) {
 		s := writeTestSession(t, conn, window)
 		stream := queueTestData(s, 1, window, data)
 		pending := stream.pendingSendData
-		s.mu.Lock()
 		s.doWriteLoop(0, nil)
-		s.mu.Unlock()
 		if s.writeState != writeStateIdle || s.inFlightWrite != nil || s.inFlightWriteFrameSize != 0 || !s.writeQueue.isEmpty() {
 			t.Fatalf("failAt=%d: incomplete write loop", failAt)
 		}
@@ -127,8 +125,8 @@ func TestDoWriteCompleteConsumesShortWritePrefix(t *testing.T) {
 		if s.sessionSendWindowSize != window-used || stream.sendWindowSize != window-used {
 			t.Fatalf("failAt=%d: window %d/%d, want %d", failAt, s.sessionSendWindowSize, stream.sendWindowSize, window-used)
 		}
-		if (sent == len(frame)) != (pending.buffer.BytesConsumed() == len(data)) {
-			t.Fatalf("failAt=%d: reported %d bytes at frame completion", failAt, pending.buffer.BytesConsumed())
+		if (sent == len(frame)) != (pending.BytesConsumed() == len(data)) {
+			t.Fatalf("failAt=%d: reported %d bytes at frame completion", failAt, pending.BytesConsumed())
 		}
 	}
 }
@@ -154,10 +152,8 @@ func TestDoWriteCompleteDrainsByNetError(t *testing.T) {
 		s.inFlightWriteStream = pending.stream
 		s.inFlightWriteFrameSize = s.inFlightWrite.GetRemainingSize()
 		s.writeState = writeStateDoWriteComplete
-		s.mu.Lock()
 		s.completeSocketWrite(0, tt.err)
 		s.doWriteLoop(0, nil)
-		s.mu.Unlock()
 		if s.errorOnClose != tt.err || !bytes.Equal(conn.sent.Bytes(), tt.want) {
 			t.Fatalf("%v: drain error %v, sent %x", tt.err, s.errorOnClose, conn.sent.Bytes())
 		}
@@ -171,7 +167,7 @@ func TestDiscardRestoresCreditBeforeReentrantEnqueue(t *testing.T) {
 	if !second.sendStalledByFlowControl {
 		t.Fatal("second stream did not stall")
 	}
-	first.cancelPendingWrite(first.pendingSendData)
+	s.writeQueue.removePendingWritesForStream(first)
 	if first.sendWindowSize != 3 || second.sendStalledByFlowControl || second.sendWindowSize != 0 || s.sessionSendWindowSize != 0 {
 		t.Fatalf("stream windows %d/%d, session window %d, stalled=%t", first.sendWindowSize, second.sendWindowSize, s.sessionSendWindowSize, second.sendStalledByFlowControl)
 	}
@@ -224,31 +220,23 @@ func TestRemoveWritesForStreamsAfter(t *testing.T) {
 
 func TestCappedWritesDeferSessionDrain(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{failAt: -1}, 100)
-	s.mu.Lock()
 	for i := 0; i <= sessionMaxQueuedCappedFrames; i++ {
 		s.enqueueSessionWrite(spdy.Highest, decoder.Ping, []byte{0})
 	}
 	count := s.writeQueue.numQueuedCappedFrames
 	if count != sessionMaxQueuedCappedFrames+1 || s.availabilityState != available {
-		s.mu.Unlock()
 		t.Fatalf("capped before the strict limit at %d", count)
 	}
 	for i := 0; i < 3; i++ {
 		s.enqueueSessionWrite(spdy.Highest, decoder.Settings, []byte{0})
 	}
 	deferred := s.availabilityState == goingAway && s.drainPending && s.writeQueue.numQueuedCappedFrames == count
-	s.mu.Unlock()
 	if !deferred {
 		t.Fatal("overflow failed to make session unavailable before deferred close")
 	}
 	s.runPostedTasks()
-	select {
-	case <-s.Done():
-		if !errors.Is(s.Err(), base.ERR_CONNECTION_CLOSED) {
-			t.Fatal(s.Err())
-		}
-	case <-time.After(time.Second):
-		t.Fatal("session did not drain")
+	if s.availabilityState != draining || !errors.Is(s.Err(), base.ERR_CONNECTION_CLOSED) {
+		t.Fatal("session did not drain", s.Err())
 	}
 }
 
@@ -266,9 +254,10 @@ func TestInFlightStreamCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectWrite(t, written, 0, net.ErrClosed)
-	s.mu.Lock()
-	retained := s.inFlightWrite != nil && s.inFlightWriteStream == nil && s.inFlightWrite.GetRemainingSize() == len(header)+len(original)
-	s.mu.Unlock()
+	var retained bool
+	s.call(func() {
+		retained = s.inFlightWrite != nil && s.inFlightWriteStream == nil && s.inFlightWrite.GetRemainingSize() == len(header)+len(original)
+	})
 	if !retained {
 		t.Fatal("cancellation must detach the stream without discarding the frame")
 	}
@@ -299,9 +288,7 @@ func TestGoingAwayDetachesPendingAndCreatedStreams(t *testing.T) {
 	if len(s.createdStreams) != 1 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Size() != 1 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Front() != second {
 		t.Fatal("cancelling a queued stream changed the reserved slot")
 	}
-	s.mu.Lock()
 	s.OnGoAway(0, decoder.NoError, "")
-	s.mu.Unlock()
 	if len(s.createdStreams) != 0 || s.getNextPendingStreamRequest() != nil || !s.writeQueue.isEmpty() || s.availabilityState != draining {
 		t.Fatal("GOAWAY retained stream requests")
 	}
@@ -406,7 +393,15 @@ func TestPostedAdmissionFollowsFinCompletion(t *testing.T) {
 
 	// CloseWrite issued a FIN before the automatic END_STREAM task ran.
 	// The stream closes during its write callback and releases its slot.
-	st.sendData(nil, noMoreDataToSend)
+	completed := false
+	if rv := st.CloseWriteAsync(func(_ int, err error) {
+		if err != nil || next.stream != nil {
+			t.Fatalf("FIN completion %v, next stream %v", err, next.stream)
+		}
+		completed = true
+	}); rv != base.ERR_IO_PENDING {
+		t.Fatal(rv)
+	}
 	// This fixture consumes the posted write pump by hand.
 	s.manual().tasks = s.manual().tasks[1:]
 	pending, ok := s.writeQueue.dequeue()
@@ -418,15 +413,10 @@ func TestPostedAdmissionFollowsFinCompletion(t *testing.T) {
 	buffer.Consume(size)
 	s.writeState = writeStateDoWriteComplete
 	st.onFrameWriteComplete(decoder.Data, size)
-	if !st.isClosed() || next.stream != nil || len(s.manual().tasks) != 2 {
-		t.Fatal("stream admission ran inside FIN completion")
-	}
-	firstTask := s.manual().tasks[0]
-	s.manual().tasks[0] = func() {
-		firstTask()
-		if next.stream != nil {
-			t.Fatal("stream admission ran ahead of the posted write completion")
-		}
+	// A FIN has no payload write callback. Only CompleteStreamRequest
+	// should be queued after the stream releases its slot.
+	if !completed || !st.isClosed() || next.stream != nil || len(s.manual().tasks) != 1 {
+		t.Fatal("stream admission ran inside FIN completion or a redundant task was posted")
 	}
 	s.runPostedTasks()
 	if next.stream == nil || len(s.manual().tasks) != 0 {

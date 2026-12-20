@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"testing"
 	"time"
 
@@ -42,41 +41,27 @@ func expectWrite(t *testing.T, c <-chan writeResult, n int, err error) {
 		t.Fatal("write blocked")
 	}
 }
-func TestFlowControlAndDeadlines(t *testing.T) {
+func TestStreamAndSessionFlowControl(t *testing.T) {
 	var f wire.Framer
 	s, server := pipeSession(t, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 3}}))
 	st := openStream(t, s, server, 1)
 	sendFrames(t, server, f.SerializeUnknown(wire.NewUnknownIR(1, decoder.Headers, 4, []byte{0x88})))
 	readResponse(t, st, 200)
-	st.SetWriteDeadline(time.Now().Add(80 * time.Millisecond))
 	sent := startWrite(st, []byte("123456789"))
 	checkFrame(t, server, "000003000000000001313233")
-	expectWrite(t, sent, 3, os.ErrDeadlineExceeded)
-	st.SetWriteDeadline(time.Time{})
-	sent = startWrite(st, []byte("456789"))
+	if len(sent) != 0 {
+		t.Fatal("write completed with a stalled suffix")
+	}
 	sendFrames(t, server, f.SerializeWindowUpdate(wire.NewWindowUpdateIR(1, int32(2))))
 	checkFrame(t, server, "0000020000000000013435")
 	sendFrames(t, server, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 7}}))
 	checkFrame(t, server, "000000040100000000")
 	checkFrame(t, server, "00000400000000000136373839")
-	expectWrite(t, sent, 6, nil)
-	st.SetReadDeadline(time.Now().Add(time.Hour))
-	read := make(chan error, 1)
-	go func() { _, e := st.Read(make([]byte, 2)); read <- e }()
-	st.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
-	select {
-	case e := <-read:
-		if !errors.Is(e, os.ErrDeadlineExceeded) {
-			t.Fatal(e)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("read deadline ignored")
-	}
-	st.SetDeadline(time.Time{})
-	s.mu.Lock()
-	s.lastRecvWindowUpdate = chromium.TimeTicksNow().Add(-6 * time.Second)
-	st.(*Stream).lastRecvWindowUpdate = s.lastRecvWindowUpdate
-	s.mu.Unlock()
+	expectWrite(t, sent, 9, nil)
+	s.call(func() {
+		s.lastRecvWindowUpdate = chromium.TimeTicksNow().Add(-6 * time.Second)
+		st.(*testStream).lastRecvWindowUpdate = s.lastRecvWindowUpdate
+	})
 	sendFrames(t, server, f.SerializeData(wire.NewDataIR(1, []byte("ok"))))
 	if _, err := io.ReadFull(st, make([]byte, 2)); err != nil {
 		t.Fatal(err)
@@ -97,31 +82,53 @@ func TestFlowControlAndDeadlines(t *testing.T) {
 	}
 }
 
-func TestWriteDeadlineDuringFlush(t *testing.T) {
+func TestWriteCallbackAfterFinalFrame(t *testing.T) {
 	s, server := pipeSession(t, nil)
 	st := openStream(t, s, server, 1)
-	st.SetWriteDeadline(time.Now().Add(80 * time.Millisecond))
 	input := bytes.Repeat([]byte("x"), maxFrameChunkSize+10)
 	writing := startWrite(st, input)
-	var header [9]byte
-	if _, err := io.ReadFull(server, header[:]); err != nil {
-		t.Fatal(err)
+	first := frame(t, server)
+	if !bytes.Equal(first[9:], input[:maxFrameChunkSize]) || len(writing) != 0 {
+		t.Fatal("first frame did not leave the suffix pending")
 	}
-	expectWrite(t, writing, maxFrameChunkSize, os.ErrDeadlineExceeded)
-	for i := range input {
-		input[i] = 'y'
+	last := frame(t, server)
+	if !bytes.Equal(last[9:], input[maxFrameChunkSize:]) {
+		t.Fatal("missing final DATA payload")
 	}
-	st.SetWriteDeadline(time.Time{})
-	more := startWrite(st, input[maxFrameChunkSize:])
-	data := make([]byte, maxFrameChunkSize)
-	if _, err := io.ReadFull(server, data); err != nil || !bytes.Equal(data, bytes.Repeat([]byte("x"), len(data))) {
-		t.Fatal("timed-out write reused caller memory")
-	}
-	checkFrame(t, server, "00000a00000000000179797979797979797979")
-	expectWrite(t, more, 10, nil)
+	expectWrite(t, writing, len(input), nil)
 }
 
-func TestQueuedWriteTimeoutAndCancel(t *testing.T) {
+func TestReentrantWriteAfterPostedCompletion(t *testing.T) {
+	conn := &shortFrameConn{failAt: -1}
+	s := writeTestSession(t, conn, 100)
+	st := newStream(s, spdy.DefaultPriority, 100, 100)
+	st.streamID, st.headersSent, st.ioState = 1, true, stateOpen
+	s.activeStreams[1] = st
+	done := make(chan writeResult, 1)
+	onFirst := func(n int, err error) {
+		if n != 5 || err != nil || st.writeCallback != nil {
+			t.Fatalf("first completion %d, %v", n, err)
+		}
+		if _, rv := st.WriteAsync([]byte("second"), func(n int, err error) { done <- writeResult{n, err} }); rv != base.ERR_IO_PENDING {
+			t.Fatal(rv)
+		}
+	}
+	if _, rv := st.WriteAsync([]byte("first"), onFirst); rv != base.ERR_IO_PENDING {
+		t.Fatal(rv)
+	}
+	s.runNextTask() // OnDataSent posts RunWriteCallback.
+	if st.pendingSendData != nil || st.writeCallback == nil {
+		t.Fatal("callback ran inside the frame write")
+	}
+	s.runNextTask()
+	if len(done) != 0 || st.pendingSendData == nil {
+		t.Fatal("first completion consumed the new write")
+	}
+	s.runPostedTasks()
+	expectWrite(t, done, 6, nil)
+}
+
+func TestCancelQueuedWrite(t *testing.T) {
 	s, server := pipeSession(t, nil)
 	a := openStream(t, s, server, 1)
 	b := openStream(t, s, server, 3)
@@ -130,14 +137,14 @@ func TestQueuedWriteTimeoutAndCancel(t *testing.T) {
 	if _, err := io.ReadFull(server, h[:]); err != nil {
 		t.Fatal(err)
 	}
-	b.SetWriteDeadline(time.Now().Add(25 * time.Millisecond))
-	expectWrite(t, startWrite(b, []byte("second")), 0, os.ErrDeadlineExceeded)
-	s.mu.Lock()
-	remaining := s.sessionSendWindowSize
-	bwindow := b.(*Stream).sendWindowSize
-	s.mu.Unlock()
-	if remaining != 65535-3 || bwindow != 65535 {
-		t.Fatalf("window rollback %d %d", remaining, bwindow)
+	s.call(func() {
+		_, rv := b.(*testStream).WriteAsync([]byte("second"), func(int, error) { t.Error("canceled callback ran") })
+		if rv != base.ERR_IO_PENDING {
+			t.Error(rv)
+		}
+	})
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -149,6 +156,7 @@ func TestQueuedWriteTimeoutAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectWrite(t, sent, 3, nil)
+	checkPaddedReset(t, server, 3, decoder.Cancel)
 	c := openStream(t, s, server, 5)
 	ctx, cancel = context.WithCancel(context.Background())
 	cancel()
@@ -156,8 +164,6 @@ func TestQueuedWriteTimeoutAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPaddedReset(t, server, 5, decoder.Cancel)
-	b.Close()
-	checkPaddedReset(t, server, 3, decoder.Cancel)
 }
 
 func TestMultiplexedEcho(t *testing.T) {
@@ -171,7 +177,6 @@ func TestMultiplexedEcho(t *testing.T) {
 		st := openStream(t, s, server, id)
 		sendFrames(t, server, f.SerializeUnknown(wire.NewUnknownIR(id, decoder.Headers, 4, []byte{0x88})))
 		readResponse(t, st, 200)
-		st.SetDeadline(time.Now().Add(4 * time.Second))
 		all[i] = st
 	}
 	results := make(chan error, 2*streams)
@@ -274,7 +279,8 @@ func TestSessionAndStreamErrors(t *testing.T) {
 func TestALPSAndConcurrentLimit(t *testing.T) {
 	var f wire.Framer
 	c, peer := net.Pipe()
-	if _, err := createTestSession(t, SessionKey{}, &testutil.SSLClientSocket{Conn: c, ALPS: f.SerializeSettings(&wire.SettingsIR{IsAck: true})}, serverproperties.NewServerProperties()); err != base.ERR_HTTP2_PROTOCOL_ERROR {
+	pool := testSessionPool(t, serverproperties.NewServerProperties())
+	if _, err := createTestSession(t, SessionKey{}, &testutil.SSLClientSocket{Conn: c, Runner: pool.runner, ALPS: f.SerializeSettings(&wire.SettingsIR{IsAck: true})}, pool); err != base.ERR_HTTP2_PROTOCOL_ERROR {
 		t.Fatal(err)
 	}
 	peer.Close()
@@ -313,10 +319,10 @@ func TestALPSAndConcurrentLimit(t *testing.T) {
 	expectOpen(t, pending)
 	sendFrames(t, server, f.SerializePing(wire.NewPingIR(7)))
 	checkFrame(t, server, "0000080601000000000000000000000007")
-	s.mu.Lock()
-	s.lastReadTime = chromium.TimeTicksNow().Add(-20 * time.Second)
-	s.maybeSendPrefacePing()
-	s.mu.Unlock()
+	s.call(func() {
+		s.lastReadTime = chromium.TimeTicksNow().Add(-20 * time.Second)
+		s.maybeSendPrefacePing()
+	})
 	checkFrame(t, server, "0000080600000000000000000000000001")
 	sendFrames(t, server, f.SerializePing(&wire.PingIR{ID: 1, IsAck: true}))
 }
@@ -332,9 +338,10 @@ func TestEstablishedResetDrainsQueuedBytes(t *testing.T) {
 	sent := startWrite(a, []byte("not sent"))
 	deadline := time.Now().Add(time.Second)
 	for {
-		s.mu.Lock()
-		blocked := a.(*Stream).sendStalledByFlowControl
-		s.mu.Unlock()
+		var blocked bool
+		s.call(func() {
+			blocked = a.(*testStream).sendStalledByFlowControl
+		})
 		if blocked {
 			break
 		}
@@ -352,9 +359,10 @@ func TestEstablishedResetDrainsQueuedBytes(t *testing.T) {
 	if _, err := io.ReadFull(b, reply[:]); err != nil || string(reply[:]) != "live" {
 		t.Fatal(reply, err)
 	}
-	s.mu.Lock()
-	remaining := s.sessionRecvWindowSize
-	s.mu.Unlock()
+	var remaining int
+	s.call(func() {
+		remaining = s.sessionRecvWindowSize
+	})
 	if remaining != sessionMaxRecvWindowSize-7 {
 		t.Fatal(remaining)
 	}
@@ -368,27 +376,28 @@ func TestEstablishedResetDrainsQueuedBytes(t *testing.T) {
 	if n, err := a.Write([]byte("late")); n != 0 || !errors.As(err, &code) || code != base.ERR_SOCKET_NOT_CONNECTED || !errors.Is(err, base.ERR_HTTP2_PROTOCOL_ERROR) {
 		t.Fatalf("write after reset: %d, %v", n, err)
 	}
-	s.mu.Lock()
-	remaining = s.sessionRecvWindowSize
-	s.mu.Unlock()
+	s.call(func() {
+		remaining = s.sessionRecvWindowSize
+	})
 	if remaining != sessionMaxRecvWindowSize {
 		t.Fatal(remaining)
 	}
 }
 
-func TestCloseWriteDeadlineReturnsUnsentFIN(t *testing.T) {
+func TestCloseWriteWaitsForWindow(t *testing.T) {
 	var f wire.Framer
 	s, server := pipeSession(t, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 0}}))
-	st := openStream(t, s, server, 1)
-	st.SetWriteDeadline(time.Now().Add(15 * time.Millisecond))
-	if err := st.CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatal(err)
-	}
-	st.SetWriteDeadline(time.Time{})
+	st := openStream(t, s, server, 1).(*testStream)
+	fin := make(chan writeResult, 1)
+	s.call(func() {
+		rv := st.CloseWriteAsync(func(n int, err error) { fin <- writeResult{n, err} })
+		if rv != base.ERR_IO_PENDING || !st.sendStalledByFlowControl {
+			t.Errorf("FIN did not wait for stream credit: %v", rv)
+		}
+	})
 	sendFrames(t, server, f.SerializeWindowUpdate(wire.NewWindowUpdateIR(1, int32(7))))
-	sent := startWrite(st, []byte("ok"))
-	checkFrame(t, server, "0000020000000000016f6b")
-	expectWrite(t, sent, 2, nil)
+	checkFrame(t, server, "000000000100000001")
+	expectWrite(t, fin, 0, nil)
 }
 
 func TestPreamblePriorityAfterStreamAcquisition(t *testing.T) {
@@ -466,9 +475,10 @@ func TestPeerSettingsTransitions(t *testing.T) {
 		decoder.InitialWindowSize:    1 << 31,
 	}}))
 	checkFrame(t, server, ack)
-	s.mu.Lock()
-	max, initial, active := s.maxConcurrentStreams, s.streamInitialSendWindowSize, st.(*Stream).sendWindowSize
-	s.mu.Unlock()
+	var max, initial, active int
+	s.call(func() {
+		max, initial, active = s.maxConcurrentStreams, s.streamInitialSendWindowSize, st.(*testStream).sendWindowSize
+	})
 	if max != 256 || initial != 65535 || active != 65535 {
 		t.Fatalf("limits %d %d %d", max, initial, active)
 	}
@@ -502,19 +512,23 @@ func TestNegativeWindowAndNoResetPadding(t *testing.T) {
 	expectWrite(t, write, len(data), nil)
 	sendFrames(t, server, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 0}}))
 	checkFrame(t, server, "000000040100000000")
-	s.mu.Lock()
-	window := st.(*Stream).sendWindowSize
-	s.mu.Unlock()
+	var window int
+	s.call(func() {
+		window = st.(*testStream).sendWindowSize
+	})
 	if window != -len(data) {
 		t.Fatal(window)
 	}
-	st.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
-	expectWrite(t, startWrite(st, []byte("a")), 0, os.ErrDeadlineExceeded)
-	st.SetWriteDeadline(time.Time{})
+	done := make(chan writeResult, 1)
+	s.call(func() {
+		_, rv := st.(*testStream).WriteAsync([]byte("b"), func(n int, err error) { done <- writeResult{n, err} })
+		if rv != base.ERR_IO_PENDING || !st.(*testStream).sendStalledByFlowControl {
+			t.Errorf("write with negative window: %v", rv)
+		}
+	})
 	sendFrames(t, server, f.SerializeWindowUpdate(wire.NewWindowUpdateIR(1, int32(uint32(len(data)+1)))))
-	write = startWrite(st, []byte("b"))
 	checkFrame(t, server, "00000100000000000162")
-	expectWrite(t, write, 1, nil)
+	expectWrite(t, done, 1, nil)
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -7,7 +7,6 @@ package http2
 
 import (
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
@@ -134,7 +133,6 @@ const (
 
 // Session takes ownership of an already-negotiated HTTP/2 connection.
 // The client's task runner owns both pumps and all posted callbacks.
-// mu also covers synchronous stream users waiting for a completion.
 type Session struct {
 	spdySessionKey            SessionKey
 	pool                      *SessionPool
@@ -181,13 +179,11 @@ type Session struct {
 	priorityDependencyState        spdy.PriorityDependencies
 	acceptCHEntriesReceivedViaALPS map[url.SchemeHostPort]string
 
-	mu     sync.Mutex
 	runner interface {
 		PostTask(func()) bool
 		PostCancelableDelayedTask(func(), time.Duration) *base.DelayedTaskHandle
 	}
 	transportClosed bool
-	done            chan struct{}
 	waitingForRead  bool
 	drainPending    bool
 	drainTimer      *base.DelayedTaskHandle
@@ -215,7 +211,6 @@ func newSession(key SessionKey, properties *serverproperties.ServerProperties, i
 		nextPingID:                  1,
 		activeStreams:               make(map[uint32]*Stream),
 		createdStreams:              make(map[*Stream]struct{}),
-		done:                        make(chan struct{}),
 	}
 	return s
 }
@@ -460,7 +455,7 @@ func (s *Session) initializeInternal(pool *SessionPool) {
 	s.pool = pool
 
 	// Bootstrap the read loop after the preface write has been posted.
-	s.postTask(func() { s.pumpReadLoop(0, nil) })
+	s.runner.PostTask(func() { s.pumpReadLoop(0, nil) })
 }
 
 func (s *Session) tryCreateStream(request *streamRequest) (*Stream, error) {
@@ -531,7 +526,7 @@ func (s *Session) processPendingStreamRequests() {
 		if pendingRequest == nil {
 			break
 		}
-		s.postTask(func() { s.completeStreamRequest(pendingRequest) })
+		s.runner.PostTask(func() { s.completeStreamRequest(pendingRequest) })
 	}
 }
 
@@ -689,7 +684,7 @@ func (s *Session) doDrainSessionAsync(err netbase.NetError, description string) 
 	}
 	s.makeUnavailable(err)
 	s.drainPending = true
-	s.postTask(func() { s.doDrainSession(err, description) })
+	s.runner.PostTask(func() { s.doDrainSession(err, description) })
 }
 
 func (s *Session) completeStreamRequest(pendingRequest *streamRequest) {

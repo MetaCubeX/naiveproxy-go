@@ -250,9 +250,7 @@ func TestTCPReference(t *testing.T) {
 				if err != nil || !bytes.Equal(got, data) {
 					t.Fatalf("echo %d of %d: %v", len(got), len(data), err)
 				}
-				if err := conn.Close(); err != nil {
-					t.Fatal(err)
-				}
+				conn.closeForTest()
 			}
 			if err := s.cmd.Wait(); err != nil {
 				t.Fatal(err)
@@ -390,9 +388,7 @@ func readAndCloseServerState(t *testing.T, c *Conn) {
 	if b, err := io.ReadAll(c); err != nil || len(b) > 0 {
 		t.Fatalf("shutdown: %x %v", b, err)
 	}
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
-	}
+	c.closeForTest()
 }
 
 func TestTCPReferenceSessionIsolation(t *testing.T) {
@@ -438,7 +434,7 @@ func TestTCPReferenceSessionIsolation(t *testing.T) {
 				server := base.HostPortPair{Host: "127.0.0.1", Port: it.port}
 				conn := it.c.CreateSSLClientSocket(raw, server, cfg)
 				if err := conn.connectForTest(context.Background()); err != nil {
-					_ = conn.Close()
+					conn.closeForTest()
 					t.Fatalf("handshake %d: %v", i, err)
 				}
 				if conn.DidResume() != it.resume {
@@ -501,7 +497,7 @@ func TestTCPReverifyReference(t *testing.T) {
 			// original SNI and the certificate callback bound to this socket.
 			cfg.hostAndPort.Host = "different.example"
 			err := cfg.connectAndWait(context.Background())
-			_ = cfg.Close()
+			cfg.closeForTest()
 			if !errors.Is(err, base.ERR_CERT_COMMON_NAME_INVALID) {
 				t.Fatalf("resumed without re-verification: %v", err)
 			}

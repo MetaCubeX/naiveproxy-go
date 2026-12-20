@@ -331,7 +331,7 @@ func TestPortMigrationReaderYield(t *testing.T) {
 						r.completed <- datagramRead{n: index + 1}
 					}
 				}
-				x := s.pollCompletions(initial.reader, writer, nil)
+				x := s.pollCompletions(initial.reader, writer)
 				if !x.readReady || x.incoming.n < 1 || x.incoming.n > len(readers) {
 					t.Fatal("missing a ready datagram")
 				}

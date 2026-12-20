@@ -217,7 +217,7 @@ func TestStreamResetDispatch(t *testing.T) {
 			closed++
 		}
 		return nil
-	})
+	}, nil)
 	rst := quicFrame{typ: fRSTStream, id: st.id, value: 0x10c}
 	stop := quicFrame{typ: fStopSending, id: st.id, value: 0x10c}
 	if err := s.receiveTestFrames(t, 1, rst, rst, stop); err != nil || resets != 2 || closed != 1 {

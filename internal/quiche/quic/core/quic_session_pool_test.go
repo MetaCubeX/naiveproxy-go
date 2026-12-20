@@ -410,7 +410,7 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	}
 	s.sent.rtt.updateRTT(38*time.Millisecond, 0, s.start)
 	req := newTestStreamRequest()
-	if _, err := s.TryCreateStream(&req.StreamRequest); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
+	if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("request not queued", err)
 	}
 	s.OnSessionGoingAway()
@@ -423,7 +423,9 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 		t.Fatal("rotated the same alias twice")
 	}
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams = 1
+	s.mu.Lock()
 	s.onCanCreateNewOutgoingStream(false)
+	s.mu.Unlock()
 	select {
 	case <-req.done:
 		if req.err != nil || req.stream == nil {
@@ -433,13 +435,15 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 		t.Fatal("queued request did not receive credit")
 	}
 	next := newTestStreamRequest()
-	if _, err := s.TryCreateStream(&next.StreamRequest); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
+	if _, err := s.TryCreateStream(next); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("second request not queued", err)
 	}
 	s.NotifySessionGoingAway()
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams++
+	s.mu.Lock()
 	s.onCanCreateNewOutgoingStream(false)
-	if _, err := s.TryCreateStream(new(StreamRequest)); !errors.Is(err, net.ErrClosed) || !s.goingAway {
+	s.mu.Unlock()
+	if _, err := s.TryCreateStream(newTestStreamRequest()); !errors.Is(err, net.ErrClosed) || !s.goingAway {
 		t.Fatal("new stream opened after GOAWAY", err)
 	}
 	if incoming, err := s.createIncomingStream(1); incoming != nil || err != nil {
@@ -454,7 +458,7 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	s.tearDownLocalConnectionState()
 	select {
 	case <-next.done:
-		if !errors.Is(next.err, net.ErrClosed) {
+		if next.err != base.ERR_CONNECTION_CLOSED {
 			t.Fatal("connection close did not cancel queued request", next.err)
 		}
 	default:

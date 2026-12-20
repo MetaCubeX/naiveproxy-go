@@ -1,82 +1,75 @@
 // Copyright (c) 2012 The Chromium Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license in licenses/quiche.txt.
-// Raw transport adapters for the QUIC echo and flow-control tests. HTTP/3
-// reads from the sequencer and implements deadlines on the proxy socket.
+// Blocking adapters for independent transport peers.
 
 package core
 
 import (
 	"context"
-	"fmt"
-	"io"
-	"net"
 	"time"
 )
 
-var _ net.Conn = (*Stream)(nil)
+// Only the raw echo and migration peers use a blocking reader. Keep all
+// application data on the same PeekRegion/MarkConsumed path as HTTP/3.
+type testStreamReader struct {
+	stream   *Stream
+	offset   uint64
+	ready    chan struct{}
+	deadline time.Time
+}
 
-func (st *Stream) SetDeadline(t time.Time) error     { return st.setDeadline(t, true, true) }
-func (st *Stream) SetReadDeadline(t time.Time) error { return st.setDeadline(t, true, false) }
-
-func (st *Stream) readError() error {
-	if st.handleErr != nil {
-		return st.handleErr
+func newTestStreamReader(st *Stream, timeout time.Duration) *testStreamReader {
+	r := &testStreamReader{stream: st, ready: make(chan struct{}, 1), deadline: time.Now().Add(timeout)}
+	st.session.mu.Lock()
+	defer st.session.mu.Unlock()
+	st.onDataAvailable = func() error {
+		select {
+		case r.ready <- struct{}{}:
+		default:
+		}
+		return nil
 	}
-	return st.transportReadError()
+	return r
 }
 
-func (st *Stream) waitForRead() {
-	s := st.session
-	ch, deadline := waitChannel(&st.readReady), st.readDeadline
-	s.mu.Unlock()
-	waitForStream(ch, s.done, deadline)
-	s.mu.Lock()
+func (r *testStreamReader) Read(dst []byte) (int, error) {
+	for {
+		data, err := r.stream.PeekRegion(r.offset)
+		if err != nil {
+			return 0, err
+		}
+		if len(data) != 0 {
+			n := copy(dst, data)
+			r.offset += uint64(n)
+			r.stream.MarkConsumed(uint64(n))
+			return n, nil
+		}
+		timer := time.NewTimer(time.Until(r.deadline))
+		select {
+		case <-r.ready:
+		case <-r.stream.session.done:
+			timer.Stop()
+			return 0, r.stream.session.Err()
+		case <-timer.C:
+			return 0, context.DeadlineExceeded
+		}
+		timer.Stop()
+	}
 }
 
-func (st *Stream) Read(dst []byte) (int, error) {
+func (st *Stream) CancelRead(code uint64) {
 	s := st.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for {
-		if err := st.readError(); err != nil {
-			return 0, err
-		}
-		if len(dst) == 0 {
-			return 0, nil
-		}
-		seq := &st.sequencer
-
-		if st.pendingConsumed != 0 {
-			return 0, fmt.Errorf("quic: Read before MarkConsumed")
-		} else if n, err := seq.readv(dst); err != nil {
-			s.fail(err, false)
-			return n, err
-		} else if n != 0 {
-			st.addBytesConsumed(uint64(n), time.Now())
-			if st.sequencer.isClosed() {
-				st.onFinAvailable()
-			}
-			if s.controlFrameManager.willingToWrite() {
-				s.signal()
-			}
-			return n, nil
-		}
-		if seq.isClosed() {
-			st.onFinAvailable()
-			return 0, io.EOF
-		}
-
-		if s.err != nil {
-			return 0, s.err
-		}
-		st.waitForRead()
+	if st.readSideClosed {
+		return
 	}
-}
-
-func (st *Stream) Close() error {
-	err := st.CloseWrite()
-	st.CancelRead(rstStreamErrorCodeToIETFResetStreamErrorCode(rStreamCancelled))
-	return err
+	if !st.finReceived && !st.rstReceived {
+		st.sendStopSending(resetErrorFromIETF(code))
+	} else {
+		st.cancelRead(code)
+	}
+	s.signal()
 }
 
 func (st *Stream) CancelWrite(code uint64) {
@@ -89,29 +82,33 @@ func (st *Stream) CancelWrite(code uint64) {
 	st.resetWriteSide(resetErrorFromIETF(code))
 }
 
-// Observe the same write notification used by WaitForWriteDrain.
-func (st *Stream) testWriteNotification() <-chan struct{} {
+func (st *Stream) WriteErr() error {
 	s := st.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return waitChannel(&st.writeReady)
+	if err := st.writeError(); err != nil {
+		return err
+	}
+	return s.err
 }
 
-func (st *Stream) waitForTestWriteClose(ctx context.Context) error {
+func (st *Stream) waitForTestState(ctx context.Context, ready func() bool) error {
 	s := st.session
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
 	for {
 		s.mu.Lock()
-		if st.writeSideClosed || st.handleErr != nil || s.err != nil {
-			s.mu.Unlock()
+		ok := ready()
+		s.mu.Unlock()
+		if ok {
 			return nil
 		}
-		ready := waitChannel(&st.writeReady)
-		s.mu.Unlock()
 		select {
-		case <-ready:
 		case <-s.done:
+			return s.Err()
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-tick.C:
 		}
 	}
 }

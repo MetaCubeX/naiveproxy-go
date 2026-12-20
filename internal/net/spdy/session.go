@@ -5,6 +5,7 @@ package spdy
 
 import (
 	"context"
+	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
@@ -24,6 +25,7 @@ type StreamDelegate interface {
 type ClientStream interface {
 	base.StreamSocket
 	SetDelegate(StreamDelegate)
+	FailPendingRead(error)
 	SetPriority(Priority) error
 	SendRequestHeaders(*common.HttpHeaderBlock, bool) error
 	IsClosed() bool
@@ -31,15 +33,21 @@ type ClientStream interface {
 	ReadBufferEmpty() bool
 }
 
-// QUICClientStream exposes the handle queries needed by QuicProxyClientSocket
-// before authentication and before deciding whether to use fast open.
+// QUICClientStream is the QuicChromiumClientStream::Handle used by
+// QuicProxyClientSocket. A successful WriteStreamData accepts the whole body.
 type QUICClientStream interface {
-	base.StreamSocket
 	SetPriority(Priority) error
 	IsOpen() bool
 	HasBytesToRead() bool
 	WriteHeaders(*common.HttpHeaderBlock, bool) error
 	ReadInitialHeaders(HeadersCallback) (*common.HttpHeaderBlock, error)
+	ReadBody([]byte, func(int, error)) (int, error)
+	CancelReadBody()
+	WriteStreamData([]byte, bool, func(error)) error
+	CloseWrite() error
+	Close() error
+	LocalAddr() net.Addr
+	RemoteAddr() net.Addr
 }
 
 // Session creates one SpdyStreamRequest for each HTTP/2 proxy tunnel.

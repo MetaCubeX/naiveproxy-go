@@ -292,13 +292,17 @@ func TestRelayCloseWithPendingWrites(t *testing.T) {
 // boundary as Endpoint::Write in the reference driver.
 type relayEndpoint struct {
 	net.Conn
-	write  func([]byte) (int, error)
-	pushes int
+	write            func([]byte) (int, error)
+	pushes, accepted int
 }
 
 func (e *relayEndpoint) Write(b []byte) (int, error) {
 	e.pushes++
-	return e.write(b)
+	n, err := e.write(b)
+	if n > 0 && n <= len(b) {
+		e.accepted += n
+	}
+	return n, err
 }
 func (e *relayEndpoint) IsConnectedAndIdle() bool { return false }
 func (e *relayEndpoint) Close() error             { return nil }
@@ -315,7 +319,8 @@ func push(write func([]byte) (int, error), data []byte) (int, error) {
 	e := &relayEndpoint{write: write}
 	c := e.connection(time.Now)
 	defer c.Close()
-	return c.push(clientSide, serverSide, data)
+	c.push(clientSide, serverSide, data)
+	return e.accepted, c.errors[serverSide]
 }
 
 func TestRelayShortWriteCompletion(t *testing.T) {
@@ -403,8 +408,9 @@ func TestRelayYieldAfterTick(t *testing.T) {
 	c.yieldAfterTime[clientSide] = start.Add(http2.YieldAfterDuration)
 	for i, ns := range []int64{0, 1, 999, 1000} {
 		elapsed = int64(http2.YieldAfterDuration) + ns
-		if n, err := c.push(clientSide, serverSide, []byte("x")); n != 1 || err != nil {
-			t.Fatal(n, err)
+		c.push(clientSide, serverSide, []byte("x"))
+		if endpoint.accepted != i+1 || c.errors[serverSide] != nil {
+			t.Fatal(endpoint.accepted, c.errors[serverSide])
 		}
 		if got := c.bytesPassedWithoutYielding[clientSide]; int(got) != (i+1)%4 {
 			t.Fatalf("at deadline + %d ns, budget %d", ns, got)

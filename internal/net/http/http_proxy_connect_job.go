@@ -93,8 +93,7 @@ type httpProxyConnectJob struct {
 	socket.ConnectJob[proxyClientSocket]
 	params             httpProxySocketParams
 	nextState          httpProxyConnectState
-	nestedSocket       net.Conn
-	nestedSSLSocket    ssl.ClientSocket
+	nestedSocket       base.StreamSocket
 	transportSocket    proxyClientSocket
 	spdyStreamRequest  spdy.StreamRequest
 	quicSessionRequest *http3.SessionRequest
@@ -238,21 +237,17 @@ func (j *httpProxyConnectJob) doTransportConnectComplete(result error) error {
 		return fmt.Errorf("%w: %w", base.ERR_PROXY_CONNECTION_FAILED, result)
 	}
 
-	if j.nestedSocket == nil && j.nestedSSLSocket == nil {
+	if j.nestedSocket == nil {
 		return base.ERR_PROXY_CONNECTION_FAILED
 	}
 	nextProto := ""
-	if j.nestedSSLSocket != nil {
-		nextProto = j.nestedSSLSocket.NegotiatedProtocol()
+	if tls, ok := j.nestedSocket.(ssl.ClientSocket); ok {
+		nextProto = tls.NegotiatedProtocol()
 	}
 	j.state.EstablishingProxyTunnel()
 	if nextProto == "h2" {
 		j.nextState = jobSpdyProxyCreateStream
 	} else {
-		if j.nestedSSLSocket != nil {
-			j.nestedSocket = j.nestedSSLSocket
-			j.nestedSSLSocket = nil
-		}
 		if j.session.closed {
 			return net.ErrClosed
 		}
@@ -270,11 +265,7 @@ func (j *httpProxyConnectJob) doHTTPProxyConnect() error {
 	socket := newHTTPProxyClientSocket(j.nestedSocket, j.params.endpoint, j.params.proxyChain, j.params.proxyChainIndex, j.httpAuthController, j.session.ProxyDelegate)
 	j.transportSocket = socket
 	j.nestedSocket = nil
-	socket.runner = j.session.Runner
-	if stream, ok := socket.Conn.(*ssl.Conn); ok {
-		return socket.connect(stream, j.onIOComplete)
-	}
-	return socket.connect(base.HostStream{Conn: socket.Conn, Runner: socket.runner}, j.onIOComplete)
+	return socket.connect(j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doHTTPProxyConnectComplete(result error) error {
@@ -308,17 +299,18 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
 	spdySession := s.SpdySessionPool.FindAvailableSession(key)
 	// Another connection may have created the session during ALPN.
 	if spdySession != nil {
-		if j.nestedSSLSocket != nil {
-			ssl.Disconnect(s.Runner, j.nestedSSLSocket)
-			j.nestedSSLSocket = nil
+		if j.nestedSocket != nil {
+			_ = j.nestedSocket.Close()
+			j.nestedSocket = nil
 		}
 	} else {
-		if j.nestedSSLSocket == nil {
+		tls, ok := j.nestedSocket.(ssl.ClientSocket)
+		if !ok {
 			return base.ERR_CONNECTION_CLOSED
 		}
 		var err error
-		spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, j.nestedSSLSocket)
-		j.nestedSSLSocket = nil
+		spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, tls)
+		j.nestedSocket = nil
 		if err != nil {
 			return err
 		}

@@ -2,7 +2,6 @@ package http3
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -101,31 +100,29 @@ func TestCompletedPreambleHandle(t *testing.T) {
 	s.active = map[uint64]*Stream{st.ID(): st}
 	s.h3.ControlStreamVisitor = s
 	st.readEOF, st.writeClosed = true, true
-	checkProxyState(t, st, true, true)
+	checkStreamState(t, st, true, true)
 	if !s.h3.OnHttp3GoAway(4) || s.CanOpenStream() {
 		t.Fatal("first GOAWAY")
 	}
-	checkProxyState(t, st, true, true)
+	checkStreamState(t, st, true, true)
 	if !s.h3.OnHttp3GoAway(0) {
 		t.Fatal("second GOAWAY")
 	}
-	checkProxyState(t, st, false, false)
+	checkStreamState(t, st, false, false)
 
 	s = &Session{conn: new(core.Session), h3: newTestSpdySession(256 << 10)}
 	st = newTestClientStream(t, s)
 	s.active = map[uint64]*Stream{st.ID(): st}
 	s.h3.ControlStreamVisitor = s
 	st.readEOF, st.writeClosed = true, true
-	reset := make(chan struct{})
-	close(reset)
-	st.readReset = reset
+
 	st.onReadSideClosed()
-	checkProxyState(t, st, false, false)
+	checkStreamState(t, st, false, false)
 	st = newTestClientStream(t, s)
 	s.active[st.ID()] = st
 	s.err = net.ErrClosed
 	s.notifyAllStreamsOfError(s.err)
-	checkProxyState(t, st, false, false)
+	checkStreamState(t, st, false, false)
 }
 
 func TestDetachedHandleWrites(t *testing.T) {
@@ -137,11 +134,11 @@ func TestDetachedHandleWrites(t *testing.T) {
 	if err := st.WriteHeaders(new(common.HttpHeaderBlock), false); err != nil {
 		t.Fatal(err)
 	}
-	if response, err := st.ReadResponse(context.Background()); response != nil || err != st.err {
+	if response, err := st.ReadInitialHeaders(nil); response != nil || err != st.err {
 		t.Fatal(response, err)
 	}
-	if n, err := st.Write([]byte("data")); n != 0 || err != st.err {
-		t.Fatal(n, err)
+	if err := st.WriteStreamData([]byte("data"), false, nil); err != st.err {
+		t.Fatal(err)
 	}
 }
 
@@ -152,15 +149,12 @@ func TestDetachedSocketDoesNotCloseDecoder(t *testing.T) {
 			st := newTestClientStream(t, s)
 			s.active = map[uint64]*Stream{st.ID(): st}
 			st.onHTTP3GoAway(0)
-			// A transport reset can arrive while its decoder notification
-			// is still waiting for the session lock. The old proxy handle
+			// A transport reset can follow GOAWAY. The old proxy handle
 			// must not run OnClose on the detached stream.
 			st.writeClosed, st.readEOF = true, true
-			reset := make(chan struct{})
-			close(reset)
-			st.readReset = reset
+
 			if action == "read" {
-				if n, err := st.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				if n, err := st.ReadBody(make([]byte, 1), nil); n != 0 || err != st.err {
 					t.Fatal(n, err)
 				}
 			} else if err := st.Close(); err != nil {
@@ -183,33 +177,33 @@ func TestBodyCallbacksOnHandleDetach(t *testing.T) {
 	st.h3 = qh.NewSpdyStream(s.h3, 0, new(headerTransport), st)
 	st.h3.OnHeadersDecoded(qpack.QuicHeaderList{Headers: common.Headers{{Name: ":status", Value: "200"}}}, false)
 	st.handleReadResult(nil)
-	if _, err := st.ReadResponse(context.Background()); err != nil {
+	if _, err := st.ReadInitialHeaders(nil); err != nil {
 		t.Fatal(err)
 	}
 	// A notification can be spurious. It must neither complete the
 	// callback nor reissue ReadBody, which treats a reset as EOF.
 	buf := []byte{'x'}
-	if n, rv := st.onDataAvailable(buf); n != 0 || rv != base.ERR_IO_PENDING || buf[0] != 'x' {
-		t.Fatalf("spurious notification returned %d, %v, %q", n, rv, buf)
+	var calls int
+	if _, rv := st.ReadBody(buf, func(n int, rv error) {
+		if n != 0 || rv != base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED || st.readBodyBuffer != nil {
+			t.Errorf("body completion = %d, %v", n, rv)
+		}
+		calls++
+	}); rv != base.ERR_IO_PENDING {
+		t.Fatal(rv)
 	}
-	if n, rv := st.onReadComplete(1, nil); n != 1 || rv != nil {
-		t.Fatalf("attached completion returned %d, %v", n, rv)
-	}
+	st.onDataAvailable()
 	s.runPostedTasks()
-	waiting := st.waitChannel()
+	if calls != 0 || buf[0] != 'x' {
+		t.Fatal("spurious data notification completed the read")
+	}
 	st.onError(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
 	s.runPostedTasks()
-	select {
-	case <-waiting:
-	default:
+	if calls != 1 {
 		t.Fatal("detaching the handle did not run the pending callback")
-	}
-	if n, rv := st.onReadComplete(0, st.err); n != 0 || rv != io.EOF {
-		t.Fatalf("detached completion returned %d, %v", n, rv)
 	}
 	// The decoder remains alive for the mandatory QPACK acknowledgment.
 	// Neither a decoded trailer nor DATA may post a new handle callback.
-	late := st.waitChannel()
 	st.h3.OnDataFramePayload([]byte("late"))
 	st.OnBodyAvailable()
 	st.h3.OnHeadersDecoded(qpack.QuicHeaderList{Headers: common.Headers{{Name: "x-tail", Value: "1"}}}, false)
@@ -218,62 +212,60 @@ func TestBodyCallbacksOnHandleDetach(t *testing.T) {
 	}
 	st.OnHeadersUnblocked(nil)
 	s.runPostedTasks()
-	select {
-	case <-late:
+	if calls != 1 {
 		t.Fatal("decoder reawakened a detached handle")
-	default:
 	}
 }
 
 func TestPostedStreamCallbacks(t *testing.T) {
 	s := &Session{h3: newTestSpdySession(quicMaxHeaderListSize)}
+	var order string
 	open := func(id uint64) *Stream {
 		st := newTestClientStream(t, s)
 		st.h3 = qh.NewSpdyStream(s.h3, id, new(headerTransport), st)
-		if _, err := st.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+		onHeaders := func(response *common.HttpHeaderBlock, rv error) {
+			if id == 0 && rv == nil && response != nil {
+				order += "headers "
+			} else if id == 4 && rv == base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED {
+				order += "close "
+			} else {
+				t.Errorf("stream %d: %v %v", id, response, rv)
+			}
+		}
+		if _, err := st.ReadInitialHeaders(onHeaders); err != base.ERR_IO_PENDING {
 			t.Fatal("unexpected synchronous response")
 		}
 		return st
 	}
 	accepted, rejected := open(0), open(4)
-	bodyReady := accepted.waitChannel()
+	buf := make([]byte, 4)
+	if _, err := accepted.ReadBody(buf, func(n int, rv error) {
+		if n != 4 || rv != nil || string(buf) != "body" {
+			t.Errorf("body %d: %q %v", n, buf, rv)
+		}
+		order += "body"
+	}); err != base.ERR_IO_PENDING {
+		t.Fatal(err)
+	}
 	for _, st := range []*Stream{accepted, rejected} {
 		st.h3.OnHeadersDecoded(qpack.QuicHeaderList{Headers: common.Headers{{Name: ":status", Value: "200"}}}, false)
 		st.h3.OnDataFramePayload([]byte("body"))
 		st.handleReadResult(nil)
 	}
 	rejected.onError(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
-	if response, err := rejected.ReadInitialHeaders(nil); response != nil || err != base.ERR_IO_PENDING {
-		t.Fatalf("rechecking a pending read bypassed InvokeCallbacksOnClose: %v, %v", response, err)
-	}
-	// This is already posted when DeliverInitialHeaders queues the body
-	// notification. It must run first, after the initial header and close.
-	rejected.postTask(func(*Stream) {
-		if !accepted.headersDelivered || rejected.headersDelivered || rejected.responseErr != rejected.err {
-			t.Fatal("posted responses ran out of order")
-		}
-		select {
-		case <-bodyReady:
-			t.Fatal("nested body notification ran before an earlier task")
-		default:
-		}
-	})
-	if !accepted.readHeadersPending || !rejected.readHeadersPending {
+	// DeliverInitialHeaders posts the body notification after this marker.
+	s.runner.PostTask(func() { order += "marker " })
+	if order != "" || accepted.readHeadersCallback == nil || rejected.readHeadersCallback == nil {
 		t.Fatal("read completed before dispatching posted callbacks")
 	}
 	s.runPostedTasks()
-	select {
-	case <-bodyReady:
-	default:
-		t.Fatal("header delivery did not resume queued body")
+	if order != "headers close marker body" || !accepted.headersDelivered || rejected.headersDelivered {
+		t.Fatalf("callback order %q", order)
 	}
-	if s.pendingTasks() != 0 {
-		t.Fatal("tasks left pending")
-	}
-
 }
 
 type headerTransport struct {
+	session *Session
 	fin     bool
 	resets  []uint64
 	decoder []byte
@@ -284,9 +276,9 @@ func (*headerTransport) MarkConsumed(uint64)               {}
 func (s *headerTransport) ReadState() core.StreamReadState {
 	return core.StreamReadState{SequencerClosed: s.fin, FinReceived: s.fin}
 }
-func (s *headerTransport) ResetWithError(code uint64, maybeBundle func()) {
-	if len(s.resets) == 0 {
-		maybeBundle()
+func (s *headerTransport) ResetWithError(code uint64) {
+	if len(s.resets) == 0 && s.session != nil {
+		s.session.MaybeBundleOpportunistically()
 	}
 	s.resets = append(s.resets, code)
 }
@@ -321,12 +313,12 @@ func TestInitialHeaderResetOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Session{h3: newTestSpdySession(quicMaxHeaderListSize)}
-			transport := &headerTransport{fin: tc.fin}
+			transport := &headerTransport{session: s, fin: tc.fin}
 			s.h3.Decoder.SetStreamSenderDelegate(qpack.NewSendStream(transport, qh.QpackDecoderStream))
 			st := newTestClientStream(t, s)
 			st.h3 = qh.NewSpdyStream(s.h3, 4, transport, st)
 			st.h3.OnHeadersDecoded(qpack.QuicHeaderList{Headers: tc.fields}, tc.tooBig)
-			if s.pendingTasks() != 0 || st.response != nil || st.h3.ResetCode != tc.first ||
+			if s.pendingTasks() != 0 || st.headersDelivered || st.h3.ResetCode != tc.first ||
 				len(transport.resets) != tc.count || transport.resets[0] != tc.first {
 				t.Fatalf("reset %#x, calls %x, notifications %d", st.h3.ResetCode, transport.resets, s.pendingTasks())
 			}
@@ -384,20 +376,22 @@ func TestInitialResponseHeaders(t *testing.T) {
 			}
 			emit(tt.first)
 			if tt.reset {
-				if st.h3.ResetCode != qh.BadApplicationPayload || st.response != nil {
-					t.Fatalf("reset %#x response %+v", st.h3.ResetCode, st.response)
+				if st.h3.ResetCode != qh.BadApplicationPayload || st.initialHeaders != nil {
+					t.Fatalf("reset %#x response %+v", st.h3.ResetCode, st.initialHeaders)
 				}
 				return
 			}
 			if st.h3.ResetCode != 0 || st.h3.FinishedReadingHeaders() == tt.interim {
 				t.Fatalf("stream %+v", st.h3)
 			}
-			r, err := st.ReadInitialHeaders(nil)
+			var r *common.HttpHeaderBlock
+			var err error
+			r, err = st.ReadInitialHeaders(func(h *common.HttpHeaderBlock, rv error) { r, err = h, rv })
 			if tt.response == 0 {
 				if err != base.ERR_IO_PENDING || r != nil {
 					t.Fatalf("expected pending read, got %+v %v", r, err)
 				}
-			} else if err != nil || (headerblock.Get(headerblock.Consolidated(r), ":status") != strconv.Itoa(tt.response) || r != st.response) {
+			} else if err != nil || (headerblock.Get(headerblock.Consolidated(r), ":status") != strconv.Itoa(tt.response)) {
 				t.Fatalf("response %+v %v", r, err)
 			}
 			if tt.interim {
@@ -408,7 +402,7 @@ func TestInitialResponseHeaders(t *testing.T) {
 				if tt.response != 0 {
 					want = tt.response
 				}
-				if r, err = st.ReadInitialHeaders(nil); err != nil || headerblock.Get(headerblock.Consolidated(r), ":status") != strconv.Itoa(want) || !st.h3.FinishedReadingHeaders() {
+				if err != nil || headerblock.Get(headerblock.Consolidated(r), ":status") != strconv.Itoa(want) || !st.h3.FinishedReadingHeaders() {
 					t.Fatalf("final response %+v %v", r, err)
 				}
 			}
@@ -487,12 +481,14 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 		for _, withHints := range []bool{false, true} {
 			s := &Session{h3: newTestSpdySession(quicMaxHeaderListSize)}
 			st := newTestClientStream(t, s)
-			if st.readHeadersPending {
+			if st.readHeadersCallback != nil {
 				t.Fatal("headers requested before ReadInitialHeaders")
 			}
 			st.h3 = qh.NewSpdyStream(s.h3, 4, new(headerTransport), st)
+			var response *common.HttpHeaderBlock
+			var err error
 			if pending {
-				if r, err := st.ReadInitialHeaders(nil); r != nil || err != base.ERR_IO_PENDING || !st.readHeadersPending {
+				if r, err := st.ReadInitialHeaders(func(h *common.HttpHeaderBlock, rv error) { response, err = h, rv }); r != nil || err != base.ERR_IO_PENDING || st.readHeadersCallback == nil {
 					t.Fatalf("read did not enter pending state: %v, %v", r, err)
 				}
 			}
@@ -501,11 +497,11 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 					{Name: ":status", Value: code},
 					{Name: "x-sequence", Value: marker},
 				}}, false)
-				if code == "200" && !withHints && st.response != nil {
+				if code == "200" && !withHints && response != nil {
 					t.Fatal("final response delivered inside the decoder")
 				}
 				st.handleReadResult(nil)
-				if code == "200" && !withHints && st.response != nil {
+				if code == "200" && !withHints && response != nil {
 					t.Fatal("final response delivered before yielding to the task runner")
 				}
 				s.runPostedTasks()
@@ -516,11 +512,13 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 				emit("103", "second")
 			}
 			emit("200", "final")
-			if !pending && st.response != nil {
+			if !pending && response != nil {
 				t.Fatal("unrequested headers were delivered")
 			}
-			response, err := st.ReadInitialHeaders(nil)
-			if err != nil || st.readHeadersPending || st.headersDelivered == withHints {
+			if !pending {
+				response, err = st.ReadInitialHeaders(nil)
+			}
+			if err != nil || st.readHeadersCallback != nil || st.headersDelivered == withHints {
 				t.Fatalf("pending %v hints %v response %+v, error %v", pending, withHints, response, err)
 			}
 			if withHints {
@@ -532,8 +530,13 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 			} else if headerblock.Get(headerblock.Consolidated(response), ":status") != "200" || headerblock.Get(headerblock.Consolidated(response), "x-sequence") != "final" {
 				t.Fatal("missing final response")
 			}
-			if again, err := st.ReadInitialHeaders(nil); again != response || err != nil {
-				t.Fatal("proxy issued a second ReadInitialHeaders")
+			if withHints {
+				for _, marker := range []string{"second", "final"} {
+					next, rv := st.ReadInitialHeaders(nil)
+					if rv != nil || headerblock.Get(headerblock.Consolidated(next), "x-sequence") != marker {
+						t.Fatalf("expected %s, got %v, %v", marker, next, rv)
+					}
+				}
 			}
 		}
 	}
@@ -543,25 +546,30 @@ func TestDeliverEmptyInitialHeaders(t *testing.T) {
 	for _, pending := range []bool{false, true} {
 		s := &Session{h3: newTestSpdySession(quicMaxHeaderListSize)}
 		st := newTestClientStream(t, s)
+		var calls int
+		var err error
 		if pending {
-			if _, err := st.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+			if _, rv := st.ReadInitialHeaders(func(_ *common.HttpHeaderBlock, rv error) { calls++; err = rv }); rv != base.ERR_IO_PENDING {
 				t.Fatal("empty request unexpectedly completed")
 			}
 		}
 		st.initialHeadersArrived = true
 		st.initialHeaders = new(common.HttpHeaderBlock)
-		st.postTask((*Stream).notifyHandleOfInitialHeadersAvailable)
+		s.runner.PostTask(st.notifyHandleOfInitialHeadersAvailable)
 		s.runPostedTasks()
 		if s.pendingTasks() != 0 || st.headersDelivered != pending {
 			t.Fatalf("remaining notifications %d, delivered %v", s.pendingTasks(), st.headersDelivered)
 		}
-		for i := 0; i < 2; i++ {
-			if response, err := st.ReadInitialHeaders(nil); err != base.ERR_INVALID_RESPONSE || response != nil || !st.headersDelivered {
-				t.Fatalf("read %d with pending=%v returned %v %v", i, pending, response, err)
-			}
+		if !pending {
+			_, err = st.ReadInitialHeaders(nil)
 		}
-		// A later close must not re-run the completed callback.
+		if err != base.ERR_INVALID_RESPONSE || !st.headersDelivered {
+			t.Fatalf("read with pending=%v returned %v", pending, err)
+		}
 		st.invokeCallbacksOnClose()
+		if pending && calls != 1 {
+			t.Fatalf("callbacks %d", calls)
+		}
 	}
 }
 
@@ -579,11 +587,32 @@ func TestStreamRequestStates(t *testing.T) {
 	if err := request.doWaitForConfirmationComplete(nil); err != nil || request.nextState != stateRequestStream {
 		t.Fatalf("confirmed request: %v %v", err, request.nextState)
 	}
-	stream := new(quicProxyClientSocket)
+	stream := new(streamHandle)
 	request.stream = stream
 	request.nextState = stateRequestStreamComplete
 	if err := request.doLoop(nil); err != nil || request.nextState != stateNone || request.releaseStream() != stream || request.stream != nil {
 		t.Fatal("completed stream was not released exactly once")
+	}
+}
+
+func TestStreamRequestFailureIsPosted(t *testing.T) {
+	s := &Session{conn: new(core.Session), runner: &manualRunner{}}
+	for _, cancel := range []bool{true, false} {
+		h := s.createHandle()
+		var result error
+		r := &streamRequest{session: h, callback: func(err error) { result = err }}
+		h.streamRequest = r
+		r.OnRequestCompleteFailure(base.ERR_CONNECTION_CLOSED)
+		if result != nil || s.pendingTasks() != 1 {
+			t.Fatal("failure reentered the closing session")
+		}
+		if cancel {
+			h.CancelRequest()
+		}
+		s.runPostedTasks()
+		if cancel && result != nil || !cancel && result != base.ERR_CONNECTION_CLOSED {
+			t.Fatalf("cancel %t: request completed with %v", cancel, result)
+		}
 	}
 }
 
@@ -660,7 +689,7 @@ func TestHandleReadStateAtDetach(t *testing.T) {
 		if finBefore {
 			want = io.EOF
 		}
-		if n, err := st.readBody([]byte{0}); n != 0 || err != want {
+		if n, err := st.ReadBody([]byte{0}, nil); n != 0 || err != want {
 			t.Errorf("FIN before detaching %t: ReadBody = %d, %v, want %v", finBefore, n, err, want)
 		}
 	}

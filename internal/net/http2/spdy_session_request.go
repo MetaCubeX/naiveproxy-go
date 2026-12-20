@@ -20,8 +20,6 @@ type streamRequest struct {
 
 func (r *streamRequest) StartRequest(ctx context.Context, priority spdy.Priority, callback func(error)) error {
 	session := r.session
-	session.mu.Lock()
-	defer session.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		r.reset()
 		return err
@@ -46,8 +44,6 @@ func (r *streamRequest) StartRequest(ctx context.Context, priority spdy.Priority
 
 func (r *streamRequest) CancelRequest() {
 	if s := r.session; s != nil {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		s.cancelStreamRequest(r)
 	}
 	// A posted CompleteStreamRequest observes the cleared session in place
@@ -62,23 +58,19 @@ func (r *streamRequest) ReleaseStream() spdy.ClientStream {
 }
 
 func (r *streamRequest) onRequestCompleteSuccess(stream *Stream) {
-	s, callback := r.session, r.callback
+	callback := r.callback
 	r.reset()
 	r.stream = stream
 	if callback != nil {
-		s.mu.Unlock()
 		callback(nil)
-		s.mu.Lock()
 	}
 }
 
 func (r *streamRequest) onRequestCompleteFailure(rv error) {
-	s, callback := r.session, r.callback
+	callback := r.callback
 	r.reset()
 	if callback != nil {
-		s.mu.Unlock()
 		callback(rv)
-		s.mu.Lock()
 	}
 }
 

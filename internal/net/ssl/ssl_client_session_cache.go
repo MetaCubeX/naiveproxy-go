@@ -5,9 +5,6 @@
 package ssl
 
 import (
-	"sync"
-	"time"
-
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -67,9 +64,9 @@ func (e *sessionEntry) expireSessions(now int64) bool {
 	return false
 }
 
+// All sockets sharing this cache run on the same network sequence.
 type clientSessionCache struct {
-	mu                sync.Mutex
-	generation        uint64
+	generationNumber  uint64
 	cache             *base.LRUCache[sessionKey, sessionEntry]
 	lookupsSinceFlush int
 }
@@ -78,9 +75,7 @@ func newClientSessionCache() *clientSessionCache {
 	return &clientSessionCache{cache: base.NewLRUCache[sessionKey, sessionEntry](maxEntries)}
 }
 
-func (c *clientSessionCache) lookup(key sessionKey) (*bssl.Session, uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *clientSessionCache) lookup(key sessionKey) *bssl.Session {
 	c.lookupsSinceFlush++
 	if c.lookupsSinceFlush >= expirationCheckCount {
 		c.lookupsSinceFlush = 0
@@ -88,9 +83,9 @@ func (c *clientSessionCache) lookup(key sessionKey) (*bssl.Session, uint64) {
 	}
 	iter := c.cache.Get(key)
 	if iter == nil {
-		return nil, c.generation
+		return nil
 	}
-	now := time.Now().Unix()
+	now := base.TimeNow().Unix()
 	s := iter.Value.pop()
 	if iter.Value.expireSessions(now) {
 		c.cache.Erase(iter)
@@ -98,13 +93,11 @@ func (c *clientSessionCache) lookup(key sessionKey) (*bssl.Session, uint64) {
 	if isExpired(s, now) {
 		s = nil
 	}
-	return s, c.generation
+	return s
 }
 
-func (c *clientSessionCache) insert(generation uint64, key sessionKey, s *bssl.Session) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if generation != c.generation {
+func (c *clientSessionCache) insert(generationNumber uint64, key sessionKey, s *bssl.Session) {
+	if generationNumber != c.generationNumber {
 		return
 	}
 	iter := c.cache.Get(key)
@@ -118,14 +111,12 @@ func (c *clientSessionCache) insert(generation uint64, key sessionKey, s *bssl.S
 }
 
 func (c *clientSessionCache) flush() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.generation++
+	c.generationNumber++
 	c.cache.Clear()
 }
 
 func (c *clientSessionCache) flushExpiredSessions() {
-	now := time.Now().Unix()
+	now := base.TimeNow().Unix()
 	for iter := c.cache.Begin(); iter != nil; {
 		if iter.Value.expireSessions(now) {
 			iter = c.cache.Erase(iter)

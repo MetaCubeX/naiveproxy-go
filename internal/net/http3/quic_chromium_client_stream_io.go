@@ -5,99 +5,72 @@
 package http3
 
 import (
+	"net"
+
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
+	qh "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/http"
 )
 
-// The proxy holds one stream handle. Its lifetime ends when OnError or
-// OnClose detaches it, independently of stream and session read callbacks.
-func (c *quicProxyClientSocket) IsOpen() bool {
-	c.owner.mu.Lock()
-	defer c.owner.mu.Unlock()
-	return c.isOpen()
-}
+func (h *streamHandle) LocalAddr() net.Addr  { return h.transport.LocalAddr() }
+func (h *streamHandle) RemoteAddr() net.Addr { return h.transport.RemoteAddr() }
 
-func (c *quicProxyClientSocket) HasBytesToRead() bool {
-	c.owner.mu.Lock()
-	defer c.owner.mu.Unlock()
-	return c.hasBytesToRead()
-}
-
-func (c *quicProxyClientSocket) SetPriority(priority spdy.Priority) error {
+func (h *streamHandle) SetPriority(priority spdy.Priority) error {
 	if !priority.Valid() {
 		return base.ERR_INVALID_ARGUMENT
 	}
-	s := c.owner
-	s.mu.Lock()
-	defer s.finishCallbacks()
-	return c.setPriority(core.HttpStreamPriority{Urgency: int32(priority.QuicPriority()), Incremental: spdy.DefaultPriorityIncremental})
+	if h.stream != nil {
+		defer h.stream.session.finishCallbacks()
+	}
+	return h.setPriority(core.HttpStreamPriority{Urgency: int32(priority.QuicPriority()), Incremental: spdy.DefaultPriorityIncremental})
 }
 
-func (c *quicProxyClientSocket) WriteHeaders(headers *common.HttpHeaderBlock, endStream bool) error {
-	s := c.owner
-	s.mu.Lock()
-	defer s.finishCallbacks()
-	return c.streamHandle.writeHeaders(headers, endStream)
+// A refused Fast Open read returns its borrowed buffer to the relay.
+// The owner can disconnect from the read callback, leaving writes intact
+// until then.
+func (h *streamHandle) CancelReadBody() {
+	h.readBodyCallback, h.readBodyBuffer = nil, nil
 }
 
-// The owner remains valid after Handle::OnError detaches the live stream.
-func (h *streamHandle) ReadInitialHeaders(done spdy.HeadersCallback) (*common.HttpHeaderBlock, error) {
-	h.owner.mu.Lock()
-	defer h.owner.mu.Unlock()
-	if h.response != nil || h.responseErr != nil {
-		return h.response, h.responseErr
+// Disconnect drops callbacks even when OnError has already posted a task.
+func (h *streamHandle) Close() error {
+	h.readHeadersCallback = nil
+	h.CancelReadBody()
+	h.writeCallback = nil
+	if st := h.stream; st != nil {
+		defer st.session.finishCallbacks()
+		h.reset(net.ErrClosed, qh.StreamCancelled)
 	}
-	if h.readHeadersPending {
-		if h.headersReceived == nil {
-			h.headersReceived = done
-		}
-		return nil, base.ERR_IO_PENDING
-	}
-	headers, rv := h.readInitialHeaders()
-	if rv == base.ERR_IO_PENDING {
-		h.headersReceived = done
-	} else {
-		h.response, h.responseErr = headers, rv
-	}
-	return headers, rv
+	return nil
 }
 
-func (h *streamHandle) completeReadHeaders(response *common.HttpHeaderBlock, err error) {
-	h.readHeadersPending = false
-	h.response, h.responseErr = response, err
-	if done := h.headersReceived; done != nil {
-		h.headersReceived = nil
-		h.owner.mu.Unlock()
-		done(response, err)
-		h.owner.mu.Lock()
+func (h *streamHandle) CloseWrite() error {
+	st := h.stream
+	if st == nil {
+		return h.err
 	}
-}
-
-// The packet loop can assign the stream ID before the HTTP/3 caller
-// takes the session lock. Reconcile GOAWAY before delivering early data.
-func (st *Stream) attachProxyHandle() {
-	st.readReset = st.raw.ReadReset()
-	ready := st.raw.AttachProxyHandle(st.onTransportDataAvailable)
-	if st.session.h3.GoAwayReceived {
-		st.onHTTP3GoAway(st.session.h3.LastReceivedGoAwayID)
+	if st.writeClosed {
+		return nil
 	}
-	if ready {
-		st.processRead()
+	if err := st.raw.CloseWrite(); err != nil {
+		return protocolError(err)
 	}
+	st.writeClosed = true
+	if st.readEOF && st.raw.ReadState().Reset {
+		st.onClose()
+	}
+	return nil
 }
 
 // QPACK can resume the stream from within its encoder-stream callback.
-// OnHeadersDecoded already ran OnDataAvailable under the session lock.
+// OnHeadersDecoded already ran OnDataAvailable on this sequence.
 func (st *Stream) OnHeadersUnblocked(err error) {
 	st.handleReadResult(err)
 }
 
 func (st *Stream) onTransportDataAvailable() error {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
 	}
@@ -106,13 +79,4 @@ func (st *Stream) onTransportDataAvailable() error {
 	}
 	st.processRead()
 	return s.receiveStreamError()
-}
-
-func (st *Stream) readSideReset() bool {
-	select {
-	case <-st.readReset:
-		return true
-	default:
-		return false
-	}
 }

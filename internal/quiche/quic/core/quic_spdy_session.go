@@ -53,10 +53,8 @@ func (s *Session) processReadUnidirectionalPendingStream(pending *pendingStream)
 		return stream, nil
 	}
 
-	s.flusher.bundleControl = s.maybeBundleOpportunistically
 	s.maybeSendStopSendingFrame(pending.id, resetErrorFromInternal(rStreamStreamCreationError))
 	pending.stopReading()
-	s.flusher.bundleControl = nil
 	return nil, s.err
 }
 
@@ -94,13 +92,11 @@ func (s *Session) packetForBundledData() *packetBuilder {
 }
 
 // Use the same packet scope for a peer reset, a local reset and a
-// receive-window update. Clear the visitor before it can reenter us.
+// receive-window update. QPACK clears its buffer before reentering us.
 func (s *Session) bundleControlFrame() {
-	maybeBundle := s.flusher.bundleControl
-	s.flusher.bundleControl = nil
 	priorWrites := len(s.flusher.direct)
 	s.flusher.depth++
-	maybeBundle()
+	s.maybeBundleOpportunistically()
 	s.flusher.depth--
 	if s.framer.isProcessingPacket {
 		s.takeWriteCompletion()

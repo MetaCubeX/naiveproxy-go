@@ -25,11 +25,13 @@ func TestCloseIdleWithPendingRequest(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	request := s.NewStreamRequest()
-	if rv := request.StartRequest(ctx, spdy.DefaultPriority, func(err error) { done <- err }); rv != base.ERR_IO_PENDING {
+	var rv error
+	s.call(func() { rv = request.StartRequest(ctx, spdy.DefaultPriority, func(err error) { done <- err }) })
+	if rv != base.ERR_IO_PENDING {
 		t.Fatalf("stream request returned %v", rv)
 	}
-	s.pool.CloseCurrentIdleSessions()
-	s.pool.CloseCurrentIdleSessions()
+	s.call(s.pool.CloseCurrentIdleSessions)
+	s.call(s.pool.CloseCurrentIdleSessions)
 	if s.CanOpenStream() {
 		t.Fatal("pending stream should not prevent idle drain")
 	}
@@ -42,7 +44,7 @@ func TestCloseIdleWithPendingRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	active.pool.CloseCurrentIdleSessions()
+	active.call(active.pool.CloseCurrentIdleSessions)
 	if !active.CanOpenStream() {
 		t.Fatal("created stream was treated as idle")
 	}
@@ -81,15 +83,17 @@ func TestPostInsertionChecks(t *testing.T) {
 	} {
 		client, peer := net.Pipe()
 		checked := false
-		socket := &checkingSocket{SSLClientSocket: testutil.SSLClientSocket{Conn: client, ALPS: tc.alps}, securityCheck: func() int {
+		socket := &checkingSocket{SSLClientSocket: testutil.SSLClientSocket{Runner: pool.runner, Conn: client, ALPS: tc.alps}, securityCheck: func() int {
 			checked = true
 			current := pool.getCurrentSessions()
 			if len(current) != 1 || pool.FindAvailableSession(key) != current[0] {
-				t.Fatal("transport check ran before insertion")
+				t.Error("transport check ran before insertion")
 			}
 			return tc.status
 		}}
-		entry, err := pool.CreateAvailableSessionFromSocket(key, socket)
+		var entry spdy.Session
+		var err error
+		pool.runner.Call(func() { entry, err = pool.CreateAvailableSessionFromSocket(key, socket) })
 		if socket.readSettings != (tc.want != base.ERR_HTTP2_INADEQUATE_TRANSPORT_SECURITY) {
 			t.Fatalf("status %#x: ALPS read=%t", tc.status, socket.readSettings)
 		}
@@ -112,7 +116,7 @@ func TestPostInsertionChecks(t *testing.T) {
 			if entry == nil || pool.FindAvailableSession(key) != entry {
 				t.Fatal("retry lost session")
 			}
-			pool.CloseAllSessions()
+			pool.runner.Call(pool.CloseAllSessions)
 		}
 		_ = peer.Close()
 	}
@@ -120,14 +124,18 @@ func TestPostInsertionChecks(t *testing.T) {
 
 func TestAlpsSettingCanDrainInsertedSession(t *testing.T) {
 	pool := testSessionPool(t, serverproperties.NewServerProperties())
-	defer pool.CloseAllSessions()
+	defer pool.runner.Call(pool.CloseAllSessions)
 	client, peer := net.Pipe()
 	defer peer.Close()
 	var framer wire.Framer
 	// The decoder accepts the SETTINGS frame. HandleSetting rejects its
 	// value and drains the session, but ParseAlps still returns OK.
 	alps := framer.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{wire.EnableConnectProtocol: 2}})
-	session, err := pool.CreateAvailableSessionFromSocket(SessionKey{}, &testutil.SSLClientSocket{Conn: client, ALPS: alps})
+	var session spdy.Session
+	var err error
+	pool.runner.Call(func() {
+		session, err = pool.CreateAvailableSessionFromSocket(SessionKey{}, &testutil.SSLClientSocket{Runner: pool.runner, Conn: client, ALPS: alps})
+	})
 	if err != nil || session == nil || pool.FindAvailableSession(SessionKey{}) != nil {
 		t.Fatalf("insertion returned %v, %v", session, err)
 	}
@@ -150,7 +158,7 @@ func TestCanceledStreamRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.pool.CloseCurrentIdleSessions()
+	s.call(s.pool.CloseCurrentIdleSessions)
 	if s.CanOpenStream() {
 		t.Fatal("canceled requests kept an idle session alive")
 	}
@@ -172,7 +180,11 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 		}
 
 		client, nextPeer := net.Pipe()
-		next, err := pool.CreateAvailableSessionFromSocket(key, &testutil.SSLClientSocket{Conn: client})
+		var next spdy.Session
+		var err error
+		pool.runner.Call(func() {
+			next, err = pool.CreateAvailableSessionFromSocket(key, &testutil.SSLClientSocket{Runner: pool.runner, Conn: client})
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,7 +192,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 			t.Fatal("replacement failed to coexist with draining session")
 		}
 		if shutdown {
-			pool.CloseAllSessions()
+			pool.runner.Call(pool.CloseAllSessions)
 			if pool.FindAvailableSession(key) != nil || old.CanOpenStream() || next.(*Session).CanOpenStream() {
 				t.Fatal("pool shutdown missed a session")
 			}
@@ -200,7 +212,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 			if pool.FindAvailableSession(key) != next || len(pool.getCurrentSessions()) != 1 {
 				t.Fatal("old writer removed replacement or retained old session")
 			}
-			pool.CloseAllSessions()
+			pool.runner.Call(pool.CloseAllSessions)
 		}
 		_ = first.Close()
 		_ = rejected.Close()

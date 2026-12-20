@@ -5,7 +5,66 @@
 
 package naive
 
-import "context"
+import (
+	"context"
+	"io"
+
+	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
+)
+
+// The socket is a Go Reader. When it supplies a prefix and an error
+// together, deliver the error on the next SourceStream read.
+type preambleGetterSourceStream struct {
+	socket           netbase.AsyncStream
+	pendingReadError error
+	dest             []byte
+	callback         func(int, error)
+}
+
+func (s *preambleGetterSourceStream) ReadData(dest []byte, callback func(int, error)) (int, error) {
+	if len(dest) == 0 {
+		return 0, nil
+	}
+	if err := s.pendingReadError; err != nil {
+		s.pendingReadError = nil
+		return s.readResult(0, err)
+	}
+	for {
+		n, err := s.socket.ReadAsync(dest, s.onReadComplete)
+		if err == netbase.ERR_IO_PENDING {
+			s.dest, s.callback = dest, callback
+			return 0, err
+		}
+		if n != 0 || err != nil {
+			return s.readResult(n, err)
+		}
+	}
+}
+
+func (s *preambleGetterSourceStream) onReadComplete(n int, err error) {
+	dest, callback := s.dest, s.callback
+	s.dest, s.callback = nil, nil
+	// A Go Reader may report no progress before the first bytes.
+	if n == 0 && err == nil {
+		n, err = s.ReadData(dest, callback)
+		if err != netbase.ERR_IO_PENDING {
+			callback(n, err)
+		}
+		return
+	}
+	callback(s.readResult(n, err))
+}
+
+func (s *preambleGetterSourceStream) readResult(n int, err error) (int, error) {
+	if n > 0 {
+		s.pendingReadError = err
+		return n, nil
+	}
+	if err == io.EOF {
+		return 0, nil
+	}
+	return 0, err
+}
 
 // The callback, read buffer and handle belong to one invocation of Start.
 // A replacement invalidates outstanding host completions through its context.

@@ -52,9 +52,11 @@ python -m tools mihomo "$MIHOMO" --smoke
 
 The [test runner](mihomo/build.py) copies Mihomo's `go.mod` and `go.sum`
 to a temporary directory and selects this library checkout for the test
-build. It checks the outbound dependency path, then runs the adapter tests.
-The command leaves Mihomo's module files and Go workspace untouched. The
-two repositories can be anywhere on disk.
+build. It checks the outbound dependency path, then runs Mihomo's
+`TestInboundNaive_` tests in `listener/inbound`. These pair the outbound
+with a local Naive listener over HTTP, HTTP/2 and QUIC, including ECH
+and UDP over TCP. The command leaves Mihomo's module files and Go workspace
+untouched. The two repositories can be anywhere on disk.
 
 [Smoke tests](mihomo/smoke.py) send traffic through a loopback SOCKS
 listener and two authenticated HTTP nodes sharing an address. The tests

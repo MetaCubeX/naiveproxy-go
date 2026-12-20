@@ -52,8 +52,8 @@ func (r *SingleThreadTaskRunner) WatchCancellation(ctx context.Context, callback
 	return func() { close(stop) }
 }
 
-// RunBlocking is called by a task for host cleanup that may block. Close
-// joins these workers after the last task has left the sequence.
+// RunBlocking moves blocking cleanup and certificate verification off the
+// sequence. Close joins these workers after the last task has returned.
 func (r *SingleThreadTaskRunner) RunBlocking(f func()) {
 	r.workers.Add(1)
 	go func() {

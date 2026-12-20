@@ -9,9 +9,8 @@ import (
 	"time"
 )
 
-// Stream exposes the read/write sides of one IETF QUIC stream. The session
-// mutex synchronizes it with packet processing. Waiting writers do not hold
-// that mutex and cannot obstruct delivery of peer flow control updates.
+// Stream exposes one IETF QUIC stream. HTTP/3 receives decoder and write
+// callbacks on the same network sequence as packet processing.
 type Stream struct {
 	sequencer       streamSequencer
 	session         *Session
@@ -49,7 +48,7 @@ type Stream struct {
 	directWrite     bool
 	onDataAvailable func() error
 	proxyHandle     bool
-	writeCallback   writeCallbackState
+	handleCanWrite  func()
 	streamIO
 }
 
@@ -276,13 +275,8 @@ func (st *Stream) onStreamFrame(f quicFrame) error {
 		}
 		return nil
 	}
-	// A reader may be waiting for FIN with unconsumed views.
-	bufferedFIN := f.fin && st.pendingConsumed != 0 && st.sequencer.numBytesConsumed()+st.pendingConsumed == st.sequencer.closeOffset
 	if dataAvailable && st.onDataAvailable != nil {
 		return st.notifyDataAvailable()
-	}
-	if dataAvailable || bufferedFIN {
-		signalChannel(&st.readReady)
 	}
 	return nil
 }
@@ -299,9 +293,7 @@ func (st *Stream) onStopSending(code resetStreamError) error {
 	}
 	st.streamError = code
 	notifyClose := st.readSideClosed && !st.writeSideClosed
-	st.session.flusher.bundleControl = st.session.maybeBundleOpportunistically
 	st.maybeSendRSTStream(code, true)
-	st.session.flusher.bundleControl = nil
 	if st.session.err != nil {
 		return st.session.err
 	}
@@ -351,10 +343,7 @@ func (st *Stream) onStreamReset(f quicFrame) error {
 
 	st.streamError = f.resetStreamError()
 	st.readErr = &StreamError{ID: st.ID(), Code: f.value, Remote: true}
-	st.notifyReadReset()
-	s.flusher.bundleControl = s.maybeBundleOpportunistically
 	st.closeReadSide()
-	s.flusher.bundleControl = nil
 	if st.onDataAvailable != nil && s.err == nil {
 		return st.notifyDataAvailable()
 	}
@@ -396,10 +385,9 @@ func (st *Stream) releaseTransportState() {
 	st.unackedFrameHeadersOffsets = nil
 	st.ackListener = nil
 	st.onDataAvailable = nil
+	st.handleCanWrite = nil
 	st.directWrite = false
 	st.finOutstanding, st.finLost = false, false
-	signalChannel(&st.readReady)
-	st.notifyWriteReady()
 }
 
 func (st *Stream) resetWithError(code resetStreamError) {
@@ -436,7 +424,6 @@ func (st *Stream) sendStopSending(code resetStreamError) {
 
 func (st *Stream) cancelRead(code uint64) {
 	st.readErr = &StreamError{ID: st.ID(), Code: code}
-	st.notifyReadReset()
 	st.closeReadSide()
 }
 
@@ -451,10 +438,7 @@ func (st *Stream) closeReadSide() {
 	st.readSideClosed = true
 	st.pendingConsumed = 0
 	st.sequencer.releaseBuffer()
-	signalChannel(&st.readReady)
 	if st.writeSideClosed {
-		// A STOP_SENDING may have left the handle's write callback pending.
-		st.notifyWriteReady()
 		st.session.onStreamClosed(st.id)
 		st.onClose()
 	}
@@ -465,7 +449,6 @@ func (st *Stream) closeWriteSide() {
 		return
 	}
 	st.writeSideClosed = true
-	st.notifyWriteReady()
 	if st.readSideClosed {
 		st.session.onStreamClosed(st.id)
 		st.onClose()

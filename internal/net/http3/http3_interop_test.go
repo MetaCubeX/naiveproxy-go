@@ -151,7 +151,7 @@ func (p *peer) connect(s *Session, index int) (testutil.Stream, error) {
 		return nil, err
 	}
 	if !queued || r.StatusCode != 200 || headerblock.Get(r.Headers, "padding-type-reply") != "0" || headerblock.Get(r.Headers, "x-proxy") != "Independent QUIC loopback peer" {
-		return nil, fmt.Errorf("stream %d invalid response %+v", r.Body.(*Stream).ID(), r)
+		return nil, fmt.Errorf("stream %d invalid response %+v", r.Body.(*testStream).ID(), r)
 	}
 	return r.Body, nil
 }
@@ -162,7 +162,7 @@ func echo(st testutil.Stream, data []byte) error {
 }
 
 func echoWithoutDisconnect(st testutil.Stream, data []byte) error {
-	st.SetDeadline(time.Now().Add(15 * time.Second))
+
 	sent := make(chan error, 1)
 	go func() {
 		n, err := st.Write(data)
@@ -176,13 +176,13 @@ func echoWithoutDisconnect(st testutil.Stream, data []byte) error {
 	}()
 	echoed, err := io.ReadAll(st)
 	if err != nil {
-		return fmt.Errorf("read %d/%d on stream %d: %w", len(echoed), len(data), st.(*Stream).ID(), err)
+		return fmt.Errorf("read %d/%d on stream %d: %w", len(echoed), len(data), st.(*testStream).ID(), err)
 	}
 	if e := <-sent; e != nil {
 		return e
 	}
 	if !bytes.Equal(echoed, data) {
-		return fmt.Errorf("stream %d echo got %d bytes, want %d", st.(*Stream).ID(), len(echoed), len(data))
+		return fmt.Errorf("stream %d echo got %d bytes, want %d", st.(*testStream).ID(), len(echoed), len(data))
 	}
 	return nil
 }
@@ -222,11 +222,14 @@ func TestHTTP3Connect(t *testing.T) {
 			if t.Failed() {
 				t.Fatalf("connection error: %v", s.Err())
 			}
-			s.mu.Lock()
-			encoding, decoding := s.h3.Encoder.DynamicTableEntryReferenced(), s.h3.Decoder.DynamicTableEntryReferenced()
-			maximum := s.h3.Encoder.MaximumDynamicTableCapacity()
-			active := len(s.active)
-			s.mu.Unlock()
+			var encoding, decoding bool
+			var maximum uint64
+			var active int
+			s.call(func() {
+				encoding, decoding = s.h3.Encoder.DynamicTableEntryReferenced(), s.h3.Decoder.DynamicTableEntryReferenced()
+				maximum = s.h3.Encoder.MaximumDynamicTableCapacity()
+				active = len(s.active)
+			})
 			if maximum > 0 && !encoding {
 				t.Error("peer negotiated QPACK but outgoing headers did not refer to entries")
 			}
@@ -258,11 +261,18 @@ func TestHTTP3Connect(t *testing.T) {
 
 func checkProxyState(t *testing.T, st testutil.Stream, wantConnected, wantIdle bool) {
 	t.Helper()
-	stream := st.(spdy.QUICClientStream)
-	connected := stream.IsOpen()
-	idle := connected && !stream.HasBytesToRead()
+	checkStreamState(t, st.(*testStream).Stream, wantConnected, wantIdle)
+}
+
+func checkStreamState(t *testing.T, stream *Stream, wantConnected, wantIdle bool) {
+	t.Helper()
+	var connected, idle bool
+	stream.session.call(func() {
+		connected = stream.IsOpen()
+		idle = connected && !stream.HasBytesToRead()
+	})
 	if connected != wantConnected || idle != wantIdle {
-		t.Fatalf("stream %d: connected=%t idle=%t, want %t %t", st.(interface{ ID() uint64 }).ID(), connected, idle, wantConnected, wantIdle)
+		t.Fatalf("stream %d: connected=%t idle=%t, want %t %t", stream.ID(), connected, idle, wantConnected, wantIdle)
 	}
 }
 
@@ -271,15 +281,11 @@ func TestHTTP3ContinuousPreambleRead(t *testing.T) {
 	for _, tc := range []struct {
 		name, path string
 		blocks     int
-		cancel     func(*Stream) error
+		cancel     func(*testStream) error
 		wantErr    error
 	}{
-		{"close-stream", "/continuous.css", 12, (*Stream).Close, net.ErrClosed},
-		{"close-session", "/continuous.js", 20, func(st *Stream) error { return st.session.Close() }, io.EOF},
-		{"cancel-read", "/continuous.css", 12, func(st *Stream) error {
-			st.raw.CancelRead(qh.StreamCancelled)
-			return nil
-		}, io.EOF},
+		{"close-stream", "/continuous.css", 12, (*testStream).Close, net.ErrClosed},
+		{"close-session", "/continuous.js", 20, func(st *testStream) error { return st.session.Close() }, net.ErrClosed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := p.dial(t)
@@ -290,9 +296,9 @@ func TestHTTP3ContinuousPreambleRead(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			st := resp.Body.(*Stream)
+			st := resp.Body.(*testStream)
 			defer st.Close()
-			_ = st.SetReadDeadline(time.Now().Add(6 * time.Second))
+
 			// The sequencer must continue decoding through trailers even when
 			// no application Read has consumed the first DATA frame yet.
 			waitForStream(t, st, func(*qh.SpdyStream) bool {
@@ -328,17 +334,12 @@ func TestHTTP3ContinuousPreambleRead(t *testing.T) {
 			// QuicProxyClientSocket never requests trailing headers. Even
 			// after the sequencer drains, ReadBody cannot signal EOF yet.
 			waitForStream(t, st, func(*qh.SpdyStream) bool { return st.readEOF })
-			_ = st.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
-			if n, err = st.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("read with undelivered trailers: %d %v", n, err)
-			}
-			_ = st.SetReadDeadline(time.Time{})
 			result := make(chan error, 1)
 			go func() {
 				_, err := st.Read(buf)
 				result <- err
 			}()
-			waitForStream(t, st, func(*qh.SpdyStream) bool { return st.changed != nil })
+			waitForStream(t, st, func(*qh.SpdyStream) bool { return st.readBodyCallback != nil })
 			if err = tc.cancel(st); err != nil {
 				t.Fatal(err)
 			}
@@ -361,19 +362,18 @@ func TestHTTP3ResumeBlockedRegion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := stream.(*Stream)
+	st := stream.(*testStream)
 	defer st.Close()
 	ctx, cancel := context.WithTimeout(p.ctx, 6*time.Second)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
-	_ = st.SetDeadline(deadline)
+
 	// A blocked QPACK section and the beginning of DATA share one
 	// sequencer block. The peer sends the insert only after our signal.
 	waitForStream(t, st, func(q *qh.SpdyStream) bool {
 		return q.BlockedOnDecodingHeaders() && st.raw.ReadState().FinReceived
 	})
-	if resp, err := st.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
-		t.Fatalf("premature response %+v: %v", resp, err)
+	if err := st.startHeaders(); err != base.ERR_IO_PENDING {
+		t.Fatalf("premature response: %v", err)
 	}
 	if _, err = st.Write([]byte("unblock")); err != nil {
 		t.Fatal(err)
@@ -406,37 +406,24 @@ func TestHTTP3ResetUnreadData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := resp.Body.(*Stream)
+	st := resp.Body.(*testStream)
 	defer st.Close()
-	_ = st.SetDeadline(time.Now().Add(6 * time.Second))
+
 	waitForStream(t, st, (*qh.SpdyStream).HasBytesToRead)
 	var buf [17]byte
 	if _, err = io.ReadFull(st, buf[:]); err != nil || !bytes.Equal(buf[:], bytes.Repeat([]byte{'x'}, len(buf))) {
 		t.Fatalf("first body bytes: %x %v", buf, err)
 	}
-	// A fresh ReadBody can acquire Session.mu between QUIC publishing
-	// RESET_STREAM and the decoder's callback. Delay just that callback.
-	resume := make(chan struct{}, 1)
-	defer close(resume)
-	st.raw.AttachProxyHandle(func() error {
-		if st.readSideReset() {
-			<-resume
-		}
-		return st.onTransportDataAvailable()
-	})
+	// A fresh ReadBody after the reset must see the closed read side
+	// even if the HTTP/3 decoder previously held unread DATA.
 	if _, err = st.Write([]byte("discard the unread response")); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-st.raw.ReadReset():
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing RESET_STREAM")
-	}
+	waitForReadReset(t, st)
 	if n, err := st.Read(buf[:]); n != 0 || err != io.EOF {
 		t.Fatalf("stale DATA after reset: %d %v", n, err)
 	}
 	checkProxyState(t, st, true, true)
-	resume <- struct{}{}
 	if _, err = st.Write([]byte("peer reset affects only reads")); err != nil {
 		t.Fatal(err)
 	}
@@ -518,11 +505,11 @@ func TestHTTP3CancelAndGoAway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handle := st.(*Stream)
+	handle := st.(*testStream)
 	if !handle.IsOpen() {
 		t.Fatal("request detached before receiving a response")
 	}
-	if _, err := handle.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+	if err := handle.startHeaders(); err != base.ERR_IO_PENDING {
 		t.Fatal("premature response")
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, 40*time.Millisecond)
@@ -563,15 +550,6 @@ func TestHTTP3CancelAndGoAway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = st.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
-	if _, err = st.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("body read deadline: %v", err)
-	}
-	_ = st.SetWriteDeadline(time.Now().Add(-time.Second))
-	if _, err = st.Write([]byte{1}); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("body write deadline: %v", err)
-	}
-	_ = st.SetDeadline(time.Time{})
 	if _, err = testutil.RoundTrip(p.ctx, s, p.request("goaway")); !errors.Is(err, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
 		t.Fatal(err)
 	}
@@ -612,9 +590,9 @@ func TestHTTP3PostedHeadersAndGoAway(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			st := raw.(*Stream)
+			st := raw.(*testStream)
 			defer st.Close()
-			if _, err := st.ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+			if err := st.startHeaders(); err != base.ERR_IO_PENDING {
 				t.Fatal("expected a pending header read")
 			}
 			if _, err = st.Write([]byte(tc.name)); err != nil {
@@ -627,7 +605,7 @@ func TestHTTP3PostedHeadersAndGoAway(t *testing.T) {
 			if tc.closed {
 				select {
 				case <-s.Done():
-					if st.readHeadersPending || st.headersReceived != nil {
+					if st.readHeadersCallback != nil {
 						t.Fatal("close did not drain posted header callback")
 					}
 				case <-ctx.Done():
@@ -639,41 +617,42 @@ func TestHTTP3PostedHeadersAndGoAway(t *testing.T) {
 			for s.CanOpenStream() && ctx.Err() == nil {
 				time.Sleep(time.Millisecond)
 			}
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if !s.h3.GoAwayReceived || !st.initialHeadersArrived || st.headersDelivered != (tc.status == 200) {
-				t.Fatalf("GOAWAY %v, initial headers arrived %v, delivered %v", s.h3.GoAwayReceived, st.initialHeadersArrived, st.headersDelivered)
-			}
+			s.call(func() {
+				if !s.h3.GoAwayReceived || !st.initialHeadersArrived || st.headersDelivered != (tc.status == 200) {
+					t.Errorf("GOAWAY %v, initial headers arrived %v, delivered %v", s.h3.GoAwayReceived, st.initialHeadersArrived, st.headersDelivered)
+				}
+			})
 		})
 	}
 }
 
-func TestHTTP3GoAwayBeforeHandleAttachment(t *testing.T) {
+func TestHTTP3GoAwayBeforeReleaseStream(t *testing.T) {
 	p := startPeer(t, "accept")
 	s := p.dial(t)
-	// Suspend both opens after ID allocation and deliver a GOAWAY before
-	// either HTTP/3 handle becomes visible in the active stream map.
-	first, err := s.conn.TryCreateStream(new(core.StreamRequest))
-	if err != nil {
-		t.Fatal(err)
-	}
-	last, err := s.conn.TryCreateStream(new(core.StreamRequest))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.h3.OnHttp3GoAway(last.ID())
-	accepted := s.createOutgoingReliableStreamImpl(first).createHandle()
-	rejected := s.createOutgoingReliableStreamImpl(last).createHandle()
-	rejectedErr := rejected.err
-	s.mu.Unlock()
-	checkProxyState(t, accepted, true, true)
-	checkProxyState(t, rejected, false, false)
-	if !errors.Is(rejectedErr, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) ||
-		!errors.Is(last.WriteErr(), base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
-		t.Fatalf("GOAWAY handle error %v, write error %v", rejectedErr, last.WriteErr())
-	}
-	if _, err = s.RequestStream(p.ctx, nil); !errors.Is(err, base.ERR_CONNECTION_CLOSED) {
+	s.call(func() {
+		first, last := s.createHandle(), s.createHandle()
+		for _, h := range []*SessionHandle{first, last} {
+			if err := h.RequestStream(p.ctx, func(error) {
+				t.Error("synchronous stream request invoked its callback")
+			}); err != nil {
+				t.Errorf("request stream: %v", err)
+				return
+			}
+		}
+		// GOAWAY can reach a stream while its session handle still owns it.
+		// Both streams already have their decoders and handles attached.
+		s.h3.OnHttp3GoAway(last.streamRequest.stream.ID())
+		accepted, rejected := first.ReleaseStream(), last.ReleaseStream()
+		if !accepted.IsOpen() || accepted.HasBytesToRead() || rejected.IsOpen() {
+			t.Error("GOAWAY did not detach the rejected stream")
+		}
+		writeErr := rejected.WriteStreamData([]byte("data"), false, nil)
+		if !errors.Is(rejected.err, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) ||
+			!errors.Is(writeErr, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
+			t.Errorf("GOAWAY handle error %v, write error %v", rejected.err, writeErr)
+		}
+	})
+	if _, err := s.RequestStream(p.ctx, nil); !errors.Is(err, base.ERR_CONNECTION_CLOSED) {
 		t.Fatalf("new stream after GOAWAY: %v", err)
 	}
 }
@@ -681,12 +660,12 @@ func TestHTTP3GoAwayBeforeHandleAttachment(t *testing.T) {
 func TestHTTP3StaticStreamBinding(t *testing.T) {
 	p := startPeer(t, "exact-static-limit")
 	s := p.dial(t)
-	s.mu.Lock()
-	s.h3.MaybeInitializeHttp3UnidirectionalStreams(func(typ uint64) qpack.StreamWriter {
-		t.Errorf("reauthorized HTTP/3 stream %d", typ)
-		return nil
-	}, nil)
-	s.mu.Unlock()
+	s.call(func() {
+		s.h3.MaybeInitializeHttp3UnidirectionalStreams(func(typ uint64) qpack.StreamWriter {
+			t.Errorf("reauthorized HTTP/3 stream %d", typ)
+			return nil
+		}, nil)
+	})
 
 	for i := 0; i < 2; i++ {
 		st, err := p.connect(s, i)
@@ -775,13 +754,13 @@ func TestHTTP3HandleCloseWithAndWithoutFin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			completed := response.Body.(*Stream)
+			completed := response.Body.(*testStream)
 			waitForStream(t, completed, func(*qh.SpdyStream) bool { return completed.raw.HasCleanFin() })
 			pending, err := testutil.OpenRequest(p.ctx, s, p.request("hang"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := pending.(*Stream).ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+			if err := pending.(*testStream).startHeaders(); err != base.ERR_IO_PENDING {
 				t.Fatal("unexpected CONNECT response")
 			}
 			if err = s.conn.CloseWithQuicError(uint32(tc.code), "end of test"); err != nil {
@@ -791,13 +770,13 @@ func TestHTTP3HandleCloseWithAndWithoutFin(t *testing.T) {
 			if s.IsConnected() {
 				t.Fatal("session handle still attached after connection close")
 			}
-			if completed.isOpen() || pending.(*Stream).isOpen() {
+			if completed.IsOpen() || pending.(*testStream).IsOpen() {
 				t.Fatal("session closure did not detach both handles")
 			}
 			if rv := completed.handleIOComplete(nil); (tc.code == qh.NoError && rv != nil) || (tc.code != qh.NoError && !errors.Is(rv, tc.want)) {
 				t.Fatalf("completion after FIN: %v", rv)
 			}
-			if rv := pending.(*Stream).handleIOComplete(nil); !errors.Is(rv, base.ERR_QUIC_PROTOCOL_ERROR) {
+			if rv := pending.(*testStream).handleIOComplete(nil); !errors.Is(rv, base.ERR_QUIC_PROTOCOL_ERROR) {
 				t.Fatalf("completion before FIN: %v", rv)
 			}
 			if rv := completed.handleIOComplete(io.ErrShortWrite); rv != io.ErrShortWrite {
@@ -880,14 +859,13 @@ func TestHTTP3ConnectionErrors(t *testing.T) {
 
 func waitForStream(t *testing.T, stream testutil.Stream, condition func(*qh.SpdyStream) bool) {
 	t.Helper()
-	st := stream.(*Stream)
+	st := stream.(*testStream)
 	s := st.session
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		s.mu.Lock()
-		ready := condition(st.h3)
-		err := st.err
-		s.mu.Unlock()
+		var ready bool
+		var err error
+		s.call(func() { ready, err = condition(st.h3), st.err })
 		if ready {
 			return
 		}
@@ -900,9 +878,9 @@ func waitForStream(t *testing.T, stream testutil.Stream, condition func(*qh.Spdy
 
 func waitForReadReset(t *testing.T, stream testutil.Stream) {
 	t.Helper()
-	st := stream.(*Stream)
+	st := stream.(*testStream)
 	waitForStream(t, st, func(*qh.SpdyStream) bool {
-		return st.readSideReset() && st.readEOF
+		return st.raw.ReadState().Reset && st.readEOF
 	})
 }
 
@@ -914,23 +892,20 @@ func TestHTTP3Resets(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForStream(t, st, (*qh.SpdyStream).BlockedOnDecodingHeaders)
-	if _, err := st.(*Stream).ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+	handle := st.(*testStream)
+	if err := handle.startHeaders(); err != base.ERR_IO_PENDING {
 		t.Fatal("blocked headers completed early")
-	}
-	waitForHeaders := func() error { return os.ErrDeadlineExceeded }
-	if _, err := st.(*Stream).ReadWithPendingHeaders(make([]byte, 1), waitForHeaders); err != os.ErrDeadlineExceeded {
-		t.Fatalf("pending Fast Open read before reset: %v", err)
 	}
 	if _, err = st.Write([]byte("reset now")); err != nil {
 		t.Fatal(err)
 	}
 	waitForReadReset(t, st)
-	if _, err := st.(*Stream).ReadInitialHeaders(nil); err != base.ERR_IO_PENDING {
+	if len(handle.headers) != 0 {
 		t.Fatal("RESET_STREAM alone completed blocked headers")
 	}
-	// Handle::ReadBody checks read_side_closed() on a new read, even
-	// though ReadInitialHeaders is still waiting for the other half.
-	if _, err := st.(*Stream).ReadWithPendingHeaders(make([]byte, 1), waitForHeaders); err != io.EOF {
+	// Handle::ReadBody observes read_side_closed() while ReadInitialHeaders
+	// is still pending.
+	if _, err := st.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("new Fast Open read after reset: %v", err)
 	}
 	if _, err = st.Write([]byte("stop now")); err != nil {
@@ -946,7 +921,7 @@ func TestHTTP3Resets(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream := resp.Body
-	stream.SetDeadline(time.Now().Add(3 * time.Second))
+
 	if _, err = stream.Write([]byte("reset response")); err != nil {
 		t.Fatal(err)
 	}
@@ -970,36 +945,27 @@ func TestHTTP3Resets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending := resp.Body.(*Stream)
+	pending := resp.Body.(*testStream)
 	defer pending.Close()
 	result := make(chan error, 1)
 	go func() {
 		_, err := pending.Read(make([]byte, 1))
 		result <- err
 	}()
-	waitForStream(t, pending, func(*qh.SpdyStream) bool { return pending.changed != nil })
-	s.mu.Lock()
-	waiting := pending.changed
-	s.mu.Unlock()
+	waitForStream(t, pending, func(*qh.SpdyStream) bool { return pending.readBodyCallback != nil })
 	if _, err = pending.Write([]byte("reset now")); err != nil {
 		t.Fatal(err)
 	}
 	waitForReadReset(t, pending)
-	select {
-	case <-waiting:
-		t.Fatal("RESET_STREAM alone notified a pending body read")
-	default:
-	}
-	// A pending Handle::ReadBody is pull-based. It does not issue
-	// another ReadBody on a wake-up, even if the deadline changes.
-	if err := pending.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	waitForStream(t, pending, func(*qh.SpdyStream) bool { return pending.changed != nil })
+	s.call(func() {
+		if pending.readBodyCallback == nil {
+			t.Error("RESET_STREAM alone completed a pending body read")
+		}
+	})
 	if _, err = pending.Write([]byte("stop now")); err != nil {
 		t.Fatal(err)
 	}
-	if err = <-result; err != io.EOF {
+	if err = <-result; !errors.Is(err, base.ERR_QUIC_PROTOCOL_ERROR) {
 		t.Fatalf("STOP_SENDING did not release pending read: %v", err)
 	}
 	checkProxyState(t, pending, false, false)
@@ -1035,7 +1001,7 @@ func (g *writeGate) Write(data []byte) (int, error) {
 }
 func (g *writeGate) Close() error { g.resume(); return g.Conn.Close() }
 
-func TestHTTP3WriteTimeoutAndResume(t *testing.T) {
+func TestHTTP3WriteBlockedAndResumed(t *testing.T) {
 	p := startPeer(t, "accept")
 	var gate *writeGate
 	s := p.dialWith(t, func(c net.Conn) net.Conn {
@@ -1049,16 +1015,9 @@ func TestHTTP3WriteTimeoutAndResume(t *testing.T) {
 	}
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 32768)
 	gate.paused.Store(true)
-	st.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-	n, err := st.Write(payload)
-	if n <= 0 || n >= len(payload) || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("write %d: %v", n, err)
-	}
-	gate.resume()
-	st.SetDeadline(time.Now().Add(12 * time.Second))
 	sent := make(chan error, 1)
 	go func() {
-		_, err := st.Write(payload[n:])
+		_, err := st.Write(payload)
 		if err == nil {
 			_, err = st.Write([]byte("next frame"))
 		}
@@ -1067,6 +1026,8 @@ func TestHTTP3WriteTimeoutAndResume(t *testing.T) {
 		}
 		sent <- err
 	}()
+	waitForStream(t, st, func(*qh.SpdyStream) bool { return st.(*testStream).writeCallback != nil })
+	gate.resume()
 	got, err := io.ReadAll(st)
 	if err != nil {
 		t.Fatal(err)
@@ -1088,7 +1049,7 @@ func TestHTTP3SlowReadDoesNotBlockSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte("slow response"), 32000)
-	_ = slow.SetDeadline(time.Now().Add(12 * time.Second))
+
 	if _, err = slow.Write(payload); err != nil {
 		t.Fatal(err)
 	}
@@ -1152,9 +1113,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 			if r := <-middle; r.st != nil || !errors.Is(r.err, context.Canceled) {
 				t.Fatalf("cancellation %+v", r)
 			}
-			s.mu.Lock()
 			n := s.conn.NumPendingStreamRequests()
-			s.mu.Unlock()
 			if n != 2 || !s.CanOpenStream() {
 				t.Fatalf("pending %d, error %v", n, s.Err())
 			}
@@ -1192,7 +1151,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 			} else {
 				for i, ch := range []<-chan result{first, last} {
 					r := <-ch
-					if r.err != nil || r.st.(*Stream).ID() != uint64(4*i) {
+					if r.err != nil || r.st.(*testStream).ID() != uint64(4*i) {
 						t.Fatalf("request %d %+v", i, r)
 					}
 					response, err := testutil.ReadResponse(ctx, r.st)
@@ -1204,13 +1163,58 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 					}
 				}
 			}
-			s.mu.Lock()
-			pending, active := s.conn.NumPendingStreamRequests(), len(s.active)
-			s.mu.Unlock()
+			var pending, active int
+			s.call(func() { pending, active = s.conn.NumPendingStreamRequests(), len(s.active) })
 			if pending != 0 || active != 0 || s.CanOpenStream() == goaway {
 				t.Fatalf("pending %d active %d error %v", pending, active, s.Err())
 			}
 		})
+	}
+}
+
+// One MAX_STREAMS frame grants two IDs. OnRequestCompleteSuccess for
+// the first must run before the next request is taken from the queue.
+func TestHTTP3CancelNextRequestOnGrant(t *testing.T) {
+	p := startPeer(t, "limited")
+	s := p.dial(t)
+	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+	defer cancel()
+	var requests [3]*SessionHandle
+	granted := make(chan uint64, len(requests))
+	s.call(func() {
+		for i := range requests {
+			h := s.createHandle()
+			requests[i] = h
+			rv := h.RequestStream(ctx, func(rv error) {
+				if rv != nil {
+					t.Errorf("grant: %v", rv)
+					return
+				}
+				if h == requests[0] {
+					requests[1].CancelRequest()
+				}
+				if h == requests[1] {
+					t.Error("canceled request received a stream")
+				}
+				granted <- h.ReleaseStream().ID()
+			})
+			if rv != base.ERR_IO_PENDING {
+				t.Errorf("expected to queue stream request %d, got %v", i, rv)
+			}
+		}
+	})
+	if _, err := io.WriteString(p.commands, "+"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []uint64{0, 4} {
+		select {
+		case id := <-granted:
+			if id != want {
+				t.Fatalf("granted stream %d, want %d", id, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 }
 
@@ -1264,7 +1268,7 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := h.ReleaseStream()
-			defer st.Close()
+			defer s.call(func() { _ = st.Close() })
 			if st.ID() != 0 || request.callback != nil || h.streamRequest != nil {
 				t.Fatal("queued stream not transferred")
 			}
@@ -1275,7 +1279,7 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 				t.Fatal("immediate request used the pending callback")
 			}
 			next := h.ReleaseStream()
-			defer next.Close()
+			defer s.call(func() { _ = next.Close() })
 			if next.ID() != 4 || h.streamRequest != nil {
 				t.Fatal("immediate stream not transferred")
 			}
@@ -1296,9 +1300,8 @@ func TestHTTP3PendingControlFin(t *testing.T) {
 	if err = echo(st, []byte("SETTINGS and FIN in the first STREAM frame")); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	received := s.h3.SettingsReceived
-	s.mu.Unlock()
+	var received bool
+	s.call(func() { received = s.h3.SettingsReceived })
 	if !received {
 		t.Fatal("did not process SETTINGS on the promoted control stream")
 	}
@@ -1335,17 +1338,12 @@ func TestHTTP3UnrecognizedStream(t *testing.T) {
 
 func (s *Session) Done() <-chan struct{} { return s.done }
 
-func (s *Session) Err() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.unavailableError()
+func (s *Session) Err() (err error) {
+	s.call(func() { err = s.unavailableError() })
+	return
 }
 
-func (s *Session) CanOpenStream() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.unavailableError() == nil
-}
+func (s *Session) CanOpenStream() bool { return s.Err() == nil }
 
 func (s *Session) unavailableError() error {
 	if s.err != nil {
@@ -1369,13 +1367,20 @@ func (s *Session) RequestStream(ctx context.Context, onQueued func()) (testutil.
 	}
 	// Expose the decoder to tests inspecting QPACK state. All socket I/O
 	// still runs on the same embedded proxy socket.
-	c := handle.ReleaseStream()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !c.isOpen() {
-		return nil, c.err
+	var st *testStream
+	var err error
+	s.call(func() {
+		h := handle.ReleaseStream()
+		if !h.IsOpen() {
+			err = h.err
+			return
+		}
+		st = &testStream{Stream: h.stream, closed: make(chan struct{})}
+	})
+	if err != nil {
+		return nil, err
 	}
-	return c.stream, nil
+	return st, nil
 }
 
 // Observe an already attached handle. New handles detach after GOAWAY.

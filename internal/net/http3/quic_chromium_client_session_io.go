@@ -13,9 +13,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/qpack"
 )
 
-// ClientApplication bridges the QUIC packet loop and HTTP/3. Packet
-// callbacks enter with the transport lock released. They may call back
-// into the transport but cannot wait for the packet loop to stop.
+// Packet processing and HTTP/3 callbacks share the network sequence.
 var _ core.ClientApplication = (*Session)(nil)
 
 func (s *Session) openStaticStream(streamType uint64) qpack.StreamWriter {
@@ -26,8 +24,6 @@ func (s *Session) openStaticStream(streamType uint64) qpack.StreamWriter {
 }
 
 func (s *Session) SendInitialData() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.h3.Err != nil {
 		return protocolError(s.h3.Err)
 	}
@@ -42,22 +38,16 @@ func (s *Session) ResumeApplicationState(state []byte) bool {
 // QuicSession::OnZeroRttRejected records rejection even if TLS did not
 // negotiate ALPS. The transport marks the packets for retransmission.
 func (s *Session) OnZeroRTTRejected() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.h3.WasZeroRTTRejected = true
 }
 
 func (s *Session) OnAlpsData(data []byte) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.h3.OnAlpsData(data)
 }
 
 // OnStreamReset is the QuicSpdyStream callback before QuicStream
 // validates the final offset and closes its read side.
 func (s *Session) OnStreamReset(raw *core.Stream) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil || s.h3.Err != nil {
 		return
 	}
@@ -65,19 +55,17 @@ func (s *Session) OnStreamReset(raw *core.Stream) {
 		stream.OnStreamReset()
 		return
 	}
-	// The transport may have granted a queued request whose caller
-	// has not yet attached the decoder. No headers can be blocked yet.
+	// A reset can arrive after the session released the request stream.
+	// There is no longer a header accumulator to cancel.
 	if !raw.ReadState().FinReceived && s.h3.Decoder != nil {
 		s.h3.Decoder.OnStreamReset(raw.ID())
 	}
 }
 
-// The transport has consumed the type and dropped its lock. Register the
+// The transport has consumed the type. Register the
 // receiver now. The sequencer invokes the callback only after activation,
 // including for bytes buffered before the type was decoded.
 func (s *Session) ProcessReadUnidirectionalPendingStream(streamType uint64, pending *core.Stream) (func() error, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -86,8 +74,6 @@ func (s *Session) ProcessReadUnidirectionalPendingStream(streamType uint64, pend
 		return nil, s.receiveStreamError()
 	}
 	return func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		if s.err != nil {
 			return s.err
 		}
@@ -107,24 +93,16 @@ func (s *Session) receiveStreamError() error {
 }
 
 func (s *Session) MaybeBundleOpportunistically() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err == nil && s.h3.Err == nil {
 		s.h3.MaybeBundleOpportunistically()
 	}
 }
 
-// An application callback cannot wait for its own packet pump to stop.
-// Packet callbacks propagate receiveStreamError to the transport instead.
+// Packet callbacks return receiveStreamError. Outside packet dispatch a
+// local operation that failed in QPACK must request connection closure.
 func (s *Session) finishCallbacks() {
-	e := s.h3.Err
-
-	closeConn := e != nil && s.err == nil
-	if closeConn {
+	if e := s.h3.Err; e != nil && s.err == nil {
 		s.err = protocolError(e)
-	}
-	s.mu.Unlock()
-	if closeConn {
 		s.conn.RequestClose(uint32(e.Code), e.Detail)
 	}
 }
@@ -136,52 +114,7 @@ func protocolError(err error) error {
 	return fmt.Errorf("%w: %w", base.ERR_QUIC_PROTOCOL_ERROR, err)
 }
 
-// The transport grants stream credit under its lock. Cancellation can
-// still win before the posted completion transfers the stream to the handle.
-func (r *streamRequest) postComplete(raw *core.Stream, err error) {
-	h := r.session
-	s := h.session
-	s.runner.PostTask(func() {
-		if h.streamRequest != r {
-			if raw != nil {
-				raw.Reset(qh.StreamCancelled)
-			}
-			return
-		}
-		s.mu.Lock()
-		if err != nil || s.err != nil || s.conn.Err() != nil {
-			s.finishCallbacks()
-			r.onRequestCompleteFailure(base.ERR_CONNECTION_CLOSED)
-			return
-		}
-		handle := s.createOutgoingReliableStreamImpl(raw).createHandle()
-		rv := handle.err
-		if rv == nil && s.h3.Err != nil {
-			rv = protocolError(s.h3.Err)
-		}
-		s.finishCallbacks()
-		if rv != nil {
-			r.onRequestCompleteFailure(rv)
-			return
-		}
-		r.onRequestCompleteSuccess(handle)
-	})
-}
-
-// All notifications share the network queue, including callbacks posted
-// while draining the last packet of a session.
-func (st *Stream) postTask(run func(*Stream)) {
-	s := st.session
-	s.runner.PostTask(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		run(st)
-	})
-}
-
 func (s *Session) OnDatagramReceived(datagram []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
 	}

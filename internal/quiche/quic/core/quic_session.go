@@ -49,7 +49,7 @@ type Session struct {
 	sessionKey                  quic.SessionKey
 	reader                      *chromiumPacketReader
 	migration                   *clientMigration
-	streamRequests              []*StreamRequest
+	streamRequests              []StreamRequest
 	numTotalStreams             uint
 	goingAway                   bool
 	handlesClosed               bool
@@ -521,16 +521,19 @@ func (s *Session) writeControlFrame(p *packetBuilder, frame quicFrame, typ trans
 		return false
 	}
 	if p == nil {
-		// ConsumeRetransmittableControlFrame gives the decoder a chance
-		// to bundle instructions with the first unbuffered control frame.
-		if s.flusher.bundleControl != nil && (s.creator.flusherAttached || s.flusher.depth != 0) {
+		// Without a live packet, preserve the order of nested QPACK writes
+		// for OnCanWrite. A live builder visits the decoder itself in
+		// ConsumeRetransmittableControlFrame.
+		inScope := s.creator.flusherAttached || s.flusher.depth != 0
+		livePacket := s.creator.flusherAttached && s.creator.packet.framer != nil
+		if inScope && !livePacket && typ == notRetransmission && s.application != nil {
 			s.bundleControlFrame()
 			if s.err != nil {
 				return false
 			}
 		}
-		// Go calls can arrive outside the connection loop. Only a live
-		// builder at the application level can take this frame immediately.
+		// Bundling may have started a packet. Otherwise OnCanWrite
+		// will retry when the writer is ready.
 		if !s.creator.flusherAttached || s.creator.packet.framer == nil {
 			s.signal()
 			return false
@@ -791,12 +794,10 @@ func (s *Session) onFinalByteOffsetReceived(id uint32, offset uint64, now time.T
 		}
 	}
 	delete(s.locallyClosedStreamsHighestOffset, id)
-	s.flusher.bundleControl = s.maybeBundleOpportunistically
 	s.flowController.addBytesConsumed(diff, now)
 	if s.isIncomingStream(id) {
 		s.ietfStreamIDManager.onStreamClosed(id)
 	}
-	s.flusher.bundleControl = nil
 	return s.err
 }
 

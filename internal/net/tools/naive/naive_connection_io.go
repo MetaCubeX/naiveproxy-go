@@ -70,7 +70,7 @@ func writtenPayload(sent, payloadLen int) int {
 
 func (c *connection) write(to direction, data []byte) (int, error) {
 	if to == serverSide {
-		return c.server.write(data)
+		return c.server.Write(data, c.onServerWrite)
 	}
 	return c.clientSocket.push(data, c.resumeClientPush)
 }
@@ -84,7 +84,7 @@ func (c *connection) resumeClientPull() {
 func (c *connection) resumeClientPush() {
 	c.proxy.session.Runner.PostTask(func() {
 		n := c.writeBuffers[clientSide].BytesRemaining()
-		_, _ = c.onPushComplete(serverSide, clientSide, n, nil)
+		c.onPushComplete(serverSide, clientSide, n, nil)
 	})
 }
 
@@ -93,7 +93,7 @@ func (c *connection) onServerRead(n int, err error) {
 }
 
 func (c *connection) onServerWrite(n int, err error) {
-	_, _ = c.onPushComplete(clientSide, serverSide, n, err)
+	c.onPushComplete(clientSide, serverSide, n, err)
 }
 
 func (c *connection) onFinishWrite(_ int, err error) {

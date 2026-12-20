@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
@@ -41,8 +42,10 @@ func testSessionPool(t *testing.T, properties *serverproperties.ServerProperties
 }
 
 // Most wire tests need a single session without a controlling client.
-func createTestSession(t *testing.T, key SessionKey, conn ssl.ClientSocket, properties *serverproperties.ServerProperties) (*Session, error) {
-	entry, err := testSessionPool(t, properties).CreateAvailableSessionFromSocket(key, conn)
+func createTestSession(t *testing.T, key SessionKey, conn ssl.ClientSocket, pool *SessionPool) (*Session, error) {
+	var entry spdy.Session
+	var err error
+	pool.runner.Call(func() { entry, err = pool.CreateAvailableSessionFromSocket(key, conn) })
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +60,8 @@ func pipeSession(t *testing.T, alps []byte) (*Session, net.Conn) {
 func pipeSessionWithProperties(t *testing.T, key SessionKey, properties *serverproperties.ServerProperties, alps []byte) (*Session, net.Conn) {
 	t.Helper()
 	client, server := net.Pipe()
-	s, err := createTestSession(t, key, &testutil.SSLClientSocket{Conn: client, ALPS: alps}, properties)
+	pool := testSessionPool(t, properties)
+	s, err := createTestSession(t, key, &testutil.SSLClientSocket{Conn: client, ALPS: alps, Runner: pool.runner}, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +235,7 @@ func TestFastOpenAndHalfClose(t *testing.T) {
 	frame(t, server)
 	st := expectOpen(t, done)
 	cancel()
-	if st.(*Stream).ID() != 1 || st.LocalAddr() == nil || st.RemoteAddr() == nil {
+	if st.(*testStream).ID() != 1 || st.LocalAddr() == nil || st.RemoteAddr() == nil {
 		t.Fatal("address")
 	}
 	sent := make(chan error, 1)
@@ -291,38 +295,44 @@ func TestStreamResetAndGoAway(t *testing.T) {
 	if err != nil || string(bts) != "draining" {
 		t.Fatalf("%q %v", bts, err)
 	}
-	select {
-	case <-s.Done():
-	case <-time.After(time.Second):
-		t.Fatal("session did not close")
+	if _, err := server.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("session did not close", err)
 	}
 	if _, err := testutil.OpenRequest(context.Background(), s, connectRequest); err != base.ERR_CONNECTION_CLOSED {
 		t.Fatalf("new request after drain: %v", err)
 	}
 }
 
-func (s *Session) Done() <-chan struct{} { return s.done }
-
-func (s *Session) Err() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.errorOnClose != nil {
-		return s.errorOnClose
+// Only live peer tests run on a separate goroutine. A manual runner is
+// stepped by the test itself.
+func (s *Session) call(task func()) {
+	if runner, ok := s.runner.(*chromium.SingleThreadTaskRunner); ok {
+		runner.Call(task)
+	} else {
+		task()
 	}
-	return s.errorOnUnavailable
 }
 
-func (s *Session) CanOpenStream() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.availabilityState == available
+func (s *Session) Err() (err error) {
+	s.call(func() {
+		err = s.errorOnClose
+		if err == nil {
+			err = s.errorOnUnavailable
+		}
+	})
+	return
+}
+
+func (s *Session) CanOpenStream() (ok bool) {
+	s.call(func() { ok = s.availabilityState == available })
+	return
 }
 
 func (s *Session) Close() error {
-	s.mu.Lock()
-	s.abort(net.ErrClosed)
-	s.closeTransport()
-	s.mu.Unlock()
+	s.call(func() {
+		s.abort(net.ErrClosed)
+		s.closeTransport()
+	})
 	return nil
 }
 
@@ -334,37 +344,36 @@ func (r *streamRequest) startRequest(s *Session, priority spdy.Priority) error {
 func (s *Session) RequestStream(ctx context.Context, onQueued func()) (testutil.RequestStream, error) {
 	req := s.NewStreamRequest().(*streamRequest)
 	done := make(chan error, 1)
-	err := req.StartRequest(ctx, spdy.DefaultPriority, func(err error) { done <- err })
-	if err == base.ERR_IO_PENDING {
-		if onQueued != nil {
+	s.call(func() {
+		err := req.StartRequest(ctx, spdy.DefaultPriority, func(err error) { done <- err })
+		if err != base.ERR_IO_PENDING {
+			done <- err
+		} else if onQueued != nil {
 			onQueued()
 		}
-		select {
-		case err = <-done:
-		case <-ctx.Done():
-		}
+	})
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
 	}
-	s.mu.Lock()
-	if ctx.Err() != nil {
-		if req.stream != nil {
-			req.stream.cancel(base.ERR_ABORTED)
+	var result *testStream
+	s.call(func() {
+		if ctx.Err() != nil {
+			if req.stream != nil {
+				req.stream.cancel(base.ERR_ABORTED)
+			}
+			req.CancelRequest()
+			err = ctx.Err()
+		} else if err == nil {
+			stream := req.ReleaseStream().(*Stream)
+			if err = stream.checkStream(); err == nil {
+				result = &testStream{Stream: stream}
+			}
 		}
-		if req.session != nil {
-			s.cancelStreamRequest(req)
-			req.reset()
-		}
-		s.mu.Unlock()
-		return nil, ctx.Err()
-	}
-	defer s.mu.Unlock()
+	})
 	if err != nil {
 		return nil, err
 	}
-	if req.stream == nil || req.stream.isClosed() {
-		if req.stream != nil && req.stream.err != nil {
-			return nil, req.stream.err
-		}
-		return nil, base.ERR_CONNECTION_CLOSED
-	}
-	return req.ReleaseStream().(*Stream), nil
+	return result, nil
 }

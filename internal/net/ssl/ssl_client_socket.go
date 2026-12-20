@@ -13,7 +13,7 @@ import (
 // ClientSocket is the StreamSocket surface of a TLS connection used by
 // HttpProxyConnectJob and SpdySession.
 type ClientSocket interface {
-	net.Conn
+	base.StreamSocket
 	// ERR_IO_PENDING retains only the callback. Zero bytes with no error means EOF.
 	ReadIfReady(p []byte, ready func(error)) (int, error)
 	CancelReadIfReady() error

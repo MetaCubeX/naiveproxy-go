@@ -140,8 +140,6 @@ func (s *Session) planToCheckPingStatus() {
 }
 
 func (s *Session) checkPingStatus(lastCheckTime time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.pingInFlight || s.availabilityState == draining {
 		s.checkPingStatusTimer = nil
 		return
@@ -156,7 +154,7 @@ func (s *Session) checkPingStatus(lastCheckTime time.Time) {
 	s.checkPingStatusTimer = s.runner.PostCancelableDelayedTask(func() { s.checkPingStatus(now) }, delay)
 }
 
-// The BufferedFramer callbacks run synchronously in doReadComplete under s.mu.
+// The BufferedFramer callbacks run synchronously in doReadComplete.
 func (s *Session) OnError(code wire.FramerError) {
 	description := fmt.Sprintf("Framer error: %d (%s).", code, code.Error())
 	s.doDrainSession(mapFramerErrorToNetError(code), description)

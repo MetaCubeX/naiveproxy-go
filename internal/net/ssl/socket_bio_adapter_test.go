@@ -45,11 +45,10 @@ func (c *socketBIOTestTransport) ReadIfReady(p []byte, _ func(error)) (int, erro
 func (c *socketBIOTestTransport) WriteAsync(p []byte, _ func(int, error)) (int, error) {
 	return c.Write(p)
 }
-func (c *socketBIOTestTransport) SetReadDeadline(time.Time) error { return nil }
 
 func TestSocketBIOAdapter(t *testing.T) {
 	raw := &socketBIOTestTransport{}
-	c := newSocket(raw)
+	c := newSocket(t, raw)
 	bio := c.bio
 	data := bytes.Repeat([]byte{0x77}, 2*defaultOpenSSLBufferSize+3)
 	for p := data; len(p) != 0; {
@@ -78,12 +77,7 @@ func TestSocketBIOAdapter(t *testing.T) {
 	if _, err := bio.Read(got); err != os.ErrDeadlineExceeded || raw.readCalls != 3 {
 		t.Fatalf("lost deferred transport error: %v", err)
 	}
-	if err := c.SetReadDeadline(time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bio.Read(got); err != io.EOF || raw.readCalls != 4 {
-		t.Fatalf("failed to resume read: %v", err)
-	}
+
 }
 
 type splitRecordsConn struct {
@@ -148,7 +142,7 @@ func TestSocketBIOReadReference(t *testing.T) {
 				t.Fatal(err)
 			}
 			split.enabled.Store(true)
-			defer conn.Close()
+			defer conn.closeForTest()
 			conn.postHandshakePeek()
 			var buf [64]byte
 			n, err := conn.Read(buf[:])
@@ -196,72 +190,33 @@ func TestSocketBIOConcurrentReference(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
+			defer conn.closeForTest()
 			var metadata [10]byte
 			if _, err := io.ReadFull(conn, metadata[:]); err != nil {
 				t.Fatal(err)
 			}
-			past := time.Now().Add(-time.Second)
-			future := time.Now().Add(5 * time.Second)
-			if err := conn.SetReadDeadline(past); err != nil {
-				t.Fatal(err)
-			}
-			if n, err := conn.Read(metadata[:]); n != 0 || !os.IsTimeout(err) {
-				t.Fatalf("read deadline: %d %v", n, err)
-			}
-			if err := conn.SetReadDeadline(future); err != nil {
-				t.Fatal(err)
-			}
-			if err := conn.SetWriteDeadline(past); err != nil {
-				t.Fatal(err)
-			}
+			// The network sequence permits a read and a write in flight
+			// together, including a peer KeyUpdate during the echo.
 			payload := bytes.Repeat([]byte{0x72}, 65535)
-			if n, err := conn.Write(payload); n != 0 || !os.IsTimeout(err) {
-				t.Fatalf("write deadline: %d %v", n, err)
-			}
-			if err := conn.SetWriteDeadline(future); err != nil {
-				t.Fatal(err)
-			}
-			// All writers send identical data, so the first successful write also
-			// retries the timed-out fragment, including a pending KeyUpdate reply.
-			const parallel = 4
-			type result struct {
-				n   int
-				err error
-			}
-			readers, writers := make(chan result, parallel), make(chan result, parallel)
-			for i := 0; i < parallel; i++ {
-				go func() {
-					data, err := io.ReadAll(conn)
-					if bytes.Count(data, []byte{0x72}) != len(data) {
-						err = io.ErrUnexpectedEOF
-					}
-					readers <- result{len(data), err}
-				}()
-				go func() {
-					n, err := conn.Write(payload)
-					writers <- result{n, err}
-				}()
-			}
-			for i := 0; i < parallel; i++ {
-				r := <-writers
-				if r.err != nil || r.n != len(payload) {
-					t.Fatalf("write failed %d %v", r.n, r.err)
+			const rounds = 4
+			read := make(chan error, 1)
+			go func() {
+				data, err := io.ReadAll(conn)
+				if err == nil && !bytes.Equal(data, bytes.Repeat(payload, rounds)) {
+					err = io.ErrUnexpectedEOF
+				}
+				read <- err
+			}()
+			for i := 0; i < rounds; i++ {
+				if n, err := conn.Write(payload); err != nil || n != len(payload) {
+					t.Fatalf("write failed %d %v", n, err)
 				}
 			}
 			if err := conn.CloseWrite(); err != nil {
 				t.Fatal(err)
 			}
-			total := 0
-			for i := 0; i < parallel; i++ {
-				r := <-readers
-				if r.err != nil {
-					t.Fatal(r.err)
-				}
-				total += r.n
-			}
-			if total != parallel*len(payload) {
-				t.Fatalf("echo length %d", total)
+			if err := waitSocketEvent(t, read); err != nil {
+				t.Fatal(err)
 			}
 			if err := s.cmd.Wait(); err != nil {
 				t.Fatal(err)
@@ -276,22 +231,25 @@ func TestObserveIdleTransport(t *testing.T) {
 	until := time.Now().Add(2 * time.Second)
 	_ = a.SetDeadline(until)
 	_ = b.SetDeadline(until)
-	conn := newSocket(a)
-	defer conn.Close()
+	conn := newSocket(t, a)
+	defer conn.closeForTest()
 	conn.completedConnect, conn.peekComplete = true, true
 	waitForRead := func() {
-		conn.mu.Lock()
-		defer conn.mu.Unlock()
-		for conn.bio.reading {
-			conn.changed.Wait()
+		for time.Now().Before(until) {
+			var reading bool
+			conn.context.Runner.Call(func() { reading = conn.bio.reading })
+			if !reading {
+				return
+			}
+			time.Sleep(time.Millisecond)
 		}
+		t.Fatal("idle probe did not complete")
 	}
 	conn.ObserveIdleTransport()
 	conn.ObserveIdleTransport()
-	if !conn.IsConnectedAndIdle() || !conn.readMu.TryLock() {
-		t.Fatal("idle probe reported pending user data or reserved the user read lock")
+	if !conn.IsConnectedAndIdle() || conn.userReadBuf != nil {
+		t.Fatal("idle probe reserved a user read")
 	}
-	conn.readMu.Unlock()
 	if n, err := b.Write([]byte{0xa2}); n != 1 || err != nil {
 		t.Fatal(n, err)
 	}

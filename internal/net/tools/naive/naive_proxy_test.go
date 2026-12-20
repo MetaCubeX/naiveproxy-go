@@ -39,9 +39,11 @@ type scriptedSession struct {
 }
 
 type scriptedRequest struct {
-	ctx      context.Context
-	delegate spdy.StreamDelegate
-	priority spdy.Priority
+	ctx             context.Context
+	delegate        spdy.StreamDelegate
+	headersReceived bool
+	onBody          func(error)
+	priority        spdy.Priority
 	*scriptedStream
 	session   *scriptedSession
 	closeOnce sync.Once
@@ -110,7 +112,7 @@ func (r *scriptedRequest) onHeadersSent() {
 		return
 	}
 	if !r.responsePending {
-		r.delegate.OnHeadersReceived(r.response)
+		r.onHeadersReceived(r.response)
 		return
 	}
 	go func() {
@@ -123,12 +125,38 @@ func (r *scriptedRequest) onHeadersSent() {
 				r.delegate.OnClose(err)
 				return
 			}
-			r.delegate.OnHeadersReceived(headers)
+			r.onHeadersReceived(headers)
 		})
 	}()
 }
 
+func (r *scriptedRequest) onHeadersReceived(headers *common.HttpHeaderBlock) {
+	r.headersReceived = true
+	r.delegate.OnHeadersReceived(headers)
+	if cb := r.onBody; cb != nil {
+		r.onBody = nil
+		cb(nil)
+	}
+}
+
+func (r *scriptedRequest) FailPendingRead(err error) {
+	if cb := r.onBody; cb != nil {
+		r.onBody = nil
+		cb(err)
+	}
+}
+
 func (r *scriptedRequest) ReadAsync(b []byte, done func(int, error)) (int, error) {
+	if !r.headersReceived {
+		r.onBody = func(err error) {
+			if err != nil {
+				done(0, err)
+			} else if n, rv := r.ReadAsync(b, done); rv != base.ERR_IO_PENDING {
+				done(n, rv)
+			}
+		}
+		return 0, base.ERR_IO_PENDING
+	}
 	return base.HostStream{Conn: r, Runner: r.session.runner}.ReadAsync(b, done)
 }
 
@@ -141,6 +169,7 @@ func (r *scriptedRequest) CloseWriteAsync(func(int, error)) error { return nil }
 func (r *scriptedRequest) Close() error {
 	r.closeOnce.Do(func() {
 		r.delegate = nil
+		r.onBody = nil
 		if r.scriptedStream != nil {
 			_ = r.scriptedStream.Close()
 		}
@@ -192,13 +221,6 @@ func (s *scriptedStream) ReadBufferEmpty() bool { return !s.buffered.Load() }
 
 func (s *scriptedStream) CloseWrite() error { return nil }
 func (s *scriptedStream) Close() error      { s.once.Do(func() { close(s.closed) }); return nil }
-func (s *scriptedStream) ReadWithPendingHeaders(b []byte, wait func() error) (int, error) {
-	if err := wait(); err != nil {
-		return 0, err
-	}
-	return s.Read(b)
-}
-
 func (s *scriptedStream) ReadResponse(ctx context.Context) (*common.HttpHeaderBlock, error) {
 	if s.responsePending {
 		select {

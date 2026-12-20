@@ -5,6 +5,8 @@
 package http
 
 import (
+	"io"
+	"net"
 	"strings"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -32,7 +34,6 @@ const (
 )
 
 type quicProxyClientSocket struct {
-	proxySocketIO
 	nextState            quicProxySocketState
 	stream               spdy.QUICClientStream
 	request              requestInfo
@@ -45,14 +46,19 @@ type quicProxyClientSocket struct {
 	proxyChainIndex      int
 	proxyDelegate        ProxyDelegate
 
-	connectCallback func(error)
-	useFastOpen     bool
-	preambleIndex   int
+	connectCallback             func(error)
+	readCallback, writeCallback func(int, error)
+	readBuf                     []byte
+	writeBufLen                 int
+	readHeadersPending          optionalBool
+	err                         error
+	closed                      bool
+	useFastOpen                 bool
+	preambleIndex               int
 }
 
 func newQuicProxyClientSocket(stream spdy.QUICClientStream, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
 	s := &quicProxyClientSocket{
-		proxySocketIO:   proxySocketIO{StreamSocket: stream},
 		stream:          stream,
 		endpoint:        endpoint,
 		auth:            auth,
@@ -90,9 +96,17 @@ func (s *quicProxyClientSocket) connect(callback func(error)) error {
 }
 
 func (s *quicProxyClientSocket) Close() error {
+	if s.closed {
+		return nil
+	}
 	s.connectCallback = nil
+	s.readCallback = nil
+	s.readBuf = nil
+	s.writeCallback = nil
+	s.writeBufLen = 0
 	s.nextState = quicDisconnected
-	return s.proxySocketIO.Close()
+	s.closed = true
+	return s.stream.Close()
 }
 
 func (s *quicProxyClientSocket) IsConnected() bool {
@@ -103,6 +117,71 @@ func (s *quicProxyClientSocket) IsConnectedAndIdle() bool {
 	return s.IsConnected() && !s.stream.HasBytesToRead()
 }
 
+func (s *quicProxyClientSocket) LocalAddr() net.Addr  { return s.stream.LocalAddr() }
+func (s *quicProxyClientSocket) RemoteAddr() net.Addr { return s.stream.RemoteAddr() }
+
+func (s *quicProxyClientSocket) ReadAsync(buf []byte, callback func(int, error)) (int, error) {
+	if s.nextState == quicDisconnected {
+		return 0, disconnectedError(s.err)
+	}
+	if !s.stream.IsOpen() {
+		return 0, io.EOF
+	}
+
+	n, rv := s.stream.ReadBody(buf, s.onReadComplete)
+	if rv == base.ERR_IO_PENDING {
+		s.readCallback = callback
+		s.readBuf = buf
+	}
+	return n, rv
+}
+
+func (s *quicProxyClientSocket) onReadComplete(n int, rv error) {
+	if !s.stream.IsOpen() {
+		n, rv = 0, io.EOF
+	}
+	if callback := s.readCallback; callback != nil {
+		s.readBuf = nil
+		s.readCallback = nil
+		callback(n, rv)
+	}
+}
+
+func (s *quicProxyClientSocket) WriteAsync(buf []byte, callback func(int, error)) (int, error) {
+	if s.nextState != quicConnectComplete {
+		return 0, disconnectedError(s.err)
+	}
+
+	rv := s.stream.WriteStreamData(buf, false, s.onWriteComplete)
+	if rv == nil {
+		return len(buf), nil
+	}
+	if rv == base.ERR_IO_PENDING {
+		s.writeCallback = callback
+		s.writeBufLen = len(buf)
+	}
+	return 0, rv
+}
+
+func (s *quicProxyClientSocket) onWriteComplete(rv error) {
+	if callback := s.writeCallback; callback != nil {
+		n := 0
+		if rv == nil {
+			n = s.writeBufLen
+		}
+		s.writeBufLen = 0
+		s.writeCallback = nil
+		callback(n, rv)
+	}
+}
+
+func (s *quicProxyClientSocket) CloseWriteAsync(func(int, error)) error {
+	if s.nextState != quicConnectComplete {
+		return disconnectedError(s.err)
+	}
+	return s.stream.CloseWrite()
+}
+
 func (s *quicProxyClientSocket) onIOComplete(result error) {
 	rv := s.doLoop(result)
 	if rv == base.ERR_IO_PENDING {
@@ -111,8 +190,14 @@ func (s *quicProxyClientSocket) onIOComplete(result error) {
 	if s.useFastOpen && s.readHeadersPending == optionalFalse {
 		if rv != nil {
 			s.nextState = quicDisconnected
+			s.err = rv
+			if callback := s.readCallback; callback != nil {
+				s.stream.CancelReadBody()
+				s.readBuf = nil
+				s.readCallback = nil
+				callback(0, rv)
+			}
 		}
-		s.completeHeaders(rv)
 		return
 	}
 	callback := s.connectCallback

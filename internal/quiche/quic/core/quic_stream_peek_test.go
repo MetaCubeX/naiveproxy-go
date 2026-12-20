@@ -9,47 +9,18 @@ import (
 	"time"
 )
 
-// The raw-stream tests use the same wait protocol as Read while
-// observing the decoder cursor independently from MarkConsumed.
-func (st *Stream) peekOrWait(offset uint64) ([]byte, <-chan struct{}, error) {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := st.peekRegion(offset)
-	if len(data) > 0 || err != nil {
-		return data, nil, err
-	}
-	return nil, waitChannel(&st.readReady), nil
-}
-
-// Read the peer's entire message through the HTTP/3 view API. Keep
-// the receive window unchanged until the test calls MarkConsumed.
+// Keep the receive window unchanged until the test calls MarkConsumed.
 func peekTestMessage(t *testing.T, st *Stream, n int) []byte {
 	t.Helper()
 	var got []byte
-	for {
-		data, ready, err := st.peekOrWait(uint64(len(got)))
-		if err != nil {
-			t.Fatal(err)
+	for len(got) < n {
+		data, err := st.PeekRegion(uint64(len(got)))
+		if err != nil || len(data) == 0 {
+			t.Fatalf("peek at offset %d: %v", len(got), err)
 		}
 		got = append(got, data...)
-		if len(got) > n {
-			t.Fatal("too much data", len(got))
-		}
-		s := st.session
-		s.mu.Lock()
-		end, deadline := st.sequencer.closeOffset, st.readDeadline
-		s.mu.Unlock()
-		if uint64(len(got)) == end {
-			if len(got) != n {
-				t.Fatal("unexpected final offset", len(got))
-			}
-			return got
-		}
-		if len(data) == 0 {
-			waitForStream(ready, s.done, deadline)
-		}
 	}
+	return got
 }
 
 func TestProxyHandleCleanFin(t *testing.T) {
@@ -97,24 +68,19 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	if err = st.onStreamFrame(quicFrame{typ: fStream, offset: 1, dataLength: uint16(len(payload[1:])), data: payload[1:], fin: true}); err != nil {
 		t.Fatal(err)
 	}
-	data, ready, err := st.peekOrWait(0)
-	if len(data) != 0 || ready == nil || err != nil {
-		t.Fatalf("gap %v %v %v", data, ready, err)
+	data, err := st.PeekRegion(0)
+	if len(data) != 0 || err != nil {
+		t.Fatalf("gap %v %v", data, err)
 	}
 	if err = st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(len(payload[:1])), data: payload[:1]}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-ready:
-	default:
-		t.Fatal("no wakeup at gap fill")
-	}
 	b := &st.sequencer.bufferedFrames
 	for i := 0; i < 4; i++ {
 		off := i * blockSizeBytes
-		view, ch, err := st.peekOrWait(uint64(off))
-		if err != nil || ch != nil || len(view) != blockSizeBytes || cap(view) != len(view) || &view[0] != &b.blocks[i][0] || !bytes.Equal(view, payload[off:off+blockSizeBytes]) {
-			t.Fatalf("region %d length %d wait %v err %v", i, len(view), ch, err)
+		view, err := st.PeekRegion(uint64(off))
+		if err != nil || len(view) != blockSizeBytes || cap(view) != len(view) || &view[0] != &b.blocks[i][0] || !bytes.Equal(view, payload[off:off+blockSizeBytes]) {
+			t.Fatalf("region %d length %d err %v", i, len(view), err)
 		}
 	}
 	if b.totalBytesRead != 0 || b.numBytesBuffered != window || st.pendingConsumed != window || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 || s.controlFrameManager.controlFrames.Size() != before {
@@ -122,15 +88,15 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	}
 	// Resume part way through the first decoded block, as after a QPACK wait.
 	st.MarkConsumed(13)
-	view, _, err := st.peekOrWait(13)
+	view, err := st.PeekRegion(13)
 	if err != nil || !bytes.Equal(view, payload[13:blockSizeBytes]) || st.pendingConsumed != window-13 {
 		t.Fatalf("resumed region %d: %v", len(view), err)
 	}
-	if stale, _, err := st.peekOrWait(12); err == nil || len(stale) != 0 {
+	if stale, err := st.PeekRegion(12); err == nil || len(stale) != 0 {
 		t.Fatal("peek returned a consumed byte")
 	}
-	data, ready, err = st.peekOrWait(window)
-	if len(data) != 0 || ready == nil || err != nil {
+	data, err = st.PeekRegion(window)
+	if len(data) != 0 || err != nil {
 		t.Fatalf("early FIN %d: %v", len(data), err)
 	}
 	st.MarkConsumed(window/2 - 13)
@@ -142,18 +108,11 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	if len(frames) != 2 || frames[0].typ != fMaxStreamData || frames[1].typ != fMaxData || frames[0].offset != window+window/2+1 || frames[1].offset != frames[0].offset {
 		t.Fatalf("receive credit %+v", frames)
 	}
-	select {
-	case <-ready:
+	if st.ReadState().SequencerClosed {
 		t.Fatal("EOF before body consumption")
-	default:
 	}
 	st.MarkConsumed(window/2 - 1)
-	select {
-	case <-ready:
-	default:
-		t.Fatal("missing EOF wakeup")
-	}
-	if _, _, err = st.peekOrWait(window); err != io.EOF || st.flowController.bytesConsumed != window || s.flowController.bytesConsumed != window || b.blocks != nil || st.pendingConsumed != 0 {
+	if _, err = st.PeekRegion(window); err != io.EOF || st.flowController.bytesConsumed != window || s.flowController.bytesConsumed != window || b.blocks != nil || st.pendingConsumed != 0 {
 		t.Fatalf("final drain: %v", err)
 	}
 }
@@ -169,29 +128,20 @@ func TestStreamResetAfterPeek(t *testing.T) {
 	if err = st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(offset), data: make([]byte, offset)}); err != nil {
 		t.Fatal(err)
 	}
-	if p, _, err := st.peekOrWait(0); err != nil || len(p) != offset {
+	if p, err := st.PeekRegion(0); err != nil || len(p) != offset {
 		t.Fatal(len(p), err)
 	}
-	_, ready, err := st.peekOrWait(offset)
-	if ready == nil || err != nil {
-		t.Fatal("missing read wait", err)
+	if data, err := st.PeekRegion(offset); len(data) != 0 || err != nil {
+		t.Fatal("unexpected read", data, err)
 	}
-	reset := st.ReadReset()
-	if err = st.onStreamReset(quicFrame{typ: fRSTStream, offset: offset, value: 0x10c}); err != nil {
-		t.Fatal(err)
-	}
-	for _, ch := range []<-chan struct{}{ready, reset} {
-		select {
-		case <-ch:
-		default:
-			t.Fatal("reset failed to wake decoder")
-		}
+	if err = st.onStreamReset(quicFrame{typ: fRSTStream, offset: offset, value: 0x10c}); err != nil || !st.ReadState().Reset {
+		t.Fatal("missing stream reset", err)
 	}
 	// The application may have been returning data concurrently with a
 	// reset. This delayed acknowledgement must not credit discarded bytes.
 	st.MarkConsumed(offset)
 	var se *StreamError
-	if p, _, err := st.peekOrWait(0); !errors.As(err, &se) || !se.Remote || se.Code != 0x10c || len(p) != 0 {
+	if p, err := st.PeekRegion(0); !errors.As(err, &se) || !se.Remote || se.Code != 0x10c || len(p) != 0 {
 		t.Fatalf("region after reset %d %v", len(p), err)
 	}
 	if st.pendingConsumed != 0 || st.sequencer.bufferedFrames.blocks != nil || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 {
@@ -276,35 +226,20 @@ func TestInvalidMarkConsumedResetsOnlyStream(t *testing.T) {
 func TestDetachHandleKeepsTransport(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	st.AttachProxyHandle(nil)
+	st.AttachProxyHandle(nil, nil)
 	if err := st.WriteOrBufferData([]byte("before"), false); err != nil {
 		t.Fatal(err)
 	}
-	_, wait, err := st.peekOrWait(0)
-	if err != nil || wait == nil {
-		t.Fatal("read wait", err)
-	}
-	done := st.testWriteNotification()
-	reset := st.ReadReset()
 	detached := errors.New("request can be retried")
 	st.DetachHandle(detached)
 	st.Reset(0x10c) // Disconnect must ignore the handle detached by GOAWAY.
-	for _, ch := range []<-chan struct{}{wait, done} {
-		select {
-		case <-ch:
-		default:
-			t.Fatal("waiter not notified")
-		}
-	}
-	select {
-	case <-reset:
+	if st.ReadState().Reset {
 		t.Fatal("GOAWAY signalled RESET")
-	default:
 	}
-	if err := st.WaitForWriteDrain(); err != detached {
+	if err := st.WriteErr(); err != detached {
 		t.Fatal("write wait", err)
 	}
-	if _, _, err := st.peekOrWait(0); err != detached {
+	if _, err := st.PeekRegion(0); err != detached {
 		t.Fatal("read", err)
 	}
 	if _, err := st.WriteOrBufferBody([]byte{0, 3}, []byte("new"), false); err != detached {
@@ -339,7 +274,7 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := activeTestSession(t)
 			st := s.createStream(0)
-			st.AttachProxyHandle(nil)
+			st.AttachProxyHandle(nil, nil)
 			if err := st.WriteOrBufferData([]byte("request"), true); err != nil {
 				t.Fatal(err)
 			}
@@ -356,44 +291,26 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 			if tt.ackFirst {
 				ack()
 			}
-			_, ready, err := st.peekOrWait(0)
-			if err != nil || ready == nil {
-				t.Fatal("missing wait", err)
-			}
-			reset := st.ReadReset()
-			if err := st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(len(tt.payload)), data: []byte(tt.payload), fin: true}); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-ready:
-			default:
-				t.Fatal("missing FIN wakeup")
+			if err := st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(len(tt.payload)), data: []byte(tt.payload), fin: true}); err != nil || !st.ReadState().FinReceived {
+				t.Fatal("missing peer FIN", err)
 			}
 			end := uint64(len(tt.payload))
 			if end != 0 {
-				data, _, err := st.peekOrWait(0)
+				data, err := st.PeekRegion(0)
 				if err != nil || string(data) != tt.payload {
 					t.Fatal("body", err)
 				}
-				_, wait, err := st.peekOrWait(end)
-				if err != nil || wait == nil {
+				if data, err := st.PeekRegion(end); err != nil || len(data) != 0 {
 					t.Fatal("unexpected early EOF", err)
 				}
 				st.MarkConsumed(end - 1)
-				select {
-				case <-wait:
-					t.Fatal("early EOF wakeup")
-				default:
+				if st.ReadState().SequencerClosed {
+					t.Fatal("early EOF")
 				}
 				st.MarkConsumed(1)
-				select {
-				case <-wait:
-				default:
-					t.Fatal("missing final-consumption wakeup")
-				}
 			}
 			for i := 0; i < 2; i++ {
-				if data, wait, err := st.peekOrWait(end); len(data) != 0 || wait != nil || err != io.EOF {
+				if data, err := st.PeekRegion(end); len(data) != 0 || err != io.EOF {
 					t.Fatalf("EOF %d: %v", i, err)
 				}
 			}
@@ -408,18 +325,14 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 					t.Fatal("retained consumed data")
 				}
 			}
-			select {
-			case <-reset:
+			if st.ReadState().Reset {
 				t.Fatal("EOF generated RESET_STREAM")
-			default:
 			}
 			if tt.peerReset {
 				if err := s.processFrame(application, quicFrame{typ: fRSTStream, id: st.id, offset: end, value: 0x10d}, s.start); err != nil {
 					t.Fatal(err)
 				}
-				select {
-				case <-reset:
-				default:
+				if !st.ReadState().Reset {
 					t.Fatal("peer reset after EOF missed")
 				}
 				st.Reset(0x10c)
@@ -451,7 +364,7 @@ func TestProxyHandleRequiresBidirectionalRequest(t *testing.T) {
 	s := activeTestSession(t)
 	for _, id := range []uint32{2, 3, 6, 7, 10, 11} {
 		st := s.createStream(id)
-		st.AttachProxyHandle(nil)
+		st.AttachProxyHandle(nil, nil)
 		if st.proxyHandle {
 			t.Fatal("unidirectional stream attached to proxy", id)
 		}
@@ -461,62 +374,49 @@ func TestProxyHandleRequiresBidirectionalRequest(t *testing.T) {
 func TestProxyEOFOnConnectionClosed(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	st.AttachProxyHandle(nil)
+	st.AttachProxyHandle(nil, nil)
 	if err := st.onStreamFrame(quicFrame{typ: fStream, fin: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.peekOrWait(0); err != io.EOF || st.readSideClosed {
+	if _, err := st.PeekRegion(0); err != io.EOF || st.readSideClosed {
 		t.Fatal("lost handle at EOF", err)
 	}
 	s.fail(newConnectionCloseFrame(qNoError, 0, "session closed", 0), false)
 	st.onConnectionClosed()
-	if _, _, err := st.peekOrWait(0); err != io.EOF || !st.readSideClosed {
+	if _, err := st.PeekRegion(0); err != io.EOF || !st.readSideClosed {
 		t.Fatal("lost a previously delivered EOF", err)
 	}
-	if err := st.WaitForWriteDrain(); err != s.Err() {
+	if err := st.WriteErr(); err != s.Err() {
 		t.Fatal("missing connection error on open write side", err)
 	}
-	select {
-	case <-st.ReadReset():
+	if st.ReadState().Reset {
 		t.Fatal("closed connection became a stream reset")
-	default:
 	}
 }
 
 func TestProxyHandleResetThenStopSending(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		s := activeTestSession(t)
-		st := s.createStream(0)
-		var callbacks int
-		var closed bool
-		cb := func() error {
-			callbacks++
-			closed = st.WriteSideClosed() && st.WriteErr() != nil
-			return nil
-		}
-		if !late && st.AttachProxyHandle(cb) {
-			t.Fatal("unexpected buffered response")
-		}
-		s.mu.Lock()
-		err := s.onRSTStream(quicFrame{typ: fRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.start)
-		s.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if late {
-			if !st.AttachProxyHandle(cb) {
-				t.Fatal("missed early reset")
-			}
-			_ = cb() // Process the already buffered event.
-		}
-		if callbacks != 1 || closed || st.writeSideClosed || !st.readSideClosed || st.rstSent || st.stopSendingSent {
-			t.Fatal("RESET_STREAM must only close the read side", callbacks, closed)
-		}
-		s.mu.Lock()
-		err = s.onStopSendingFrame(quicFrame{typ: fStopSending, id: st.id, resetCode: rStreamCancelled, value: 0x10c})
-		s.mu.Unlock()
-		if err != nil || callbacks != 2 || !closed || !st.writeSideClosed || !st.rstSent || st.stopSendingSent {
-			t.Fatal("STOP_SENDING must complete the close callback", err, callbacks, closed)
-		}
+	s := activeTestSession(t)
+	st := s.createStream(0)
+	var callbacks int
+	var closed bool
+	st.AttachProxyHandle(func() error {
+		callbacks++
+		closed = st.WriteSideClosed() && st.WriteErr() != nil
+		return nil
+	}, nil)
+	s.mu.Lock()
+	err := s.onRSTStream(quicFrame{typ: fRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.start)
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if callbacks != 1 || closed || st.writeSideClosed || !st.readSideClosed || st.rstSent || st.stopSendingSent {
+		t.Fatal("RESET_STREAM must only close the read side", callbacks, closed)
+	}
+	s.mu.Lock()
+	err = s.onStopSendingFrame(quicFrame{typ: fStopSending, id: st.id, resetCode: rStreamCancelled, value: 0x10c})
+	s.mu.Unlock()
+	if err != nil || callbacks != 2 || !closed || !st.writeSideClosed || !st.rstSent || st.stopSendingSent {
+		t.Fatal("STOP_SENDING must complete the close callback", err, callbacks, closed)
 	}
 }

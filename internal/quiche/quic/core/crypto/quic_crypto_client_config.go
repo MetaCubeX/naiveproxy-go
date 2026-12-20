@@ -9,6 +9,7 @@ import (
 	"context"
 	"strconv"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 )
 
@@ -39,8 +40,9 @@ type ResumptionState struct {
 }
 
 // VerifyPeerAsync represents ProofVerifier::VerifyCertChain. Pending
-// verification returns ssl.ErrWantCertificateVerify and completes via callback.
-type VerifyPeerAsync func(ctx context.Context, chain [][]byte, ocsp, scts []byte, callback func(error)) error
+// verification returns its cancellation function and ssl.ErrWantCertificateVerify.
+// Both cancellation and completion run on the initiating network sequence.
+type VerifyPeerAsync func(ctx context.Context, runner *chromium.SingleThreadTaskRunner, chain [][]byte, ocsp, scts []byte, callback func(error)) (cancel func(), err error)
 
 // SSLConfig carries the session-specific QuicSSLConfig choices separately
 // from the shared SSL_CTX defaults.

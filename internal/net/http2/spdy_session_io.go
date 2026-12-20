@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
@@ -25,16 +24,6 @@ const (
 // An idle TLS connection releases its 8 KiB read buffer while waiting for
 // readiness, as SpdySession::DoRead clears read_buffer_ on ERR_IO_PENDING.
 var readBuffers = sync.Pool{New: func() any { return new([readBufferSize]byte) }}
-
-// A posted task runs only after the current read, write or delegate returns.
-// This includes tasks posted while another stream's socket operation is pending.
-func (s *Session) postTask(task func()) {
-	s.runner.PostTask(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		task()
-	})
-}
 
 func (s *Session) pumpReadLoop(n int, err error) {
 	s.waitingForRead = false
@@ -69,7 +58,7 @@ func (s *Session) doReadLoop(result int, err error) {
 		}
 		if s.readState == readStateDoRead &&
 			(bytesReadWithoutYielding > YieldAfterBytesRead || s.timeFunc().After(yieldAfterTime)) {
-			s.postTask(func() { s.pumpReadLoop(0, nil) })
+			s.runner.PostTask(func() { s.pumpReadLoop(0, nil) })
 			return
 		}
 	}
@@ -78,32 +67,18 @@ func (s *Session) doReadLoop(result int, err error) {
 func (s *Session) doRead() (int, error) {
 	s.readState = readStateDoReadComplete
 	s.readBuffer = readBuffers.Get().(*[readBufferSize]byte)
-	n, err := s.conn.ReadIfReady(s.readBuffer[:], s.onReadReady)
+	n, err := s.conn.ReadIfReady(s.readBuffer[:], func(err error) { s.pumpReadLoop(0, err) })
 	if err == base.ERR_IO_PENDING {
 		readBuffers.Put(s.readBuffer)
 		s.readBuffer = nil
 		s.readState = readStateDoRead
 		s.waitingForRead = true
-	}
-	if err == base.ERR_READ_IF_READY_NOT_IMPLEMENTED {
-		// A host stream may expose only blocking Read. The worker owns
-		// the buffer until it returns the completion to this sequence.
-		buf := s.readBuffer
-		go func() {
-			n, err := s.conn.Read(buf[:])
-			s.postTask(func() { s.pumpReadLoop(n, err) })
-		}()
 		return 0, base.ERR_IO_PENDING
 	}
+	if err == base.ERR_READ_IF_READY_NOT_IMPLEMENTED {
+		return s.conn.ReadAsync(s.readBuffer[:], s.pumpReadLoop)
+	}
 	return n, err
-}
-
-// SSLClientSocketImpl has already returned to the network sequence.
-// Resume on its callback stack, before other tasks posted by this flight.
-func (s *Session) onReadReady(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pumpReadLoop(0, err)
 }
 
 // A Go socket can return both complete frames and a terminal error. Present
@@ -179,7 +154,7 @@ func (s *Session) pumpWriteLoop(n int, err error) {
 func (s *Session) maybePostWriteLoop() {
 	if s.writeState == writeStateIdle {
 		s.writeState = writeStateDoWrite
-		s.postTask(func() { s.pumpWriteLoop(0, nil) })
+		s.runner.PostTask(func() { s.pumpWriteLoop(0, nil) })
 	}
 }
 
@@ -220,22 +195,7 @@ func (s *Session) doWrite() (int, error) {
 	}
 	s.writeState = writeStateDoWriteComplete
 	writeIOBuffer := s.inFlightWrite.GetIOBufferForRemainingData()
-	if socket, ok := s.conn.(interface {
-		WriteAsync([]byte, func(int, error)) (int, error)
-	}); ok {
-		return socket.WriteAsync(writeIOBuffer, s.onWriteComplete)
-	}
-	go func() {
-		n, err := s.conn.Write(writeIOBuffer)
-		s.postTask(func() { s.pumpWriteLoop(n, err) })
-	}()
-	return 0, base.ERR_IO_PENDING
-}
-
-func (s *Session) onWriteComplete(n int, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pumpWriteLoop(n, err)
+	return s.conn.WriteAsync(writeIOBuffer, s.pumpWriteLoop)
 }
 
 // A Go Write can complete a frame and report an error together. Present
@@ -295,7 +255,7 @@ func (s *Session) doWriteComplete(result int) {
 	s.writeState = writeStateDoWrite
 }
 
-// No more streams may be created. Wake Go waiters and bound teardown if
+// No more streams may be created. Bound teardown if
 // the peer stops reading before the last queued write completes.
 func (s *Session) onDrain() {
 	s.checkPingStatusTimer.CancelTask()
@@ -306,13 +266,8 @@ func (s *Session) onDrain() {
 		s.waitingForRead = false
 		_ = s.conn.CancelReadIfReady()
 	}
-	close(s.done)
 	if s.pool != nil {
-		s.drainTimer = s.pool.runner.PostCancelableDelayedTask(func() {
-			s.mu.Lock()
-			s.closeTransport()
-			s.mu.Unlock()
-		}, hungInterval)
+		s.drainTimer = s.runner.PostCancelableDelayedTask(s.closeTransport, hungInterval)
 	}
 }
 
@@ -331,8 +286,6 @@ func (s *Session) closeTransport() {
 	s.drainTimer.CancelTask()
 	if s.pool != nil {
 		s.pool.removeUnavailableSession(s)
-		ssl.Disconnect(s.pool.runner, s.conn)
-	} else {
-		ssl.Disconnect(nil, s.conn)
 	}
+	_ = s.conn.Close()
 }

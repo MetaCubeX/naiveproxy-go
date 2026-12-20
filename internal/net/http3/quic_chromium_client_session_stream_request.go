@@ -19,15 +19,13 @@ const (
 	stateRequestStreamComplete
 )
 
-// The session handle owns the request until ReleaseStream. If stream credit
-// is exhausted the transport queues the embedded request, not a second job.
+// The session handle owns this request until ReleaseStream. The transport
+// queues the same request when stream credit is exhausted.
 type streamRequest struct {
 	session   *SessionHandle
-	stream    *quicProxyClientSocket
+	stream    *streamHandle
 	nextState streamRequestState
 	callback  func(error)
-
-	transport core.StreamRequest
 }
 
 func (r *streamRequest) startRequest(callback func(error)) error {
@@ -42,7 +40,7 @@ func (r *streamRequest) startRequest(callback func(error)) error {
 	return rv
 }
 
-func (r *streamRequest) releaseStream() *quicProxyClientSocket {
+func (r *streamRequest) releaseStream() *streamHandle {
 	if r.stream == nil {
 		panic("missing QUIC stream handle")
 	}
@@ -51,16 +49,19 @@ func (r *streamRequest) releaseStream() *quicProxyClientSocket {
 	return stream
 }
 
-func (r *streamRequest) onRequestCompleteSuccess(stream *quicProxyClientSocket) {
-	r.stream = stream
+func (r *streamRequest) OnRequestCompleteSuccess(raw *core.Stream) {
+	r.stream = r.session.session.createOutgoingReliableStreamImpl(raw).createHandle()
 	if r.callback != nil {
 		r.doCallback(nil)
 	}
 }
 
-func (r *streamRequest) onRequestCompleteFailure(rv error) {
-	// PostComplete already deferred the transport callback to avoid re-entry.
-	r.doCallback(rv)
+func (r *streamRequest) OnRequestCompleteFailure(rv error) {
+	if r.callback != nil {
+		// Avoid reentrancy into a closing session. CancelRequest clears
+		// the callback if its owner disconnects before the task runs.
+		r.session.session.runner.PostTask(func() { r.doCallback(rv) })
+	}
 }
 
 func (r *streamRequest) doCallback(rv error) {
@@ -115,7 +116,6 @@ func (r *streamRequest) doWaitForConfirmationComplete(rv error) error {
 
 func (r *streamRequest) doRequestStream() error {
 	r.nextState = stateRequestStreamComplete
-	r.transport.PostComplete = r.postComplete
 	return r.session.tryCreateStream(r)
 }
 
