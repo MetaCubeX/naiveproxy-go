@@ -7,6 +7,7 @@ package naive
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"runtime"
@@ -267,6 +268,12 @@ func (c *connection) onPullError(from, to direction, err error) {
 
 func (c *connection) onPushError(from, to direction, err error) {
 	if err != nil {
+		// SpdyProxyClientSocket::OnClose runs the read callback first.
+		// The Go writer can wake first, so let the reader deliver the
+		// complete response and disconnect on EOF.
+		if to == serverSide && errors.Is(err, http2.ErrResponseComplete) && c.clientSocket.stopWriting() {
+			return
+		}
 		if to == clientSide && err == net.ErrClosed && !c.disconnected.Load() {
 			// Local Close leaves accepted application writes for the other
 			// Pull to drain. Its completion owns the final Disconnect.

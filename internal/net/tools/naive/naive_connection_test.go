@@ -342,6 +342,36 @@ func TestRelayShortWriteCompletion(t *testing.T) {
 	}
 }
 
+func TestRelayDrainsResponseAfterUploadStops(t *testing.T) {
+	c, peer := runRelay(t, paddingNone, nil)
+	receive(t, peer.reads)
+	if _, err := c.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, peer.writes)
+	if _, err := c.Write([]byte("queued")); err != nil {
+		t.Fatal(err)
+	}
+	peer.receive <- []byte("reply")
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil || b[0] != 'r' {
+		t.Fatal(b, err)
+	}
+	// The write callback runs before the application consumes the rest.
+	peer.writeErr = errors.Join(base.ERR_CONNECTION_CLOSED, http2.ErrResponseComplete)
+	peer.release <- struct{}{}
+	done := make(chan error, 1)
+	go func() { done <- c.CloseWrite() }()
+	if err := receive(t, done); !errors.Is(err, base.ERR_CONNECTION_CLOSED) {
+		t.Fatal(err)
+	}
+	peer.receive <- nil
+	if rest, err := io.ReadAll(c); err != nil || string(rest) != "eply" {
+		t.Fatalf("remaining response %q, %v", rest, err)
+	}
+	receive(t, peer.closed)
+}
+
 func TestRelayPaddingWriteErrorClosesTransportOnce(t *testing.T) {
 	c, peer := runRelay(t, paddingVariant1, nil)
 	receive(t, peer.reads)

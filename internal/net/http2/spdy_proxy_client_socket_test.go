@@ -2,6 +2,7 @@ package http2
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"testing"
@@ -90,7 +91,18 @@ func TestTunnelSocketState(t *testing.T) {
 		t.Fatal("read after remote FIN", n, err)
 	}
 	checkProxyState(t, st, true, false)
-	checkFrame(t, server, "000000000100000001")
+	// Hold the last byte on net.Pipe so the automatic FIN has started
+	// but OnClose cannot have detached the stream yet.
+	var fin [9]byte
+	if _, err := io.ReadFull(server, fin[:8]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Write([]byte("late")); !errors.Is(err, ErrResponseComplete) {
+		t.Fatalf("write during automatic FIN: %v", err)
+	}
+	if _, err := io.ReadFull(server, fin[8:]); err != nil || fin != [9]byte{4: 1, 8: 1} {
+		t.Fatalf("FIN %x: %v", fin, err)
+	}
 	if err := st.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +142,35 @@ func TestResetWhileFastOpenWriteIsPending(t *testing.T) {
 	// The caller may tear down the failed socket before Write resumes.
 	_ = st.Close()
 	expectWrite(t, written, 0, base.ERR_CONNECTION_CLOSED)
+}
+
+func TestWriteWhileResponseEnds(t *testing.T) {
+	for _, code := range []decoder.ErrorCode{decoder.NoError, decoder.Cancel} {
+		var f wire.Framer
+		s, server := pipeSession(t, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 1}}))
+		st := openStream(t, s, server, 1)
+		sendFrames(t, server, f.SerializeHeaders(wire.NewHeadersIR(1, statusBlock("200"))))
+		readResponse(t, st, 200)
+		// Keep the second byte stalled until the reset consumes the callback.
+		written := startWrite(st, []byte("ab"))
+		checkFrame(t, server, "00000100000000000161")
+		sendFrames(t, server, f.SerializeData(&wire.DataIR{StreamID: 1, Data: []byte("reply"), Fin: true}),
+			f.SerializeRstStream(wire.NewRstStreamIR(1, code)))
+		select {
+		case result := <-written:
+			if !errors.Is(result.err, base.ERR_CONNECTION_CLOSED) || errors.Is(result.err, ErrResponseComplete) != (code == decoder.NoError) {
+				t.Fatalf("reset %d: pending write returned %v", code, result.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("write blocked after reset")
+		}
+		if _, err := st.Write([]byte("late")); !errors.Is(err, base.ERR_SOCKET_NOT_CONNECTED) || errors.Is(err, ErrResponseComplete) != (code == decoder.NoError) {
+			t.Fatalf("reset %d: late write returned %v", code, err)
+		}
+		if b, err := io.ReadAll(st); err != nil || string(b) != "reply" {
+			t.Fatalf("reset %d: read %q, %v", code, b, err)
+		}
+	}
 }
 
 func TestCloseWriteBeforePeerEndStream(t *testing.T) {

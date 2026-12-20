@@ -50,12 +50,30 @@ func (s *clientSocket) disconnect(err error) {
 	defer s.mu.Unlock()
 	s.err = err
 	s.in = nil
+	s.discardOutput()
+	s.changed.Broadcast()
+}
+
+// Stop accepting uploads while the application drains the response.
+// If Close already handed shutdown to this writer, it must finish it.
+func (s *clientSocket) stopWriting() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return false
+	}
+	s.finRequested = true
+	s.writing = false
+	s.discardOutput()
+	return true
+}
+
+func (s *clientSocket) discardOutput() {
 	if s.out != nil {
 		recycleBuffer(s.out)
 		s.out = nil
 		s.size = 0
 	}
-	s.changed.Broadcast()
 }
 
 func (s *clientSocket) wake() {

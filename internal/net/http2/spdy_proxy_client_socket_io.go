@@ -6,6 +6,7 @@ package http2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -253,6 +254,19 @@ func (c *spdyProxyClientSocket) completeReadIfReady() {
 	c.readCount = c.readBufferQueue.TotalSize()
 }
 
+// ErrResponseComplete marks a failed upload whose response can still be read.
+var ErrResponseComplete = errors.New("http2: response complete")
+
+func (c *spdyProxyClientSocket) uploadError(err error) error {
+	// The automatic FIN may still be in flight, or OnClose may already
+	// have detached the stream. In both cases the socket retains the DATA.
+	if err != nil && !c.disconnected && c.err == nil && c.response != nil &&
+		(c.endStreamState == endStreamSent || c.spdyStream == nil) {
+		return fmt.Errorf("%w: %w", err, ErrResponseComplete)
+	}
+	return err
+}
+
 func (c *spdyProxyClientSocket) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -275,10 +289,10 @@ func (c *spdyProxyClientSocket) Write(b []byte) (int, error) {
 		if c.disconnected {
 			return 0, net.ErrClosed
 		}
-		return 0, fmt.Errorf("%w: %w", err, c.writeError())
+		err = fmt.Errorf("%w: %w", err, c.writeError())
 	}
 	if p == nil {
-		return 0, err
+		return 0, c.uploadError(err)
 	}
 
 	for c.writeCallback == p {
@@ -289,7 +303,7 @@ func (c *spdyProxyClientSocket) Write(b []byte) (int, error) {
 	}
 	sent := p.buffer.BytesConsumed()
 	if p.callbackError != nil {
-		return sent, p.callbackError
+		return sent, c.uploadError(p.callbackError)
 	}
 	if sent == len(b) {
 		return sent, nil
