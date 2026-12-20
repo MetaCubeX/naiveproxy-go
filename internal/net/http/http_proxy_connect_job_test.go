@@ -1,0 +1,274 @@
+package http
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/socket"
+	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
+	"github.com/metacubex/naiveproxy-go/internal/url"
+)
+
+func testChain(scheme base.ProxyScheme, port uint16) base.ProxyChain {
+	servers := []base.ProxyServer{base.NewProxyServer(scheme, base.HostPortPair{Host: "proxy.test", Port: port})}
+	if scheme == base.SchemeQUIC {
+		return base.ProxyChainForIPProtection(servers)
+	}
+	return base.NewProxyChain(servers)
+}
+
+type jobTransport struct {
+	ClientSocketFactory
+	connect func(context.Context) (ssl.ClientSocket, error)
+}
+
+func (t *jobTransport) ConnectSSL(ctx context.Context, _ *socket.ConnectState, _ *ssl.ClientContext, _ socket.SSLSocketParams) (ssl.ClientSocket, error) {
+	return t.connect(ctx)
+}
+
+type negotiatedSocket struct {
+	protocol string
+	testutil.SSLClientSocket
+	closed   atomic.Int32
+	prefaces atomic.Int32
+	done     chan struct{}
+}
+
+func (c *negotiatedSocket) NegotiatedProtocol() string { return c.protocol }
+func (c *negotiatedSocket) Close() error {
+	if c.closed.Add(1) == 1 {
+		close(c.done)
+	}
+	return c.Conn.Close()
+}
+
+func (c *negotiatedSocket) Write(buf []byte) (int, error) {
+	if bytes.HasPrefix(buf, []byte(wire.ConnectionHeaderPrefix)) {
+		c.prefaces.Add(1)
+	}
+	return c.Conn.Write(buf)
+}
+
+type acquired struct {
+	socket net.Conn
+	stream spdy.ClientStream
+	err    error
+}
+
+type testNetwork struct {
+	*NetworkSession
+	networkAnonymizationKey base.NetworkAnonymizationKey
+}
+
+func newTestNetwork(chain base.ProxyChain, transport ClientSocketFactory) *testNetwork {
+	return &testNetwork{NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Chain: chain, ClientSocketFactory: transport}), base.CreateTransient()}
+}
+
+// Exercise both pool lookups and acquire a real stream. Stop before sending HEADERS.
+func acquire(ctx context.Context, s *testNetwork, queued func()) (net.Conn, spdy.ClientStream, error) {
+	params := s.createProxyParams(base.HostPortPair{}, s.Chain.Length()-1, s.networkAnonymizationKey)
+	job := newHTTPProxyConnectJob(s.NetworkSession, params, nil, queued)
+	job.Context = ctx
+	defer job.ResetTimer(0)
+	if err := job.doBeginConnect(); err != nil {
+		return nil, nil, err
+	}
+	err := job.doTransportConnect()
+	if job.nextState == jobTransportConnectComplete {
+		err = job.doTransportConnectComplete(err)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if job.nextState == jobSpdyProxyCreateStream {
+		if err = job.doSpdyProxyCreateStream(); err != nil {
+			return nil, nil, err
+		}
+		return nil, job.spdyStreamRequest.ReleaseStream(), nil
+	}
+	return job.nestedSocket, nil, nil
+}
+
+func acquireAsync(ctx context.Context, s *testNetwork, queued func()) <-chan acquired {
+	done := make(chan acquired, 1)
+	go func() {
+		c, e, err := acquire(ctx, s, queued)
+		done <- acquired{c, e, err}
+	}()
+	return done
+}
+
+func TestNestedSSLSocketOnTransportError(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	sock := &negotiatedSocket{protocol: "h2", done: make(chan struct{})}
+	sock.Conn = client
+	transport := &jobTransport{connect: func(context.Context) (ssl.ClientSocket, error) {
+		return sock, base.ERR_CERT_AUTHORITY_INVALID
+	}}
+	p := newTestNetwork(testChain(base.SchemeHTTPS, 443), transport)
+	defer p.Close()
+	dst := url.SchemeHostPort{Scheme: "http", Host: "target.test", Port: 443}
+	conn, err := p.connect(context.Background(), dst, p.networkAnonymizationKey, nil, nil)
+	if conn != nil || !errors.Is(err, base.ERR_PROXY_CERTIFICATE_INVALID) || !errors.Is(err, base.ERR_CERT_AUTHORITY_INVALID) {
+		t.Fatalf("unexpected certificate failure %v %v", conn, err)
+	}
+	if sock.closed.Load() != 1 || sock.prefaces.Load() != 0 {
+		t.Fatalf("closed %d times, sent %d prefaces", sock.closed.Load(), sock.prefaces.Load())
+	}
+}
+
+func TestParallelTLSJobs(t *testing.T) {
+	for _, protocol := range []string{"http/1.1", "h2"} {
+		t.Run(protocol, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			var sockets [2]negotiatedSocket
+			for i := range sockets {
+				client, peer := net.Pipe()
+				sockets[i].Conn = client
+				sockets[i].done = make(chan struct{})
+				defer peer.Close()
+				go io.Copy(io.Discard, peer)
+			}
+			started, unblock := make(chan struct{}), make(chan struct{})
+			transport := new(jobTransport)
+			pool := newTestNetwork(testChain(base.SchemeHTTPS, 443), transport)
+			defer pool.Close()
+			transport.connect = func(ctx context.Context) (ssl.ClientSocket, error) {
+				i := calls.Add(1) - 1
+				if i == 0 {
+					close(started)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-unblock:
+					}
+				}
+				sockets[i].protocol = protocol
+				return &sockets[i], nil
+			}
+			slow := acquireAsync(ctx, pool, nil)
+			<-started
+			fast, stream, err := acquire(ctx, pool, nil)
+			close(unblock)
+			first := <-slow
+			if err != nil || first.err != nil || calls.Load() != 2 {
+				t.Fatalf("slow=%v fast=%v handshakes=%d", first.err, err, calls.Load())
+			}
+			if protocol == "http/1.1" {
+				if fast != &sockets[1] || first.socket != &sockets[0] || stream != nil || first.stream != nil {
+					t.Fatal("exclusive sockets were interchanged or pooled")
+				}
+				_ = fast.Close()
+				_ = first.socket.Close()
+				return
+			}
+			if stream == nil || first.stream == nil || first.stream == stream {
+				t.Fatal("expected two independent streams")
+			}
+			if sockets[0].closed.Load() != 1 || sockets[1].closed.Load() != 0 {
+				t.Fatal("wrong TLS connection discarded after second pool check")
+			}
+			_ = first.stream.Close()
+			pool.CloseIdleConnections()
+			if sockets[1].closed.Load() != 0 {
+				t.Fatal("session still has a created stream")
+			}
+			_ = stream.Close()
+			pool.CloseIdleConnections()
+			select {
+			case <-sockets[1].done:
+			case <-ctx.Done():
+				t.Fatal("lost idle session")
+			}
+			if sockets[0].prefaces.Load() != 0 || sockets[1].prefaces.Load() != 1 {
+				t.Fatal("negotiated redundant session sent a second HTTP/2 preface")
+			}
+		})
+	}
+}
+
+func TestAuthChallengeStopsConnectTimer(t *testing.T) {
+	var j httpProxyConnectJob
+	ctx := context.Background()
+	j.Context = ctx
+	j.ResetTimer(time.Minute)
+	defer j.ResetTimer(0)
+	timer := j.Context
+	if result := j.doHTTPProxyConnectComplete(base.ERR_PROXY_AUTH_REQUESTED); result != base.ERR_PROXY_AUTH_REQUESTED {
+		t.Fatal(result)
+	}
+	if timer.Err() != context.Canceled || j.Context != ctx {
+		t.Fatal("timer retained on fixed proxy authentication failure")
+	}
+}
+
+type pendingTLSJob struct {
+	ClientSocketFactory
+	started chan socket.SSLSocketParams
+	unblock chan struct{}
+}
+
+func (t *pendingTLSJob) ConnectSSL(ctx context.Context, _ *socket.ConnectState, _ *ssl.ClientContext, params socket.SSLSocketParams) (ssl.ClientSocket, error) {
+	select {
+	case t.started <- params:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.unblock:
+		return nil, base.ERR_CONNECTION_FAILED
+	}
+}
+
+func TestNetworkKeyRotationDuringTLSJob(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	transport := &pendingTLSJob{started: make(chan socket.SSLSocketParams), unblock: make(chan struct{})}
+	s := NewNetworkSession(socket.PoolLimits{}, NetworkSessionContext{Chain: testChain(base.SchemeHTTPS, 443), ClientSocketFactory: transport})
+	defer s.Close()
+	endpoint := url.SchemeHostPort{Scheme: "http", Host: "example.test", Port: 443}
+	result := make(chan error, 2)
+	old, newKey := base.CreateTransient(), base.CreateTransient()
+	for _, key := range []base.NetworkAnonymizationKey{old, newKey} {
+		go func(key base.NetworkAnonymizationKey) {
+			_, err := s.connect(ctx, endpoint, key, nil, nil)
+			result <- err
+		}(key)
+		select {
+		case params := <-transport.started:
+			if params.NetworkAnonymizationKey != key {
+				t.Fatal("TLS job used another request's network key")
+			}
+		case err := <-result:
+			t.Fatalf("pending TLS job ended during rotation: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		s.CloseIdleConnections()
+	}
+	close(transport.unblock)
+	for i := 0; i < 2; i++ {
+		if err := <-result; !errors.Is(err, base.ERR_CONNECTION_FAILED) {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	if _, err := s.connect(ctx, endpoint, old, nil, nil); !errors.Is(err, net.ErrClosed) {
+		t.Fatal("late TLS job accepted after shutdown", err)
+	}
+}

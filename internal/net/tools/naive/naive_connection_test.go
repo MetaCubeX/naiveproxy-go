@@ -1,0 +1,381 @@
+package naive
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/http"
+	"github.com/metacubex/naiveproxy-go/internal/net/http2"
+)
+
+// A transport whose reads and writes complete only when the test releases
+// them. There is no local TCP socket or dependence on OS write coalescing.
+type relayPeer struct {
+	net.Conn
+	reads       chan int
+	receive     chan []byte
+	writes      chan []byte
+	release     chan struct{}
+	fin, closed chan struct{}
+	once        sync.Once
+	closeCount  atomic.Int32
+	writeErr    error
+}
+
+func (s *relayPeer) Read(b []byte) (int, error) {
+	select {
+	case s.reads <- len(b):
+	case <-s.closed:
+		return 0, net.ErrClosed
+	}
+	select {
+	case data := <-s.receive:
+		if data == nil {
+			return 0, io.EOF
+		}
+		return copy(b, data), nil
+	case <-s.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (s *relayPeer) Write(b []byte) (int, error) {
+	select {
+	case s.writes <- bytes.Clone(b):
+	case <-s.closed:
+		return 0, net.ErrClosed
+	}
+	select {
+	case <-s.release:
+		if s.writeErr != nil {
+			return len(b) / 2, s.writeErr
+		}
+		return len(b), nil
+	case <-s.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (s *relayPeer) IsConnectedAndIdle() bool { return false }
+func (s *relayPeer) CloseWrite() error        { close(s.fin); return nil }
+func (s *relayPeer) Close() error {
+	s.closeCount.Add(1)
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestOnBothDisconnected(t *testing.T) {
+	for _, tc := range []struct{ client, server, want error }{
+		{io.EOF, base.ERR_CONNECTION_CLOSED, nil},
+		{base.ERR_FAILED, io.EOF, base.ERR_FAILED},
+		{base.ERR_FAILED, base.ERR_CONNECTION_RESET, base.ERR_CONNECTION_RESET},
+	} {
+		c := new(connection)
+		c.errors[clientSide], c.errors[serverSide] = tc.client, tc.server
+		calls := 0
+		c.runCallback = func(conn *connection, result error) {
+			calls++
+			if conn != c || c.runCallback != nil || result != tc.want {
+				t.Errorf("client %v, server %v: result %v, want %v", tc.client, tc.server, result, tc.want)
+			}
+		}
+		c.onBothDisconnected()
+		c.onBothDisconnected()
+		if calls != 1 {
+			t.Errorf("completion count: %d", calls)
+		}
+	}
+}
+
+func runRelay(t *testing.T, typ paddingType, now func() time.Time) (*connection, *relayPeer) {
+	t.Helper()
+	peer := &relayPeer{reads: make(chan int, 1), receive: make(chan []byte, 1),
+		writes: make(chan []byte, 1), release: make(chan struct{}, 1),
+		fin: make(chan struct{}), closed: make(chan struct{})}
+	p := NewProxy(NewConfig(), http.NetworkSessionContext{})
+	t.Cleanup(p.Close)
+	if now != nil {
+		p.now = now
+		p.nullTicks = time.Time{}
+	}
+	c := &connection{proxy: p, createdAt: p.now(),
+		clientSocket: newClientSocket(), server: newPaddingSocket(peer, typ, serverSide)}
+	c.serverSocketHandle.Socket = peer
+	p.mu.Lock()
+	p.connectionByID[c.id] = c
+	p.wg.Add(1)
+	c.run(p.onRunComplete)
+	p.mu.Unlock()
+	return c, peer
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not make progress")
+		var zero T
+		return zero
+	}
+}
+
+func TestRelayPullPush(t *testing.T) {
+	c, peer := runRelay(t, paddingVariant1, nil)
+	if size := receive(t, peer.reads); size != maxBufferSize {
+		t.Fatal(size)
+	}
+	put := func(b []byte) {
+		t.Helper()
+		if n, err := c.Write(b); err != nil || n != len(b) {
+			t.Fatalf("Write = %d, %v", n, err)
+		}
+	}
+	frame := func(want []byte) {
+		t.Helper()
+		data := receive(t, peer.writes)
+		if len(data) < 3 || int(binary.BigEndian.Uint16(data)) != len(want) ||
+			len(data) != len(want)+3+int(data[2]) || !bytes.Equal(data[3:3+len(want)], want) {
+			t.Fatalf("got %d wire bytes, want a frame of %d", len(data), len(want))
+		}
+	}
+	put([]byte("start"))
+	frame([]byte("start"))
+	a := bytes.Repeat([]byte{'a'}, 100)
+	b := bytes.Repeat([]byte{'b'}, 100)
+	want := append(bytes.Clone(a), b...)
+	put(a)
+	put(b)
+	a[0], b[0] = 'X', 'Y'
+	peer.release <- struct{}{}
+	frame(want)
+	done := make(chan error, 1)
+	go func() { done <- c.CloseWrite() }()
+	select {
+	case <-peer.fin:
+		t.Fatal("early FIN")
+	default:
+	}
+	peer.release <- struct{}{}
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, peer.fin)
+	if _, err := c.Write([]byte("after FIN")); !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
+	}
+	peer.receive <- []byte{0, 2, 1, 'o', 'k', 0}
+	var reply [2]byte
+	if n, err := io.ReadFull(c, reply[:]); err != nil || n != 2 || string(reply[:]) != "ok" {
+		t.Fatal(n, err, reply)
+	}
+	peer.receive <- nil
+	if n, err := c.Read(reply[:]); n != 0 || err != io.EOF {
+		t.Fatal(n, err)
+	}
+	receive(t, peer.closed)
+}
+
+func TestRelayReadBudgetAndDeadline(t *testing.T) {
+	var elapsed atomic.Int64
+	start := time.Unix(1700000000, 0)
+	now := func() time.Time { return start.Add(chromium.Nanoseconds(elapsed.Load())) }
+	c, peer := runRelay(t, paddingNone, now)
+	if size := receive(t, peer.reads); size != maxBufferSize {
+		t.Fatal(size)
+	}
+	var buf [1]byte
+	if err := c.SetReadDeadline(time.Now().Add(2 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.Read(buf[:]); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(n, err)
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	elapsed.Store(int64(time.Second))
+	peer.receive <- []byte("ab")
+	if _, err := c.Read(buf[:]); buf[0] != 'a' || err != nil {
+		t.Fatal(buf, err)
+	}
+	stamp := now()
+	if !c.getLastWriteTime().Equal(stamp) {
+		t.Fatal(c.getLastWriteTime())
+	}
+	elapsed.Add(int64(10 * time.Second))
+	if _, err := c.Read(buf[:]); buf[0] != 'b' || err != nil {
+		t.Fatal(buf, err)
+	}
+	if size := receive(t, peer.reads); size != maxBufferSize {
+		t.Fatal(size)
+	}
+	if !c.getLastWriteTime().Equal(stamp) {
+		t.Fatal("application read changed Push timestamp")
+	}
+	c.proxy.cleanUpIdleConnections(stamp.Add(c.proxy.idleTimeout))
+	select {
+	case <-peer.closed:
+		t.Fatal("idle expired at equality")
+	default:
+	}
+	c.proxy.cleanUpIdleConnections(stamp.Add(c.proxy.idleTimeout + time.Microsecond))
+	receive(t, peer.closed)
+}
+
+func TestRelayWriteBackpressure(t *testing.T) {
+	c, peer := runRelay(t, paddingNone, nil)
+	_, _ = c.Write([]byte("blocked"))
+	receive(t, peer.writes)
+	full := bytes.Repeat([]byte{17}, maxBufferSize)
+	if n, err := c.Write(full); n != len(full) || err != nil {
+		t.Fatal(n, err)
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Millisecond))
+	if n, err := c.Write([]byte{1}); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(n, err)
+	}
+	_ = c.SetWriteDeadline(time.Time{})
+	peer.release <- struct{}{}
+	if data := receive(t, peer.writes); !bytes.Equal(data, full) {
+		t.Fatal("queue changed")
+	}
+	if n, err := c.Write([]byte{2}); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte{3}); !errors.Is(err, net.ErrClosed) {
+		t.Fatal(err)
+	}
+	peer.release <- struct{}{}
+	if data := receive(t, peer.writes); !bytes.Equal(data, []byte{2}) {
+		t.Fatal(data)
+	}
+	peer.release <- struct{}{}
+	receive(t, peer.closed)
+}
+
+func TestRelayCloseWithPendingWrites(t *testing.T) {
+	c, peer := runRelay(t, paddingNone, nil)
+	_, _ = c.Write([]byte{1})
+	receive(t, peer.writes)
+	_, _ = c.Write(make([]byte, maxBufferSize))
+	done := make(chan error, 3)
+	go func() { _, err := c.Write([]byte{2}); done <- err }()
+	go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+	go func() { done <- c.CloseWrite() }()
+	_ = c.Close()
+	for i := 0; i < 3; i++ {
+		if err := receive(t, done); !errors.Is(err, net.ErrClosed) {
+			t.Fatal(err)
+		}
+	}
+	c.proxy.Close()
+	receive(t, peer.closed)
+}
+
+// relayEndpoint counts writes above the padding layer, at the same
+// boundary as Endpoint::Write in the reference driver.
+type relayEndpoint struct {
+	net.Conn
+	write  func([]byte) (int, error)
+	pushes int
+}
+
+func (e *relayEndpoint) Write(b []byte) (int, error) {
+	e.pushes++
+	return e.write(b)
+}
+func (e *relayEndpoint) IsConnectedAndIdle() bool { return false }
+func (e *relayEndpoint) Close() error             { return nil }
+
+func (e *relayEndpoint) connection(now func() time.Time) *connection {
+	p := &Proxy{now: now}
+	c := newConnection(0, p, base.NetworkAnonymizationKey{})
+	p.wg.Add(1)
+	c.serverSocketHandle.Socket = e
+	c.server = newPaddingSocket(e, paddingNone, serverSide)
+	return c
+}
+
+func push(write func([]byte) (int, error), data []byte) (int, error) {
+	e := &relayEndpoint{write: write}
+	c := e.connection(time.Now)
+	defer c.Close()
+	return c.push(clientSide, serverSide, data)
+}
+
+func TestRelayShortWriteCompletion(t *testing.T) {
+	for _, last := range []int{-1, 0, 1, 4} {
+		calls := 0
+		accepted, err := push(func(p []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				return 2, nil
+			}
+			if calls != 2 || string(p) != "cde" {
+				t.Fatalf("write %d: %q", calls, p)
+			}
+			if last == 1 {
+				return last, io.ErrClosedPipe
+			}
+			return last, nil
+		}, []byte("abcde"))
+		if last == 1 {
+			if accepted != 3 || err != io.ErrClosedPipe {
+				t.Fatal(accepted, err)
+			}
+		} else if accepted != 2 || err != io.ErrShortWrite {
+			t.Fatal(accepted, err)
+		}
+	}
+}
+
+func TestRelayPaddingWriteErrorClosesTransportOnce(t *testing.T) {
+	c, peer := runRelay(t, paddingVariant1, nil)
+	receive(t, peer.reads)
+	if _, err := c.Write([]byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, peer.writes)
+	peer.writeErr = io.ErrUnexpectedEOF
+	peer.release <- struct{}{}
+	receive(t, peer.closed)
+	c.workers.Wait()
+	if n, err := c.Read(make([]byte, 1)); n != 0 || err != peer.writeErr {
+		t.Fatalf("Read after partial padding write = %d, %v", n, err)
+	}
+	if n := peer.closeCount.Load(); n != 1 {
+		t.Fatalf("transport closed %d times", n)
+	}
+}
+
+func TestRelayYieldAfterTick(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	var elapsed int64
+	clock := func() time.Time { return start.Add(chromium.Nanoseconds(elapsed)) }
+	endpoint := &relayEndpoint{write: func(p []byte) (int, error) { return len(p), nil }}
+	c := endpoint.connection(clock)
+	defer c.Close()
+	c.yieldAfterTime[clientSide] = start.Add(http2.YieldAfterDuration)
+	for i, ns := range []int64{0, 1, 999, 1000} {
+		elapsed = int64(http2.YieldAfterDuration) + ns
+		if n, err := c.push(clientSide, serverSide, []byte("x")); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+		if got := c.bytesPassedWithoutYielding[clientSide]; int(got) != (i+1)%4 {
+			t.Fatalf("at deadline + %d ns, budget %d", ns, got)
+		}
+	}
+}

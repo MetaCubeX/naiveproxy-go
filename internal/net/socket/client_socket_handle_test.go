@@ -1,0 +1,189 @@
+package socket
+
+import (
+	"context"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
+)
+
+func (r *poolRequest) init(p *Pool, port int, connect ConnectFunc) error {
+	r.done = make(chan error, 1)
+	done := r.done
+	return r.Init(context.Background(), p, preamble(port), spdy.Highest, true, connect, nil, func(err error) { done <- err })
+}
+
+func TestReinitPendingHandle(t *testing.T) {
+	p := NewPool(1, 1)
+	defer p.Close()
+	var r poolRequest
+	finish := make(chan struct{})
+	s := new(poolSocket)
+	s.idle.Store(true)
+	if rv := r.init(p, 1, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+		select {
+		case <-finish:
+			return s, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}); rv != base.ERR_IO_PENDING {
+		t.Fatal(rv)
+	}
+	previous := r.done
+	// Init cancels the old request but leaves its job in the group.
+	// At the group limit this request can only receive the old job.
+	if rv := r.init(p, 1, newSocket); rv != base.ERR_IO_PENDING {
+		t.Fatal(rv)
+	}
+	close(finish)
+	r.wait(t, nil)
+	if !r.initialized || r.Socket != s || r.CancelRequest(true) {
+		t.Fatal("completed job was not transferred to its new owner")
+	}
+	select {
+	case <-previous:
+		t.Fatal("replaced request completed")
+	default:
+	}
+	// A second Init releases the initialized socket, then takes it back
+	// synchronously without posting a callback.
+	if rv := r.init(p, 1, newSocket); rv != nil || r.Socket != s || !r.initialized || r.callback != nil {
+		t.Fatalf("failed synchronous reuse: %v", rv)
+	}
+	s.idle.Store(false)
+	r.Reset()
+	r.Reset()
+	if s.closed.Load() != 1 || r.CancelRequest(true) || r.Socket != nil {
+		t.Fatal("repeated reset did not release the socket exactly once")
+	}
+	noPoolSockets(t, p)
+}
+
+func TestResetPostedHandle(t *testing.T) {
+	p := NewPool(2, 2)
+	defer p.Close()
+	var h ClientSocketHandle
+	// Hold the posted tasks so that an old callback runs after the
+	// same handle has a new callback waiting.
+	post := func(port int, pending *callbackResultPair) *poolSocket {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		h.pool.Store(p)
+		socket := new(poolSocket)
+		p.handOutSocket(socket, &h, p.getOrCreateGroup(preamble(port)))
+		p.pendingCallbackMap[&h] = pending
+		return socket
+	}
+	h.callback = func(error) { t.Error("stale completion") }
+	old := &callbackResultPair{handle: &h}
+	first := post(1, old)
+	h.Reset()
+	h.Reset()
+	calls := 0
+	if h.callback != nil {
+		t.Fatal("reset retained the old callback")
+	}
+	h.callback = func(error) {
+		if h.callback != nil || !h.initialized {
+			t.Fatal("callback ran before completion was committed")
+		}
+		calls++
+		h.Reset()
+	}
+	next := &callbackResultPair{handle: &h}
+	second := post(2, next)
+	p.runPostedUserCallback(old)
+	if first.closed.Load() != 1 || second.closed.Load() != 0 || h.Socket != second || calls != 0 {
+		t.Fatal("stale completion took the replacement's socket")
+	}
+	p.runPostedUserCallback(next)
+	h.Reset()
+	if second.closed.Load() != 1 || calls != 1 {
+		t.Fatal("replacement callback did not release its socket")
+	}
+	noPoolSockets(t, p)
+}
+
+func TestFailedHandleCompletion(t *testing.T) {
+	p := NewPool(1, 1)
+	var r poolRequest
+	s := new(poolSocket)
+	for _, sock := range []StreamSocket{nil, s} {
+		if rv := r.init(p, 1, func(context.Context, *ConnectState) (StreamSocket, error) {
+			return sock, base.ERR_CONNECTION_CLOSED
+		}); rv != base.ERR_IO_PENDING {
+			t.Fatal(rv)
+		}
+		r.wait(t, base.ERR_CONNECTION_CLOSED)
+		if r.initialized != (sock != nil) || r.Socket != sock || r.callback != nil || (r.pool.Load() != nil) != (sock != nil) || r.CancelRequest(true) {
+			t.Fatal("failure transferred incorrect socket ownership")
+		}
+		r.Reset()
+		noPoolSockets(t, p)
+	}
+	p.Close()
+	if rv := r.init(p, 1, newSocket); rv != net.ErrClosed || r.pool.Load() != nil || r.group != nil || s.closed.Load() != 1 {
+		t.Fatalf("closed pool retained a handle: %v", rv)
+	}
+}
+
+func TestCancelHandleDuringCompletion(t *testing.T) {
+	p := NewPool(1, 1)
+	defer p.Close()
+	var r poolRequest
+	for i := 0; i < 60; i++ {
+		s := new(poolSocket)
+		var result error
+		if i%2 == 0 {
+			result = base.ERR_CONNECTION_CLOSED
+		}
+		arrived := make(chan struct{})
+		if rv := r.init(p, 1, func(context.Context, *ConnectState) (StreamSocket, error) {
+			close(arrived)
+			if i%4 == 0 {
+				return nil, result
+			}
+			return s, result
+		}); rv != base.ERR_IO_PENDING {
+			t.Fatal(rv)
+		}
+		<-arrived
+		if !r.CancelRequest(true) {
+			r.wait(t, result)
+		}
+		r.Reset()
+		p.jobs.Wait()
+		if len(r.done) != 0 || r.pool.Load() != nil || (s.closed.Load() == 1) != (i%4 != 0) {
+			t.Fatal("completion and cancellation disagreed about socket ownership")
+		}
+		noPoolSockets(t, p)
+	}
+}
+
+func TestUsedIdleTimeoutIsPerPool(t *testing.T) {
+	for p, limit := range map[*Pool]time.Duration{
+		NewPool(1, 1): 300 * time.Second,
+		NewPoolWithUsedIdleTimeout(1, 1, time.Minute): time.Minute,
+	} {
+		s := new(poolSocket)
+		s.idle.Store(true)
+		p.mu.Lock()
+		g := p.getOrCreateGroup(preamble(1))
+		p.addIdleSocket(s, g)
+		expiry := g.idleSockets.Front().Value.(*idleSocket).startTime.Add(limit)
+		p.cleanupIdleSocketsInGroup(false, g, expiry.Add(-time.Microsecond))
+		before := p.idleSocketCount
+		p.cleanupIdleSocketsInGroup(false, g, expiry)
+		at := p.idleSocketCount
+		p.unlock()
+		if before != 1 || at != 0 || s.closed.Load() != 1 {
+			t.Errorf("idle sockets before and at %s: %d, %d", limit, before, at)
+		}
+		p.Close()
+		noPoolSockets(t, p)
+	}
+}

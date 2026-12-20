@@ -1,0 +1,245 @@
+// Copyright The BoringSSL Authors
+// SPDX-License-Identifier: Apache-2.0
+// See licenses/boringssl.txt.
+// Go translation of ssl/tls13_enc.cc in NaiveProxy v154.0.8037.49-5.
+
+package ssl
+
+import (
+	"bytes"
+	"crypto/hmac"
+
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hkdf"
+)
+
+func (h *handshake) initKeySchedule(t *transcript, suite *cipherSuite) bool {
+	if !t.initHash(suite) {
+		return false
+	}
+	h.secret = make([]byte, t.digestLen())
+	return true
+}
+
+func (h *handshake) extractToSecret(t *transcript, in []byte) {
+	h.secret = hkdf.Extract(t.digest().HashFunc(), in, h.secret)
+}
+
+func (h *handshake) tls13InitKeySchedule(psk []byte) bool {
+	if !h.initKeySchedule(&h.transcript, h.newCipher) {
+		return false
+	}
+	h.transcript.freeBuffer()
+	h.extractToSecret(&h.transcript, psk)
+	return true
+}
+
+func (h *handshake) initEarlyKeySchedule(s *Session) bool {
+	t := &h.transcript
+	if h.selectedECHConfig != nil {
+		t = &h.innerTranscript
+	}
+	if !h.initKeySchedule(t, s.suite) {
+		return false
+	}
+	h.extractToSecret(t, s.secret)
+	return true
+}
+
+func (h *handshake) advanceKeySchedule(in []byte) bool {
+	md := h.transcript.digest()
+	context := make([]byte, digest.Size(md))
+	if !digest.Digest(nil, context, nil, md) {
+		return false
+	}
+	derived := hkdf.ExpandLabel(md.HashFunc(), h.secret, "derived", context, len(h.secret))
+	if derived == nil {
+		return false
+	}
+	h.secret = derived
+	h.extractToSecret(&h.transcript, in)
+	return true
+}
+
+func (h *handshake) deriveSecretWithTranscript(out *[]byte, t *transcript, label string) bool {
+	contextHash := t.getHash()
+	if contextHash == nil {
+		return false
+	}
+	*out = hkdf.ExpandLabel(t.digest().HashFunc(), h.secret, label, contextHash, t.digestLen())
+	return *out != nil
+}
+
+func (h *handshake) deriveSecret(out *[]byte, label string) bool {
+	return h.deriveSecretWithTranscript(out, &h.transcript, label)
+}
+
+func (c *connection) setTrafficKey(level EncryptionLevel, direction aead.Direction, session *Session, trafficSecret []byte) error {
+	version := session.version
+	newHash := session.digest().HashFunc()
+	var trafficAEAD aeadContext
+	if c.isQUIC() {
+		trafficAEAD = createPlaceholderForQUIC(session.suite)
+	} else {
+		algorithm, _, _ := session.suite.getEVPAEAD(version)
+		if algorithm == nil {
+			return SSL_R_CIPHER_OR_HASH_UNAVAILABLE
+		}
+		key := hkdf.ExpandLabel(newHash, trafficSecret, "key", nil, algorithm.KeyLength())
+		if key == nil {
+			return ERR_R_INTERNAL_ERROR
+		}
+		iv := hkdf.ExpandLabel(newHash, trafficSecret, "iv", nil, algorithm.NonceLength())
+		if iv == nil {
+			return ERR_R_INTERNAL_ERROR
+		}
+		var err error
+		trafficAEAD, err = createAEAD(direction, version, session.suite, key, nil, iv)
+		if err != nil {
+			return err
+		}
+	}
+
+	if direction == aead.Open {
+		if err := c.setReadState(level, trafficAEAD, trafficSecret); err != nil {
+			return err
+		}
+		c.readSecret = bytes.Clone(trafficSecret)
+	} else {
+		if err := c.setWriteState(level, trafficAEAD, trafficSecret); err != nil {
+			return err
+		}
+		c.writeSecret = bytes.Clone(trafficSecret)
+	}
+	return nil
+}
+
+func (h *handshake) deriveEarlySecret() bool {
+	t := &h.transcript
+	if h.selectedECHConfig != nil {
+		t = &h.innerTranscript
+	}
+	return h.deriveSecretWithTranscript(&h.earlyTrafficSecret, t, "c e traffic")
+}
+
+func (h *handshake) deriveHandshakeSecrets() bool {
+	return h.deriveSecret(&h.clientHandshakeSecret, "c hs traffic") &&
+		h.deriveSecret(&h.serverHandshakeSecret, "s hs traffic")
+}
+
+func (h *handshake) deriveApplicationSecrets() bool {
+	return h.deriveSecret(&h.clientTrafficSecret0, "c ap traffic") &&
+		h.deriveSecret(&h.serverTrafficSecret0, "s ap traffic") &&
+		h.deriveSecret(&h.ssl.exporterSecret, "exp master")
+}
+
+func (c *connection) rotateTrafficKey(direction aead.Direction) error {
+	var secret []byte
+	if direction == aead.Open {
+		secret = c.readSecret
+	} else {
+		secret = c.writeSecret
+	}
+	session := c.GetSession()
+	secret = hkdf.ExpandLabel(session.digest().HashFunc(), secret, "traffic upd", nil, len(secret))
+	if secret == nil {
+		return ERR_R_INTERNAL_ERROR
+	}
+	return c.setTrafficKey(EncryptionApplication, direction, session, secret)
+}
+
+func (h *handshake) deriveResumptionSecret() bool {
+	return h.deriveSecret(&h.newSession.secret, "res master")
+}
+
+func tls13VerifyData(md digest.NID, secret, context []byte) []byte {
+	key := hkdf.ExpandLabel(md.HashFunc(), secret, "finished", nil, digest.Size(md))
+	if key == nil {
+		return nil
+	}
+	mac := hmac.New(md.HashFunc(), key)
+	mac.Write(context)
+	return mac.Sum(nil)
+}
+
+func (h *handshake) tls13FinishedMAC(server bool) []byte {
+	secret := h.clientHandshakeSecret
+	if server {
+		secret = h.serverHandshakeSecret
+	}
+	contextHash := h.transcript.getHash()
+	if contextHash == nil {
+		return nil
+	}
+	return tls13VerifyData(h.transcript.digest(), secret, contextHash)
+}
+
+func (s *Session) deriveSessionPSK(nonce []byte) bool {
+	psk := hkdf.ExpandLabel(s.digest().HashFunc(), s.secret, "resumption", nonce, len(s.secret))
+	if psk == nil {
+		return false
+	}
+	s.secret = psk
+	return true
+}
+
+func (t *transcript) pskBinder(session *Session, clientHello []byte, bindersLen int) ([]byte, error) {
+	md := session.digest()
+	binderContext := make([]byte, digest.Size(md))
+	if !digest.Digest(nil, binderContext, nil, md) {
+		return nil, ERR_R_INTERNAL_ERROR
+	}
+	earlySecret := hkdf.Extract(md.HashFunc(), session.secret, nil)
+	binderKey := hkdf.ExpandLabel(md.HashFunc(), earlySecret, "res binder", binderContext, digest.Size(md))
+	if binderKey == nil {
+		return nil, ERR_R_INTERNAL_ERROR
+	}
+	n := len(clientHello)
+	if bindersLen < 0 || n < bindersLen || n > 0xffffff {
+		return nil, ERR_R_INTERNAL_ERROR
+	}
+	header := [4]byte{mtClientHello, byte(n >> 16), byte(n >> 8), byte(n)}
+	truncated := clientHello[:n-bindersLen]
+	context := make([]byte, digest.Size(md))
+	var ctx digest.Context
+	if !t.copyToHashContext(&ctx, md) ||
+		!ctx.Update(header[:]) || !ctx.Update(truncated) ||
+		!ctx.FinalEx(context, nil) {
+		return nil, ERR_R_INTERNAL_ERROR
+	}
+	binder := tls13VerifyData(md, binderKey, context)
+	if binder == nil {
+		return nil, ERR_R_INTERNAL_ERROR
+	}
+	return binder, nil
+}
+
+func echConfirmationSignalHelloOffset() int {
+	return 4 + 2 + 32 - echConfirmationSignalLen // Handshake header, version, random
+}
+
+// RFC 9849 sections 7.2 and 7.2.1. Fork the inner transcript and hash
+// ServerHello or HelloRetryRequest with the confirmation bytes zeroed.
+func echAcceptConfirmation(clientRandom []byte, t *transcript, isHRR bool, msg []byte, offset int) []byte {
+	if offset < 4 || len(msg)-offset < echConfirmationSignalLen {
+		return nil
+	}
+	var ctx digest.Context
+	var context [digest.MaxMDSize]byte
+	var contextLen int
+	if !t.copyToHashContext(&ctx, t.digest()) ||
+		!ctx.Update(msg[:offset]) ||
+		!ctx.Update(tls13Zeroes[:echConfirmationSignalLen]) ||
+		!ctx.Update(msg[offset+echConfirmationSignalLen:]) ||
+		!ctx.FinalEx(context[:], &contextLen) {
+		return nil
+	}
+	md := t.digest().HashFunc()
+	secret := hkdf.Extract(md, clientRandom, tls13Zeroes[:t.digestLen()])
+	label := "ech accept confirmation"
+	if isHRR {
+		label = "hrr ech accept confirmation"
+	}
+	return hkdf.ExpandLabel(md, secret, label, context[:contextLen], echConfirmationSignalLen)
+}

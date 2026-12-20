@@ -1,0 +1,116 @@
+// Copyright 1995-2016 The OpenSSL Project Authors. All Rights Reserved.
+// Licensed under the Apache License, Version 2.0. See licenses/boringssl.txt.
+// Go translation of crypto/fipsmodule/digest/digest.cc.inc in NaiveProxy v154.0.8037.49-5.
+
+package digest
+
+import (
+	"encoding"
+	"hash"
+)
+
+// Context holds the digest portion of EVP_MD_CTX. The signature-specific
+// PKEY context is stored with it in evp.MDContext.
+type Context struct {
+	md     *method
+	hash   hash.Hash
+	active bool
+}
+
+func Size(md NID) int {
+	m := methodForNID(md)
+	if m == nil {
+		return 0
+	}
+	return m.mdSize
+}
+
+// CopyEx copies the digest state for callers which will append more data.
+// Each SHA primitive in methodForNID supports binary state transfer.
+func (c *Context) CopyEx(in *Context) bool {
+	if in == nil || in.md == nil || c == in {
+		return false
+	}
+	state, err := in.hash.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return false
+	}
+	h := in.md.init()
+	if err := h.(encoding.BinaryUnmarshaler).UnmarshalBinary(state); err != nil {
+		return false
+	}
+	*c = Context{md: in.md, hash: h, active: in.active}
+	return true
+}
+
+func (c *Context) InitEx(md NID) bool {
+	m := methodForNID(md)
+	if m == nil || m.init == nil {
+		return false
+	}
+	if c.md == m {
+		c.hash.Reset()
+	} else {
+		c.md = m
+		c.hash = m.init()
+	}
+	c.active = true
+	return true
+}
+
+func (c *Context) Init(md NID) bool {
+	*c = Context{}
+	return c.InitEx(md)
+}
+
+func (c *Context) Update(data []byte) bool {
+	if !c.active {
+		return false
+	}
+	_, err := c.hash.Write(data)
+	return err == nil
+}
+
+// CopyAndFinal implements EVP_MD_CTX_copy_ex immediately followed by
+// EVP_DigestFinal_ex. hash.Hash.Sum takes the snapshot and finishes it
+// without changing the original. Use CopyEx for an independently writable
+// branch of the digest.
+func (c *Context) CopyAndFinal(mdOut []byte, size *int) bool {
+	if c == nil || c.md == nil || !c.active || len(mdOut) < c.md.mdSize {
+		return false
+	}
+	c.hash.Sum(mdOut[:0])
+	if size != nil {
+		*size = c.md.mdSize
+	}
+	return true
+}
+
+func (c *Context) FinalEx(mdOut []byte, size *int) bool {
+	if !c.CopyAndFinal(mdOut, size) {
+		return false
+	}
+	// Reset drops the accumulated digest state. Keep the method and
+	// primitive for the next InitEx on this context.
+	c.hash.Reset()
+	c.active = false
+	return true
+}
+
+func (c *Context) Final(out []byte, size *int) bool {
+	ok := c.FinalEx(out, size)
+	*c = Context{}
+	return ok
+}
+
+func Digest(data, out []byte, size *int, md NID) bool {
+	var ctx Context
+	return ctx.InitEx(md) && ctx.Update(data) && ctx.FinalEx(out, size)
+}
+
+func (c *Context) Get0MD() NID {
+	if c == nil || c.md == nil {
+		return Undef
+	}
+	return c.md.nid
+}

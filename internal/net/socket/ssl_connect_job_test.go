@@ -1,0 +1,123 @@
+package socket
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"testing"
+
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+)
+
+type trackedTCPConn struct {
+	net.Conn
+	closes int
+}
+
+func (c *trackedTCPConn) Close() error {
+	c.closes++
+	return nil
+}
+
+func TestSSLFallbackResetsTransportOnce(t *testing.T) {
+	for _, code := range []base.NetError{base.ERR_CONNECTION_CLOSED, base.ERR_CONNECTION_RESET, base.ERR_SSL_PROTOCOL_ERROR, base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH} {
+		raw := new(trackedTCPConn)
+		j := sslConnectJob{ConnectJob: ConnectJob[*ssl.Conn]{Context: context.Background()}, sslSocket: ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).CreateSSLClientSocket(raw, base.HostPortPair{}, ssl.SocketConfig{}), nextState: sslNone, disableLegacyCryptoWithFallback: true}
+		cause := fmt.Errorf("TLS connect: %w", code)
+		if err := j.doSSLConnectComplete(cause); err != nil || j.nextState != sslTransportConnect || j.sslSocket != nil || j.nestedSocket != nil || raw.closes != 1 || j.disableLegacyCryptoWithFallback {
+			t.Fatalf("%v: restart state %+v, closed %d, err %v", code, j, raw.closes, err)
+		}
+		j.nextState = sslNone
+		if err := j.doSSLConnectComplete(cause); !errors.Is(err, code) || j.nextState != sslNone {
+			t.Fatalf("unexpected second attempt: %v, %v", j.nextState, err)
+		}
+	}
+}
+
+func TestSSLDoesNotRestartOtherFailures(t *testing.T) {
+	j := sslConnectJob{ConnectJob: ConnectJob[*ssl.Conn]{Context: context.Background()}, nextState: sslNone, disableLegacyCryptoWithFallback: true}
+	for _, code := range []base.NetError{base.ERR_TIMED_OUT, base.ERR_CERT_AUTHORITY_INVALID, base.ERR_SSL_CLIENT_AUTH_CERT_NEEDED} {
+		if err := j.doSSLConnectComplete(code); !errors.Is(err, code) || j.nextState != sslNone {
+			t.Fatalf("%v: state %v err %v", code, j.nextState, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	j.Context = ctx
+	if err := j.doSSLConnectComplete(base.ERR_CONNECTION_RESET); err != context.Canceled || j.nextState != sslNone {
+		t.Fatalf("cancelled: %v %v", j.nextState, err)
+	}
+}
+
+func TestSSLTransportFailureBeforeHandshake(t *testing.T) {
+	raw := new(trackedTCPConn)
+	var calls int
+	network := Network{
+		Resolve: func(context.Context) (ServiceEndpoint, error) {
+			return ServiceEndpoint{AddrPort: netip.MustParseAddrPort("[::1]:443")}, nil
+		},
+		Dial: func(context.Context, string, netip.AddrPort) (net.Conn, error) {
+			calls++
+			return raw, base.ERR_CONNECTION_RESET
+		},
+	}
+	conn, err := network.ConnectSSL(context.Background(), nil, nil, SSLSocketParams{})
+	if conn != nil || err != base.ERR_CONNECTION_RESET || calls != 1 || raw.closes != 1 {
+		t.Fatalf("connection %v, result %v, attempts %d, closes %d", conn, err, calls, raw.closes)
+	}
+}
+
+func TestSSLNestedTransportOwnership(t *testing.T) {
+	raw := new(trackedTCPConn)
+	var progress ConnectState
+	j := sslConnectJob{
+		ConnectJob: ConnectJob[*ssl.Conn]{Context: context.Background()},
+		client:     ssl.NewClientContext(ssl.NewNaiveConfigService(), nil),
+		state:      &progress,
+		network: Network{
+			Resolve: func(context.Context) (ServiceEndpoint, error) {
+				return ServiceEndpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:443")}, nil
+			},
+			Dial: func(context.Context, string, netip.AddrPort) (net.Conn, error) {
+				return raw, nil
+			},
+		},
+	}
+	if err := j.doTransportConnect(); err != nil || j.nestedConnectJob.socket != raw || j.nestedSocket != nil {
+		t.Fatalf("transport did not keep its socket until completion: %v", err)
+	}
+	if err := j.doTransportConnectComplete(nil); err != nil || j.nestedSocket != raw || j.nestedConnectJob.PassSocket() != nil {
+		t.Fatalf("transport handoff failed: %v", err)
+	}
+	// The empty server name fails Init before writing the ClientHello.
+	if err := j.doSSLConnect(); err != base.ERR_UNEXPECTED || j.nestedSocket != nil || j.nestedConnectJob != nil || j.sslSocket == nil {
+		t.Fatalf("TLS did not take ownership before Connect: %v", err)
+	}
+	if state, established := progress.snapshot(); state != base.LoadStateSSLHandshake || !established {
+		t.Fatalf("during handshake: %v, %t", state, established)
+	}
+	j.resetStateForRestart()
+	if raw.closes != 1 || j.sslSocket != nil || j.cancel != nil {
+		t.Fatal("restart leaked a transport or timer")
+	}
+}
+
+func TestSSLCertificateErrorPassesSocket(t *testing.T) {
+	raw := new(trackedTCPConn)
+	socket := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).CreateSSLClientSocket(raw, base.HostPortPair{}, ssl.SocketConfig{})
+	j := sslConnectJob{ConnectJob: ConnectJob[*ssl.Conn]{Context: context.Background()}, sslSocket: socket, nextState: sslNone}
+	if rv := j.doSSLConnectComplete(base.ERR_CERT_AUTHORITY_INVALID); rv != base.ERR_CERT_AUTHORITY_INVALID || j.sslSocket != nil {
+		t.Fatalf("certificate error was not preserved: %v", rv)
+	}
+	if got := j.PassSocket(); got != socket || j.PassSocket() != nil || raw.closes != 0 {
+		t.Fatal("certificate error did not transfer the socket exactly once")
+	}
+	_ = socket.Close()
+	_ = socket.Close()
+	if raw.closes != 1 {
+		t.Fatalf("transport closed %d times", raw.closes)
+	}
+}

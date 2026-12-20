@@ -1,0 +1,202 @@
+package core
+
+import (
+	"reflect"
+	"testing"
+	"time"
+)
+
+type streamAckTestNotifier struct {
+	packetTestNotifier
+	frames []frameRecord
+}
+
+func (n *streamAckTestNotifier) onFrameAcked(_ encryptionLevel, f frameRecord, _ time.Duration, _ time.Time, _ bool) bool {
+	n.frames = append(n.frames, f)
+	return true
+}
+
+func TestAggregateStreamAcks(t *testing.T) {
+	var notify streamAckTestNotifier
+	m := newSentPacketTestPeer(&notify)
+	now := time.Unix(500, 0)
+	send := func(number uint64, level encryptionLevel, retransmission bool, frames ...quicFrame) {
+		t.Helper()
+		m.sendTestPacket(number, level, now, 1200, frames, retransmission)
+	}
+	stream := func(id uint32, offset uint64, fin bool) quicFrame {
+		return quicFrame{typ: fStream, id: id, offset: offset, fin: fin, dataLength: 3, data: []byte("abc")}
+	}
+	send(1, earlyData, false, stream(0, 0, false))
+	send(2, application, false, stream(0, 3, true), stream(4, 0, false))
+	send(3, application, false, stream(4, 3, false))
+	send(4, application, true, stream(4, 6, false), stream(4, 9, false))
+	send(5, application, false, stream(4, 12, false), quicFrame{typ: fPing}, stream(4, 15, false))
+	send(6, application, false, stream(8, 0, false), stream(8, 6, false))
+
+	if _, err := m.onAckFrame(applicationData, 1, &ackFrame{largestAcked: 6, packets: packetNumberQueue{{1, 7}}}, now.Add(10*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	want := []frameRecord{
+		{typ: fStream, id: 0, length: 6, fin: true},
+		{typ: fStream, id: 4, length: 6},
+		{typ: fStream, id: 4, offset: 6, length: 3},
+		{typ: fStream, id: 4, offset: 9, length: 3},
+		{typ: fStream, id: 4, offset: 12, length: 3},
+		{typ: fPing},
+		{typ: fStream, id: 4, offset: 15, length: 3},
+		{typ: fStream, id: 8, length: 3},
+		{typ: fStream, id: 8, offset: 6, length: 3},
+	}
+	if !reflect.DeepEqual(notify.frames, want) {
+		t.Fatalf("ACK notifications %v, want %v", notify.frames, want)
+	}
+	if !m.zeroRTTAcked || !m.oneRTTAcked || m.unacked.aggregatedStreamFrame.id != maxQuicStreamID {
+		t.Fatal("ACK did not finish both encryption levels")
+	}
+}
+
+func TestAggregateStreamAckLengthLimit(t *testing.T) {
+	var notify streamAckTestNotifier
+	u := newUnackedPacketMap()
+	u.setSessionNotifier(&notify)
+	var offset uint64
+	for _, n := range []uint64{65534, 1, 1} {
+		info := u.packets.EmplaceBack(transmissionInfo{level: application, frames: []frameRecord{
+			{typ: fStream, id: 0, offset: offset, length: n},
+		}})
+		u.maybeAggregateAckedStreamFrame(uint64(u.packets.Size()), 0, time.Time{}, &info)
+		offset += n
+	}
+	u.notifyAggregatedStreamFrameAcked(0)
+	if len(notify.frames) != 2 || notify.frames[0].length != 65535 || notify.frames[1].offset != 65535 || notify.frames[1].length != 1 {
+		t.Fatalf("QuicPacketLength overflow, notifications %v", notify.frames)
+	}
+}
+
+func TestUnackedPacketRetainedAfterLoss(t *testing.T) {
+	u := newUnackedPacketMap()
+	now := time.Unix(500, 0)
+	first := newSerializedPacket(1, 1, make([]byte, 500), false)
+	first.encryptionLevel = application
+	third := newSerializedPacket(3, 1, make([]byte, 500), false)
+	third.encryptionLevel = handshake
+	u.addSentPacket(&first, now, true, true)
+	u.addSentPacket(&third, now, true, true)
+
+	if u.isUnacked(2) || u.packetsInFlight != 2 || !u.hasMultipleInFlightPackets() {
+		t.Fatal("skipped packet entered flight")
+	}
+	u.increaseLargestAcked(3)
+	info := u.getTransmissionInfo(1)
+	u.removeFromInFlight(info)
+	info.state, info.firstSentAfterLoss = packetLost, 4
+	u.removeObsoletePackets()
+	if u.least != 1 || !u.isUnacked(1) || u.hasMultipleInFlightPackets() ||
+		!u.getLastInFlightPacketSentTime(applicationData).IsZero() || u.getLastInFlightPacketSentTime(handshakeData) != now {
+		t.Fatal("lost packet was retired before a later transmission was ACKed")
+	}
+	u.increaseLargestAcked(4)
+	u.removeObsoletePackets()
+	if u.least != 3 || u.isUnacked(1) || !u.isUnacked(3) {
+		t.Fatal("lost packet retained after ACK of first post-loss packet")
+	}
+}
+
+type relocatingPacketNotifier struct {
+	packetTestNotifier
+	manager               *sentPacketManager
+	sent, timeReceived    time.Time
+	ackDelay              time.Duration
+	retransmitted, refuse bool
+}
+
+func (n *relocatingPacketNotifier) send() {
+	n.manager.sendTestPacket(n.manager.unacked.largestSent+1, application, n.sent, 100, []quicFrame{{typ: fPing}}, false)
+}
+
+func (n *relocatingPacketNotifier) retransmitFrames(_ encryptionLevel, records []frameRecord, _ transmissionType, _ time.Time) bool {
+	if n.refuse {
+		return false
+	}
+	n.probes += len(records)
+	n.send()
+	return true
+}
+
+func (n *relocatingPacketNotifier) onFrameAcked(_ encryptionLevel, _ frameRecord, delay time.Duration, received time.Time, isRetransmission bool) bool {
+	n.acked++
+	n.ackDelay, n.timeReceived, n.retransmitted = delay, received, isRetransmission
+	n.send()
+	return false
+}
+
+func TestPacketCallbacksMayRelocateUnackedDeque(t *testing.T) {
+	for _, op := range []string{"ack", "retransmitted-ack", "probe", "refuse"} {
+		t.Run(op, func(t *testing.T) {
+			now := time.Unix(1200, 0)
+			n := &relocatingPacketNotifier{sent: now}
+			m := newTestSentPacketManager(n, &quicConnectionStats{})
+			n.manager = m
+			m.handshakeFinished = true
+			for i := uint64(1); i <= 3; i++ {
+				m.sendTestPacket(i, application, now, 500, []quicFrame{{typ: fPing}}, op == "retransmitted-ack")
+			}
+			old := m.unacked.getTransmissionInfo(1)
+			if op == "probe" || op == "refuse" {
+				n.refuse = op == "refuse"
+				m.onRetransmissionTimeout(now.Add(time.Second))
+				m.maybeSendProbePacket(now.Add(time.Second))
+			} else {
+				m.markPacketHandled(1, now.Add(time.Second), time.Millisecond, now, old)
+			}
+			current := m.unacked.getTransmissionInfo(1)
+			if op == "refuse" {
+				if old != current || current.state != outstanding || m.pendingTimerTransmissionCount != 1 {
+					t.Fatal("failed retransmission changed packet")
+				}
+				return
+			}
+			if old == current {
+				t.Fatal("fixture did not relocate storage")
+			}
+			if op == "probe" {
+				if current.state != ptoRetransmitted || n.probes != 1 || m.pendingTimerTransmissionCount != 0 || m.stats.ptoCount != 1 {
+					t.Fatalf("probe state %+v", current)
+				}
+				return
+			}
+			if current.state != packetAcked || current.inFlight || len(current.frames) != 0 || m.unacked.bytesInFlight != 1100 || n.acked != 1 || n.timeReceived != now || n.ackDelay != time.Millisecond {
+				t.Fatalf("ack state %+v, notification %+v", current, n)
+			}
+			if n.retransmitted != (op == "retransmitted-ack") {
+				t.Fatal("wrong retransmission bit")
+			}
+			if n.retransmitted && (m.stats.packetsSpuriouslyRetransmitted != 1 || m.stats.bytesSpuriouslyRetransmitted != 500) {
+				t.Fatalf("spurious retransmission %+v", m.stats)
+			}
+		})
+	}
+}
+
+func TestPacketMapTransmissionMetadata(t *testing.T) {
+	u := newUnackedPacketMap()
+	now := time.Unix(500, 0)
+	p := newSerializedPacket(1, 1, make([]byte, 800), false)
+	p.encryptionLevel = handshake
+	p.hasCryptoHandshake = true
+	p.hasAck = true
+	p.largestAcked = 15
+	p.retransmittableFrames = []frameRecord{{typ: fCrypto, length: 310}}
+	u.addSentPacket(&p, now, true, true)
+	if p.retransmittableFrames != nil || !u.getTransmissionInfo(1).hasCryptoHandshake || u.lastCryptoPacketSentTime != now || u.lastInFlightPacketSentTime != now ||
+		u.largestSentLargestAcked != 15 || u.getLargestSentRetransmittableOfPacketNumberSpace(handshakeData) != 1 || u.getLargestSentRetransmittableOfPacketNumberSpace(spaceCount) != noPacketNumber {
+		t.Fatal("lost sent metadata")
+	}
+	p = newSerializedPacket(3, 1, make([]byte, 300), false)
+	p.encryptionLevel = application
+	u.addSentPacket(&p, now.Add(time.Second), false, false)
+	if u.getTransmissionInfo(2).state != neverSent || u.getTransmissionInfo(3).state != notContributingRTT || u.largestSentLargestAcked != 15 || u.getLargestSentRetransmittableOfPacketNumberSpace(applicationData) != noPacketNumber {
+		t.Fatal("nonflight and skipped packets")
+	}
+}

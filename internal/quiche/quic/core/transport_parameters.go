@@ -1,0 +1,969 @@
+// Copyright (c) 2012 The Chromium Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license in licenses/quiche.txt.
+// Go translation of quiche/quic/core/crypto/transport_parameters.cc in NaiveProxy v154.0.8037.49-5.
+
+package core
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"sort"
+
+	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
+)
+
+func obfuscateSNI(input []byte) []byte {
+	obfuscationKey := [...]byte{0x42, 0x7b, 0x40, 0x63, 0x11, 0x2a, 0x6f, 0x05, 0x58, 0x1f, 0x7f, 0x33, 0x32, 0x4d, 0x64, 0x16}
+	output := bytes.Clone(input)
+	for i := range output {
+		output[i] ^= obfuscationKey[i%len(obfuscationKey)]
+	}
+	return output
+}
+
+const (
+	tpOriginalDestinationConnectionID = 0
+	tpMaxIdleTimeout                  = 1
+	tpStatelessResetToken             = 2
+	tpMaxPacketSize                   = 3
+	tpInitialMaxData                  = 4
+	tpInitialMaxStreamDataBidiLocal   = 5
+	tpInitialMaxStreamDataBidiRemote  = 6
+	tpInitialMaxStreamDataUni         = 7
+	tpInitialMaxStreamsBidi           = 8
+	tpInitialMaxStreamsUni            = 9
+	tpAckDelayExponent                = 0xa
+	tpMaxAckDelay                     = 0xb
+	tpDisableActiveMigration          = 0xc
+	tpPreferredAddress                = 0xd
+	tpActiveConnectionIDLimit         = 0xe
+	tpInitialSourceConnectionID       = 0xf
+	tpRetrySourceConnectionID         = 0x10
+	tpMaxDatagramFrameSize            = 0x20
+	tpDiscard                         = 0x173e
+	tpSconeSupported                  = 0x219e
+	tpGoogleHandshakeMessage          = 0x26ab
+	tpDebuggingSNI                    = 0x219bbcd0
+	tpInitialRoundTripTime            = 0x3127
+	tpGoogleConnectionOptions         = 0x3128
+	tpMinAckDelayDraft10              = 0xff04de1b
+	tpVersionInformation              = 0x11
+	tpReliableStreamReset             = 0x17f7586d2cb571
+)
+
+const (
+	reservedVersionMask                          = 0x0f0f0f0f
+	reservedVersionBits                          = 0x0a0a0a0a
+	minMaxPacketSizeTransportParam               = 1200
+	maxAckDelayExponentTransportParam            = 20
+	defaultAckDelayExponentTransportParam        = 3
+	maxMaxAckDelayTransportParam                 = 16383
+	defaultMaxAckDelayTransportParam             = 25
+	minActiveConnectionIDLimitTransportParam     = 2
+	defaultActiveConnectionIDLimitTransportParam = 2
+)
+
+func transportParameterIDToString(paramID uint64) string {
+	switch paramID {
+	case tpOriginalDestinationConnectionID:
+		return "original_destination_connection_id"
+	case tpMaxIdleTimeout:
+		return "max_idle_timeout"
+	case tpStatelessResetToken:
+		return "stateless_reset_token"
+	case tpMaxPacketSize:
+		return "max_udp_payload_size"
+	case tpInitialMaxData:
+		return "initial_max_data"
+	case tpInitialMaxStreamDataBidiLocal:
+		return "initial_max_stream_data_bidi_local"
+	case tpInitialMaxStreamDataBidiRemote:
+		return "initial_max_stream_data_bidi_remote"
+	case tpInitialMaxStreamDataUni:
+		return "initial_max_stream_data_uni"
+	case tpInitialMaxStreamsBidi:
+		return "initial_max_streams_bidi"
+	case tpInitialMaxStreamsUni:
+		return "initial_max_streams_uni"
+	case tpAckDelayExponent:
+		return "ack_delay_exponent"
+	case tpMaxAckDelay:
+		return "max_ack_delay"
+	case tpDisableActiveMigration:
+		return "disable_active_migration"
+	case tpPreferredAddress:
+		return "preferred_address"
+	case tpActiveConnectionIDLimit:
+		return "active_connection_id_limit"
+	case tpInitialSourceConnectionID:
+		return "initial_source_connection_id"
+	case tpRetrySourceConnectionID:
+		return "retry_source_connection_id"
+	case tpMaxDatagramFrameSize:
+		return "max_datagram_frame_size"
+	case tpDiscard:
+		return "discard"
+	case tpSconeSupported:
+		return "scone_supported"
+	case tpGoogleHandshakeMessage:
+		return "google_handshake_message"
+	case tpDebuggingSNI:
+		return "debugging_sni"
+	case tpInitialRoundTripTime:
+		return "initial_round_trip_time"
+	case tpGoogleConnectionOptions:
+		return "google_connection_options"
+	case tpMinAckDelayDraft10:
+		return "min_ack_delay_us"
+	case tpVersionInformation:
+		return "version_information"
+	case tpReliableStreamReset:
+		return "reliable_stream_reset"
+	}
+	return fmt.Sprintf("Unknown(%d)", paramID)
+}
+
+func writeIntegerTLV(writer *dataWriter, paramID, value uint64) bool {
+	if !writer.WriteVarInt62(paramID) {
+		return false
+	}
+	valueLength := common.GetVarInt62Len(value)
+	if !writer.WriteVarInt62(uint64(valueLength)) {
+		return false
+	}
+	if !writer.WriteVarInt62WithForcedLength(value, valueLength) {
+		return false
+	}
+	return true
+}
+
+func readIntegerValue(reader *dataReader, paramID uint64, value *uint64) error {
+	if !reader.ReadVarInt62(value) {
+		return fmt.Errorf("Failed to parse value %s", transportParameterIDToString(paramID))
+	}
+	if !reader.IsDoneReading() {
+		return fmt.Errorf("Received unexpected %d bytes after parsing %s", reader.BytesRemaining(), transportParameterIDToString(paramID))
+	}
+	return nil
+}
+
+func transportParameterIDIsKnown(paramID uint64) bool {
+	switch paramID {
+	case tpOriginalDestinationConnectionID, tpMaxIdleTimeout, tpStatelessResetToken, tpMaxPacketSize,
+		tpInitialMaxData, tpInitialMaxStreamDataBidiLocal, tpInitialMaxStreamDataBidiRemote,
+		tpInitialMaxStreamDataUni, tpInitialMaxStreamsBidi, tpInitialMaxStreamsUni, tpAckDelayExponent,
+		tpMaxAckDelay, tpDisableActiveMigration, tpPreferredAddress, tpActiveConnectionIDLimit,
+		tpInitialSourceConnectionID, tpRetrySourceConnectionID, tpMaxDatagramFrameSize, tpDiscard,
+		tpSconeSupported, tpGoogleHandshakeMessage, tpDebuggingSNI, tpInitialRoundTripTime,
+		tpGoogleConnectionOptions, tpMinAckDelayDraft10, tpReliableStreamReset, tpVersionInformation:
+		return true
+	}
+	return false
+}
+
+type integerParameter struct {
+	paramID      uint64
+	value        uint64
+	defaultValue uint64
+	minValue     uint64
+	maxValue     uint64
+	hasBeenRead  bool
+}
+
+func newBoundedIntegerParameter(paramID, defaultValue, minValue, maxValue uint64) integerParameter {
+	return integerParameter{
+		paramID:      paramID,
+		value:        defaultValue,
+		defaultValue: defaultValue,
+		minValue:     minValue,
+		maxValue:     maxValue,
+	}
+}
+
+func newIntegerParameter(paramID uint64) integerParameter {
+	return newBoundedIntegerParameter(paramID, 0, 0, maxVarInt)
+}
+
+func (p *integerParameter) isValid() bool {
+	return p.minValue <= p.value && p.value <= p.maxValue
+}
+
+func (p *integerParameter) write(writer *dataWriter) bool {
+	if p.value == p.defaultValue {
+		return true
+	}
+	return writeIntegerTLV(writer, p.paramID, p.value)
+}
+
+func (p *integerParameter) read(reader *dataReader) error {
+	if p.hasBeenRead {
+		return fmt.Errorf("Received a second %s", transportParameterIDToString(p.paramID))
+	}
+	p.hasBeenRead = true
+	return readIntegerValue(reader, p.paramID, &p.value)
+}
+
+// Fixed-size arrays enforce the address family and reset token length
+// checks in TransportParameters::AreValid by construction.
+type preferredAddress struct {
+	ipv4Address         [4]byte
+	ipv4Port            uint16
+	ipv6Address         [16]byte
+	ipv6Port            uint16
+	connectionID        connectionID
+	statelessResetToken [statelessResetTokenLength]byte
+}
+
+func (a *preferredAddress) equal(rhs *preferredAddress) bool {
+	return a.ipv4Address == rhs.ipv4Address && a.ipv4Port == rhs.ipv4Port &&
+		a.ipv6Address == rhs.ipv6Address && a.ipv6Port == rhs.ipv6Port &&
+		a.connectionID == rhs.connectionID && a.statelessResetToken == rhs.statelessResetToken
+}
+
+type versionInformation struct {
+	chosenVersion uint32
+	otherVersions []uint32
+}
+
+func (v *versionInformation) equal(other *versionInformation) bool {
+	return v == other || v != nil && other != nil && v.chosenVersion == other.chosenVersion && equalList(v.otherVersions, other.otherVersions)
+}
+
+type transportParameters struct {
+	versionInformation              *versionInformation
+	originalDestinationConnectionID *connectionID
+	maxIdleTimeoutMS                integerParameter
+	statelessResetToken             []byte
+	maxUDPPayloadSize               integerParameter
+	initialMaxData                  integerParameter
+	initialMaxStreamDataBidiLocal   integerParameter
+	initialMaxStreamDataBidiRemote  integerParameter
+	initialMaxStreamDataUni         integerParameter
+	initialMaxStreamsBidi           integerParameter
+	initialMaxStreamsUni            integerParameter
+	ackDelayExponent                integerParameter
+	maxAckDelay                     integerParameter
+	minAckDelayUSDraft10            *uint64
+	preferredAddress                *preferredAddress
+	activeConnectionIDLimit         integerParameter
+	initialSourceConnectionID       *connectionID
+	retrySourceConnectionID         *connectionID
+	maxDatagramFrameSize            integerParameter
+	sconeSupported                  bool
+	initialRoundTripTimeUS          integerParameter
+	googleHandshakeMessage          []byte
+	discardLength                   int32
+	server                          bool
+	disableActiveMigration          bool
+	reliableStreamReset             bool
+	debuggingSNI                    []byte
+	googleConnectionOptions         []uint32
+	customParameters                map[uint64][]byte
+}
+
+func newTransportParameters(server bool) *transportParameters {
+	return &transportParameters{
+		server:                         server,
+		maxIdleTimeoutMS:               newIntegerParameter(tpMaxIdleTimeout),
+		maxUDPPayloadSize:              newBoundedIntegerParameter(tpMaxPacketSize, defaultMaxPacketSizeTransportParam, minMaxPacketSizeTransportParam, maxVarInt),
+		initialMaxData:                 newIntegerParameter(tpInitialMaxData),
+		initialMaxStreamDataBidiLocal:  newIntegerParameter(tpInitialMaxStreamDataBidiLocal),
+		initialMaxStreamDataBidiRemote: newIntegerParameter(tpInitialMaxStreamDataBidiRemote),
+		initialMaxStreamDataUni:        newIntegerParameter(tpInitialMaxStreamDataUni),
+		initialMaxStreamsBidi:          newIntegerParameter(tpInitialMaxStreamsBidi),
+		initialMaxStreamsUni:           newIntegerParameter(tpInitialMaxStreamsUni),
+		ackDelayExponent:               newBoundedIntegerParameter(tpAckDelayExponent, defaultAckDelayExponentTransportParam, 0, maxAckDelayExponentTransportParam),
+		maxAckDelay:                    newBoundedIntegerParameter(tpMaxAckDelay, defaultMaxAckDelayTransportParam, 0, maxMaxAckDelayTransportParam),
+		activeConnectionIDLimit:        newBoundedIntegerParameter(tpActiveConnectionIDLimit, defaultActiveConnectionIDLimitTransportParam, minActiveConnectionIDLimitTransportParam, maxVarInt),
+		maxDatagramFrameSize:           newIntegerParameter(tpMaxDatagramFrameSize),
+		initialRoundTripTimeUS:         newIntegerParameter(tpInitialRoundTripTime),
+		discardLength:                  -1,
+	}
+}
+
+func cloneOptional[T any](src *T) *T {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
+// Clone mirrors TransportParameters' copy constructor. The session cache
+// owns the parameters independently of both the connection and its caller.
+func (p *transportParameters) Clone() qcrypto.TransportParameters {
+	out := *p
+	if v := p.versionInformation; v != nil {
+		out.versionInformation = &versionInformation{chosenVersion: v.chosenVersion, otherVersions: append([]uint32(nil), v.otherVersions...)}
+	}
+	out.originalDestinationConnectionID = cloneOptional(p.originalDestinationConnectionID)
+	out.statelessResetToken = bytes.Clone(p.statelessResetToken)
+	out.minAckDelayUSDraft10 = cloneOptional(p.minAckDelayUSDraft10)
+	out.initialSourceConnectionID = cloneOptional(p.initialSourceConnectionID)
+	out.retrySourceConnectionID = cloneOptional(p.retrySourceConnectionID)
+	out.googleHandshakeMessage = bytes.Clone(p.googleHandshakeMessage)
+	out.debuggingSNI = bytes.Clone(p.debuggingSNI)
+	if p.googleConnectionOptions != nil {
+		out.googleConnectionOptions = append([]uint32{}, p.googleConnectionOptions...)
+	}
+	if p.customParameters != nil {
+		out.customParameters = make(map[uint64][]byte, len(p.customParameters))
+		for id, value := range p.customParameters {
+			out.customParameters[id] = bytes.Clone(value)
+		}
+	}
+	out.preferredAddress = cloneOptional(p.preferredAddress)
+	return &out
+}
+
+// Equal compares decoded parameter values, including implicit defaults,
+// independently of wire order or integer encoding length.
+func (p *transportParameters) Equal(other qcrypto.TransportParameters) bool {
+	rhs, ok := other.(*transportParameters)
+	if !ok || rhs == nil {
+		return false
+	}
+	if !(p.server == rhs.server && p.versionInformation.equal(rhs.versionInformation) &&
+		equalOptional(p.originalDestinationConnectionID, rhs.originalDestinationConnectionID) &&
+		p.maxIdleTimeoutMS.value == rhs.maxIdleTimeoutMS.value &&
+		bytes.Equal(p.statelessResetToken, rhs.statelessResetToken) &&
+		p.maxUDPPayloadSize.value == rhs.maxUDPPayloadSize.value &&
+		p.initialMaxData.value == rhs.initialMaxData.value &&
+		p.initialMaxStreamDataBidiLocal.value == rhs.initialMaxStreamDataBidiLocal.value &&
+		p.initialMaxStreamDataBidiRemote.value == rhs.initialMaxStreamDataBidiRemote.value &&
+		p.initialMaxStreamDataUni.value == rhs.initialMaxStreamDataUni.value &&
+		p.initialMaxStreamsBidi.value == rhs.initialMaxStreamsBidi.value &&
+		p.initialMaxStreamsUni.value == rhs.initialMaxStreamsUni.value &&
+		p.ackDelayExponent.value == rhs.ackDelayExponent.value &&
+		p.maxAckDelay.value == rhs.maxAckDelay.value &&
+		equalOptional(p.minAckDelayUSDraft10, rhs.minAckDelayUSDraft10) &&
+		p.disableActiveMigration == rhs.disableActiveMigration &&
+		p.activeConnectionIDLimit.value == rhs.activeConnectionIDLimit.value &&
+		equalOptional(p.initialSourceConnectionID, rhs.initialSourceConnectionID) &&
+		equalOptional(p.retrySourceConnectionID, rhs.retrySourceConnectionID) &&
+		p.maxDatagramFrameSize.value == rhs.maxDatagramFrameSize.value &&
+		p.reliableStreamReset == rhs.reliableStreamReset &&
+		p.sconeSupported == rhs.sconeSupported &&
+		p.initialRoundTripTimeUS.value == rhs.initialRoundTripTimeUS.value &&
+		p.discardLength == rhs.discardLength &&
+		equalOptionalList(p.googleHandshakeMessage, rhs.googleHandshakeMessage) &&
+		equalOptionalList(p.debuggingSNI, rhs.debuggingSNI) &&
+		equalOptionalList(p.googleConnectionOptions, rhs.googleConnectionOptions) &&
+		equalCustomParameters(p.customParameters, rhs.customParameters)) {
+		return false
+	}
+	if (p.preferredAddress == nil && rhs.preferredAddress != nil) ||
+		(p.preferredAddress != nil && rhs.preferredAddress == nil) {
+		return false
+	}
+	if p.preferredAddress != nil && rhs.preferredAddress != nil && !p.preferredAddress.equal(rhs.preferredAddress) {
+		return false
+	}
+	return true
+}
+
+func equalCustomParameters(a, b map[uint64][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, value := range a {
+		if other, ok := b[id]; !ok || !bytes.Equal(value, other) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *transportParameters) areValid() error {
+	if !p.server && len(p.statelessResetToken) != 0 {
+		return errors.New("Client cannot send stateless reset token")
+	}
+	if !p.server && p.originalDestinationConnectionID != nil {
+		return errors.New("Client cannot send original_destination_connection_id")
+	}
+	if n := len(p.statelessResetToken); n != 0 && n != statelessResetTokenLength {
+		return fmt.Errorf("Stateless reset token has bad length %d", n)
+	}
+	if !p.server && p.preferredAddress != nil {
+		return errors.New("Client cannot send preferred address")
+	}
+	if !p.server && p.retrySourceConnectionID != nil {
+		return errors.New("Client cannot send retry_source_connection_id")
+	}
+	for id := range p.customParameters {
+		if transportParameterIDIsKnown(id) {
+			return fmt.Errorf("Using custom_parameters with known ID %s is not allowed", transportParameterIDToString(id))
+		}
+	}
+	if p.server && p.googleHandshakeMessage != nil {
+		return errors.New("Server cannot send google_handshake_message")
+	}
+	if p.server && p.debuggingSNI != nil {
+		return errors.New("Server cannot send debugging_sni")
+	}
+	if p.server && p.initialRoundTripTimeUS.value > 0 {
+		return errors.New("Server cannot send initial round trip time")
+	}
+	if p.minAckDelayUSDraft10 != nil && *p.minAckDelayUSDraft10 > p.maxAckDelay.value*numMicrosPerMilli {
+		return errors.New("min_ack_delay cannot be larger than max_ack_delay")
+	}
+	if p.versionInformation != nil {
+		chosenVersion := p.versionInformation.chosenVersion
+		otherVersions := p.versionInformation.otherVersions
+		if chosenVersion == 0 {
+			return errors.New("Invalid chosen version")
+		}
+		if !p.server {
+			found := false
+			for _, other := range otherVersions {
+				if other == chosenVersion {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return errors.New("Client chosen version not in other versions")
+			}
+		}
+	}
+	ok := p.maxIdleTimeoutMS.isValid() && p.maxUDPPayloadSize.isValid() && p.initialMaxData.isValid() &&
+		p.initialMaxStreamDataBidiLocal.isValid() && p.initialMaxStreamDataBidiRemote.isValid() &&
+		p.initialMaxStreamDataUni.isValid() && p.initialMaxStreamsBidi.isValid() && p.initialMaxStreamsUni.isValid() &&
+		p.ackDelayExponent.isValid() && p.maxAckDelay.isValid() && p.activeConnectionIDLimit.isValid() &&
+		p.maxDatagramFrameSize.isValid() && p.initialRoundTripTimeUS.isValid()
+	if !ok {
+		return errors.New("Invalid transport parameters " + p.String())
+	}
+	return nil
+}
+
+var knownParameterIDs = [...]uint64{
+	tpOriginalDestinationConnectionID,
+	tpMaxIdleTimeout,
+	tpStatelessResetToken,
+	tpMaxPacketSize,
+	tpInitialMaxData,
+	tpInitialMaxStreamDataBidiLocal,
+	tpInitialMaxStreamDataBidiRemote,
+	tpInitialMaxStreamDataUni,
+	tpInitialMaxStreamsBidi,
+	tpInitialMaxStreamsUni,
+	tpAckDelayExponent,
+	tpMaxAckDelay,
+	tpMinAckDelayDraft10,
+	tpActiveConnectionIDLimit,
+	tpMaxDatagramFrameSize,
+	tpReliableStreamReset,
+	tpDiscard,
+	tpSconeSupported,
+	tpGoogleHandshakeMessage,
+	tpDebuggingSNI,
+	tpInitialRoundTripTime,
+	tpDisableActiveMigration,
+	tpPreferredAddress,
+	tpInitialSourceConnectionID,
+	tpRetrySourceConnectionID,
+	tpGoogleConnectionOptions,
+	tpVersionInformation,
+}
+
+func serializeTransportParameters(in *transportParameters, random *quicheRandom) ([]byte, error) {
+	if err := in.areValid(); err != nil {
+		return nil, err
+	}
+
+	customParameters := make(map[uint64][]byte, len(in.customParameters)+1)
+	for id, value := range in.customParameters {
+		if id%31 == 27 {
+			return nil, errors.New("quic: custom_parameters cannot contain a GREASE ID")
+		}
+		customParameters[id] = value
+	}
+
+	const (
+		maxGreaseLength                 = 16
+		typeAndValueLength              = 2 * 8
+		integerParameterLength          = typeAndValueLength + 8
+		statelessResetParameterLength   = typeAndValueLength + 16
+		connectionIDParameterLength     = typeAndValueLength + 255
+		preferredAddressParameterLength = typeAndValueLength + 4 + 2 + 16 + 1 + 255 + 16
+		knownTransportParamLength       = 3*connectionIDParameterLength + 14*integerParameterLength +
+			statelessResetParameterLength + preferredAddressParameterLength + 8*typeAndValueLength
+	)
+	parameterIDs := make([]uint64, len(knownParameterIDs), len(knownParameterIDs)+len(customParameters)+1)
+	copy(parameterIDs, knownParameterIDs[:])
+
+	maxTransportParamLength := knownTransportParamLength
+	if in.googleConnectionOptions != nil {
+		maxTransportParamLength += len(in.googleConnectionOptions) * 4
+	}
+	if in.versionInformation != nil {
+		maxTransportParamLength += 4 + (len(in.versionInformation.otherVersions)+1)*4
+	}
+	if in.discardLength >= 0 {
+		maxTransportParamLength += int(in.discardLength)
+	}
+	if in.googleHandshakeMessage != nil {
+		maxTransportParamLength += len(in.googleHandshakeMessage)
+	}
+	if in.debuggingSNI != nil {
+		maxTransportParamLength += len(in.debuggingSNI)
+	}
+
+	greaseID64, err := random.randUint64()
+	if err != nil {
+		return nil, err
+	}
+	greaseID64 %= (1 << 62) - 31
+	greaseID := (greaseID64/31)*31 + 27
+	greaseLength, err := random.randUint64()
+	if err != nil {
+		return nil, err
+	}
+	greaseLength %= maxGreaseLength
+	var greaseContents [maxGreaseLength]byte
+	if err := random.randBytes(greaseContents[:greaseLength]); err != nil {
+		return nil, err
+	}
+	customParameters[greaseID] = greaseContents[:greaseLength]
+
+	for id, value := range customParameters {
+		maxTransportParamLength += typeAndValueLength + len(value)
+		parameterIDs = append(parameterIDs, id)
+	}
+	// Neither flat_hash_map nor Go maps specify iteration order. Keep the
+	// input to the shuffle reproducible when a test supplies a fixed RNG.
+	extras := parameterIDs[len(knownParameterIDs):]
+	if len(extras) > 1 {
+		sort.Slice(extras, func(i, j int) bool { return extras[i] < extras[j] })
+	}
+	for i := len(parameterIDs) - 1; i > 0; i-- {
+		j := int(random.insecureRandUint64() % uint64(i+1))
+		parameterIDs[i], parameterIDs[j] = parameterIDs[j], parameterIDs[i]
+	}
+
+	writer := newWriter(make([]byte, maxTransportParamLength))
+	for _, parameterID := range parameterIDs {
+		writeError := func() error {
+			return fmt.Errorf("quic: failed to write %s", transportParameterIDToString(parameterID))
+		}
+		switch parameterID {
+		case tpOriginalDestinationConnectionID:
+			if in.originalDestinationConnectionID != nil {
+				originalDestinationConnectionID := *in.originalDestinationConnectionID
+				if !writer.WriteVarInt62(tpOriginalDestinationConnectionID) || !writer.WriteStringPieceVarInt62([]byte(originalDestinationConnectionID)) {
+					return nil, writeError()
+				}
+			}
+		case tpMaxIdleTimeout:
+			if !in.maxIdleTimeoutMS.write(&writer) {
+				return nil, writeError()
+			}
+		case tpStatelessResetToken:
+			if len(in.statelessResetToken) != 0 {
+
+				if !writer.WriteVarInt62(tpStatelessResetToken) || !writer.WriteStringPieceVarInt62(in.statelessResetToken) {
+					return nil, writeError()
+				}
+			}
+		case tpMaxPacketSize:
+			if !in.maxUDPPayloadSize.write(&writer) {
+				return nil, writeError()
+			}
+		case tpInitialMaxData:
+			if !in.initialMaxData.write(&writer) {
+				return nil, writeError()
+			}
+		case tpInitialMaxStreamDataBidiLocal:
+			if !in.initialMaxStreamDataBidiLocal.write(&writer) {
+				return nil, writeError()
+			}
+		case tpInitialMaxStreamDataBidiRemote:
+			if !in.initialMaxStreamDataBidiRemote.write(&writer) {
+				return nil, writeError()
+			}
+		case tpInitialMaxStreamDataUni:
+			if !in.initialMaxStreamDataUni.write(&writer) {
+				return nil, writeError()
+			}
+		case tpInitialMaxStreamsBidi:
+			if !in.initialMaxStreamsBidi.write(&writer) {
+				return nil, writeError()
+			}
+		case tpInitialMaxStreamsUni:
+			if !in.initialMaxStreamsUni.write(&writer) {
+				return nil, writeError()
+			}
+		case tpAckDelayExponent:
+			if !in.ackDelayExponent.write(&writer) {
+				return nil, writeError()
+			}
+		case tpMaxAckDelay:
+			if !in.maxAckDelay.write(&writer) {
+				return nil, writeError()
+			}
+		case tpMinAckDelayDraft10:
+			if in.minAckDelayUSDraft10 == nil {
+				break
+			}
+			if !writeIntegerTLV(&writer, parameterID, *in.minAckDelayUSDraft10) {
+				return nil, writeError()
+			}
+		case tpActiveConnectionIDLimit:
+			if !in.activeConnectionIDLimit.write(&writer) {
+				return nil, writeError()
+			}
+		case tpMaxDatagramFrameSize:
+			if !in.maxDatagramFrameSize.write(&writer) {
+				return nil, writeError()
+			}
+		case tpDiscard:
+			if in.discardLength >= 0 {
+				discardData := make([]byte, in.discardLength)
+				if !writer.WriteVarInt62(tpDiscard) || !writer.WriteStringPieceVarInt62(discardData) {
+					return nil, writeError()
+				}
+			}
+		case tpGoogleHandshakeMessage:
+			if in.googleHandshakeMessage != nil {
+
+				if !writer.WriteVarInt62(tpGoogleHandshakeMessage) || !writer.WriteStringPieceVarInt62(in.googleHandshakeMessage) {
+					return nil, writeError()
+				}
+			}
+		case tpDebuggingSNI:
+			if in.debuggingSNI != nil {
+				obfuscatedSNI := obfuscateSNI(in.debuggingSNI)
+				if !writer.WriteVarInt62(tpDebuggingSNI) || !writer.WriteStringPieceVarInt62(obfuscatedSNI) {
+					return nil, writeError()
+				}
+			}
+		case tpInitialRoundTripTime:
+			if !in.initialRoundTripTimeUS.write(&writer) {
+				return nil, writeError()
+			}
+		case tpDisableActiveMigration:
+			if in.disableActiveMigration {
+				if !writer.WriteVarInt62(tpDisableActiveMigration) || !writer.WriteVarInt62(0) {
+					return nil, writeError()
+				}
+			}
+		case tpReliableStreamReset:
+			if in.reliableStreamReset {
+				if !writer.WriteVarInt62(tpReliableStreamReset) || !writer.WriteVarInt62(0) {
+					return nil, writeError()
+				}
+			}
+		case tpSconeSupported:
+			if in.sconeSupported {
+				if !writer.WriteVarInt62(tpSconeSupported) || !writer.WriteVarInt62(0) {
+					return nil, writeError()
+				}
+			}
+		case tpPreferredAddress:
+			if in.preferredAddress != nil {
+				v4AddressBytes := in.preferredAddress.ipv4Address[:]
+				v6AddressBytes := in.preferredAddress.ipv6Address[:]
+				preferredAddressLength := uint64(len(v4AddressBytes) + 2 + len(v6AddressBytes) + 2 +
+					1 + len(in.preferredAddress.connectionID) + len(in.preferredAddress.statelessResetToken))
+				if !writer.WriteVarInt62(tpPreferredAddress) ||
+					!writer.WriteVarInt62(preferredAddressLength) ||
+					!writer.WriteBytes(v4AddressBytes) ||
+					!writer.WriteUInt16(in.preferredAddress.ipv4Port) ||
+					!writer.WriteBytes(v6AddressBytes) ||
+					!writer.WriteUInt16(in.preferredAddress.ipv6Port) ||
+					!writer.writeLengthPrefixedConnectionID(in.preferredAddress.connectionID) ||
+					!writer.WriteBytes(in.preferredAddress.statelessResetToken[:]) {
+					return nil, writeError()
+				}
+			}
+		case tpInitialSourceConnectionID:
+			if in.initialSourceConnectionID != nil {
+				initialSourceConnectionID := *in.initialSourceConnectionID
+				if !writer.WriteVarInt62(tpInitialSourceConnectionID) || !writer.WriteStringPieceVarInt62([]byte(initialSourceConnectionID)) {
+					return nil, writeError()
+				}
+			}
+		case tpRetrySourceConnectionID:
+			if in.retrySourceConnectionID != nil {
+				retrySourceConnectionID := *in.retrySourceConnectionID
+				if !writer.WriteVarInt62(tpRetrySourceConnectionID) || !writer.WriteStringPieceVarInt62([]byte(retrySourceConnectionID)) {
+					return nil, writeError()
+				}
+			}
+		case tpGoogleConnectionOptions:
+			if in.googleConnectionOptions != nil {
+				connectionOptionsLength := uint64(len(in.googleConnectionOptions)) * 4
+				if !writer.WriteVarInt62(tpGoogleConnectionOptions) || !writer.WriteVarInt62(connectionOptionsLength) {
+					return nil, writeError()
+				}
+				for _, connectionOption := range in.googleConnectionOptions {
+					if !writer.WriteTag(connectionOption) {
+						return nil, writeError()
+					}
+				}
+			}
+		case tpVersionInformation:
+			if in.versionInformation == nil {
+				break
+			}
+			otherVersions := make([]uint32, len(in.versionInformation.otherVersions), len(in.versionInformation.otherVersions)+1)
+			copy(otherVersions, in.versionInformation.otherVersions)
+			greaseIndex := int(random.insecureRandUint64() % uint64(len(otherVersions)+1))
+			versionLabel, err := createRandomVersionLabelForNegotiation(random.secure)
+			if err != nil {
+				return nil, err
+			}
+			otherVersions = append(otherVersions, 0)
+			copy(otherVersions[greaseIndex+1:], otherVersions[greaseIndex:])
+			otherVersions[greaseIndex] = versionLabel
+			versionInformationLength := 4 + 4*uint64(len(otherVersions))
+			if !writer.WriteVarInt62(tpVersionInformation) ||
+				!writer.WriteVarInt62(versionInformationLength) ||
+				!writer.WriteUInt32(in.versionInformation.chosenVersion) {
+				return nil, writeError()
+			}
+			for _, versionLabel := range otherVersions {
+				if !writer.WriteUInt32(versionLabel) {
+					return nil, writeError()
+				}
+			}
+		default:
+			value, ok := customParameters[parameterID]
+			if !ok {
+				return nil, fmt.Errorf("quic: unknown parameter %d", parameterID)
+			}
+			if !writer.WriteVarInt62(parameterID) || !writer.WriteStringPieceVarInt62(value) {
+				return nil, writeError()
+			}
+		}
+	}
+	return writer.Data(), nil
+}
+
+// ParseTransportParameters decodes a wire image sent by the specified peer.
+func ParseTransportParameters(in []byte, server bool) (*transportParameters, error) {
+	out := newTransportParameters(server)
+	reader := newReader(in)
+	for !reader.IsDoneReading() {
+		var paramID uint64
+		if !reader.ReadVarInt62(&paramID) {
+			return nil, errors.New("Failed to parse transport parameter ID")
+		}
+		var value []byte
+		if !reader.ReadStringPieceVarInt62(&value) {
+			return nil, fmt.Errorf("Failed to read length and value of transport parameter %s", transportParameterIDToString(paramID))
+		}
+		valueReader := newReader(value)
+		var parseErr error
+		switch paramID {
+		case tpOriginalDestinationConnectionID:
+			if out.originalDestinationConnectionID != nil {
+				return nil, errors.New("Received a second original_destination_connection_id")
+			}
+			connectionIDLength := valueReader.BytesRemaining()
+			if !isConnectionIDLengthValidForVersion(connectionIDLength, supportedQuicVersionForProxying) {
+				return nil, fmt.Errorf("Received original_destination_connection_id of invalid length %d", connectionIDLength)
+			}
+			var originalDestinationConnectionID connectionID
+			if !valueReader.readConnectionID(&originalDestinationConnectionID, uint8(connectionIDLength)) {
+				return nil, errors.New("Failed to read original_destination_connection_id")
+			}
+			out.originalDestinationConnectionID = &originalDestinationConnectionID
+		case tpMaxIdleTimeout:
+			parseErr = out.maxIdleTimeoutMS.read(&valueReader)
+		case tpStatelessResetToken:
+			if len(out.statelessResetToken) != 0 {
+				return nil, errors.New("Received a second stateless_reset_token")
+			}
+			statelessResetToken := valueReader.ReadRemainingPayload()
+			if len(statelessResetToken) != statelessResetTokenLength {
+				return nil, fmt.Errorf("Received stateless_reset_token of invalid length %d", len(statelessResetToken))
+			}
+			out.statelessResetToken = bytes.Clone(statelessResetToken)
+		case tpMaxPacketSize:
+			parseErr = out.maxUDPPayloadSize.read(&valueReader)
+		case tpInitialMaxData:
+			parseErr = out.initialMaxData.read(&valueReader)
+		case tpInitialMaxStreamDataBidiLocal:
+			parseErr = out.initialMaxStreamDataBidiLocal.read(&valueReader)
+		case tpInitialMaxStreamDataBidiRemote:
+			parseErr = out.initialMaxStreamDataBidiRemote.read(&valueReader)
+		case tpInitialMaxStreamDataUni:
+			parseErr = out.initialMaxStreamDataUni.read(&valueReader)
+		case tpInitialMaxStreamsBidi:
+			parseErr = out.initialMaxStreamsBidi.read(&valueReader)
+		case tpInitialMaxStreamsUni:
+			parseErr = out.initialMaxStreamsUni.read(&valueReader)
+		case tpAckDelayExponent:
+			parseErr = out.ackDelayExponent.read(&valueReader)
+		case tpMaxAckDelay:
+			parseErr = out.maxAckDelay.read(&valueReader)
+		case tpDisableActiveMigration:
+			if out.disableActiveMigration {
+				return nil, errors.New("Received a second disable_active_migration")
+			}
+			out.disableActiveMigration = true
+		case tpPreferredAddress:
+			var preferredAddress preferredAddress
+			if !valueReader.ReadBytes(preferredAddress.ipv4Address[:]) ||
+				!valueReader.ReadUInt16(&preferredAddress.ipv4Port) ||
+				!valueReader.ReadBytes(preferredAddress.ipv6Address[:]) ||
+				!valueReader.ReadUInt16(&preferredAddress.ipv6Port) ||
+				!valueReader.readLengthPrefixedConnectionID(&preferredAddress.connectionID) ||
+				!valueReader.ReadBytes(preferredAddress.statelessResetToken[:]) {
+				return nil, errors.New("Failed to read preferred_address")
+			}
+			if !isConnectionIDValidForVersion(preferredAddress.connectionID, supportedQuicVersionForProxying) {
+				return nil, errors.New("Received invalid preferred_address connection ID " + preferredAddress.String())
+			}
+			out.preferredAddress = &preferredAddress
+		case tpActiveConnectionIDLimit:
+			parseErr = out.activeConnectionIDLimit.read(&valueReader)
+		case tpInitialSourceConnectionID:
+			if out.initialSourceConnectionID != nil {
+				return nil, errors.New("Received a second initial_source_connection_id")
+			}
+			connectionIDLength := valueReader.BytesRemaining()
+			if !isConnectionIDLengthValidForVersion(connectionIDLength, supportedQuicVersionForProxying) {
+				return nil, fmt.Errorf("Received initial_source_connection_id of invalid length %d", connectionIDLength)
+			}
+			var initialSourceConnectionID connectionID
+			if !valueReader.readConnectionID(&initialSourceConnectionID, uint8(connectionIDLength)) {
+				return nil, errors.New("Failed to read initial_source_connection_id")
+			}
+			out.initialSourceConnectionID = &initialSourceConnectionID
+		case tpRetrySourceConnectionID:
+			if out.retrySourceConnectionID != nil {
+				return nil, errors.New("Received a second retry_source_connection_id")
+			}
+			connectionIDLength := valueReader.BytesRemaining()
+			if !isConnectionIDLengthValidForVersion(connectionIDLength, supportedQuicVersionForProxying) {
+				return nil, fmt.Errorf("Received retry_source_connection_id of invalid length %d", connectionIDLength)
+			}
+			var retrySourceConnectionID connectionID
+			if !valueReader.readConnectionID(&retrySourceConnectionID, uint8(connectionIDLength)) {
+				return nil, errors.New("Failed to read retry_source_connection_id")
+			}
+			out.retrySourceConnectionID = &retrySourceConnectionID
+		case tpMaxDatagramFrameSize:
+			parseErr = out.maxDatagramFrameSize.read(&valueReader)
+		case tpDiscard:
+			out.discardLength = int32(len(valueReader.ReadRemainingPayload()))
+		case tpGoogleHandshakeMessage:
+			if out.googleHandshakeMessage != nil {
+				return nil, errors.New("Received a second google_handshake_message")
+			}
+			out.googleHandshakeMessage = bytes.Clone(valueReader.ReadRemainingPayload())
+		case tpDebuggingSNI:
+			if out.debuggingSNI != nil {
+				return nil, errors.New("Received a second debugging_sni")
+			}
+			out.debuggingSNI = obfuscateSNI(valueReader.ReadRemainingPayload())
+		case tpInitialRoundTripTime:
+			parseErr = out.initialRoundTripTimeUS.read(&valueReader)
+		case tpReliableStreamReset:
+			if out.reliableStreamReset {
+				return nil, errors.New("Received a second reliable_stream_reset")
+			}
+			out.reliableStreamReset = true
+		case tpSconeSupported:
+			if out.sconeSupported {
+				return nil, errors.New("Received a second scone_supported")
+			}
+			out.sconeSupported = true
+		case tpGoogleConnectionOptions:
+			if out.googleConnectionOptions != nil {
+				return nil, errors.New("Received a second google_connection_options")
+			}
+			out.googleConnectionOptions = make([]uint32, 0, valueReader.BytesRemaining()/4)
+			for !valueReader.IsDoneReading() {
+				var connectionOption uint32
+				if !valueReader.ReadTag(&connectionOption) {
+					return nil, errors.New("Failed to read a google_connection_options")
+				}
+				out.googleConnectionOptions = append(out.googleConnectionOptions, connectionOption)
+			}
+		case tpVersionInformation:
+			if out.versionInformation != nil {
+				return nil, errors.New("Received a second version_information")
+			}
+			out.versionInformation = new(versionInformation)
+			if !valueReader.ReadUInt32(&out.versionInformation.chosenVersion) {
+				return nil, errors.New("Failed to read chosen version")
+			}
+			for !valueReader.IsDoneReading() {
+				var otherVersion uint32
+				if !valueReader.ReadUInt32(&otherVersion) {
+					return nil, errors.New("Failed to parse other version")
+				}
+				out.versionInformation.otherVersions = append(out.versionInformation.otherVersions, otherVersion)
+			}
+		case tpMinAckDelayDraft10:
+			if out.minAckDelayUSDraft10 != nil {
+				return nil, errors.New("Received a second min_ack_delay_us_draft10")
+			}
+			var delayValue uint64
+			parseErr = readIntegerValue(&valueReader, tpMinAckDelayDraft10, &delayValue)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			out.minAckDelayUSDraft10 = &delayValue
+		default:
+			if _, ok := out.customParameters[paramID]; ok {
+				return nil, fmt.Errorf("Received a second unknown parameter%s", transportParameterIDToString(paramID))
+			}
+			if out.customParameters == nil {
+				out.customParameters = make(map[uint64][]byte)
+			}
+			out.customParameters[paramID] = bytes.Clone(valueReader.ReadRemainingPayload())
+		}
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if !valueReader.IsDoneReading() {
+			return nil, fmt.Errorf("Received unexpected %d bytes after parsing %s", valueReader.BytesRemaining(), transportParameterIDToString(paramID))
+		}
+	}
+	if err := out.areValid(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func degreaseTransportParameters(parameters *transportParameters) {
+	for id := range parameters.customParameters {
+		if id%31 == 27 {
+			delete(parameters.customParameters, id)
+		}
+	}
+	if v := parameters.versionInformation; v != nil {
+		cleanVersions := make([]uint32, 0, len(v.otherVersions))
+		for _, version := range v.otherVersions {
+			if version&reservedVersionMask != reservedVersionBits {
+				cleanVersions = append(cleanVersions, version)
+			}
+		}
+		v.otherVersions = cleanVersions
+	}
+}
+
+func equalOptional[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }
+
+func equalList[T comparable](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, x := range a {
+		if x != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalOptionalList[T comparable](a, b []T) bool {
+	return (a == nil) == (b == nil) && equalList(a, b)
+}

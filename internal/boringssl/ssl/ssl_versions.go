@@ -1,0 +1,86 @@
+// Copyright The BoringSSL Authors
+// SPDX-License-Identifier: Apache-2.0
+// See licenses/boringssl.txt.
+// Go translation of ssl/ssl_versions.cc in NaiveProxy v154.0.8037.49-5.
+
+package ssl
+
+import bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
+
+// Naive's TLS method enables TLS 1.2 and 1.3 and has no per-version disable bits.
+var methodVersions = [...]uint16{TLS13, TLS12}
+
+func methodSupportsVersion(version uint16) bool {
+	for _, v := range methodVersions {
+		if version == v {
+			return true
+		}
+	}
+	return false
+}
+
+func setVersionBound(out *uint16, version uint16) error {
+	if !methodSupportsVersion(version) {
+		return SSL_R_UNKNOWN_SSL_VERSION
+	}
+	*out = version
+	return nil
+}
+
+func setMinVersion(out *uint16, version uint16) error {
+	if version == 0 {
+		*out = TLS12
+		return nil
+	}
+	return setVersionBound(out, version)
+}
+
+func setMaxVersion(out *uint16, version uint16) error {
+	if version == 0 {
+		*out = TLS13
+		return nil
+	}
+	return setVersionBound(out, version)
+}
+
+func (h *handshake) getVersionRange() error {
+	minVersion, maxVersion := h.config.MinVersion, h.config.MaxVersion
+	if !methodSupportsVersion(minVersion) || !methodSupportsVersion(maxVersion) {
+		return ERR_R_INTERNAL_ERROR
+	}
+	if h.ssl.isQUIC() && minVersion < TLS13 {
+		minVersion = TLS13
+	}
+	if minVersion > maxVersion {
+		return SSL_R_NO_SUPPORTED_VERSIONS_ENABLED
+	}
+	h.minVersion, h.maxVersion = minVersion, maxVersion
+	return nil
+}
+
+func (h *handshake) supportsVersion(version uint16) bool {
+	return methodSupportsVersion(version) && h.minVersion <= version && version <= h.maxVersion
+}
+
+func (h *handshake) addSupportedVersions(out *bs.CBB, extraMinVersion uint16) bool {
+	for _, version := range methodVersions {
+		if version >= extraMinVersion && h.supportsVersion(version) && !out.AddU16(version) {
+			return false
+		}
+	}
+	return true
+}
+
+func (cfg *Config) SetMinProtoVersion(version uint16) error {
+	if cfg == nil {
+		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
+	}
+	return setMinVersion(&cfg.MinVersion, version)
+}
+
+func (cfg *Config) SetMaxProtoVersion(version uint16) error {
+	if cfg == nil {
+		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
+	}
+	return setMaxVersion(&cfg.MaxVersion, version)
+}

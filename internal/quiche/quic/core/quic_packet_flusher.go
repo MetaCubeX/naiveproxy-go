@@ -1,0 +1,157 @@
+// Copyright (c) 2012 The Chromium Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license in licenses/quiche.txt.
+// Go translation of quiche/quic/core/quic_connection.cc, quic_session.cc and quic_packet_creator.cc in NaiveProxy v154.0.8037.49-5.
+
+package core
+
+// In QUICHE WriteOrBufferData calls WriteBufferedData synchronously.
+// Here the protocol loop owns packet creation. Queue the end offset of
+// each call, preserving its scoped flush and its ConsumeData fast path
+// across consecutive datagrams. No caller-owned buffers are retained.
+type streamWrite struct {
+	stream           *Stream
+	end              uint64
+	fin, flush, fast bool
+}
+
+type packetFlusher struct {
+	depth         int
+	continuing    bool
+	lossFast      bool
+	bundleControl bool // receive-side control write, outside the application lock
+	direct        []streamWrite
+	beforeControl int         // writes from nested MaybeBundleOpportunistically
+	active        streamWrite // a resumed write from the blocked list
+}
+
+// ScopedPacketFlusher shares the connection's flush scope across
+// control, QPACK and request streams.
+func (st *Stream) ScopedPacketFlusher() func() { return st.session.ScopedPacketFlusher() }
+
+// ScopedPacketFlusher groups nonblocking stream writes such as a QPACK
+// instruction and HEADERS. Call the returned function once before waiting
+// for progress. Nested scopes flush only on leaving the outermost scope.
+func (s *Session) ScopedPacketFlusher() func() {
+	s.mu.Lock()
+	s.flusher.depth++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.endPacketFlusher()
+	}
+}
+
+func (s *Session) endPacketFlusher() {
+	s.flusher.depth--
+	if s.flusher.depth == 0 {
+		s.flusher.finishBatch()
+		s.signal()
+	}
+}
+
+// Go can accept the next call before the direct WriteBufferedData call
+// finishes. Preserve each fragment's end and FIN for the packet loop.
+func (f *packetFlusher) push(st *Stream) {
+	st.directWrite = true
+	f.direct = append(f.direct, streamWrite{stream: st, end: st.sendBuffer.streamOffset, fin: st.finBuffered})
+	if f.depth == 0 {
+		f.finishBatch()
+		st.session.signal()
+	}
+}
+
+func (f *packetFlusher) finishBatch() {
+	if n := len(f.direct); n > 0 {
+		f.direct[n-1].flush = true
+	}
+}
+
+func (f *packetFlusher) pop() {
+	if f.beforeControl > 0 {
+		f.beforeControl--
+	}
+	f.direct[0] = streamWrite{}
+	if len(f.direct) > 1 {
+		f.direct = f.direct[1:]
+	} else {
+		f.direct = f.direct[:0]
+	}
+}
+
+// When ShouldGeneratePacket stops ConsumeData, QuicStream returns to the
+// blocked list. OnCanWrite will select priorities again and may combine
+// all bytes buffered in the meantime.
+func (s *Session) pauseStreamWrites() {
+	f := &s.flusher
+	f.continuing = false
+	f.lossFast = false
+	if f.depth != 0 {
+		return
+	}
+	if f.active.stream != nil {
+		s.markConnectionLevelWriteBlocked(f.active.stream.id)
+		f.active = streamWrite{}
+	}
+	for len(f.direct) > 0 {
+		st := f.direct[0].stream
+		st.directWrite = false
+		s.markConnectionLevelWriteBlocked(st.id)
+		f.pop()
+	}
+}
+
+// flushDirectWrites resumes synchronous WriteOrBufferData calls in
+// their original order. Only a blocked write enters the priority list.
+// Finish a suspended ConsumeData and the direct writes queued by
+// WriteOrBufferData before resuming the blocked stream list.
+func (s *Session) resumeStreamWrites(p *packetBuilder) bool {
+	f := &s.flusher
+	if f.depth != 0 {
+		return false
+	}
+	if f.active.stream != nil && !s.resumeBlockedStream(p) {
+		return false
+	}
+	return f.flushDirectWrites(p)
+}
+
+func (f *packetFlusher) flushDirectWrites(p *packetBuilder) bool {
+	for len(f.direct) > 0 {
+		w := &f.direct[0]
+		st := w.stream
+		if st.directWrite && !st.writeSideClosed {
+			if !st.writeBufferedData(p, w) {
+				return false
+			}
+			if st.writeSideClosed || (!st.hasBufferedData() && !st.finBuffered) {
+				st.directWrite = false
+			}
+		}
+		flush := w.flush || w.fast
+		bundleComplete := f.beforeControl == 1
+		f.pop()
+		if bundleComplete {
+			// Return to ConsumeRetransmittableControlFrame at this boundary.
+			return true
+		}
+		if flush && len(p.frames) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Session) resumeBlockedStream(p *packetBuilder) bool {
+	w := &s.flusher.active
+	st := w.stream
+	if !st.onCanWrite(p) {
+		return false
+	}
+	if !st.writeSideClosed && st.hasBufferedData() && !st.flowController.isBlocked() {
+		s.markConnectionLevelWriteBlocked(st.id)
+	}
+	flush := w.fast
+	*w = streamWrite{}
+	return !flush
+}

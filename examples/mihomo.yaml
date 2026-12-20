@@ -1,0 +1,57 @@
+# Standalone Mihomo configuration. Replace the proxy address and credentials.
+# Start with HTTPS. Select Naive-QUIC only if the server supports HTTP/3.
+# If you remove a node, remove its name from the group below as well.
+socks-port: 1080
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: info
+
+proxies:
+  - name: Naive-HTTPS
+    type: naive
+    protocol: https
+    server: proxy.example
+    port: 443
+    username: "alice"
+    password: "replace-me"
+
+    # To dial a fixed IP, set server to the IP and sni to the certificate name.
+    # sni: proxy.example
+
+    # Enable ECH only if the proxy supports it. Failure to negotiate ECH
+    # then stops the connection. A static config takes priority over DNS.
+    # ech-opts:
+    #   enable: true
+    #   query-server-name: records.example
+    #   config: "<base64-encoded ECHConfigList>"
+
+    # Times are in seconds. Omit or set to zero for platform defaults.
+    # idle-timeout: 600
+    # tunnel-timeout: 1800
+    # insecure-concurrency: 1
+
+    # For a private CA, paste its PEM certificate here. This replaces
+    # the built-in roots for this node only.
+    # ca: |
+    #   -----BEGIN CERTIFICATE-----
+    #   ...
+    #   -----END CERTIFICATE-----
+
+  - name: Naive-QUIC
+    type: naive
+    protocol: quic
+    server: proxy.example
+    port: 443
+    username: "alice"
+    password: "replace-me"
+
+proxy-groups:
+  - name: Naive
+    type: select
+    proxies:
+      - Naive-HTTPS
+      - Naive-QUIC
+
+rules:
+  - MATCH,Naive
