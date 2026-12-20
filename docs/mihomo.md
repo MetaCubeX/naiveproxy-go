@@ -42,8 +42,10 @@ sample group or use `protocol: quic` on your node. The server must support
 HTTP/3 and the route to its UDP port must be open. The client does not
 switch automatically between QUIC and HTTPS.
 
-All transports support **TCP destinations only**. If an application also
-needs UDP, route that traffic through a suitable outbound.
+Mihomo forwards TCP by default. To carry UDP packets over a CONNECT stream,
+set `udp-over-tcp: true` on the outbound. The server must support UDP over
+TCP (UoT). Mihomo's Naive inbound accepts both UoT versions automatically.
+This works with all three transports, including QUIC.
 
 For a local, trusted cleartext proxy, a minimal node looks like this.
 
@@ -68,6 +70,8 @@ unencrypted application data to observers between Mihomo and the proxy.
 | `server` | Required | Proxy hostname or IP address, without a scheme or port. |
 | `port` | Required | Proxy port from 1 to 65535. |
 | `protocol` | `https` | `https`, `quic` or `http`. |
+| `udp-over-tcp` | `false` | Enable UDP forwarding over a Naive stream. |
+| `udp-over-tcp-version` | `1` | Select UoT version `1` or `2`. |
 | `username`, `password` | Empty | Proxy Basic authentication credentials. |
 | `sni` | `server` | Logical proxy name for TLS, certificate verification and preamble requests. |
 | `ca` | Chrome Root Store | PEM contents that replace the trusted roots for this node. |

@@ -77,7 +77,7 @@ func TestRequestEndpoint(t *testing.T) {
 	for address, want := range map[string]string{
 		"TeSt.example:443": "test.example:443", "[2001:0db8::3]:80": "[2001:db8::3]:80",
 		"[::ffff:192.0.2.1]:8080": "[::ffff:c000:201]:8080", "0x7f.1:65535": "127.0.0.1:65535",
-		"name.example.:81": "name.example.:81",
+		"name.example.:81": "name.example.:81", "sp.udp-over-tcp.arpa:0": "sp.udp-over-tcp.arpa:0",
 	} {
 		endpoint, err := requestEndpoint(address)
 		if err != nil || base.HostPortPairFromSchemeHostPort(endpoint).ToString() != want {
@@ -88,7 +88,7 @@ func TestRequestEndpoint(t *testing.T) {
 	c, _ := NewClient(cfg)
 	defer c.Close()
 	ctx := context.Background()
-	for _, bad := range []string{":80", "a", "a:http", "a:0", "a:65536", "a:-80", "[::1%lo]:80", "a\r\nX: y:80", "a%0d%0aX:80", "a/b:80", strings.Repeat("a", 256) + ":80"} {
+	for _, bad := range []string{":80", "a", "a:http", "a:", "a:65536", "a:-80", "[::1%lo]:80", "a\r\nX: y:80", "a%0d%0aX:80", "a/b:80", strings.Repeat("a", 256) + ":80"} {
 		if _, err := c.DialContext(ctx, "tcp", bad); err == nil || c.proxy != nil {
 			t.Fatalf("invalid address %q reached transport: %v", bad, err)
 		}

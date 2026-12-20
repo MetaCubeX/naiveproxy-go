@@ -179,7 +179,7 @@ func requestEndpoint(address string) (url.SchemeHostPort, error) {
 		return url.SchemeHostPort{}, err
 	}
 	port, err := strconv.ParseUint(service, 10, 16)
-	if err != nil || port == 0 || len(host) > 255 {
+	if err != nil || len(host) > 255 {
 		return url.SchemeHostPort{}, base.ERR_ADDRESS_INVALID
 	}
 	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() != "" {
@@ -189,7 +189,8 @@ func requestEndpoint(address string) (url.SchemeHostPort, error) {
 }
 
 // DialContext opens a TCP tunnel to address, which must have the form
-// host:port. The network must be tcp, tcp4 or tcp6. The returned [net.Conn]
+// host:port. A proxy may use port zero for a reserved CONNECT destination.
+// The network must be tcp, tcp4 or tcp6. The returned [net.Conn]
 // supports CloseWrite and reports the configured proxy as its remote address.
 // Canceling ctx after a successful return has no effect on the tunnel.
 func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
