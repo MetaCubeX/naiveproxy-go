@@ -15,8 +15,8 @@ import (
 
 const maxWriteRetries = 12
 
-// The protocol loop owns both the writer and its reusable serialization
-// buffer. While blocked, packet borrows that buffer exclusively. Retrying
+// The protocol loop owns the writer and its reusable serialization buffer.
+// While blocked, packet holds the ciphertext awaiting completion. Retrying
 // a socket write must not allocate another packet number, advance a key
 // phase, count the packet in flight again, or change the ciphertext.
 type chromiumPacketWriter struct {
@@ -27,29 +27,15 @@ type chromiumPacketWriter struct {
 	runner     *chromium.SingleThreadTaskRunner
 	pending    chan []byte
 	completed  chan datagramWrite
+	batch      *writeBatch
 
 	forceWriteBlocked bool
 }
 
 type datagramWrite struct {
-	n   int
-	err error
-}
-
-// net.Conn.Write can block. Its single worker models Chromium's
-// ERR_IO_PENDING completion without a goroutine per datagram.
-func newChromiumPacketWriter(udp net.Conn, runner *chromium.SingleThreadTaskRunner, wake func()) *chromiumPacketWriter {
-	w := &chromiumPacketWriter{runner: runner, pending: make(chan []byte, 1), completed: make(chan datagramWrite, 1)}
-	go w.writePackets(udp, wake)
-	return w
-}
-
-func (w *chromiumPacketWriter) writePackets(udp net.Conn, wake func()) {
-	defer close(w.completed)
-	for packet := range w.pending {
-		w.completed <- writePacketToSocketImpl(udp, packet)
-		wake()
-	}
+	n    int
+	err  error
+	sent int // Successful datagrams preceding this result.
 }
 
 // writeClosingPackets drains the last borrowed buffer before submitting
@@ -76,6 +62,8 @@ func (w *chromiumPacketWriter) onSocketClosed() {
 	close(w.pending)
 	for range w.completed {
 	}
+	w.packet = nil
+	w.releaseBatch()
 }
 
 func (w *chromiumPacketWriter) writePacket(packet []byte) {
@@ -111,7 +99,7 @@ func writePacketToSocketImpl(udp net.Conn, packet []byte) datagramWrite {
 	if err == nil && n != len(packet) {
 		err = io.ErrShortWrite
 	}
-	return datagramWrite{n, err}
+	return datagramWrite{n: n, err: err}
 }
 
 // A final CONNECTION_CLOSE has no future event loop to receive callbacks.
@@ -125,9 +113,17 @@ func (w *chromiumPacketWriter) writePacketToSocket(udp net.Conn, packet []byte) 
 func (w *chromiumPacketWriter) onWriteComplete(result datagramWrite) error {
 	packet := w.packet
 	w.packet = nil
+	if result.err != nil && result.sent != 0 {
+		// Each datagram has its own retry budget. Keep the failed
+		// ciphertext and its unsent successors in order.
+		w.batch.next += result.sent
+		packet = w.batch.packet(w.batch.next)
+		w.retryCount = 0
+	}
 	if result.err != nil && result.n == 0 && w.maybeRetryAfterWriteError(result.err, packet) {
 		return nil
 	}
+	w.releaseBatch()
 	w.retryCount = 0
 	return result.err
 }

@@ -90,7 +90,7 @@ func (s *Session) CryptoConnect(ctx context.Context, callback func(error)) error
 	return base.ERR_IO_PENDING
 }
 
-// StartReading posts the single outstanding datagram read. It is safe to
+// StartReading starts the datagram reader. It is safe to
 // close the session before transferring the reader to CryptoConnect.
 func (s *Session) StartReading() {
 	s.mu.Lock()

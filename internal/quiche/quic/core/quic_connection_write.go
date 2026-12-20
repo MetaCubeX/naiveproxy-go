@@ -108,8 +108,7 @@ func (conn *quicConnection) onCanWrite(dst []byte, now time.Time) ([]byte, error
 	}
 	flusher := conn.scopedPacketFlusher(dst, now)
 	if wire := conn.writeQueuedPackets(); len(wire) > 0 {
-		// One submission blocks the writer. Its completion resumes the
-		// pending ACK and session callbacks with a fresh datagram.
+		// Resume pending ACK and session callbacks after queued packets.
 		flusher.clear()
 		return wire, nil
 	}
@@ -127,8 +126,8 @@ func (conn *quicConnection) onCanWrite(dst []byte, now time.Time) ([]byte, error
 		return flusher.flush()
 	}
 	conn.visitor.onCanWrite(&flusher)
-	// Resume the remainder of synchronous stream writes on the socket
-	// completion. They have not re-entered QUICHE's blocked stream list.
+	// The rest of a synchronous stream write has not re-entered
+	// QUICHE's blocked stream list.
 	if !conn.flusher.continuing && len(conn.flusher.direct) == 0 &&
 		conn.visitor.willingAndAbleToWrite() && conn.sendAlarm.IsZero() && conn.canWrite(hasRetransmittableData, now) {
 		conn.sendAlarm = now
@@ -140,8 +139,7 @@ func (conn *quicConnection) hasQueuedData() bool {
 	return conn.creator.hasPendingFrames() || !conn.bufferedPackets.Empty()
 }
 
-// The asynchronous socket becomes blocked after accepting one datagram.
-// The next write completion resumes at the new front of buffered_packets_.
+// Take one datagram from the front of buffered_packets_ per submission.
 func (conn *quicConnection) writeQueuedPackets() []byte {
 	if conn.bufferedPackets.Empty() {
 		return nil
@@ -160,14 +158,14 @@ func (conn *quicConnection) writeIfNotBlocked(writer *chromiumPacketWriter, dst 
 	if conn.isMissingDestinationConnectionID() {
 		return nil
 	}
-	if writer != nil && !writer.isWriteBlocked() {
+	for writer != nil && !writer.isWriteBlocked() {
 		wire, err := conn.onCanWrite(dst, now)
-		if err != nil {
+		// ConsumeData continues synchronously until the socket, pacing
+		// or congestion control blocks the next datagram.
+		if !writer.submitPacket(wire, err == nil && conn.flusher.continuing) {
 			return err
 		}
-		if len(wire) != 0 {
-			writer.writePacket(wire)
-		}
+		now = time.Now()
 	}
 	return nil
 }

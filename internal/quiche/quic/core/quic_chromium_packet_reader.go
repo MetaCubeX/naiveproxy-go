@@ -18,13 +18,13 @@ const (
 )
 
 type datagramRead struct {
-	n   int
-	err error
+	n      int
+	err    error
+	packet *readBuffer
 }
 
-// QuicUseReadMultiple is disabled. There is one pending Read and one
-// buffer. Do not start another Read until ProcessReadResult has returned
-// and the protocol loop has finished the visitor's response.
+// QuicUseReadMultiple is disabled. StartReading takes one datagram at a
+// time and keeps its buffer until the visitor returns.
 type chromiumPacketReader struct {
 	socket         net.Conn
 	closeOnce      sync.Once
@@ -32,53 +32,12 @@ type chromiumPacketReader struct {
 	stopped        bool
 	numPacketsRead int32
 	yieldAfter     time.Time
-	buffer         [maxIncomingPacketSize + 1]byte
 	completed      chan datagramRead
 	resume         chan struct{}
 }
 
 func newChromiumPacketReader(socket net.Conn) *chromiumPacketReader {
 	return &chromiumPacketReader{socket: socket}
-}
-
-// The session owns the reader before StartReading. Delay the Go worker
-// until the first read so a failed Initialize has no I/O to cancel.
-func (r *chromiumPacketReader) startReadLoop(wake func()) {
-	if r.completed != nil {
-		return
-	}
-	r.completed = make(chan datagramRead, 1)
-	r.resume = make(chan struct{}, 1)
-	go r.readPackets(wake)
-	r.startReading(time.Now())
-}
-
-// Only StartReading can post a read, and it waits for the previous
-// completion. The one-slot channel also accepts a final result at shutdown.
-func (r *chromiumPacketReader) readPackets(wake func()) {
-	defer close(r.completed)
-	for range r.resume {
-		n, err := r.socket.Read(r.buffer[:])
-		r.completed <- datagramRead{n, err}
-		if wake != nil {
-			wake()
-		}
-	}
-}
-
-// The socket is already closed. Invalidate a nested OnReadComplete before
-// joining its worker, including a path discarded while visiting a packet.
-func (r *chromiumPacketReader) stopReading() {
-	r.stopped = true
-	r.join()
-}
-
-func (r *chromiumPacketReader) join() {
-	if r.completed != nil {
-		close(r.resume)
-		for range r.completed {
-		}
-	}
 }
 
 func (r *chromiumPacketReader) startReading(now time.Time) {
@@ -97,7 +56,10 @@ func (r *chromiumPacketReader) startReading(now time.Time) {
 // A zero packet count makes the session post the next OnReadComplete.
 func (r *chromiumPacketReader) readIfReady(now time.Time) (datagramRead, bool) {
 	select {
-	case d := <-r.completed:
+	case d, ok := <-r.completed:
+		if !ok {
+			return datagramRead{}, false
+		}
 		r.shouldYield(now)
 		return d, true
 	default:
@@ -123,10 +85,11 @@ func (r *chromiumPacketReader) closeSocket() {
 
 func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now time.Time) bool {
 	r.readPending = false
+	defer d.release()
 	if d.n == 0 && d.err == nil {
 		return true
 	}
-	if d.n > len(r.buffer) || d.err != nil && base.MapSystemError(d.err) == base.ERR_MSG_TOO_BIG {
+	if d.n > len(d.packet) || d.err != nil && base.MapSystemError(d.err) == base.ERR_MSG_TOO_BIG {
 		return true
 	}
 	if d.n <= 0 {
@@ -134,7 +97,7 @@ func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now
 	}
 	// A Go read may return both bytes and a terminal error. Complete
 	// delivery using the timestamp from dispatch before reporting it.
-	if !s.onChromiumPacket(r.buffer[:d.n], now) || r.stopped {
+	if !s.onChromiumPacket(d.packet[:d.n], now) || r.stopped {
 		return false
 	}
 	if d.err != nil {

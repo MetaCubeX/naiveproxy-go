@@ -81,31 +81,32 @@ type packetReadFixture struct {
 func (w *packetReadFixture) Read(dst []byte) (int, error) {
 	w.reads++
 	dst[0] = byte(w.reads)
-	return len(dst), nil
+	return len(dst), base.ERR_MSG_TOO_BIG
 }
 
-func TestReaderOneOutstandingBuffer(t *testing.T) {
+func TestReaderBoundedReadAhead(t *testing.T) {
 	udp := &packetReadFixture{}
 	r := newChromiumPacketReader(udp)
 	r.startReadLoop(nil)
-	for i := 1; i <= 75; i++ {
+	const count = 75
+	for i := 1; i <= count; i++ {
 		d := <-r.completed
-		if d.n != 1473 || d.err != nil || r.buffer[0] != byte(i) {
+		if d.n != 1473 || d.packet[0] != byte(i) {
 			t.Fatal("read", i, d)
 		}
-		// The read worker has handed off the only receive buffer. This
-		// access is synchronized with the next Read by startReading.
-		if udp.reads != i {
-			t.Fatal("socket read ahead of visitor")
+		if !r.processReadResult(nil, d, time.Now()) {
+			t.Fatal("truncation stopped the reader")
 		}
-		r.processReadResult(nil, datagramRead{}, time.Now())
-		if i < 75 {
+		if i < count {
 			r.startReading(time.Now())
 		}
 	}
 	r.stopReading()
-	if _, ok := <-r.completed; ok {
-		t.Fatal("extra read on shutdown")
+	if udp.reads != count+yieldAfterPacketsRead-1 {
+		t.Fatal("unexpected read-ahead", udp.reads-count)
+	}
+	if _, ok := r.readIfReady(time.Now()); ok {
+		t.Fatal("completion after shutdown")
 	}
 }
 
@@ -124,8 +125,9 @@ func TestReaderResult(t *testing.T) {
 		t.Fatal("WSAEMSGSIZE")
 	}
 	p := peerPacket(t, s, 1, quicFrame{typ: fPing}, quicFrame{typ: fPadding, value: 2})
-	copy(r.buffer[:], p)
-	r.processReadResult(s, datagramRead{n: len(p)}, now)
+	d := datagramRead{packet: new(readBuffer)}
+	d.n = copy(d.packet[:], p)
+	r.processReadResult(s, d, now)
 	if s.err != nil || s.idleNetworkDetector.timeOfLastReceivedPacket != now {
 		t.Fatal("visitor dispatch", s.err)
 	}
@@ -146,8 +148,9 @@ func TestChromiumReadErrorOnLastDatagram(t *testing.T) {
 		t.Fatal("scheduled over a pending read")
 	}
 	p := peerPacket(t, s, 3, quicFrame{typ: fPing}, quicFrame{typ: fPadding, value: 2})
-	copy(r.buffer[:], p)
-	if r.processReadResult(s, datagramRead{n: len(p), err: io.EOF}, now) || r.readPending {
+	d := datagramRead{packet: new(readBuffer), err: io.EOF}
+	d.n = copy(d.packet[:], p)
+	if r.processReadResult(s, d, now) || r.readPending {
 		t.Fatal("read continued after the terminal error")
 	}
 	var e *ConnectionError

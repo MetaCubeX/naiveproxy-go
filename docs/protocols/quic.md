@@ -191,12 +191,21 @@ connection usable.
 
 ## Host I/O and shutdown
 
-The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
-and [writer](../../internal/quiche/quic/core/quic_chromium_packet_writer.go)
-perform blocking UDP I/O outside the client queue. Several completions
-can share a [packet pump](../../internal/quiche/quic/core/quic_session_io.go)
-task. The pump yields between read bursts so other sessions and tunnel
-callbacks can run on the same queue.
+Each connected UDP socket has one [read worker](../../internal/quiche/quic/core/quic_chromium_packet_reader_io.go)
+and one [write worker](../../internal/quiche/quic/core/quic_chromium_packet_writer_io.go).
+They use the dialer's `net.Conn` directly, including when it wraps another
+transport. Each call handles one datagram. Blocking I/O runs outside the
+client queue, which owns packet processing, congestion control and timers.
+
+The read worker can hold up to 32 datagrams, including the one being
+processed. The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
+yields after 32 synchronous reads or 2 ms so other tasks can run.
+When a stream write spans multiple packets, the
+[writer](../../internal/quiche/quic/core/quic_chromium_packet_writer.go)
+can hand off up to 20 datagrams in order. It never waits for more
+application data to fill a batch. A blocked write prevents another
+submission. If the socket runs out of buffer space, the retry starts
+at the failed datagram and reuses its original ciphertext.
 
 The [QUIC alarm multiplexer](../../internal/quiche/quic/core/quic_connection_alarms.go)
 keeps separate alarms for immediate and future work. Each

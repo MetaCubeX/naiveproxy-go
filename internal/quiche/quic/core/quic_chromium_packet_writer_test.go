@@ -25,6 +25,107 @@ type writeHookConn struct {
 
 func (c writeHookConn) Write(packet []byte) (int, error) { return c.write(packet) }
 
+func TestBlockedPacketWriterYieldsToTimer(t *testing.T) {
+	s := activeTestSession(t)
+	runner := newRunningSessionPool(t).Runner
+	s.alarms = newAlarmMultiplexer(quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
+	// Neither end of the pipe supplies data or drains the writer.
+	pipe := s.reader.socket
+	defer pipe.Close()
+	entered := make(chan struct{})
+	s.reader.socket = writeHookConn{Conn: pipe, write: func(p []byte) (int, error) {
+		close(entered)
+		return pipe.Write(p)
+	}}
+	if err := s.createStream(0).WriteOrBufferData(make([]byte, 8<<10), true); err != nil {
+		t.Fatal(err)
+	}
+	runner.PostTask(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.cancel = cancel
+		s.startIO(&sessionIO{ctx: ctx, runner: runner})
+	})
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no write to the pipe")
+	}
+	runner.PostDelayedTask(func() {
+		if !s.writer.isWriteBlocked() || s.writer.batch == nil || s.writer.batch.count < 2 {
+			t.Error("expected a pending multi-packet write")
+		}
+		s.RequestClose(0, "timer")
+	}, time.Millisecond)
+	select {
+	case <-s.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked I/O prevented timer or shutdown")
+	}
+}
+
+func TestPacketWriterBatchRetry(t *testing.T) {
+	var attempts []byte
+	wire := writeHookConn{write: func(p []byte) (int, error) {
+		attempts = append(attempts, p...)
+		switch len(attempts) {
+		case 2, 3, 5:
+			return 0, base.ERR_NO_BUFFER_SPACE
+		}
+		return len(p), nil
+	}}
+	w := newChromiumPacketWriter(wire, nil, func() {})
+	defer w.onSocketClosed()
+	for i := byte(1); i <= 4; i++ {
+		w.buffer[0] = i
+		if w.submitPacket(w.buffer[:1], i < 4) != (i < 4) {
+			t.Fatal("unexpected continuation", i)
+		}
+	}
+	for i, want := range []int32{1, 2, 1, 0} {
+		if err := w.onWriteComplete(<-w.completed); err != nil || w.retryCount != want {
+			t.Fatalf("completion %d: retry count %d, error %v", i, w.retryCount, err)
+		}
+		if want != 0 {
+			if !w.isWriteBlocked() || w.packet[0] != attempts[len(attempts)-1] {
+				t.Fatal("lost failed datagram", attempts)
+			}
+			w.retryPacketAfterNoBuffers()
+		}
+	}
+	if !bytes.Equal(attempts, []byte{1, 2, 2, 2, 3, 3, 4}) || w.isWriteBlocked() || w.batch != nil {
+		t.Fatal("incorrect datagram sequence", attempts)
+	}
+}
+
+func TestPacketWriterBatchStopsOnShortWrite(t *testing.T) {
+	var attempts []byte
+	wire := writeHookConn{write: func(p []byte) (int, error) {
+		attempts = append(attempts, p...)
+		if len(attempts) == 2 {
+			return 0, nil
+		}
+		return len(p), nil
+	}}
+	w := newChromiumPacketWriter(wire, nil, func() {})
+	defer w.onSocketClosed()
+	for i := 0; i < maxPacketsPerBatch; i++ {
+		if w.submitPacket([]byte{byte(i)}, true) != (i+1 < maxPacketsPerBatch) {
+			t.Fatal("unexpected batch boundary", i)
+		}
+	}
+	if err := w.onWriteComplete(<-w.completed); err != io.ErrShortWrite || !bytes.Equal(attempts, []byte{0, 1}) {
+		t.Fatal("wrote past a permanent error", attempts, err)
+	}
+	// Pacing can prevent the next packet after a continuation. An empty
+	// result must still submit the preceding datagram without delay.
+	if !w.submitPacket([]byte{42}, true) || w.submitPacket(nil, false) {
+		t.Fatal("incomplete write did not flush")
+	}
+	if err := w.onWriteComplete(<-w.completed); err != nil || !bytes.Equal(attempts, []byte{0, 1, 42}) {
+		t.Fatal("incorrect tail", attempts, err)
+	}
+}
+
 func noBufferError() error {
 	code := syscall.ENOBUFS
 	if runtime.GOOS == "windows" {
