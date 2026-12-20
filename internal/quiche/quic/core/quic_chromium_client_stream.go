@@ -101,7 +101,7 @@ func (st *Stream) takeWriteCompletion() bool {
 // handle stays attached until OnClose, so an outstanding write callback
 // must not turn this half-close into a failure of the response body.
 func (st *Stream) proxyWriteStopped() bool {
-	if !st.proxyHandle || !st.writeSideClosed || st.readSideClosed || st.handleErr != nil || st.session.err != nil {
+	if !st.proxyHandle || !st.rstSent || st.readSideClosed || st.handleErr != nil || st.session.err != nil {
 		return false
 	}
 	e, ok := st.writeErr.(*StreamError)

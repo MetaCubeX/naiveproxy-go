@@ -39,6 +39,35 @@ func TestProxyStopSendingAfterDrain(t *testing.T) {
 	}
 }
 
+func TestProxyWriteDuringStopSending(t *testing.T) {
+	s, _, st := decoderWriteSession(t)
+	st.AttachProxyHandle(nil)
+	if err := st.WriteOrBufferData([]byte("sent"), false); err != nil {
+		t.Fatal(err)
+	}
+	decoderPacket(t, s, false)
+
+	// Bundling QPACK instructions releases the session lock. Run the
+	// application write in that window, before RESET_STREAM is serialized.
+	s.application = &bundleApplication{write: func() {
+		if n, err := st.WriteOrBufferBody([]byte{0, 4}, []byte("late"), false); err != nil || n != 4 {
+			t.Fatal(n, err)
+		}
+	}}
+	stop := quicFrame{typ: fStopSending, id: st.id, value: 0x10c}
+	if err := s.receiveTestFrames(t, 1, stop); err != nil || len(s.writer.pending) != 1 {
+		t.Fatal("missing response to STOP_SENDING", err)
+	}
+	_, frames := readApplicationFrames(t, s, <-s.writer.pending)
+	reset := frames[len(frames)-1]
+	if reset.typ != fRSTStream || reset.id != st.id || reset.offset != 4 || st.sendBuffer.streamBytesWritten != reset.offset {
+		t.Fatalf("sent %d bytes, reset %+v", st.sendBuffer.streamBytesWritten, reset)
+	}
+	if !st.TakeWriteCompletion() || st.hasBufferedData() || st.readSideClosed {
+		t.Fatal("late proxy write must complete without queuing data or closing the response")
+	}
+}
+
 func TestProxyStopSendingDuringWrite(t *testing.T) {
 	for _, end := range []string{"reset", "detach", "cancel"} {
 		t.Run(end, func(t *testing.T) {

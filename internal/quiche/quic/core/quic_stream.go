@@ -488,12 +488,14 @@ func (st *Stream) maybeSendRSTStream(code resetStreamError, remote bool) {
 		return
 	}
 	s := st.session
-	s.maybeSendRSTStreamFrame(st.id, code, st.sendBuffer.streamBytesWritten)
+	// Bundling QPACK instructions can release the session lock and flush
+	// queued writes. Stop writes before fixing RESET_STREAM's final size.
 	st.rstSent = true
 	if s.err == nil {
 		st.writeErr = &StreamError{ID: st.ID(), Code: code.ietfApplicationCode, Remote: remote}
 	}
 	st.directWrite = false
+	s.maybeSendRSTStreamFrame(st.id, code, st.sendBuffer.streamBytesWritten)
 	st.closeWriteSide()
 	s.signal()
 }
