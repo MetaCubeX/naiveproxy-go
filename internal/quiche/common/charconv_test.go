@@ -59,8 +59,10 @@ func TestStructuredDecimalAbseil(t *testing.T) {
 			} else {
 				slow++
 			}
-			if v := encodeResult(calculateFromParsedDecimal(decimal)); v != want {
-				t.Fatalf("fallback input %q got %v want %v", text, v, want)
+			var fallback float64
+			encodeResult(calculateFromParsedDecimal(decimal), &fallback)
+			if fallback != want {
+				t.Fatalf("fallback input %q got %v want %v", text, fallback, want)
 			}
 		}
 	}

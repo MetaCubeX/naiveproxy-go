@@ -8,7 +8,6 @@ import (
 	"bufio"
 	"sync"
 
-	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
@@ -44,14 +43,14 @@ type asyncWriteSocket interface {
 
 // An ordinary net.Conn only exposes errors observed by the BIO.
 func (a *socketBIOAdapter) isConnected() bool {
-	if socket, ok := a.Conn.(interface{ IsConnected() bool }); ok {
+	if socket, ok := a.socket.(interface{ IsConnected() bool }); ok {
 		return socket.IsConnected()
 	}
-	return a.Conn != nil && a.readErr == nil && a.writeErr == nil
+	return a.socket != nil && a.readErr == nil && a.writeErr == nil
 }
 
 func (a *socketBIOAdapter) isConnectedAndIdle() bool {
-	if socket, ok := a.Conn.(interface{ IsConnectedAndIdle() bool }); ok {
+	if socket, ok := a.socket.(interface{ IsConnectedAndIdle() bool }); ok {
 		return socket.IsConnectedAndIdle()
 	}
 	// Do not inspect a bufio.Reader while a blocking Read owns it.
@@ -59,7 +58,7 @@ func (a *socketBIOAdapter) isConnectedAndIdle() bool {
 }
 
 func (a *socketBIOAdapter) bufferedInput() int {
-	if socket, ok := a.Conn.(bufferedReadSocket); ok {
+	if socket, ok := a.socket.(bufferedReadSocket); ok {
 		if r := socket.Reader(); r != nil && r.Buffered() != 0 && r.Buffered() == socket.Buffered() {
 			return r.Buffered()
 		}
@@ -67,11 +66,18 @@ func (a *socketBIOAdapter) bufferedInput() int {
 	return 0
 }
 
+func (a *socketBIOAdapter) Read(out []byte) (int, error) {
+	if len(out) == 0 {
+		return 0, nil
+	}
+	return a.bioRead(out, defaultOpenSSLBufferSize)
+}
+
 // readIfReady and read implement the two StreamSocket operations. The
 // former never retains a caller's buffer on ERR_IO_PENDING. The latter
 // transfers the buffer to the goroutine that completes the read.
 func (a *socketBIOAdapter) readIfReady(out []byte) (int, error) {
-	socket, ok := a.Conn.(readIfReadySocket)
+	socket, ok := a.socket.(readIfReadySocket)
 	if !ok {
 		return 0, base.ERR_READ_IF_READY_NOT_IMPLEMENTED
 	}
@@ -79,7 +85,7 @@ func (a *socketBIOAdapter) readIfReady(out []byte) (int, error) {
 		a.owner.context.Runner.PostTask(func() { a.onSocketReadIfReadyComplete(err) })
 	})
 	if n == 0 && err == nil || err == base.ERR_IO_PENDING {
-		return 0, bssl.ErrWantRead
+		return 0, base.ERR_IO_PENDING
 	}
 	return n, err
 }
@@ -90,40 +96,40 @@ func (a *socketBIOAdapter) read(buf *socketBuffer, size int) (int, error) {
 		if size > buffered {
 			size = buffered
 		}
-		return a.Conn.Read(buf[:size:size])
+		return a.socket.Read(buf[:size:size])
 	}
 	go func() {
-		n, err := a.Conn.Read(buf[:size:size])
+		n, err := a.socket.Read(buf[:size:size])
 		a.owner.context.Runner.PostTask(func() { a.onSocketReadComplete(buf, size, n, err) })
 	}()
-	return 0, bssl.ErrWantRead
+	return 0, base.ERR_IO_PENDING
 }
 
 // write transfers only the contiguous prefix to the transport. The BIO
 // owns the rest of the ring while this write is outstanding.
 func (a *socketBIOAdapter) write(in []byte) (int, error) {
 	size := len(in)
-	if socket, ok := a.Conn.(asyncWriteSocket); ok {
+	if socket, ok := a.socket.(asyncWriteSocket); ok {
 		written, err := socket.WriteAsync(in, func(n int, err error) {
 			a.owner.context.Runner.PostTask(func() { a.onSocketWriteComplete(size, n, err) })
 		})
 		if written == 0 && err == nil || err == base.ERR_IO_PENDING {
-			return 0, bssl.ErrWantWrite
+			return 0, base.ERR_IO_PENDING
 		}
 		return written, err
 	}
 	go func() {
-		written, err := a.Conn.Write(in)
+		written, err := a.socket.Write(in)
 		a.owner.context.Runner.PostTask(func() { a.onSocketWriteComplete(size, written, err) })
 	}()
-	return 0, bssl.ErrWantWrite
+	return 0, base.ERR_IO_PENDING
 }
 
 // CloseWrite also waits on a non-full write ring. Draining it must not
 // signal read readiness.
 func (a *socketBIOAdapter) completeCloseWrite() {
 	c := a.owner
-	if n, err := c.flushCloseWrite(); !bssl.WantsIO(err) {
+	if n, err := c.flushCloseWrite(); err != base.ERR_IO_PENDING {
 		c.doWriteCallback(n, err)
 	}
 }

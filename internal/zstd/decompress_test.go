@@ -133,6 +133,51 @@ func TestDecompressFrameInPlace(t *testing.T) {
 	}
 }
 
+func TestSplitHuffmanLiterals(t *testing.T) {
+	// Four one-bit streams. Only 32 literals remain in dst after moving
+	// the 64 KiB tail to litExtraBuffer. The second block reuses the table.
+	const litSize = litBufferExtraSize + 32
+	const streamBytes = litSize/32 + 1
+	src := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, (17 - 10) << 3}
+	var want []byte
+	for _, typ := range []symbolEncodingType{setCompressed, setRepeat} {
+		header := len(src)
+		src = append(src, make([]byte, blockHeaderSize+5)...)
+		if typ == setCompressed {
+			src = append(src, 128, 0x10)
+		}
+		for i := 0; i < 3; i++ {
+			src = le.AppendUint16(src, streamBytes)
+		}
+		for i := 0; i < 4; i++ {
+			symbol := (byte(typ) + byte(i)) & 1
+			src = append(src, bytes.Repeat([]byte{0xff * symbol}, streamBytes-1)...)
+			src = append(src, 1)
+			want = append(want, bytes.Repeat([]byte{symbol}, litSize/4)...)
+		}
+		hufSize := len(src) - header - blockHeaderSize - 5
+		src = append(src, 0) // No sequences.
+		block := uint32(len(src)-header-blockHeaderSize)<<3 | uint32(btCompressed)<<1
+		if typ == setRepeat {
+			block |= 1
+		}
+		lh := uint64(hufSize)<<22 | litSize<<4 | 3<<2 | uint64(typ)
+		le.PutUint64(src[header:], uint64(block)|lh<<24)
+	}
+	dst := make([]byte, len(want))
+	d := newDStream(23)
+	if n := d.decompressMultiFrame(dst, src); n != len(dst) || !bytes.Equal(dst, want) {
+		t.Fatalf("split literals returned %d", n)
+	}
+	trials := []codec.Trial{
+		{Src: src, Win: 23, Chunk: 13, Space: 257},
+		{Src: src, Win: 23, Chunk: len(src), Space: len(dst)},
+	}
+	if sum := codec.Compare(t, os.Getenv("ZSTD_REFERENCE"), trials, newTester); sum != "533eefea9c01c0fc66d35a694d3e1b58a9af114786a63e70236524a82399162a" {
+		t.Fatal(sum)
+	}
+}
+
 func TestRingBufferLongSequences(t *testing.T) {
 	// At Chromium's 8 MiB window, 128 RLE blocks put 16 MiB behind
 	// the next block after one wrap of the decompression buffer.

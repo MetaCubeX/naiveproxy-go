@@ -12,14 +12,25 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
-const SessionFlowControlStreamID uint32 = 0
+const (
+	SessionFlowControlStreamID    uint32            = 0
+	http2DefaultFramePayloadLimit                   = 1 << 14
+	MaxControlFrameSendSize                         = http2DefaultFramePayloadLimit - 1
+	ConnectionHeaderPrefix                          = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	AcceptCH                      decoder.FrameType = 0x89
+)
+
+// SpdyKnownSettingsId also includes these extensions to the RFC 7540
+// SettingsParameter values. SETTINGS_EXPERIMENT_SCHEDULER lies outside
+// the range checked by ParseSettingsId.
+type knownSettingsID decoder.SettingsParameter
 
 const (
-	AcceptCH                 decoder.FrameType         = 0x89
-	EnableConnectProtocol    decoder.SettingsParameter = 8
-	DeprecateHTTP2Priorities decoder.SettingsParameter = 9
+	settingsMin                                        = decoder.HeaderTableSize
+	EnableConnectProtocol    decoder.SettingsParameter = 0x8
+	DeprecateHTTP2Priorities decoder.SettingsParameter = 0x9
+	settingsMax                                        = DeprecateHTTP2Priorities
 	ExperimentScheduler      decoder.SettingsParameter = 0xff45
-	ConnectionHeaderPrefix                             = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 )
 
 type SettingsMap map[decoder.SettingsParameter]uint32
@@ -49,7 +60,6 @@ const (
 	http2MaxStreamWeight     = 256
 	http2DefaultStreamWeight = 16
 
-	MaxControlFrameSendSize        = decoder.DefaultMaxFrameSize - 1
 	DataFrameMinimumSize           = decoder.FrameHeaderSize
 	headersFrameMinimumSize        = decoder.FrameHeaderSize
 	priorityFrameSize              = decoder.FrameHeaderSize + 5
@@ -113,11 +123,9 @@ func IsValidHTTP2FrameStreamID(currentFrameStreamID uint32, frameTypeField decod
 	}
 }
 
-type knownSettingsID decoder.SettingsParameter
-
 func parseSettingsID(wireSettingID decoder.SettingsParameter, settingID *knownSettingsID) bool {
 	if wireSettingID != ExperimentScheduler &&
-		(wireSettingID < decoder.HeaderTableSize || wireSettingID > DeprecateHTTP2Priorities) {
+		(wireSettingID < settingsMin || wireSettingID > settingsMax) {
 		return false
 	}
 	*settingID = knownSettingsID(wireSettingID)

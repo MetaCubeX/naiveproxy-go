@@ -168,39 +168,43 @@ func (h *handshake) session() *Session {
 	return h.ssl.session
 }
 
-func (c *connection) runHandshake() (earlyReturn bool, err error) {
-	h := c.hs
+func (h *handshake) runHandshake() (earlyReturn bool, err error) {
+	ssl := h.ssl
 	for {
+		// Keep waits on flush or a record until the BIO can make progress.
+		// A callback wait clears itself so the next entry invokes it again.
 		switch h.wait {
 		case hsError:
 			return false, h.handshakeErr
 		case hsFlush:
-			if err := c.flush(); err != nil {
+			if err := ssl.flush(); err != nil {
 				return false, err
 			}
 		case hsReadServerHello, hsReadMessage, hsReadChangeCipherSpec:
-			if c.isQUIC() {
+			if ssl.isQUIC() {
 				h.wait = hsOK
 				return false, ErrWantRead
 			}
 			var consumed int
 			var ret openRecordResult
-			var alert byte
+			alert := SSL_AD_DECODE_ERROR
 			if h.wait == hsReadChangeCipherSpec {
-				consumed, ret, alert, err = c.sslOpenChangeCipherSpec(c.readBuffer.data)
+				consumed, ret, err = ssl.sslOpenChangeCipherSpec(&alert, ssl.readBuffer.data)
 			} else {
-				consumed, ret, alert, err = c.sslOpenHandshake(c.readBuffer.data)
+				consumed, ret, err = ssl.sslOpenHandshake(&alert, ssl.readBuffer.data)
 			}
 			if ret == openRecordError && h.wait == hsReadServerHello {
-				if alert, ok := err.(*AlertError); ok && alert.Remote && alert.Alert == SSL_AD_HANDSHAKE_FAILURE {
-					err = &AlertError{Remote: true, Alert: alert.Alert, Err: errors.Join(alert.Err, SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO)}
+				if peerAlert, ok := err.(*AlertError); ok && peerAlert.Remote && peerAlert.Alert == SSL_AD_HANDSHAKE_FAILURE {
+					// Preserve the original alert in the read error, then append the
+					// ClientHello diagnostic for this handshake call.
+					err = &AlertError{Remote: true, Alert: peerAlert.Alert, Err: errors.Join(peerAlert.Err, SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO)}
 				}
 			}
-			retry, err := c.handleOpenRecord(ret, consumed, alert, err)
+			retry, err := ssl.handleOpenRecord(ret, consumed, alert, err)
 			if err != nil {
 				if err == io.EOF {
 					// SSL_get_error distinguishes SSL_ERROR_ZERO_RETURN from a BIO EOF.
-					if c.readShutdown == shutdownCloseNotify {
+					if ssl.readShutdown == shutdownCloseNotify {
 						return false, &AlertError{Remote: true, Alert: SSL_AD_CLOSE_NOTIFY, Err: io.ErrUnexpectedEOF}
 					}
 					return false, io.ErrUnexpectedEOF
@@ -210,7 +214,7 @@ func (c *connection) runHandshake() (earlyReturn bool, err error) {
 			if retry {
 				continue
 			}
-			c.readBuffer.discardConsumed()
+			ssl.readBuffer.discardConsumed()
 		case hsX509Lookup:
 			h.wait = hsOK
 			return false, ErrWantX509Lookup
@@ -226,7 +230,7 @@ func (c *connection) runHandshake() (earlyReturn bool, err error) {
 		default:
 			return false, internalError("invalid handshake wait state")
 		}
-		h.wait, err = c.handshakeFunc(h)
+		h.wait, err = ssl.handshakeFunc(h)
 		if h.wait == hsError {
 			h.handshakeErr = err
 			return false, err

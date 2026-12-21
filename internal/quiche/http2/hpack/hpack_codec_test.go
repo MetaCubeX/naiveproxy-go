@@ -374,6 +374,32 @@ func TestDecoderAdapterRestoresNoOpHandler(t *testing.T) {
 	}
 }
 
+func TestDecoderStringBufferOwnership(t *testing.T) {
+	var b HpackDecoderStringBuffer
+	for _, buffer := range []bool{false, true} {
+		input := []byte("name:value")
+		b.OnStart(false, 4)
+		if !b.OnData(input[:4]) || !b.OnEnd() || b.IsBuffered() {
+			t.Fatal("one plain fragment should be borrowed")
+		}
+		if view := b.str(); len(view) != 4 || cap(view) != 4 || &view[0] != &input[0] {
+			t.Fatal("the borrowed view must be limited to the field")
+		}
+		if buffer {
+			b.BufferStringIfUnbuffered()
+			input[0] = 'X'
+			if !b.IsBuffered() || string(b.str()) != "name" {
+				t.Fatal("the field must be buffered before releasing the fragment")
+			}
+		}
+		name := extractString(&b)
+		input[0] = 'Y'
+		if name != "name" || b.state != stringReset || b.value != nil {
+			t.Fatal("extract must release the input and own the field")
+		}
+	}
+}
+
 func TestDecoderDynamicTableWrapAndClear(t *testing.T) {
 	const size = HpackEntrySizeOverhead + 2
 	var table HpackDecoderDynamicTable

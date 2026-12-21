@@ -33,12 +33,13 @@ func projectRelay(input string) []string {
 			size = 65536
 		}
 		now = now.Add(time.Duration(s[offset+2]) * time.Millisecond)
-		b := make([]byte, size)
+		tx.readBuffers[clientSide] = relayBuffers.Get().(*relayBuffer)
+		b := tx.readBuffers[clientSide][:size]
 		for i := range b {
 			b[i] = byte(i + offset)
 		}
 		before := endpoint.accepted
-		tx.push(clientSide, serverSide, b)
+		tx.push(clientSide, serverSide, size)
 		if tx.errors[serverSide] != nil || endpoint.accepted-before != size {
 			panic("unexpected short push")
 		}

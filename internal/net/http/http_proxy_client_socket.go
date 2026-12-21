@@ -248,8 +248,7 @@ func (s *httpProxyClientSocket) doSendRequest() error {
 	s.parserBuf = new(base.GrowableIOBuffer)
 	// No auth restart reuses a transport in the outbound client.
 	s.httpStreamParser = newStreamParser(s.socket, false, s.request.url, s.request.method, s.parserBuf)
-	s.httpStreamParser.callback = s.onIOComplete
-	return s.httpStreamParser.sendRequest(s.requestLine, s.requestHeaders, &s.response)
+	return s.httpStreamParser.sendRequest(s.requestLine, s.requestHeaders, &s.response, s.onIOComplete)
 }
 
 func (s *httpProxyClientSocket) doSendRequestComplete(result error) error {
@@ -262,7 +261,7 @@ func (s *httpProxyClientSocket) doSendRequestComplete(result error) error {
 
 func (s *httpProxyClientSocket) doReadHeaders() error {
 	s.nextState = httpReadHeadersComplete
-	return s.httpStreamParser.readResponseHeaders()
+	return s.httpStreamParser.readResponseHeaders(s.onIOComplete)
 }
 
 func (s *httpProxyClientSocket) doReadHeadersComplete(result error) error {

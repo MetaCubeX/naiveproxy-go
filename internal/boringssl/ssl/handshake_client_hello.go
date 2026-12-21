@@ -39,7 +39,7 @@ func (h *handshake) writeClientCipherList(out *bs.CBB, typ clientHelloType) bool
 
 	if h.minVersion < TLS13 && typ != clientHelloInner {
 		anyEnabled := false
-		for _, cipher := range h.config.cipherList.ciphers {
+		for _, cipher := range h.ssl.getCiphers().ciphers {
 			if cipher.mkey&maskK != 0 || cipher.auth&maskA != 0 {
 				continue
 			}
@@ -70,7 +70,7 @@ func (h *handshake) writeClientHelloWithoutExtensions(body *bs.CBB, typ clientHe
 		!body.AddU8LengthPrefixed(&sid) {
 		return false
 	}
-	if !h.ssl.HandshakeComplete() && !emptySessionID && !sid.AddBytes(h.sessionID) {
+	if !h.ssl.initialHandshakeComplete && !emptySessionID && !sid.AddBytes(h.sessionID) {
 		return false
 	}
 	return h.writeClientCipherList(body, typ) && body.AddU8(1) && body.AddU8(0)
@@ -143,9 +143,9 @@ func (h *handshake) doStartConnect() (hsWait, error) {
 		if !h.supportsVersion(s.version) ||
 			(h.selectedECHConfig != nil && s.version < TLS13) ||
 			st == sessionNotResumable ||
-			!s.timeValid(uint64(c.now().Unix())) ||
+			!s.timeValid(uint64(c.ctx.getCurrentTime().Unix())) ||
 			c.isQUIC() != s.isQUIC ||
-			c.HandshakeComplete() {
+			c.initialHandshakeComplete {
 			c.setSession(nil)
 			st = sessionNotResumable
 		}
@@ -204,12 +204,13 @@ func (h *handshake) doEnterEarlyData() (hsWait, error) {
 
 func (h *handshake) doEarlyReverifyServerCertificate() (hsWait, error) {
 	c := h.ssl
-	if h.ssl.ctx.ReverifyOnResume {
-		if err := h.reverifyPeerCert(false); err != nil {
-			if err == ErrWantCertificateVerify {
-				h.state = stateEarlyReverifyServerCertificate
-				return hsCertificateVerify, nil
-			}
+	if c.ctx.ReverifyOnResume {
+		switch err := h.reverifyPeerCert(false); err {
+		case nil:
+		case ErrWantCertificateVerify:
+			h.state = stateEarlyReverifyServerCertificate
+			return hsCertificateVerify, nil
+		default:
 			return hsError, err
 		}
 	}
@@ -223,7 +224,7 @@ func (h *handshake) doEarlyReverifyServerCertificate() (hsWait, error) {
 		return hsError, err
 	}
 	h.inEarlyData = true
-	c.canEarlyWrite.Store(true)
+	h.canEarlyWrite = true
 	h.state = stateReadServerHello
 	return hsEarlyReturn, nil
 }

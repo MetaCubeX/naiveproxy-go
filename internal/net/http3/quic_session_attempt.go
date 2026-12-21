@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
@@ -44,9 +45,7 @@ func newSessionAttempt(delegate *directJob, endpoint socket.ServiceEndpoint) *se
 }
 
 func (a *sessionAttempt) start(ctx context.Context, done func(error)) error {
-	if a.nextState != attemptNone {
-		panic("QUIC session attempt already started")
-	}
+	chromium.Check(a.nextState == attemptNone, "QUIC session attempt already started")
 	a.ctx = ctx
 	a.nextState = attemptCreateSession
 	rv := a.doLoop(nil)
@@ -58,18 +57,12 @@ func (a *sessionAttempt) start(ctx context.Context, done func(error)) error {
 }
 
 func (a *sessionAttempt) doLoop(rv error) error {
-	if a.inLoop {
-		panic("recursive QUIC session attempt")
-	}
-	if a.nextState == attemptNone {
-		panic("QUIC session attempt has no next state")
-	}
-	if rv == base.ERR_IO_PENDING {
-		panic("QUIC session attempt resumed with pending I/O")
-	}
+	chromium.Check(!a.inLoop, "recursive QUIC session attempt")
+	chromium.Check(a.nextState != attemptNone, "QUIC session attempt has no next state")
+	chromium.Check(rv != base.ERR_IO_PENDING, "QUIC session attempt resumed with pending I/O")
 	a.inLoop = true
 	defer func() { a.inLoop = false }()
-	for {
+	for a.nextState != attemptNone && rv != base.ERR_IO_PENDING {
 		state := a.nextState
 		a.nextState = attemptNone
 		switch state {
@@ -84,27 +77,24 @@ func (a *sessionAttempt) doLoop(rv error) error {
 		default:
 			panic("invalid QUIC session attempt state")
 		}
-		if a.nextState == attemptNone || rv == base.ERR_IO_PENDING {
-			return rv
-		}
 	}
+	return rv
 }
 
 func (a *sessionAttempt) doCreateSession() error {
 	a.nextState = attemptCreateSessionComplete
 	// DirectJob has one fresh endpoint and no proxy stream.
 	requireConfirmation := a.wasAlternativeServiceRecentlyBroken
-	return a.delegate.pool.createSessionAsync(a.ctx, a.delegate.key, requireConfirmation, a.endpoint, a.onCreateSessionComplete)
+	return a.delegate.pool.createSessionAsync(a.ctx, a.onCreateSessionComplete, a.delegate.key, requireConfirmation, a.endpoint)
 }
 
 func (a *sessionAttempt) doCreateSessionComplete(rv error) error {
 	if rv != nil {
-		if a.session != nil {
-			panic("unexpected QUIC session on creation failure")
-		}
+		chromium.Check(a.session == nil, "unexpected QUIC session on creation failure")
 		return rv
 	}
 	a.nextState = attemptCryptoConnect
+	chromium.Check(a.session != nil, "missing QUIC session after creation")
 	if a.session.conn.Err() != nil {
 		return base.ERR_CONNECTION_CLOSED
 	}
@@ -147,9 +137,7 @@ func (a *sessionAttempt) doConfirmConnection(rv error) error {
 }
 
 func (a *sessionAttempt) onCreateSessionComplete(session *Session, rv error) {
-	if a.nextState != attemptCreateSessionComplete {
-		panic("unexpected QUIC session creation callback")
-	}
+	chromium.Check(a.nextState == attemptCreateSessionComplete, "unexpected QUIC session creation callback")
 	if rv == nil {
 		a.session = session
 	}
@@ -162,9 +150,7 @@ func (a *sessionAttempt) onCryptoConnectComplete(rv error) {
 	if a.session == nil {
 		return
 	}
-	if a.nextState != attemptConfirmConnection {
-		panic("unexpected QUIC handshake callback")
-	}
+	chromium.Check(a.nextState == attemptConfirmConnection, "unexpected QUIC handshake callback")
 	rv = a.doLoop(rv)
 	a.maybeInvokeCallback(rv)
 }
@@ -178,9 +164,7 @@ func (a *sessionAttempt) maybeInvokeCallback(rv error) {
 }
 
 func (a *sessionAttempt) resetSession() {
-	if a.session == nil {
-		panic("missing QUIC session")
-	}
+	chromium.Check(a.session != nil, "missing QUIC session")
 	session := a.session
 	a.session = nil
 	session.closeSessionOnError(base.ERR_ABORTED, core.QUICConnectionCancelled)

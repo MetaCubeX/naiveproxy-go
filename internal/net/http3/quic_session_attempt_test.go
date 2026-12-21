@@ -22,9 +22,13 @@ func testSessionAttempt(t *testing.T, endpoint netip.AddrPort, dial socket.DialE
 	pool := testSessionPool(t)
 	pool.network.Dial = dial
 	key := testSessionAliasKey(endpoint.Port())
-	handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
-	t.Cleanup(func() { pool.Runner.Call(handle.release) })
-	return newSessionAttempt(newDirectJob(pool, key, handle), socket.ServiceEndpoint{AddrPort: endpoint})
+	var attempt *sessionAttempt
+	pool.Runner.Call(func() {
+		handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
+		attempt = newSessionAttempt(newDirectJob(pool, key, handle), socket.ServiceEndpoint{AddrPort: endpoint})
+	})
+	t.Cleanup(func() { pool.Runner.Call(attempt.delegate.cryptoConfigHandle.release) })
+	return attempt
 }
 
 func checkAttemptClosed(t *testing.T, a *sessionAttempt, remote net.Conn) {
@@ -91,6 +95,32 @@ func TestSessionAttemptStrictECHBeforeCryptoConnect(t *testing.T) {
 	checkAttemptClosed(t, a, remote)
 }
 
+func TestSessionAttemptInvalidECHConfig(t *testing.T) {
+	udp, remote := net.Pipe()
+	defer remote.Close()
+	a := testSessionAttempt(t, proxyEndpoint, func(context.Context, string, netip.AddrPort) (net.Conn, error) { return udp, nil })
+	a.endpoint.ECHConfigList = []byte{0}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := a.createSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	session := a.session
+	var rv, cause error
+	session.call(func() {
+		rv = a.doLoop(nil)
+		cause = session.conn.Err()
+	})
+	if rv != base.ERR_QUIC_HANDSHAKE_FAILED {
+		t.Fatalf("session attempt error = %v", rv)
+	}
+	var detail *core.ConnectionError
+	if !errors.As(cause, &detail) || detail.Reason != "Client failed to set ECHConfigList" {
+		t.Fatalf("lost connection error: %v", cause)
+	}
+	checkAttemptClosed(t, a, nil)
+}
+
 func TestSessionAttemptCancelDuringDial(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -137,9 +167,11 @@ func TestSessionAttemptCancelDuringCryptoConnect(t *testing.T) {
 		t.Fatal("handshake ignored cancellation")
 	}
 	checkAttemptClosed(t, a, remote)
-	if a.delegate.pool.WasQuicRecentlyBroken(a.delegate.key.SessionKey) {
-		t.Fatal("marked unactivated attempt broken")
-	}
+	pool.Runner.Call(func() {
+		if pool.WasQuicRecentlyBroken(a.delegate.key.SessionKey) {
+			t.Error("marked unactivated attempt broken")
+		}
+	})
 }
 
 func TestSessionAttemptCloseBeforeCryptoConnect(t *testing.T) {
@@ -160,15 +192,15 @@ func TestSessionAttemptCloseBeforeCryptoConnect(t *testing.T) {
 			if err := a.createSession(ctx); err != nil {
 				t.Fatal(err)
 			}
+			var err error
 			if test.startReader {
-				if err := a.doCreateSessionComplete(nil); err != nil {
+				a.session.call(func() { err = a.doCreateSessionComplete(nil) })
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := a.session.conn.CloseWithQuicError(core.QUICProofInvalid, "invalid proof"); err != nil {
-				t.Fatal(err)
-			}
-			var err error
+			a.session.call(func() { a.session.conn.RequestClose(core.QUICProofInvalid, "invalid proof") })
+			<-a.session.conn.Done()
 			a.delegate.pool.Runner.Call(func() { err = a.doLoop(nil) })
 			if err != test.want {
 				t.Fatal(err)
@@ -192,14 +224,15 @@ func TestSessionAttemptCancelBeforeActivation(t *testing.T) {
 	}
 	session := a.session
 	defer session.Close()
-	if err := a.doCreateSessionComplete(nil); err != nil || a.nextState != attemptCryptoConnect {
+	var err error
+	session.call(func() { err = a.doCreateSessionComplete(nil) })
+	if err != nil || a.nextState != attemptCryptoConnect {
 		t.Fatal(err, a.nextState)
 	}
 	if err := session.cryptoConnectAndWait(ctx); err != nil {
 		t.Fatal(err, a.nextState)
 	}
 	cancel()
-	var err error
 	session.call(func() {
 		a.nextState = attemptConfirmConnection
 		err = a.doLoop(nil)
@@ -232,10 +265,10 @@ func (a *sessionAttempt) createSession(ctx context.Context) error {
 	a.delegate.pool.Runner.PostTask(func() {
 		a.ctx = ctx
 		a.nextState = attemptCreateSessionComplete
-		a.delegate.pool.createSessionAsync(ctx, a.delegate.key, a.wasAlternativeServiceRecentlyBroken, a.endpoint, func(session *Session, rv error) {
+		a.delegate.pool.createSessionAsync(ctx, func(session *Session, rv error) {
 			a.session = session
 			done <- rv
-		})
+		}, a.delegate.key, a.wasAlternativeServiceRecentlyBroken, a.endpoint)
 	})
 	return <-done
 }

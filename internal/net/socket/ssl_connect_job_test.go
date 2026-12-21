@@ -102,23 +102,37 @@ func TestSSLNestedTransportOwnership(t *testing.T) {
 		// Stop between the two states to inspect the ownership transfer.
 		j.nestedConnectJob.Delegate = func(err error) { done <- err }
 	})
-	if err := <-done; err != nil || j.nestedConnectJob.socket != raw || j.nestedSocket != nil {
-		t.Fatalf("transport did not keep its socket until completion: %v", err)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
-	if err := j.doTransportConnectComplete(nil); err != nil || j.nestedSocket != raw || j.nestedConnectJob.PassSocket() != nil {
-		t.Fatalf("transport handoff failed: %v", err)
-	}
-	// The empty server name fails Init before writing the ClientHello.
-	if err := j.doSSLConnect(); err != base.ERR_UNEXPECTED || j.nestedSocket != nil || j.nestedConnectJob != nil || j.sslSocket == nil {
-		t.Fatalf("TLS did not take ownership before Connect: %v", err)
-	}
-	if state, established := progress.snapshot(); state != base.LoadStateSSLHandshake || !established {
-		t.Fatalf("during handshake: %v, %t", state, established)
-	}
-	j.resetStateForRestart()
-	if raw.closes != 1 || j.sslSocket != nil || j.cancel != nil {
-		t.Fatal("restart leaked a transport or timer")
-	}
+	j.Runner.Call(func() {
+		tcp := j.nestedConnectJob
+		if tcp.socket != raw || j.nestedSocket != nil || tcp.finalServiceEndpoint == nil {
+			t.Error("transport did not keep its socket and endpoint until completion")
+			return
+		}
+		if err := j.doTransportConnectComplete(nil); err != nil || j.nestedSocket != raw || tcp.PassSocket() != nil {
+			t.Errorf("transport handoff failed: %v", err)
+			return
+		}
+		if j.serviceEndpointResult.IsValid() || tcp.finalServiceEndpoint == nil {
+			t.Error("endpoint moved before DoSSLConnect")
+		}
+		// The empty server name fails Init before writing the ClientHello.
+		if err := j.doSSLConnect(); err != base.ERR_UNEXPECTED || j.nestedSocket != nil || j.nestedConnectJob != nil || j.sslSocket == nil {
+			t.Errorf("TLS did not take ownership before Connect: %v", err)
+		}
+		if tcp.finalServiceEndpoint != nil || j.serviceEndpointResult.AddrPort != netip.MustParseAddrPort("127.0.0.1:443") {
+			t.Error("TLS did not take the verified service endpoint")
+		}
+		if state, established := progress.snapshot(); state != base.LoadStateSSLHandshake || !established {
+			t.Errorf("during handshake: %v, %t", state, established)
+		}
+		j.resetStateForRestart()
+		if raw.closes != 1 || j.sslSocket != nil || j.cancel != nil {
+			t.Error("restart leaked a transport or timer")
+		}
+	})
 }
 
 func TestSSLCertificateErrorPassesSocket(t *testing.T) {

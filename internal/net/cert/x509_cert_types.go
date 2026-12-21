@@ -20,39 +20,38 @@ type CertPrincipal struct {
 	OrganizationUnitNames []string
 }
 
-func (p *CertPrincipal) ParseDistinguishedName(name der.Input, handling pki.PrintableStringHandling) bool {
+func (p *CertPrincipal) ParseDistinguishedName(berNameData der.Input, stringHandling pki.PrintableStringHandling) bool {
 	var rdns pki.RDNSequence
-	if !pki.ParseName(name, &rdns) {
+	if !pki.ParseName(berNameData, &rdns) {
 		return false
 	}
 	for _, rdn := range rdns {
-		for _, a := range rdn {
-			switch string(a.Type) {
-			case "\x55\x04\x03":
-				if p.CommonName == "" && !a.ValueAsStringWithUnsafeOptions(handling, &p.CommonName) {
+		for _, nameAttribute := range rdn {
+			if string(nameAttribute.Type) == pki.TypeCommonNameOID {
+				if p.CommonName == "" && !nameAttribute.ValueAsStringWithUnsafeOptions(stringHandling, &p.CommonName) {
 					return false
 				}
-			case "\x55\x04\x07":
-				if p.LocalityName == "" && !a.ValueAsStringWithUnsafeOptions(handling, &p.LocalityName) {
+			} else if string(nameAttribute.Type) == pki.TypeLocalityNameOID {
+				if p.LocalityName == "" && !nameAttribute.ValueAsStringWithUnsafeOptions(stringHandling, &p.LocalityName) {
 					return false
 				}
-			case "\x55\x04\x08":
-				if p.StateOrProvinceName == "" && !a.ValueAsStringWithUnsafeOptions(handling, &p.StateOrProvinceName) {
+			} else if string(nameAttribute.Type) == pki.TypeStateOrProvinceNameOID {
+				if p.StateOrProvinceName == "" && !nameAttribute.ValueAsStringWithUnsafeOptions(stringHandling, &p.StateOrProvinceName) {
 					return false
 				}
-			case "\x55\x04\x06":
-				if p.CountryName == "" && !a.ValueAsStringWithUnsafeOptions(handling, &p.CountryName) {
+			} else if string(nameAttribute.Type) == pki.TypeCountryNameOID {
+				if p.CountryName == "" && !nameAttribute.ValueAsStringWithUnsafeOptions(stringHandling, &p.CountryName) {
 					return false
 				}
-			case "\x55\x04\x0a":
+			} else if string(nameAttribute.Type) == pki.TypeOrganizationNameOID {
 				var s string
-				if !a.ValueAsStringWithUnsafeOptions(handling, &s) {
+				if !nameAttribute.ValueAsStringWithUnsafeOptions(stringHandling, &s) {
 					return false
 				}
 				p.OrganizationNames = append(p.OrganizationNames, s)
-			case "\x55\x04\x0b":
+			} else if string(nameAttribute.Type) == pki.TypeOrganizationUnitNameOID {
 				var s string
-				if !a.ValueAsStringWithUnsafeOptions(handling, &s) {
+				if !nameAttribute.ValueAsStringWithUnsafeOptions(stringHandling, &s) {
 					return false
 				}
 				p.OrganizationUnitNames = append(p.OrganizationUnitNames, s)

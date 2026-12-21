@@ -60,9 +60,7 @@ func (r *internalRequest) onJobComplete(result CertVerifyResult, err error) {
 // The verifier configuration is immutable, so there
 // is no separate list of requests to disconnect on verifier replacement.
 func (v *Verifier) verifyMultiThreaded(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult, callback func(error), now func() time.Time) (*internalRequest, error) {
-	if params.certificate == nil {
-		panic("missing certificate in verification request")
-	}
+	chromium.Check(params.certificate != nil, "missing certificate in verification request")
 	if callback == nil || result == nil || params.hostname == "" {
 		return nil, base.ERR_INVALID_ARGUMENT
 	}

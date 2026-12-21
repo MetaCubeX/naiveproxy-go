@@ -20,9 +20,7 @@ func RandUint64(source io.Reader) (uint64, error) {
 }
 
 func RandIntInclusive(source io.Reader, min, max int) (int, error) {
-	if min > max {
-		panic("invalid random interval")
-	}
+	Check(min <= max, "invalid random interval")
 	rangeSize := uint64(max) - uint64(min) + 1
 	value, err := randGenerator(source, rangeSize)
 	if err != nil {

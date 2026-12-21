@@ -12,7 +12,7 @@ import (
 func (conn *quicConnection) validatePath(path *pathValidationContext, now time.Time) {
 	m := conn.visitor.migration
 	m.validator.cancelPathValidation()
-	if conn.peerIssuedCIDManager.limit != 0 {
+	if conn.peerIssuedCIDManager.activeConnectionIDLimit != 0 {
 		next := conn.peerIssuedCIDManager.consumeOneUnusedConnectionID()
 		if next == nil {
 			conn.onPathValidationFailureAtClient(path)
@@ -20,7 +20,7 @@ func (conn *quicConnection) validatePath(path *pathValidationContext, now time.T
 		}
 		m.alternative = *next
 	}
-	conn.sent.stats.numClientProbingAttempts++
+	conn.stats.numClientProbingAttempts++
 	m.validator.startPathValidation(path, now)
 }
 
@@ -48,19 +48,19 @@ func (conn *quicConnection) sendPathChallenge(path *pathValidationContext, data 
 func (conn *quicConnection) writePathProbe(path *pathValidationContext, frameType uint64, data []byte, now time.Time) bool {
 	// ScopedPeerAddressContext substitutes the alternative connection ID
 	// for this packet only. It never selects a new network destination.
-	saved := conn.creator.serverID
+	saved := conn.packetCreator.serverConnectionID
 	var target connectionID
 	if path != nil {
 		target = conn.visitor.migration.alternative.connectionID
 	}
 	if len(target) != len(saved) {
-		if err := conn.creator.packet.flushCurrentPacket(conn, now); err != nil {
+		if err := conn.packetCreator.packet.flushCurrentPacket(conn, now); err != nil {
 			conn.visitor.fail(err, false)
 			return false
 		}
 	}
-	conn.creator.setServerConnectionID(target)
-	defer conn.creator.setServerConnectionID(saved)
+	conn.packetCreator.setServerConnectionID(target)
+	defer conn.packetCreator.setServerConnectionID(saved)
 	if path == nil {
 		// PATH_CHALLENGE received on an old socket after migration.
 		return true
@@ -77,16 +77,16 @@ func (conn *quicConnection) writePathProbe(path *pathValidationContext, frameTyp
 	var packet serializedPacket
 	var ok bool
 	if frameType == fPathChallenge {
-		packet, ok = conn.creator.serializePathChallengeConnectivityProbingPacket(dst, data)
+		packet, ok = conn.packetCreator.serializePathChallengeConnectivityProbingPacket(dst, data)
 	} else {
-		packet, ok = conn.creator.serializePathResponseConnectivityProbingPacket(dst, [][]byte{data}, true)
+		packet, ok = conn.packetCreator.serializePathResponseConnectivityProbingPacket(dst, [][]byte{data}, true)
 	}
 	if !ok {
 		return false
 	}
 	path.wroteChallenge = frameType == fPathChallenge
 	path.writer.writePacket(packet.encryptedBuffer)
-	conn.sent.onPacketSent(&packet, now, false, false)
+	conn.sentPacketManager.onPacketSent(&packet, now, false, false)
 	return true
 }
 
@@ -104,8 +104,8 @@ func (conn *quicConnection) updateConnectionIDsOnMigration() connectionID {
 
 func (conn *quicConnection) migratePath(path *pathValidationContext, now time.Time) error {
 	serverID := conn.updateConnectionIDsOnMigration()
-	if len(conn.creator.serverID) != len(serverID) {
-		if err := conn.creator.packet.flushCurrentPacket(conn, now); err != nil {
+	if len(conn.packetCreator.serverConnectionID) != len(serverID) {
+		if err := conn.packetCreator.packet.flushCurrentPacket(conn, now); err != nil {
 			return err
 		}
 	}
@@ -115,7 +115,7 @@ func (conn *quicConnection) migratePath(path *pathValidationContext, now time.Ti
 		conn.writer.writePacket(c.direct)
 		*c = coalescedPacket{limit: c.limit}
 	}
-	conn.creator.setServerConnectionID(serverID)
+	conn.packetCreator.setServerConnectionID(serverID)
 	conn.selfAddress = path.self
 	conn.writer = path.writer
 	conn.maybeClearQueuedPacketsOnPathChange()
@@ -124,7 +124,7 @@ func (conn *quicConnection) migratePath(path *pathValidationContext, now time.Ti
 }
 
 func (conn *quicConnection) maybeClearQueuedPacketsOnPathChange() {
-	if conn.peerIssuedCIDManager.limit != 0 && conn.hasQueuedPackets() {
+	if conn.peerIssuedCIDManager.activeConnectionIDLimit != 0 && conn.hasQueuedPackets() {
 		conn.clearQueuedPackets()
 	}
 }
@@ -145,4 +145,20 @@ func (m *clientMigration) replaceRetiredConnectionID(manager *peerIssuedConnecti
 	if next := manager.consumeOneUnusedConnectionID(); next != nil {
 		m.alternative = *next
 	}
+}
+
+// Connected sockets pin the peer to the resolved address. The reader
+// identifies the local path, including a previous socket after migration.
+func (conn *quicConnection) isDefaultPath() bool {
+	s := conn.visitor
+	return s == nil || s.migration == nil || s.migration.receiving == nil || s.migration.receiving == s.reader
+}
+
+func (conn *quicConnection) isAlternativePath() bool {
+	s := conn.visitor
+	if s == nil || s.migration == nil {
+		return false
+	}
+	m := s.migration
+	return m.validator.path != nil && m.receiving == m.validator.path.reader
 }

@@ -5,6 +5,7 @@
 package http3
 
 import (
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
@@ -41,9 +42,7 @@ func newQuicCryptoClientConfigOwner(key quicCryptoClientConfigKey, hostnamesToAl
 func (o *quicCryptoClientConfigOwner) addRef() { o.numRefs++ }
 
 func (o *quicCryptoClientConfigOwner) releaseRef() {
-	if o.numRefs <= 0 {
-		panic("QUIC crypto configuration has no outstanding references")
-	}
+	chromium.Check(o.numRefs > 0, "QUIC crypto configuration has no outstanding references")
 	o.numRefs--
 }
 

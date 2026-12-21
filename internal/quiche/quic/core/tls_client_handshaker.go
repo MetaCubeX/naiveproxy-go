@@ -19,19 +19,8 @@ import (
 // TLSClientHandshaker owns QUIC resumption state. All TLS and session
 // callbacks run on the connection sequence.
 type TLSClientHandshaker struct {
-	// TlsHandshaker
-	proofVerifyCallback            *proofVerifierCallbackImpl
-	verifyResult                   error
-	expectedSSLError               error
-	parserError                    *ConnectionError
-	latestReadSecret               []byte
-	latestWriteSecret              []byte
-	oneRTTReadHeaderProtectionKey  []byte
-	oneRTTWriteHeaderProtectionKey []byte
-	lastTLSAlert                   *tlsAlert
+	tlsHandshaker
 
-	// TlsClientHandshaker
-	session                *Session
 	serverID               qcrypto.ServerID
 	proofVerifier          qcrypto.VerifyPeerAsync
 	sessionCache           *qcrypto.ClientSessionCache
@@ -104,7 +93,7 @@ func (h *TLSClientHandshaker) ConfigureSSL(params []byte) (*ssl.Config, *qcrypto
 	if name := h.serverID.Host; name != "" && common.IsValidSNI(name) && !h.SetTLSExtHostName(name) {
 		return nil, nil, base.ERR_QUIC_HANDSHAKE_FAILED
 	}
-	if !SetALPN(config) {
+	if !h.setALPN(config) {
 		return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set ALPN", 0)
 	}
 	var err error
@@ -130,8 +119,10 @@ func (h *TLSClientHandshaker) ConfigureSSL(params []byte) (*ssl.Config, *qcrypto
 	if list := sslConfig.ECHConfigList; len(list) != 0 && !config.SetECHConfigList(list) {
 		return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set ECHConfigList", 0)
 	}
-	if ids := sslConfig.TrustAnchorIDs; ids != nil && !config.SetRequestedTrustAnchors(ids) {
-		return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set TLS Trust Anchor IDs", 0)
+	if ids := sslConfig.TrustAnchorIDs; ids != nil {
+		if !config.SetRequestedTrustAnchors(ids) {
+			return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set TLS Trust Anchor IDs", 0)
+		}
 	}
 	return config, h.cachedState, nil
 }
@@ -164,29 +155,42 @@ func (h *TLSClientHandshaker) prepareZeroRTTConfig(cachedState *qcrypto.Resumpti
 	return nil
 }
 
-// SetALPN implements TlsClientHandshaker::SetAlpn. QuicSession::GetAlpnsToOffer
-// returns the ALPN of the connection version. This client offers only RFC v1.
-func SetALPN(config *ssl.Config) bool {
-	alpns := [...]string{alpnForVersion(supportedQuicVersionForProxying)}
+func isValidALPN(alpnString string) bool {
+	return len(alpnString) <= 255
+}
+
+func (h *TLSClientHandshaker) setALPN(config *ssl.Config) bool {
+	alpns := h.session.getALPNsToOffer()
+	if len(alpns) == 0 {
+		return false
+	}
 	for _, alpnString := range alpns {
-		if len(alpnString) > 255 {
+		if !isValidALPN(alpnString) {
 			return false
 		}
 	}
+
 	var alpn [1024]byte
 	alpnWriter := newWriter(alpn[:])
+	success := true
 	for _, alpnString := range alpns {
-		if !alpnWriter.WriteUInt8(uint8(len(alpnString))) || !alpnWriter.WriteBytes([]byte(alpnString)) {
-			return false
-		}
+		success = success && alpnWriter.WriteUInt8(uint8(len(alpnString))) &&
+			alpnWriter.WriteBytes([]byte(alpnString))
 	}
-	if config.SetALPNProtos(alpnWriter.Data()) != 0 {
+	success = success && config.SetALPNProtos(alpnWriter.Data()) == 0
+	if !success {
 		return false
 	}
 
 	for _, alpnString := range alpns {
-		if !config.AddApplicationSettings(alpnString, nil) {
-			return false
+		for _, version := range h.session.supportedVersions() {
+			if !version.isIETFQuic() || alpnForVersion(version) != alpnString {
+				continue
+			}
+			if !config.AddApplicationSettings(alpnString, nil) {
+				return false
+			}
+			break
 		}
 	}
 	return true
@@ -195,11 +199,11 @@ func SetALPN(config *ssl.Config) bool {
 func (h *TLSClientHandshaker) setTransportParameters() ([]byte, error) {
 	params := newTransportParameters(false)
 	params.versionInformation = &versionInformation{}
-	version := createQuicVersionLabel(supportedQuicVersionForProxying)
+	version := createQuicVersionLabel(h.session.version())
 	params.versionInformation.chosenVersion = version
 	params.versionInformation.otherVersions = append(params.versionInformation.otherVersions, version)
 	h.session.fillTransportParameters(params)
-	return serializeTransportParameters(params, h.session.creator.random)
+	return serializeTransportParameters(params, h.session.packetCreator.random)
 }
 
 func (h *TLSClientHandshaker) processTransportParameters() error {
@@ -214,11 +218,11 @@ func (h *TLSClientHandshaker) processTransportParameters() error {
 	}
 	h.receivedTransportParams = params
 	if versions := params.versionInformation; versions != nil {
-		if err := validateChosenVersion(versions.chosenVersion, supportedQuicVersionForProxying); err != nil {
+		if err := validateChosenVersion(versions.chosenVersion, s.version()); err != nil {
 			return newConnectionCloseFrame(qHandshakeFailed, 0, err.Error(), 0)
 		}
 		// This proxy offers a single version and never retries with a fallback.
-		if err := validateServerVersions(versions.otherVersions, supportedQuicVersionForProxying, nil); err != nil {
+		if err := validateServerVersions(versions.otherVersions, s.version(), nil); err != nil {
 			return newConnectionCloseFrame(qHandshakeFailed, 0, err.Error(), 0)
 		}
 	}
@@ -258,18 +262,17 @@ func (h *TLSClientHandshaker) onHandshakePacketSent(now time.Time) {
 	h.session.discardOldDecryptionKey(initial)
 }
 
-func (h *TLSClientHandshaker) SetWriteSecret(level ssl.EncryptionLevel, suite uint16, writeSecret []byte) error {
+func (h *TLSClientHandshaker) setWriteSecret(level encryptionLevel, suite uint16, writeSecret []byte) error {
 	if h.session.err != nil {
 		return h.session.err
 	}
-	encryptionLevel := quicLevel(level)
-	if encryptionLevel == application || encryptionLevel == earlyData {
+	if level == application || level == earlyData {
 		h.encryptionEstablished = true
 	}
-	if err := h.setWriteSecret(encryptionLevel, suite, writeSecret); err != nil {
+	if err := h.tlsHandshaker.setWriteSecret(level, suite, writeSecret); err != nil {
 		return err
 	}
-	if encryptionLevel == application {
+	if level == application {
 		h.session.discardOldEncryptionKey(earlyData, h.session.lastReceivedPacketInfo.now)
 	}
 	return nil
@@ -312,7 +315,15 @@ func (h *TLSClientHandshaker) finishHandshake() error {
 	if receivedALPN == "" {
 		return newConnectionCloseFrame(qHandshakeFailed, 0, "Server did not select ALPN", 0)
 	}
-	if receivedALPN != alpnForVersion(supportedQuicVersionForProxying) {
+	offeredALPNs := h.session.getALPNsToOffer()
+	found := false
+	for _, alpn := range offeredALPNs {
+		if alpn == receivedALPN {
+			found = true
+			break
+		}
+	}
+	if !found {
 		return newConnectionCloseFrame(qHandshakeFailed, 0, "Client received mismatched ALPN", 0)
 	}
 	alpsData := h.PeerApplicationSettings()
@@ -356,6 +367,14 @@ func (h *TLSClientHandshaker) processPostHandshakeMessage() error {
 		return e
 	}
 	return nil
+}
+
+// HandleZeroRttReject can synchronously resume (and fail) the handshake.
+func (h *TLSClientHandshaker) shouldCloseConnectionOnUnexpectedError(sslError error) (bool, error) {
+	if sslError != ssl.ErrEarlyDataRejected {
+		return true, nil
+	}
+	return false, h.handleZeroRTTReject()
 }
 
 func (h *TLSClientHandshaker) handleZeroRTTReject() error {
@@ -406,6 +425,13 @@ func (h *TLSClientHandshaker) onClientCertRequested() error {
 // QuicChromiumClientSession inherits ProofHandler's default implementation.
 // It does not suspend the handshake to supply a certificate.
 func (*Session) onCertificateRequested([]string) bool { return false }
+
+func (h *TLSClientHandshaker) writeMessage(level encryptionLevel, data []byte) error {
+	if level == handshake && h.state < handshakeProcessed {
+		h.state = handshakeProcessed
+	}
+	return h.tlsHandshaker.writeMessage(level, data)
+}
 
 func (h *TLSClientHandshaker) SetServerApplicationStateForResumption(applicationState []byte) {
 	h.receivedApplicationState = bytes.Clone(applicationState)

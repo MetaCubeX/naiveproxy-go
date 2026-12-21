@@ -30,11 +30,17 @@ These limits are independent of the `tunnel-timeout` setting, which controls
 partition rotation. The [idle scan](naive.md#idle-cleanup) can also close a
 pending CONNECT.
 
-HTTP/2 and HTTP/3 request a stream at the default priority. Once a stream
-is available, the client [builds the headers](../../internal/net/http/proxy_client_socket.go).
-A preamble can change priority before HEADERS goes out. If a stream is
-available immediately, the client submits HEADERS before starting the next
-preamble. Otherwise, queueing the request lets the next preamble start.
+HTTP/2 and HTTP/3 use the default request priority for CONNECT. For HTTP/3,
+the [connect job](../../internal/net/http/http_proxy_connect_job.go) converts
+that priority to urgency 3 and enables incremental delivery. Before sending
+HEADERS, the [QUIC proxy socket](../../internal/net/http/quic_proxy_client_socket.go)
+sets urgency 0 for the home page and CSS, 2 for JavaScript and 3 for
+other preamble paths.
+
+Once a stream is available, the client [builds the headers](../../internal/net/http/proxy_client_socket.go).
+If the stream is available immediately, the client submits HEADERS before
+starting the next preamble. Otherwise, queueing the request lets the next
+preamble start.
 
 The three socket implementations pass the same proxy chain and index to
 the delegate for outgoing and incoming headers. Multiplexed preambles
@@ -158,6 +164,9 @@ seconds old or no new input has arrived since the preceding check.
 The [write queue](../../internal/net/http2/spdy_write_queue.go) counts
 limited control frames. If the count already exceeds 10,000 at enqueue
 time, it schedules draining after the active frame callback returns.
+When a stream closes, the queue removes its pending writes before releasing
+their buffers. Returning flow control credit can immediately enqueue a write
+for another stream.
 
 ### EOF, resets and fallback
 

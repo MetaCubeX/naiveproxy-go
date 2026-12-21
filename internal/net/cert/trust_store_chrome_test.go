@@ -57,7 +57,7 @@ func TestChromeAnchorExtraData(t *testing.T) {
 	roots := compiledRoots(t)
 	rows := []chromeRootCertInfo{
 		{rootCertDER: roots[0], crsRootID: 1},
-		{rootCertDER: roots[1], constraints: []staticChromeRootCertConstraints{{minVersion: "150"}}},
+		{rootCertDER: roots[1], constraints: []staticChromeRootCertConstraints{{minVersion: "150", maxVersionExclusive: "156", sctNotAfter: 100}}},
 		{rootCertDER: roots[0], crsRootID: 3},
 		{rootCertDER: roots[2]},
 	}
@@ -80,6 +80,13 @@ func TestChromeAnchorExtraData(t *testing.T) {
 	if got := store.getConstraintsForClassicalCert(anchors[1].certificate); len(got) != 1 ||
 		got[0].minVersion.CompareTo(base.NewVersion("150")) != 0 {
 		t.Fatal("lost constraints on an anchor without a CRS root ID")
+	}
+	anchors[1].constraints[0].minVersion[0] = 1
+	anchors[1].constraints[0].maxVersionExclusive[0] = 2
+	anchors[1].constraints[0].sctNotAfter = 3
+	got := store.getConstraintsForClassicalCert(anchors[1].certificate)[0]
+	if got.minVersion[0] != 150 || got.maxVersionExclusive[0] != 156 || got.sctNotAfter != 100 {
+		t.Fatalf("anchor constraints still alias the constructor input: %+v", got)
 	}
 	if store.getAnchorData(anchors[3].certificate) != nil {
 		t.Fatal("unexpected entry for an anchor without metadata")

@@ -14,21 +14,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-// ServiceEndpoint retains one address and the HTTPS record metadata used
-// by this client. They belong to a single resolution, including on ECH retry.
-type ServiceEndpoint struct {
-	netip.AddrPort
-	ECHConfigList []byte
-}
-
-// Network binds the host resolver and socket factory to one configured proxy.
-type Network struct {
-	Resolve func(context.Context) (ServiceEndpoint, error)
-	Dial    DialEndpoint
-}
-
-type DialEndpoint func(context.Context, string, netip.AddrPort) (net.Conn, error)
-
 // TcpConnectJob::ConnectionTimeout includes both resolution and connect.
 const tcpConnectionTimeout = 4 * time.Minute
 
@@ -43,6 +28,7 @@ type tcpConnectJob struct {
 	ConnectJob[net.Conn]
 	network                  Network
 	endpoint                 ServiceEndpoint
+	finalServiceEndpoint     *ServiceEndpoint
 	dnsRequestComplete       bool
 	freshState               tcpConnectionState
 	attemptedAddress         netip.AddrPort
@@ -64,14 +50,6 @@ func newTCPConnectJob(ctx context.Context, network Network, state *ConnectState)
 	return job
 }
 
-func (network Network) ConnectTCP(ctx context.Context, state *ConnectState, runner *chromium.SingleThreadTaskRunner, done func(net.Conn, error)) (net.Conn, error) {
-	job := newTCPConnectJob(ctx, network, state)
-	job.Runner = runner
-	job.Delegate = func(rv error) { done(job.PassSocket(), rv) }
-	rv := job.Connect(job.connectInternal)
-	return job.PassSocket(), rv
-}
-
 func (j *tcpConnectJob) getLoadState() base.LoadState {
 	if j.freshState.primaryConnector == nil {
 		return base.LoadStateIdle
@@ -79,26 +57,23 @@ func (j *tcpConnectJob) getLoadState() base.LoadState {
 	return j.freshState.primaryConnector.getLoadState()
 }
 
+// A successful connector has verified the single final resolution.
+// Transfer its HTTPS metadata with the chosen address to SSLConnectJob.
+func (j *tcpConnectJob) passServiceEndpoint() ServiceEndpoint {
+	chromium.Check(j.finalServiceEndpoint != nil, "no connected service endpoint")
+	endpoint := *j.finalServiceEndpoint
+	j.finalServiceEndpoint = nil
+	return endpoint
+}
+
 func (j *tcpConnectJob) connectInternal() error {
 	j.state.set(j.getLoadState(), j.hasEstablishedConnection)
-	if j.endpoint.IsValid() {
-		return j.doServiceEndpointsUpdated(nil)
+	// The host resolver always completes asynchronously. A retry with an
+	// endpoint override has the same final result synchronously.
+	if !j.endpoint.IsValid() {
+		return j.startServiceEndpointRequest()
 	}
-	ctx := j.Context
-	go func() {
-		endpoint, err := j.network.Resolve(ctx)
-		j.Runner.PostTask(func() {
-			if j.Delegate == nil {
-				return // OnTimeout already completed the job.
-			}
-			j.endpoint = endpoint
-			if err == base.ERR_IO_PENDING {
-				err = base.ERR_UNEXPECTED
-			}
-			j.onServiceEndpointRequestFinished(err)
-		})
-	}()
-	return base.ERR_IO_PENDING
+	return j.doServiceEndpointsUpdated(nil)
 }
 
 func (j *tcpConnectJob) doServiceEndpointsUpdated(dnsRequestFinalResult error) error {
@@ -170,6 +145,15 @@ func (j *tcpConnectJob) getNextIPEndPoint() (netip.AddrPort, error) {
 	return netip.AddrPort{}, base.ERR_IO_PENDING
 }
 
+// Only one address is returned. The service metadata is immutable once
+// resolution finishes and stays on the job until SSL takes the result.
+func (j *tcpConnectJob) findServiceEndpoint(ipEndpoint netip.AddrPort) *ServiceEndpoint {
+	if j.endpoint.IsValid() && j.endpoint.AddrPort == ipEndpoint {
+		return &j.endpoint
+	}
+	return nil
+}
+
 func (j *tcpConnectJob) resetConnectionState(state *tcpConnectionState) {
 	state.primaryConnector = nil
 	state.currentEndpointIndex = 0
@@ -182,6 +166,7 @@ func isStateDone(state *tcpConnectionState) bool {
 func (j *tcpConnectJob) setDone(result error, connector *tcpConnector) error {
 	if result == nil {
 		j.SetSocket(connector.passSocket())
+		j.finalServiceEndpoint = connector.passFinalServiceEndpoint()
 	} else {
 		// Exhaustion reports the last real connect error, even though
 		// GetNextIPEndPoint itself returned ERR_NAME_NOT_RESOLVED.

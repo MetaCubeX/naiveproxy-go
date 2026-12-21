@@ -90,11 +90,12 @@ func (h *handshake) doVerifyServerCertificate() (hsWait, error) {
 		h.state = stateReadServerKeyExchange
 		return hsOK, nil
 	}
-	if err := h.verifyPeerCert(); err != nil {
-		if err == ErrWantCertificateVerify {
-			h.state = stateVerifyServerCertificate
-			return hsCertificateVerify, nil
-		}
+	switch err := h.verifyPeerCert(); err {
+	case nil:
+	case ErrWantCertificateVerify:
+		h.state = stateVerifyServerCertificate
+		return hsCertificateVerify, nil
+	default:
 		return hsError, err
 	}
 	h.state = stateReadServerKeyExchange
@@ -102,11 +103,12 @@ func (h *handshake) doVerifyServerCertificate() (hsWait, error) {
 }
 
 func (h *handshake) doReverifyServerCertificate() (hsWait, error) {
-	if err := h.reverifyPeerCert(true); err != nil {
-		if err == ErrWantCertificateVerify {
-			h.state = stateReverifyServerCertificate
-			return hsCertificateVerify, nil
-		}
+	switch err := h.reverifyPeerCert(true); err {
+	case nil:
+	case ErrWantCertificateVerify:
+		h.state = stateReverifyServerCertificate
+		return hsCertificateVerify, nil
+	default:
 		return hsError, err
 	}
 	h.state = stateReadSessionTicket

@@ -69,16 +69,10 @@ func (d *proxyDelegate) OnBeforeTunnelRequest(proxyChain netbase.ProxyChain, cha
 }
 
 func (d *proxyDelegate) OnBeforePreambleRequest(proxyChain netbase.ProxyChain, proxyIndex, preambleIndex int, header *http.RequestHeaders) {
-	if proxyChain.IsDirect() {
-		panic("preamble requires a proxy")
-	}
-	if proxyIndex != proxyChain.Length()-1 {
-		panic("preamble requires the last proxy")
-	}
+	base.Check(!proxyChain.IsDirect(), "preamble requires a proxy")
+	base.Check(proxyIndex == proxyChain.Length()-1, "preamble requires the last proxy")
 	proxyServer := proxyChain.GetProxyServer(proxyIndex)
-	if !proxyServer.IsSecureHTTPLike() {
-		panic("preamble requires a secure HTTP proxy")
-	}
+	base.Check(proxyServer.IsSecureHTTPLike(), "preamble requires a secure HTTP proxy")
 	headers, ok := d.preambleRequestHeadersByServer[proxyServer]
 	if !ok {
 		return
@@ -90,16 +84,10 @@ func (d *proxyDelegate) OnBeforePreambleRequest(proxyChain netbase.ProxyChain, p
 }
 
 func (d *proxyDelegate) OnPreambleHeadersReceived(proxyChain netbase.ProxyChain, proxyIndex, preambleIndex int, responseHeaders *http.ResponseHeaders) {
-	if proxyChain.IsDirect() {
-		panic("preamble requires a proxy")
-	}
-	if proxyIndex != proxyChain.Length()-1 {
-		panic("preamble requires the last proxy")
-	}
+	base.Check(!proxyChain.IsDirect(), "preamble requires a proxy")
+	base.Check(proxyIndex == proxyChain.Length()-1, "preamble requires the last proxy")
 	proxyServer := proxyChain.GetProxyServer(proxyIndex)
-	if !proxyServer.IsSecureHTTPLike() {
-		panic("preamble requires a secure HTTP proxy")
-	}
+	base.Check(proxyServer.IsSecureHTTPLike(), "preamble requires a secure HTTP proxy")
 	headers := d.preambleResponseHeadersByServer[proxyServer]
 	if preambleIndex >= len(headers) {
 		headers = append(headers, make([]*http.ResponseHeaders, preambleIndex+1-len(headers))...)

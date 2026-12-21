@@ -102,6 +102,12 @@ func (b *HpackDecoderStringBuffer) IsBuffered() bool {
 	return b.state != stringReset && b.backing == backingBuffered
 }
 
+// str returns a borrowed view of the complete string. The caller must
+// copy it before Reset or the next input fragment can reuse its storage.
+func (b *HpackDecoderStringBuffer) str() []byte {
+	return b.value[:len(b.value):len(b.value)]
+}
+
 func (b *HpackDecoderStringBuffer) ReleaseString() string {
 	if b.state == stringComplete {
 		b.state = stringReset

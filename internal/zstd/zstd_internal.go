@@ -29,6 +29,18 @@ func bounded(min, value, max uint64) uint64 {
 const repNum = 3
 const frameIDSize = 4
 
+// The generated base tables have MaxLL+1, MaxML+1 and MaxOff+1 entries.
+const (
+	maxML     = uint32(len(mlBase) - 1)
+	maxLL     = uint32(len(llBase) - 1)
+	maxOff    = uint32(len(ofBase) - 1)
+	maxSeq    = maxML // MAX(MaxLL, MaxML)
+	mlFSELog  = 9
+	llFSELog  = 9
+	offFSELog = 8
+	maxFSELog = mlFSELog // MAX(MLFSELog, LLFSELog, OffFSELog)
+)
+
 const (
 	wildCopyOverlength = 32
 	wildCopyVecLen     = 16

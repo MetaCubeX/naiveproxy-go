@@ -13,7 +13,7 @@ type networkBlackholeDetector struct {
 	pathDegradingDeadline    time.Time
 	blackholeDeadline        time.Time
 	pathMTUReductionDeadline time.Time
-	alarm                    time.Time
+	alarm                    alarmProxy
 	permanentlyCancelled     bool
 }
 
@@ -44,7 +44,7 @@ func (d *networkBlackholeDetector) stopDetection(permanent bool) {
 	if permanent {
 		d.permanentlyCancelled = true
 	}
-	d.alarm = time.Time{}
+	d.alarm.cancel()
 	d.pathDegradingDeadline = time.Time{}
 	d.blackholeDeadline = time.Time{}
 	d.pathMTUReductionDeadline = time.Time{}
@@ -74,7 +74,7 @@ func (d *networkBlackholeDetector) updateAlarm() {
 	if d.permanentlyCancelled {
 		return
 	}
-	updateAlarm(&d.alarm, d.getEarliestDeadline(), alarmGranularity)
+	d.alarm.update(d.getEarliestDeadline(), alarmGranularity)
 }
 
-func (d *networkBlackholeDetector) isDetectionInProgress() bool { return !d.alarm.IsZero() }
+func (d *networkBlackholeDetector) isDetectionInProgress() bool { return d.alarm.isSet() }

@@ -151,15 +151,15 @@ const (
 )
 
 type ackedPacket struct {
-	number           uint64
-	bytes            uint16
+	packetNumber     uint64
+	bytesAcked       uint16
 	spuriousLoss     bool
 	receiveTimestamp time.Time
 }
 
 type lostPacket struct {
-	number uint64
-	bytes  uint16
+	packetNumber uint64
+	bytesLost    uint16
 }
 
 type handshakeState int32

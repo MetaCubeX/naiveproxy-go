@@ -122,7 +122,7 @@ func (c *connection) flush() error {
 		return err
 	}
 	if c.isQUIC() {
-		if c.writeShutdown.Load() != shutdownNone {
+		if c.writeShutdown != shutdownNone {
 			return SSL_R_PROTOCOL_IS_SHUTDOWN
 		}
 		if err := c.quic.FlushFlight(); err != nil {
@@ -132,7 +132,7 @@ func (c *connection) flush() error {
 	if c.pendingFlight == nil {
 		return nil
 	}
-	if c.writeShutdown.Load() != shutdownNone {
+	if c.writeShutdown != shutdownNone {
 		return SSL_R_PROTOCOL_IS_SHUTDOWN
 	}
 	if uint64(len(c.pendingFlight)) > math.MaxUint32 {

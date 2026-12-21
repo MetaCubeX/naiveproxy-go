@@ -359,7 +359,7 @@ func (s *SpdyStream) ResetWithError(code uint64) {
 		s.ResetCode = code
 	}
 	// ConsumeRetransmittableControlFrame can flush queued QPACK
-	// instructions here while the HTTP/3 callback lock is still held.
+	// instructions before the reset reaches the transport.
 	s.sequencer.ResetWithError(code)
 	// QuicStream::MaybeSendStopSending calls the virtual CloseReadSide.
 	// The transport released the sequencer, so drop borrowed DATA now.
@@ -558,7 +558,7 @@ func (s *SpdyStream) writeHeadersImpl(writer HeadersWriter, headerBlock *common.
 	}
 	headersFrameHeader := SerializeHeadersFrameHeader(uint64(len(encodedHeaders)))
 	// The stream owns send_buffer(). Record the unacknowledged prefix
-	// interval under the same lock as WriteOrBufferData.
+	// interval before calling WriteOrBufferData.
 	if err := writer.WriteHeadersFrame(headersFrameHeader, encodedHeaders, fin); err != nil {
 		return 0, err
 	}

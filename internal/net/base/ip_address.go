@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"strings"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -112,8 +113,6 @@ func isIPv4MappedIPv6(address []byte) bool {
 }
 
 func convertIPv4MappedIPv6ToIPv4(address []byte) []byte {
-	if !isIPv4MappedIPv6(address) {
-		panic("expected IPv4-mapped IPv6 address")
-	}
+	chromium.Check(isIPv4MappedIPv6(address), "expected IPv4-mapped IPv6 address")
 	return address[len(ipv4MappedPrefix):]
 }

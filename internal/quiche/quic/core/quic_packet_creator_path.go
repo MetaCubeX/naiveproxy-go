@@ -6,20 +6,19 @@ package core
 
 func (p *packetCreator) serializePathResponseConnectivityProbingPacket(dst []byte, payloads [][]byte, padded bool) (serializedPacket, bool) {
 	p.packet.removeSoftMaxPacketLength()
-	h := p.fillPacketHeader(application, p.packetNumberLength)
-	p.assignPacketNumber(&h)
-	length := p.buildPathResponsePacket(&h, dst[:p.framer.getMaxPlaintextSize(len(dst))], payloads, padded)
+	header := p.fillPacketHeader(application, p.packetNumberLength)
+	length := p.buildPathResponsePacket(&header, dst[:p.framer.getMaxPlaintextSize(len(dst))], payloads, padded)
 	if length == 0 {
 		return serializedPacket{}, false
 	}
-	encrypted, ok := p.framer.encryptInPlace(application, h.packetNumber, h.getPacketHeaderSize(), length, dst)
+	encrypted, ok := p.framer.encryptInPlace(application, header.packetNumber, header.getPacketHeaderSize(), length, dst)
 	if !ok {
 		return serializedPacket{}, false
 	}
-	packet := newSerializedPacket(h.packetNumber, h.packetNumberLength, encrypted, false)
-	packet.encryptionLevel = application
-	packet.transmissionType = notRetransmission
-	return packet, true
+	probe := newSerializedPacket(header.packetNumber, header.packetNumberLength, encrypted, false)
+	probe.encryptionLevel = application
+	probe.transmissionType = notRetransmission
+	return probe, true
 }
 
 func (p *packetCreator) buildPathResponsePacket(h *packetHeader, dst []byte, payloads [][]byte, padded bool) int {

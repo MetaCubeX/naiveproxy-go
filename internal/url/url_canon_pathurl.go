@@ -14,7 +14,7 @@ func doCanonicalizePathComponent(source *string, separator byte, output *CanonOu
 		for i := 0; i < len(sourceValue); i++ {
 			uch := sourceValue[i]
 			if isInC0ControlPercentEncodeSet(uch) {
-				*output = appendUTF8EscapedChar(*output, sourceValue, &i)
+				appendUTF8EscapedChar(sourceValue, &i, output)
 			} else {
 				output.pushBack(uch)
 			}

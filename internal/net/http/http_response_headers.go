@@ -15,9 +15,7 @@ func hasEmbeddedNulls(str string) bool {
 }
 
 func checkDoesNotHaveEmbeddedNulls(str string) {
-	if hasEmbeddedNulls(str) {
-		panic("embedded NUL in HTTP status")
-	}
+	base.Check(!hasEmbeddedNulls(str), "embedded NUL in HTTP status")
 }
 
 func removeLeadingSpaces(s *string) {

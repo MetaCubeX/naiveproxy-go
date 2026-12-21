@@ -209,19 +209,22 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 			if _, err := io.ReadFull(server, header[:8]); err != nil {
 				t.Fatal(err)
 			}
+			// The pipe can accept the next frame only once the read loop
+			// finishes processing the previous one and starts its next read.
+			next := f.SerializeUnknown(wire.NewUnknownIR(0, 0xff, 0, nil))
+			sendFrames(t, server, f.SerializeData(&wire.DataIR{StreamID: 1, Fin: true}), next)
 			var pending bool
 			s.call(func() {
-				s.OnStreamEnd(1)
-				pending = st.userBuffer != nil && st.readCallback != nil
-				switch tc.want {
-				case base.ERR_HTTP2_PROTOCOL_ERROR:
-					s.OnRstStream(1, decoder.Cancel)
-				case io.ErrUnexpectedEOF:
-					s.abort(io.ErrUnexpectedEOF)
-				}
+				pending = st.isRemoteClosed() && st.userBuffer != nil && st.readCallback != nil
 			})
 			if !pending {
 				t.Fatal("delivered EOF before the FIN write completed")
+			}
+			switch tc.want {
+			case base.ERR_HTTP2_PROTOCOL_ERROR:
+				sendFrames(t, server, f.SerializeRstStream(wire.NewRstStreamIR(1, decoder.Cancel)), next)
+			case io.ErrUnexpectedEOF:
+				s.call(func() { s.abort(io.ErrUnexpectedEOF) })
 			}
 			if _, err := io.ReadFull(server, header[8:]); err != nil || header != [9]byte{4: 1, 8: 1} {
 				t.Fatalf("FIN %x: %v", header, err)

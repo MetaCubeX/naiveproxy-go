@@ -69,8 +69,30 @@ func (s *preambleGetterSourceStream) readResult(n int, err error) (int, error) {
 // The callback, read buffer and handle belong to one invocation of Start.
 // A replacement invalidates outstanding host completions through its context.
 type preambleJob struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx          context.Context
+	cancel       context.CancelFunc
+	onIOComplete func(int, error)
+}
+
+// Bind one request index for the connect and all reads in this Start.
+// A queued completion must not address a replacement or a retired slot.
+func (g *preambleGetter) beginJob(preambleIndex int) (*preambleRequest, error) {
+	if err := g.ctx.Err(); err != nil {
+		return nil, err
+	}
+	req := g.requests[preambleIndex]
+	if req.pending != nil {
+		g.cancelJob(req, false)
+	}
+	ctx, cancel := context.WithCancel(g.ctx)
+	job := &preambleJob{ctx: ctx, cancel: cancel}
+	job.onIOComplete = func(n int, err error) {
+		if req.pending == job && job.ctx.Err() == nil {
+			g.onIOComplete(preambleIndex, n, err)
+		}
+	}
+	req.pending = job
+	return req, nil
 }
 
 func (g *preambleGetter) finishJob(req *preambleRequest) {

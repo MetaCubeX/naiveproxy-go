@@ -106,11 +106,13 @@ func TestProxyTransportParameters(t *testing.T) {
 	}
 	for i := 0; i < 200; i++ {
 		s := &Session{}
-		s.creator.random = q
+		s.framer = newQuicFramer()
+		s.packetCreator.random = q
 		config := quicSessionPoolConfig
 		s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, &config, false)
 		s.constructSession(&config, expectedUnidirectionalStaticStreams)
-		b, err := (&TLSClientHandshaker{session: s}).setTransportParameters()
+		s.cryptoStream.session = s
+		b, err := s.cryptoStream.setTransportParameters()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +143,7 @@ func TestValidateConnectionIDs(t *testing.T) {
 	c.receivedInitialSourceConnectionID = &server
 	c.receivedOriginalDestinationConnectionID = &orig
 	conn := quicConnection{originalDestinationConnectionID: &orig}
-	conn.creator.serverID = server
+	conn.packetCreator.serverConnectionID = server
 	if err := conn.validateConfigConnectionIDs(&c); err != nil {
 		t.Fatal(err)
 	}

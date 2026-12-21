@@ -15,7 +15,7 @@ const errBadWriteRetry Reason = SSL_R_BAD_WRITE_RETRY
 // HTTPS does not use TLS early data or SSL_MODE_ENABLE_PARTIAL_WRITE.
 // QUIC application data is carried in STREAM frames outside SSL_write.
 func (c *connection) writeAppData(in []byte) (int, error) {
-	if c.writeShutdown.Load() != shutdownNone {
+	if c.writeShutdown != shutdownNone {
 		return 0, SSL_R_PROTOCOL_IS_SHUTDOWN
 	}
 	totalBytesWritten := c.unreportedBytesWritten
@@ -47,13 +47,11 @@ func (c *connection) writeAppData(in []byte) (int, error) {
 // input until its callback completes, just as in do_tls_write. On a Go
 // timeout the caller regains ownership and may move the buffer.
 func (c *connection) doTLSWrite(typ byte, in []byte) (int, error) {
-	if len(c.pendingWrite) != 0 {
-		if len(c.pendingWrite) > len(in) ||
-			(c.pendingWriteBorrowed && &c.pendingWrite[0] != &in[0]) ||
-			(!c.pendingWriteBorrowed && !bytes.HasPrefix(in, c.pendingWrite)) ||
-			c.pendingWriteType != typ {
-			return 0, errBadWriteRetry
-		}
+	if len(c.pendingWrite) != 0 && (len(c.pendingWrite) > len(in) ||
+		(c.pendingWriteBorrowed && &c.pendingWrite[0] != &in[0]) ||
+		(!c.pendingWriteBorrowed && !bytes.HasPrefix(in, c.pendingWrite)) ||
+		c.pendingWriteType != typ) {
+		return 0, errBadWriteRetry
 	}
 
 	if err := c.writeBufferFlush(); err != nil {
@@ -65,46 +63,28 @@ func (c *connection) doTLSWrite(typ byte, in []byte) (int, error) {
 		c.pendingWriteBorrowed = false
 		return n, nil
 	}
-	if err := c.prepareWrite(typ, in); err != nil || len(c.writeBuffer.data) == 0 {
-		return 0, err
-	}
-	if err := c.writeBufferFlush(); err != nil {
-		if len(in) > 0 {
-			c.pendingWrite = in
-			c.pendingWriteBorrowed = typ == recordApplicationData
-			c.pendingWriteType = typ
-		}
-		return 0, err
-	}
-	return len(in), nil
-}
 
-// The read side may need to enqueue a KeyUpdate while this writer is
-// blocked on the transport. Detach the sealed flight before doing any I/O.
-func (c *connection) prepareWrite(typ byte, in []byte) error {
-	c.sealMu.Lock()
-	defer c.sealMu.Unlock()
 	buf := &c.writeBuffer
 	if len(in) > maxPlainLength || len(buf.data) != 0 {
-		return ERR_R_INTERNAL_ERROR
+		return 0, ERR_R_INTERNAL_ERROR
 	}
 	if err := c.flushPendingHSData(); err != nil {
-		return err
+		return 0, err
 	}
 	pendingFlight := c.pendingFlight[c.pendingFlightOffset:]
 	maxOut := len(pendingFlight)
 	if len(in) != 0 {
 		maxCiphertextLen := len(in) + c.maxSealOverhead()
 		if maxCiphertextLen < len(in) || maxOut+maxCiphertextLen < maxOut {
-			return ERR_R_OVERFLOW
+			return 0, ERR_R_OVERFLOW
 		}
 		maxOut += maxCiphertextLen
 	}
 	if maxOut == 0 {
-		return nil
+		return 0, nil
 	}
 	if err := buf.ensureCap(maxOut); err != nil {
-		return err
+		return 0, err
 	}
 	if len(pendingFlight) != 0 {
 		copy(buf.remaining(), pendingFlight)
@@ -115,13 +95,21 @@ func (c *connection) prepareWrite(typ byte, in []byte) error {
 	if len(in) != 0 {
 		n, err := c.sealRecord(buf.remaining(), typ, in)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		buf.didWrite(n)
 	}
 
 	c.keyUpdatePending = false
-	return nil
+	if err := c.writeBufferFlush(); err != nil {
+		if len(in) > 0 {
+			c.pendingWrite = in
+			c.pendingWriteBorrowed = typ == recordApplicationData
+			c.pendingWriteType = typ
+		}
+		return 0, err
+	}
+	return len(in), nil
 }
 
 func (c *connection) openAppData(outAlert *byte, in []byte) ([]byte, int, openRecordResult, error) {
@@ -164,20 +152,17 @@ func (c *connection) openChangeCipherSpec(outAlert *byte, in []byte) (int, openR
 
 // Sending a fatal alert must preserve the caller's protocol error.
 func (c *connection) sendAlert(level, desc byte) {
-	if !c.isQUIC() {
-		c.writeMu.Lock()
-		defer c.writeMu.Unlock()
-	}
 	_ = c.sendAlertImpl(level, desc)
 }
 
 func (c *connection) sendAlertImpl(level, desc byte) error {
-	shutdown := shutdownError
-	if level == alertWarning && desc == SSL_AD_CLOSE_NOTIFY {
-		shutdown = shutdownCloseNotify
-	}
-	if !c.writeShutdown.CompareAndSwap(shutdownNone, shutdown) {
+	if c.writeShutdown != shutdownNone {
 		return SSL_R_PROTOCOL_IS_SHUTDOWN
+	}
+	if level == alertWarning && desc == SSL_AD_CLOSE_NOTIFY {
+		c.writeShutdown = shutdownCloseNotify
+	} else {
+		c.writeShutdown = shutdownError
 	}
 	c.alertDispatch = true
 	c.sendAlertBytes[0] = level

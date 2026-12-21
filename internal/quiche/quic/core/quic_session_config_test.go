@@ -20,11 +20,9 @@ func TestNegotiationResumesWritesOutsidePacket(t *testing.T) {
 			writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 			s.writer = writer
 			s.framer.isProcessingPacket = processing
-			s.mu.Lock()
 			err := s.onConfigNegotiated()
-			s.mu.Unlock()
-			if err != nil || (len(writer.pending) != 0) == processing || st.hasBufferedData() != processing {
-				t.Fatalf("waiting=%t datagrams=%d err=%v", st.hasBufferedData(), len(writer.pending), err)
+			if err != nil || (len(writer.pending) != 0) == processing || st.HasBufferedData() != processing {
+				t.Fatalf("waiting=%t datagrams=%d err=%v", st.HasBufferedData(), len(writer.pending), err)
 			}
 			if !processing {
 				_, frames := readApplicationFrames(t, s, <-writer.pending)
@@ -69,7 +67,7 @@ func TestHTTP3InitialUnidirectionalLimits(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				peer.initialSourceConnectionID = &s.creator.serverID
+				peer.initialSourceConnectionID = &s.packetCreator.serverConnectionID
 				originalID := s.getOriginalDestinationConnectionID()
 				peer.originalDestinationConnectionID = &originalID
 				if err := s.processTransportParameters(peer, false); err != nil {
@@ -99,7 +97,7 @@ func TestHTTP3InitialUnidirectionalLimits(t *testing.T) {
 					if st.ID() != uint64(2+index*4) || !st.isStatic || st.staticType != [3]uint64{0, 3, 2}[index] {
 						t.Fatalf("static stream %d: %+v", index, st)
 					}
-					if st.flowController.sendWindowOffset != 42 || st.hasBufferedData() {
+					if st.flowController.sendWindowOffset != 42 || st.HasBufferedData() {
 						t.Fatalf("static send state: %+v", st)
 					}
 				}
@@ -119,37 +117,31 @@ type earlyDataVisitor struct {
 }
 
 func (v *earlyDataVisitor) SendInitialData() error {
-	if !v.s.mu.TryLock() {
-		return errors.New("transport lock held while sending initial data")
+	if err := v.s.Err(); err != nil {
+		return err
 	}
-	defer v.s.mu.Unlock()
 	v.levels = append(v.levels, v.s.encryptionLevel)
 	v.attempted = v.s.attemptedZeroRTT
 	return nil
 }
 
 func (v *earlyDataVisitor) OnZeroRTTRejected() {
-	if v.s.mu.TryLock() {
-		v.rejected = v.s.wasZeroRTTRejected
-		v.s.mu.Unlock()
-	}
+	v.rejected = v.s.wasZeroRTTRejected && !v.s.EarlyDataAccepted()
 }
 
 func TestEarlyDataSessionNotifications(t *testing.T) {
 	s := activeTestSession(t)
 	v := &earlyDataVisitor{s: s}
 	s.application = v
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	h := &s.cryptoStream.TLSClientHandshaker
 	key := make([]byte, 32)
-	if err := h.SetWriteSecret(boringLevel(earlyData), tlsAES128GCMSHA256, key); err != nil {
+	if err := h.SetWriteSecret(boringEncryptionLevel(earlyData), tlsAES128GCMSHA256, key); err != nil {
 		t.Fatal(err)
 	}
 	if !v.attempted || len(v.levels) != 1 || v.levels[0] != earlyData {
 		t.Fatal("initial data sent before the early key was installed", v.levels)
 	}
-	if err := h.SetWriteSecret(boringLevel(handshake), tlsAES128GCMSHA256, key); err != nil {
+	if err := h.SetWriteSecret(boringEncryptionLevel(handshake), tlsAES128GCMSHA256, key); err != nil {
 		t.Fatal(err)
 	}
 	if len(v.levels) != 2 || v.levels[1] != earlyData || s.framer.encrypter[handshake] == nil {
@@ -166,7 +158,7 @@ func TestIdleStreamWindowUpdateSchedulesOnCanWrite(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
 	st.flowController.sendWindowOffset = 0
-	if st.hasBufferedData() || st.finBuffered {
+	if st.HasBufferedData() || st.finBuffered {
 		t.Fatal("stream should start idle")
 	}
 	if err := st.onWindowUpdateFrame(quicFrame{typ: fMaxStreamData, id: st.id, offset: 1}); err != nil {
@@ -175,10 +167,10 @@ func TestIdleStreamWindowUpdateSchedulesOnCanWrite(t *testing.T) {
 	if !s.writeBlockedStreams.hasWriteBlockedDataStreams() || !s.willingAndAbleToWrite() {
 		t.Fatal("newly unblocked stream did not enter the write scheduler")
 	}
-	f := s.scopedPacketFlusher(nil, s.start)
+	f := s.scopedPacketFlusher(nil, s.stats.start)
 	defer f.clear()
 	s.onCanWrite(&f)
-	if s.writeBlockedStreams.hasWriteBlockedDataStreams() || s.willingAndAbleToWrite() || s.err != nil || len(f.current.frames) != 0 {
+	if s.writeBlockedStreams.hasWriteBlockedDataStreams() || s.willingAndAbleToWrite() || s.err != nil || len(f.current.queuedFrames) != 0 {
 		t.Fatal("empty write should drain without writing a packet", s.err)
 	}
 	if err := st.onWindowUpdateFrame(quicFrame{typ: fMaxStreamData, id: st.id, offset: 2}); err != nil || s.writeBlockedStreams.hasWriteBlockedDataStreams() {
@@ -235,7 +227,7 @@ func TestSavedConfigAfterHandshakeConfirmation(t *testing.T) {
 		}
 	}
 	check()
-	if err := s.cryptoStream.onHandshakeDoneReceived(s.start); err != nil {
+	if err := s.cryptoStream.onHandshakeDoneReceived(s.stats.start); err != nil {
 		t.Fatal(err)
 	}
 	if s.config() != nil {
@@ -243,7 +235,7 @@ func TestSavedConfigAfterHandshakeConfirmation(t *testing.T) {
 	}
 	*cfg = quicConfig{}
 	check()
-	if err := s.cryptoStream.onHandshakeDoneReceived(s.start); err != nil {
+	if err := s.cryptoStream.onHandshakeDoneReceived(s.stats.start); err != nil {
 		t.Fatal(err)
 	}
 	check()

@@ -15,6 +15,31 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 )
 
+// Packet fixtures run synchronously. Tests with a running network sequence
+// submit their operations in the same way as a client of the transport.
+func (s *Session) onTestSequence(task func()) {
+	if s.pool == nil || s.pool.Runner == nil {
+		task()
+		return
+	}
+	if !s.pool.Runner.Call(task) {
+		panic("test used a stopped session runner")
+	}
+}
+
+func testResult[T any](s *Session, task func() T) (result T) {
+	s.onTestSequence(func() { result = task() })
+	return
+}
+
+func (s *Session) Close() error {
+	s.onTestSequence(func() {
+		s.RequestClose(uint32(qNoError), "Connection closed by application")
+	})
+	<-s.done
+	return nil
+}
+
 // Fixture for authenticated packet and stream processing. The two peers
 // share a fixed test key, so the normal creator and framer run in both
 // directions. RFC vectors exercise the separate client and server keys.
@@ -30,11 +55,11 @@ func activeTestSession(t *testing.T) *Session {
 	s.supportKeyUpdateForConnection = true
 	s.framer.setKeyUpdateSupportForConnection(true)
 	s.framer.discard(initial)
-	if err = s.cryptoStream.setWriteSecret(application, tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
+	if err = s.cryptoStream.tlsHandshaker.setWriteSecret(application, tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err = s.cryptoStream.SetReadSecret(boringLevel(application), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
+	if err = s.cryptoStream.SetReadSecret(boringEncryptionLevel(application), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 	s.config().initialMaxStreamDataBytesOutgoingBidirectional.setReceivedValue(6 << 20)
@@ -43,7 +68,7 @@ func activeTestSession(t *testing.T) *Session {
 	s.isConfigured = true
 	s.cryptoStream.encryptionEstablished = true
 	s.cryptoStream.state = handshakeConfirmed
-	s.sent.handshakeFinished = true
+	s.sentPacketManager.handshakeFinished = true
 	s.setNetworkTimeouts(infiniteDuration, s.config().idleNetworkTimeout())
 	s.silentIdleTimeout = true
 	return s
@@ -59,7 +84,7 @@ func (s *Session) createStream(id uint32) *Stream {
 
 func TestChromiumStreamCreation(t *testing.T) {
 	s := activeTestSession(t)
-	if err := s.onStreamFrame(quicFrame{typ: fStream, id: invalidStreamID}, s.start); err == nil || s.numTotalStreams != 0 {
+	if err := s.onStreamFrame(quicFrame{typ: fStream, id: invalidStreamID}, s.stats.start); err == nil || s.numTotalStreams != 0 {
 		t.Fatal("reserved stream ID reached admission", err)
 	}
 	s.framer.currentFrameType = fStream | 7
@@ -121,7 +146,7 @@ func TestMaxStreamsAcknowledgementReleasesUnidirectionalCreditFirst(t *testing.T
 		idManager.incomingActualMaxStreams++
 	}
 	first := frameRecord{typ: fMaxStreamsBidirectional, controlID: 1}
-	if !s.onFrameAcked(application, first, 0, s.start, false) {
+	if !s.onFrameAcked(application, first, 0, s.stats.start, false) {
 		t.Fatal("initial MAX_STREAMS not acknowledged")
 	}
 	f, ok := m.nextFrame()
@@ -165,16 +190,14 @@ func TestStreamRequestFIFO(t *testing.T) {
 	}
 	for i, ch := range pending {
 		if i%3 == 0 {
-			s.mu.Lock()
 			s.onMaxStreamsFrame(quicFrame{typ: fMaxStreamsBidirectional, streamCount: uint32(i + 3)})
-			s.mu.Unlock()
 		}
 		v := <-ch
 		if v.err != nil || v.st.ID() != uint64(4*i) {
 			t.Fatalf("request %d: %+v", i, v)
 		}
 	}
-	if len(s.streamRequests) != 0 {
+	if s.streamRequests.Len() != 0 {
 		t.Fatal("retained request")
 	}
 	canceled, stop := context.WithCancel(ctx)
@@ -323,15 +346,15 @@ func TestStaticStreamFailures(t *testing.T) {
 func TestLivenessAndPathChallenge(t *testing.T) {
 	s := activeTestSession(t)
 	s.onMaxStreamsFrame(quicFrame{typ: fMaxStreamsBidirectional, streamCount: 3})
-	s.sent.rtt.smoothed = 25 * time.Millisecond
-	pto := s.sent.ptoDelay()
+	s.sentPacketManager.rttStats.smoothedRTT = 25 * time.Millisecond
+	pto := s.sentPacketManager.ptoDelay()
 	now := s.idleNetworkDetector.getIdleNetworkDeadline().Add(-3 * pto)
 	if s.maybeTestLiveness(now) {
 		t.Fatal("unexpected probe at 3 PTOs")
 	}
 	now = now.Add(time.Microsecond)
-	s.livenessTesting = s.maybeTestLiveness(now)
-	if !s.livenessTesting {
+	s.livenessTestingInProgress = s.maybeTestLiveness(now)
+	if !s.livenessTestingInProgress {
 		t.Fatal("no probe")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -356,15 +379,13 @@ func TestLivenessAndPathChallenge(t *testing.T) {
 	pkt := peerPacket(t, s, 2, quicFrame{typ: fPathChallenge, data: a}, quicFrame{typ: fPathChallenge, data: b})
 	fake := bytes.Clone(pkt)
 	fake[len(fake)-1] ^= 1
-	if err := s.processUDPPacket(fake, now, now); err != nil || !s.livenessTesting {
+	if err := s.processUDPPacket(fake, now, now); err != nil || !s.livenessTestingInProgress {
 		t.Fatal("unauthenticated probe", err)
 	}
 	writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
-	s.mu.Lock()
 	s.writer = writer
 	err = s.processUDPPacket(pkt, now, now)
-	s.mu.Unlock()
-	if err != nil || s.livenessTesting || s.sent.stats.numConnectivityProbingReceived != 1 || s.sent.stats.firstDecryptedPacket != 2 || len(writer.pending) != 1 {
+	if err != nil || s.livenessTestingInProgress || s.stats.numConnectivityProbingReceived != 1 || s.stats.firstDecryptedPacket != 2 || len(writer.pending) != 1 {
 		t.Fatal("challenge", err)
 	}
 	if st := <-stream; st == nil || st.ID() != 0 {
@@ -394,7 +415,7 @@ func TestLivenessAndPathChallenge(t *testing.T) {
 func TestPeerConnectionIDs(t *testing.T) {
 	s := activeTestSession(t)
 	s.peerIssuedCIDManager.initialize("original", 2, testAlarmFactory(), s.onRetireConnectionIDAlarm)
-	s.creator.serverID = "original"
+	s.packetCreator.serverConnectionID = "original"
 	one := newConnectionIDFrame{sequenceNumber: 1, connectionID: "one"}
 	two := newConnectionIDFrame{sequenceNumber: 2, retirePriorTo: 2, connectionID: "two", statelessResetToken: [16]byte{3, 4, 5}}
 	if dup, err := s.peerIssuedCIDManager.onNewConnectionIDFrame(one); dup || err != nil {
@@ -407,7 +428,7 @@ func TestPeerConnectionIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
-	if s.creator.serverID != "two" || s.controlFrameManager.controlFrames.Size() != 2 || len(s.peerIssuedCIDManager.retiring) != 0 {
+	if s.packetCreator.serverConnectionID != "two" || s.controlFrameManager.controlFrames.Size() != 2 || len(s.peerIssuedCIDManager.toBeRetiredConnectionIDData) != 0 {
 		t.Fatal("rotation failed")
 	}
 	if !bytes.Equal(s.peerResetToken, two.statelessResetToken[:]) {
@@ -443,11 +464,11 @@ func TestVersionNegotiation(t *testing.T) {
 		{"ff00001d51303436", "{draft29,Q046}", qInvalidVersion},
 	} {
 		packet := unhex(t, "82000000000000"+v.wire)
-		if err := s.processUDPPacket(packet[:len(packet)-1], s.start, s.start); err != nil {
+		if err := s.processUDPPacket(packet[:len(packet)-1], s.stats.start, s.stats.start); err != nil {
 			t.Fatal("truncated VN", err)
 		}
 		var e *ConnectionError
-		err := s.processUDPPacket(packet, s.start, s.start)
+		err := s.processUDPPacket(packet, s.stats.start, s.stats.start)
 		if !errors.As(err, &e) || e.internal != v.code || !strings.Contains(e.Reason, v.versions) || !s.silent {
 			t.Fatal(err)
 		}
@@ -458,18 +479,18 @@ func TestVersionNegotiation(t *testing.T) {
 func TestTruncatedAckPacket(t *testing.T) {
 	s := activeTestSession(t)
 	a := &ackFrame{largestAcked: 600, packets: packetNumberQueue{{1, 2}, {500, 501}, {600, 601}}}
-	base := s.creator.startPacket(application, 2, 0)
+	base := s.packetCreator.startPacket(application, 2, 0)
 	limit := base.packetSize() + authTagSize + s.framer.getIETFAckFrameSize(a) - 1
-	p := s.creator.startPacket(application, 2, limit)
+	p := s.packetCreator.startPacket(application, 2, limit)
 	if !p.addFrame(quicFrame{typ: fAck, ack: a}, notRetransmission) {
 		t.Fatal("ACK did not fit")
 	}
 	c := coalescedPacket{limit: uint16(limit)}
-	p.packetNumber = s.creator.assignPacketNumber(&p.header)
+
 	if !p.serializePacket(c.getPacketBuffer(p.limit), true) || !c.maybeCoalescePacket(&p, c.limit) {
 		t.Fatal("cannot add ACK packet")
 	}
-	wire, err := s.creator.serializeCoalescedPacket(&c, make([]byte, limit))
+	wire, err := s.packetCreator.serializeCoalescedPacket(&c, make([]byte, limit))
 	if err != nil || len(wire) >= limit {
 		t.Fatal(err)
 	}
@@ -542,9 +563,7 @@ func TestWriteDrainAndReadReset(t *testing.T) {
 				t.Error("OnCanWrite before drain")
 			}
 		})
-		s.mu.Lock()
 		_, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), time.Now())
-		s.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -652,9 +671,7 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing initial datagram")
 	}
-	s.mu.Lock()
-	released := len(s.closedStreams) == 0 && closed.ackListener == nil
-	s.mu.Unlock()
+	released := testResult(s, func() bool { return len(s.closedStreams) == 0 && closed.ackListener == nil })
 	if !released {
 		t.Error("event loop did not release the detached stream")
 	}
@@ -665,7 +682,7 @@ func TestSessionCloseReleasesBuffers(t *testing.T) {
 	if st.ReadState().Reset {
 		t.Fatal("connection closure reported a RESET_STREAM")
 	}
-	if s.streamMap != nil || s.writeBlockedStreams.numBlockedStreams() != 0 || s.flusher.direct != nil || s.flusher.depth != 0 || s.controlFrameManager.controlFrames.Capacity() != 0 || s.sent.unacked.packets.Capacity() != 0 {
+	if s.streamMap != nil || s.writeBlockedStreams.numBlockedStreams() != 0 || s.flusher.direct != nil || s.flusher.depth != 0 || s.controlFrameManager.controlFrames.Capacity() != 0 || s.sentPacketManager.unackedPackets.packets.Capacity() != 0 {
 		t.Fatal("retained session queues")
 	}
 	if s.reader != nil || s.cryptoStream.QUICConn != nil || s.closeWatchdog != nil || s.cryptoStream.substreams[initialData].sendBuffer.intervalDeque.container.Capacity() != 0 || s.framer.encrypter[initial] != nil {
@@ -719,9 +736,7 @@ func (r *testStreamRequest) wait(ctx context.Context, s *Session) (*Stream, erro
 	case <-r.done:
 		return r.stream, r.err
 	case <-ctx.Done():
-		s.mu.Lock()
-		cancelled := s.cancelRequest(r)
-		s.mu.Unlock()
+		cancelled := testResult(s, func() bool { return s.CancelRequest(r) })
 		if cancelled {
 			return nil, ctx.Err()
 		}
@@ -736,7 +751,7 @@ func (s *Session) OpenStreamQueued(ctx context.Context, onQueued func()) (*Strea
 	var raw *Stream
 	rv := ctx.Err()
 	if rv == nil {
-		raw, rv = s.TryCreateStream(request)
+		s.onTestSequence(func() { raw, rv = s.TryCreateStream(request) })
 	}
 	if rv != nil && onQueued != nil {
 		onQueued()
@@ -756,7 +771,7 @@ func TestSessionInitialization(t *testing.T) {
 	if err := s.quicConnection.initialize(r, "12345678", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	u := &s.sent.unacked
+	u := &s.sentPacketManager.unackedPackets
 	if s.framer.visitor != &s.quicConnection || s.visitor != nil || s.framer.dataProducer != nil ||
 		u.sessionNotifier != nil || u.packets.Capacity() != 0 || s.framer.encrypter[initial] == nil || s.framer.decrypter[initial] == nil {
 		t.Fatal("unexpected connection constructor state")
@@ -775,10 +790,10 @@ func TestSessionInitialization(t *testing.T) {
 		t.Fatal("session initialization did not bind its connection")
 	}
 	for n := uint64(1); n <= 64; n++ {
-		s.sent.sendTestPacket(n, initial, s.start, 1200, nil, false)
+		s.sentPacketManager.sendTestPacket(n, initial, s.stats.start, 1200, nil, false)
 	}
-	if u.packets.Capacity() != 64 || u.packets.Size() != 64 || u.largestSent != 64 {
-		t.Fatal("initial packet capacity", u.packets.Capacity(), u.packets.Size(), u.largestSent)
+	if u.packets.Capacity() != 64 || u.packets.Size() != 64 || u.largestSentPacket != 64 {
+		t.Fatal("initial packet capacity", u.packets.Capacity(), u.packets.Size(), u.largestSentPacket)
 	}
 }
 

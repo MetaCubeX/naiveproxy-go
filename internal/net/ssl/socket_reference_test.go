@@ -138,7 +138,7 @@ func traceAlert(t *testing.T, s *testServer, keys serverCertificate, alert byte,
 	}
 	deferred := code(c.pendingReadErr)
 	_, next := c.Read(data[:])
-	c.postHandshakePeek()
+	c.context.Runner.Call(c.postHandshakePeek)
 	_, repeated := c.Read(data[:])
 	fmt.Fprintf(trace, "A %d %d %d %d\n", alert, deferred, code(next), code(repeated))
 	if alert == 0 {
@@ -165,7 +165,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 		t.Fatal(err)
 	}
 	defer c.closeForTest()
-	if c.falseStart != (version == 12) || c.tls.InFalseStart() != c.falseStart || c.HandshakeComplete() == c.falseStart {
+	if c.falseStart != (version == 12) || c.tls.InFalseStart() != c.falseStart || c.referenceState().complete == c.falseStart {
 		t.Fatal("incorrect early return", version)
 	}
 	write := func() {
@@ -180,17 +180,20 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 	var result [32]byte
 	read := -1
 	if pending {
-		_, err := c.ReadAsync(result[:], func(n int, err error) {
-			if err != nil {
-				t.Error(err)
-			}
-			read = n
+		var rv error
+		c.context.Runner.Call(func() {
+			_, rv = c.ReadAsync(result[:], func(n int, err error) {
+				if err != nil {
+					t.Error(err)
+				}
+				read = n
+			})
 		})
-		if err != base.ERR_IO_PENDING {
+		if rv != base.ERR_IO_PENDING {
 			t.Fatal("expected pending SSL_read")
 		}
 	} else {
-		c.postHandshakePeek()
+		c.context.Runner.Call(c.postHandshakePeek)
 	}
 	for record := 0; !c.peekComplete; record++ {
 		if record >= 6 {
@@ -207,7 +210,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 			ready(nil)
 			c.syncEvents()
 			fmt.Fprintf(trace, "P %d %d %d %d %d %d %d %d %d %d %d\n", version, bit(pending), record, wire[0],
-				bit(end == len(wire)), bit(c.HandshakeComplete()), sessions, bit(c.peekComplete), read,
+				bit(end == len(wire)), bit(c.referenceState().complete), sessions, bit(c.peekComplete), read,
 				bit(c.IsConnected()), bit(c.IsConnectedAndIdle()))
 			start = end
 		}
@@ -226,7 +229,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 	if c.tls.InFalseStart() || c.falseStart != (version == 12) {
 		t.Fatal("False Start status after handshake", version)
 	}
-	checkMetadata(t, result[:10], c.Version(), suite, bssl.GroupX25519, false, false, false, false)
+	checkMetadata(t, result[:10], c.referenceState().version, suite, bssl.GroupX25519, false, false, false, false)
 	raw.set(false, nil)
 	if version == 13 {
 		write()
@@ -275,7 +278,7 @@ func traceEOF(t *testing.T, s *testServer, keys serverCertificate, limit, cut in
 		}
 		total += n
 		if i == 0 {
-			c.postHandshakePeek()
+			c.context.Runner.Call(c.postHandshakePeek)
 		}
 		if c.pendingReadErr != nil && c.pendingReadErr != io.EOF {
 			t.Fatal(c.pendingReadErr)
@@ -308,7 +311,10 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 	if pending {
 		// Execute the first Read to its ERR_IO_PENDING boundary, then
 		// resume it from the underlying StreamSocket's notification.
-		_, rv := c.ReadAsync(b[:], func(got int, rv error) { n, err = got, rv })
+		var rv error
+		c.context.Runner.Call(func() {
+			_, rv = c.ReadAsync(b[:], func(got int, rv error) { n, err = got, rv })
+		})
 		if rv != base.ERR_IO_PENDING {
 			t.Fatal("first read did not block")
 		}
@@ -324,7 +330,7 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 		t.Fatalf("pending=%v cut=%d first=%d %v", pending, cut, n, err)
 	}
 	afterFirst := c.peekComplete
-	c.postHandshakePeek()
+	c.context.Runner.Call(c.postHandshakePeek)
 	if cut < len(second) {
 		raw.set(true, second[cut:])
 		select {
@@ -394,7 +400,7 @@ func traceWrite(t *testing.T, s *testServer, keys serverCertificate, n int, trac
 		t.Fatal(err)
 	}
 	defer c.closeForTest()
-	c.postHandshakePeek()
+	c.context.Runner.Call(c.postHandshakePeek)
 	var head [14]byte
 	if _, err := io.ReadFull(c, head[:]); err != nil {
 		t.Fatal(err)
@@ -403,7 +409,9 @@ func traceWrite(t *testing.T, s *testServer, keys serverCertificate, n int, trac
 	raw.control = true
 	var written int
 	var writeErr error
-	written, writeErr = c.WriteAsync(data, func(n int, err error) { written, writeErr = n, err })
+	c.context.Runner.Call(func() {
+		written, writeErr = c.WriteAsync(data, func(n int, err error) { written, writeErr = n, err })
+	})
 	for i := 0; ; i++ {
 		report := written
 		if writeErr == base.ERR_IO_PENDING {

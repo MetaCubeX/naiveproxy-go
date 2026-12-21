@@ -9,7 +9,7 @@ import (
 
 func updateRTTCase(rc *referenceCases, r *rttStats, d, delay int64) {
 	ok := r.updateRTT(microseconds(d), microseconds(delay), time.UnixMicro(1000))
-	rc.check(fmt.Sprint("T ", d, " ", delay), bit(ok), r.minimum.Microseconds(), r.latest.Microseconds(), r.smoothed.Microseconds(), r.previous.Microseconds(), r.meanDeviation.Microseconds())
+	rc.check(fmt.Sprint("T ", d, " ", delay), bit(ok), r.minRTT.Microseconds(), r.latestRTT.Microseconds(), r.smoothedRTT.Microseconds(), r.previousSRTT.Microseconds(), r.meanDeviation.Microseconds())
 }
 
 func TestRTT(t *testing.T) {
@@ -67,7 +67,7 @@ func TestReceivedPacketManager(t *testing.T) {
 			timeout = m.ackTimeout.UnixMicro()
 		}
 		rc.check(fmt.Sprint("A ", pn, " ", receipt.UnixMicro(), " ", now, " ", bit(eliciting), " ", bit(reset), " ", least),
-			bit(awaited), bit(m.updated), m.frame.largestAcked, timeout, len(m.frame.packets), m.frame.ackDelayTime.Microseconds(), m.frequency)
+			bit(awaited), bit(m.ackFrameUpdated), m.ackFrame.largestAcked, timeout, len(m.ackFrame.packets), m.ackFrame.ackDelayTime.Microseconds(), m.ackFrequency)
 	}
 	rc.run(t, "8d9fca4d997b479785ef3a15a02648001113ae09ea643282b5773bcbd9600dc3")
 }
@@ -86,7 +86,7 @@ func TestCubicSender(t *testing.T) {
 		case 0, 1:
 			p.onPacketSent(t0, prior, pn, bytes, typ == 1)
 		case 2:
-			p.onCongestionEvent(true, prior, t0, []ackedPacket{{number: pn, bytes: uint16(bytes)}}, nil)
+			p.onCongestionEvent(true, prior, t0, []ackedPacket{{packetNumber: pn, bytesAcked: uint16(bytes)}}, nil)
 		case 3:
 			p.onCongestionEvent(false, prior, t0, nil, []lostPacket{{pn, uint16(bytes)}})
 		case 4:
@@ -157,7 +157,7 @@ func TestRTTUsesMicrosecondTicks(t *testing.T) {
 	r.updateRTT(4200*time.Nanosecond, 0, time.Unix(1, 0))
 	r.updateRTT(7500*time.Nanosecond, 3900*time.Nanosecond, time.Unix(2, 0))
 	// QUICHE rounds both products, 3.5 and 0.5 microseconds, separately.
-	if r.latest != 4*time.Microsecond || r.minimum != 4*time.Microsecond || r.smoothedOrInitialRTT() != 5*time.Microsecond {
+	if r.latestRTT != 4*time.Microsecond || r.minRTT != 4*time.Microsecond || r.smoothedOrInitialRTT() != 5*time.Microsecond {
 		t.Fatalf("RTT %+v", r)
 	}
 }
@@ -166,7 +166,7 @@ func TestLossDetectionByNumberSpace(t *testing.T) {
 	var notify packetTestNotifier
 	m := newTestSentPacketManager(&notify, &quicConnectionStats{})
 	sent := time.Unix(1000, 0)
-	m.rtt.latest = 80 * time.Millisecond
+	m.rttStats.latestRTT = 80 * time.Millisecond
 	if detectionResponseTime(0, sent, sent.Add(time.Second)) != 1 || detectionResponseTime(time.Second, sent, sent.Add(-time.Millisecond)) != 1 {
 		t.Fatal("invalid detection time")
 	}
@@ -174,17 +174,17 @@ func TestLossDetectionByNumberSpace(t *testing.T) {
 		n := uint64(i + 1)
 		m.sendTestPacket(n, level, sent, 1200, []quicFrame{{typ: fPing}}, false)
 		if n >= 3 {
-			m.unacked.removeFromInFlight(m.unacked.getTransmissionInfo(n))
-			m.unacked.maybeUpdateLargestAckedOfPacketNumberSpace(getPacketNumberSpace(level), n)
+			m.unackedPackets.removeFromInFlight(m.unackedPackets.getTransmissionInfo(n))
+			m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(getPacketNumberSpace(level), n)
 		}
 	}
-	first := &m.loss.generalLossAlgorithms[initialData]
-	first.initialize(handshakeData, m.loss)
+	first := &m.lossAlgorithm.generalLossAlgorithms[initialData]
+	first.initialize(handshakeData, m.lossAlgorithm)
 	if first.packetNumberSpace != initialData {
 		t.Fatal("loss detection switched packet number space")
 	}
 	m.invokeLossDetection(sent.Add(90*time.Millisecond - time.Microsecond))
-	if m.stats.sentPacketsNumBorderlineTimeReorderings != 0 || m.stats.sentPacketsMaxSequenceReordering != 2 || !m.loss.getLossTimeout().Equal(sent.Add(100*time.Millisecond)) {
+	if m.stats.sentPacketsNumBorderlineTimeReorderings != 0 || m.stats.sentPacketsMaxSequenceReordering != 2 || !m.lossAlgorithm.getLossTimeout().Equal(sent.Add(100*time.Millisecond)) {
 		t.Fatalf("early detection %+v", m.stats)
 	}
 	m.invokeLossDetection(sent.Add(90 * time.Millisecond))
@@ -192,7 +192,7 @@ func TestLossDetectionByNumberSpace(t *testing.T) {
 		t.Fatalf("borderline detection %+v", m.stats)
 	}
 	m.invokeLossDetection(sent.Add(100 * time.Millisecond))
-	if m.stats.packetsLost != 2 || m.stats.totalLossDetectionResponseTime != 2.5 || m.stats.sentPacketsNumBorderlineTimeReorderings != 2 || !m.loss.getLossTimeout().IsZero() {
+	if m.stats.packetsLost != 2 || m.stats.totalLossDetectionResponseTime != 2.5 || m.stats.sentPacketsNumBorderlineTimeReorderings != 2 || !m.lossAlgorithm.getLossTimeout().IsZero() {
 		t.Fatalf("timeout detection %+v", m.stats)
 	}
 }
@@ -201,7 +201,7 @@ func TestRuntAndAdaptiveReorderingThresholds(t *testing.T) {
 	var notify packetTestNotifier
 	m := newTestSentPacketManager(&notify, &quicConnectionStats{})
 	sent := time.Unix(1000, 0)
-	m.rtt.previous = 40 * time.Millisecond
+	m.rttStats.previousSRTT = 40 * time.Millisecond
 	for n := uint64(1); n <= 4; n++ {
 		size := 1200
 		if n == 4 {
@@ -209,9 +209,9 @@ func TestRuntAndAdaptiveReorderingThresholds(t *testing.T) {
 		}
 		m.sendTestPacket(n, application, sent, size, []quicFrame{{typ: fPing}}, false)
 	}
-	m.unacked.removeFromInFlight(m.unacked.getTransmissionInfo(4))
-	m.unacked.maybeUpdateLargestAckedOfPacketNumberSpace(applicationData, 4)
-	a := &m.loss.generalLossAlgorithms[applicationData]
+	m.unackedPackets.removeFromInFlight(m.unackedPackets.getTransmissionInfo(4))
+	m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(applicationData, 4)
+	a := &m.lossAlgorithm.generalLossAlgorithms[applicationData]
 	a.usePacketThresholdForRuntPackets = false
 	m.invokeLossDetection(sent.Add(time.Millisecond))
 	if m.stats.packetsLost != 0 {
@@ -224,7 +224,7 @@ func TestRuntAndAdaptiveReorderingThresholds(t *testing.T) {
 	}
 	a.useAdaptiveTimeThreshold = true
 	a.useAdaptiveReorderingThreshold = false
-	m.loss.spuriousLossDetected(&m.unacked, &m.rtt, sent.Add(60*time.Millisecond), 1, 4)
+	m.lossAlgorithm.spuriousLossDetected(&m.unackedPackets, &m.rttStats, sent.Add(60*time.Millisecond), 1, 4)
 	if a.reorderingShift != 1 || a.reorderingThreshold != 3 {
 		t.Fatalf("adaptive thresholds %+v", a)
 	}

@@ -9,8 +9,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/evp"
@@ -52,8 +50,9 @@ type Config struct {
 }
 
 // Context holds SSL_CTX defaults. Finish configuring it before publishing it
-// to connections. SSL_new copies the selected Config defaults, while the
-// compression registry, cache policy, and clock remain shared.
+// to connections. SSL_new copies selected Config defaults. The compression
+// registry, cache policy and clock remain shared. SSL_get_ciphers uses the
+// context's TLS 1.2 list until a connection installs its own.
 type Context struct {
 	Config
 	CertCompression                                        []CertCompression
@@ -64,10 +63,11 @@ type Context struct {
 	LegacyServerConnect, EnableFalseStart, EnableEarlyData bool
 }
 
-// ssl_shutdown_t from ssl/internal.h. Close can interrupt a BIO write,
-// so the write half stores this state atomically.
+// ssl_shutdown_t from ssl/internal.h.
+type shutdownState uint8
+
 const (
-	shutdownNone uint32 = iota
+	shutdownNone shutdownState = iota
 	shutdownCloseNotify
 	shutdownError
 )
@@ -80,14 +80,13 @@ type ssl3State struct {
 	unreportedBytesWritten                              int
 	pendingWrite                                        []byte
 	pendingWriteType                                    byte
-	readShutdown                                        uint32
-	writeShutdown                                       atomic.Uint32
+	readShutdown, writeShutdown                         shutdownState
 	readErr                                             error
 	readLevel, writeLevel                               EncryptionLevel
 	version                                             uint16
 	emptyRecordCount, warningAlertCount, keyUpdateCount uint8
 	hasMessage                                          bool
-	handshakeComplete                                   atomic.Bool
+	initialHandshakeComplete                            bool
 	sessionReused                                       bool
 	secureRenegotiation                                 bool
 	keyUpdatePending                                    bool
@@ -126,11 +125,6 @@ type connection struct {
 	handshakeFunc   func(*handshake) (hsWait, error)
 	renegotiateMode RenegotiateMode
 
-	// Outbound TCP can enter False Start while the reader finishes the
-	// handshake. Keep the write permission alive across handshake teardown.
-	canEarlyWrite        atomic.Bool
-	readMu, writeMu      sync.Mutex
-	sealMu               sync.Mutex
 	pendingWriteBorrowed bool
 	writeErr             error
 }
@@ -138,8 +132,10 @@ type connection struct {
 func (c *connection) isQUIC() bool { return c.quic != nil }
 
 func (c *connection) InEarlyData() bool {
-	// Only QUIC enables early data. Concurrent TCP getters need not touch hs.
-	return c.isQUIC() && c.hs != nil && c.hs.inEarlyData
+	if c.hs == nil {
+		return false
+	}
+	return c.hs.inEarlyData
 }
 
 func (c *connection) NegotiatedProtocol() string {
@@ -164,19 +160,6 @@ func (c *connection) PeerApplicationSettings() []byte {
 
 func (c *connection) DidResume() bool { return c.sessionReused || c.InEarlyData() }
 
-// SSL_version reports the predicted version until a 0-RTT rejection has
-// been acknowledged. Early data is enabled only on the QUIC sequence.
-func (c *connection) Version() uint16 {
-	if c.InEarlyData() {
-		return c.hs.earlySession.version
-	}
-	if c.version != 0 {
-		return c.version
-	}
-	// The historical API default differs from the initial record version.
-	return TLS12
-}
-
 func (c *connection) GetCurrentCipher() *cipherSuite {
 	session := c.GetSession()
 	if session == nil {
@@ -185,7 +168,7 @@ func (c *connection) GetCurrentCipher() *cipherSuite {
 	return session.suite
 }
 
-func (c *connection) HandshakeComplete() bool { return c.handshakeComplete.Load() }
+func (c *connection) HandshakeComplete() bool { return !c.InInit() }
 func (c *connection) EarlyDataAccepted() bool { return c.earlyDataAccepted }
 
 type clientState uint8
@@ -287,14 +270,15 @@ type handshake struct {
 	newCipher                                    *cipherSuite
 	keyBlock                                     []byte
 
-	handshakeFinalized                                          bool
-	certRequest, certificateStatusExpected                      bool
-	inFalseStart, inEarlyData, earlyDataOffered, isEarlyVersion bool
-	ticketExpected, extendedMasterSecret                        bool
-	peerMatchedTrustAnchor                                      bool
-	clientVersion                                               uint16
-	sessionID                                                   []byte
-	greaseSeed                                                  [greaseSignatureAlgorithm + 1]byte
+	handshakeFinalized                       bool
+	certRequest, certificateStatusExpected   bool
+	inFalseStart, inEarlyData, canEarlyWrite bool
+	earlyDataOffered, isEarlyVersion         bool
+	ticketExpected, extendedMasterSecret     bool
+	peerMatchedTrustAnchor                   bool
+	clientVersion                            uint16
+	sessionID                                []byte
+	greaseSeed                               [greaseSignatureAlgorithm + 1]byte
 
 	ctx context.Context
 }

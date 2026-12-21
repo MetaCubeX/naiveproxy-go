@@ -45,6 +45,7 @@ func (s *Session) sendInitialData() {
 	if sendWindowUpdate {
 		initialFrame = append(initialFrame, windowUpdateFrame...)
 	}
+	base.Check(len(initialFrame) == initialFrameSize, "incorrect HTTP/2 preface size")
 	s.enqueueSessionWrite(spdy.Highest, decoder.Settings, initialFrame)
 }
 
@@ -116,6 +117,12 @@ func (s *Session) maybeSendPrefacePing() {
 }
 
 func (s *Session) sendWindowUpdateFrame(streamID, deltaWindowSize uint32, priority spdy.Priority) {
+	stream := s.activeStreams[streamID]
+	if stream != nil {
+		base.Check(stream.streamID == streamID, "WINDOW_UPDATE for wrong SpdyStream")
+	} else {
+		base.Check(streamID == wire.SessionFlowControlStreamID, "WINDOW_UPDATE for inactive SpdyStream")
+	}
 	windowUpdateFrame := s.bufferedSpdyFramer.CreateWindowUpdate(streamID, deltaWindowSize)
 	s.enqueueSessionWrite(priority, decoder.WindowUpdate, windowUpdateFrame)
 }
@@ -140,6 +147,7 @@ func (s *Session) planToCheckPingStatus() {
 }
 
 func (s *Session) checkPingStatus(lastCheckTime time.Time) {
+	base.Check(!s.inIOLoop, "SpdySession ping timer during I/O")
 	if !s.pingInFlight || s.availabilityState == draining {
 		s.checkPingStatusTimer = nil
 		return
@@ -156,11 +164,13 @@ func (s *Session) checkPingStatus(lastCheckTime time.Time) {
 
 // The BufferedFramer callbacks run synchronously in doReadComplete.
 func (s *Session) OnError(code wire.FramerError) {
+	base.Check(s.inIOLoop, "SpdySession.OnError outside I/O loop")
 	description := fmt.Sprintf("Framer error: %d (%s).", code, code.Error())
 	s.doDrainSession(mapFramerErrorToNetError(code), description)
 }
 
 func (s *Session) OnStreamError(id uint32, _ string) {
+	base.Check(s.inIOLoop, "SpdySession.OnStreamError outside I/O loop")
 	st := s.activeStreams[id]
 	if st == nil {
 		s.enqueueResetStreamFrame(id, spdy.Idle, decoder.ProtocolError)
@@ -170,6 +180,7 @@ func (s *Session) OnStreamError(id uint32, _ string) {
 }
 
 func (s *Session) OnPing(id uint64, ack bool) {
+	base.Check(s.inIOLoop, "SpdySession.OnPing outside I/O loop")
 	if !ack {
 		s.writePingFrame(id, true)
 		return
@@ -182,10 +193,12 @@ func (s *Session) OnPing(id uint64, ack bool) {
 }
 
 func (s *Session) OnRstStream(id uint32, code decoder.ErrorCode) {
+	base.Check(s.inIOLoop, "SpdySession.OnRstStream outside I/O loop")
 	st := s.activeStreams[id]
 	if st == nil {
 		return
 	}
+	base.Check(st.streamID == id, "RST_STREAM for wrong SpdyStream")
 	if st.isRemoteClosed() {
 		if code == decoder.NoError {
 			s.closeActiveStreamIterator(st, nil)
@@ -212,6 +225,7 @@ func (s *Session) OnRstStream(id uint32, code decoder.ErrorCode) {
 }
 
 func (s *Session) OnGoAway(last uint32, code decoder.ErrorCode, _ string) {
+	base.Check(s.inIOLoop, "SpdySession.OnGoAway outside I/O loop")
 	var netError netbase.NetError
 	if code == decoder.HTTP11Required {
 		netError = netbase.ERR_HTTP_1_1_REQUIRED
@@ -231,11 +245,20 @@ func (s *Session) OnGoAway(last uint32, code decoder.ErrorCode, _ string) {
 
 // A SpdyProxyClientSocket reports zero total received bytes. Its tunnel
 // does not expose SpdyHttpStream's byte counts or compressed-frame visitor.
-func (s *Session) OnDataFrameHeader(uint32, int, bool) {}
+func (s *Session) OnDataFrameHeader(streamID uint32, _ int, _ bool) {
+	base.Check(s.inIOLoop, "SpdySession.OnDataFrameHeader outside I/O loop")
+	stream := s.activeStreams[streamID]
+	if stream == nil {
+		return
+	}
+	base.Check(stream.streamID == streamID, "DATA header for wrong SpdyStream")
+}
 
 func (s *Session) OnStreamFrameData(streamID uint32, data []byte) {
+	base.Check(s.inIOLoop, "SpdySession.OnStreamFrameData outside I/O loop")
 	var buffer *spdy.Buffer
 	if data != nil {
+		base.Check(len(data) <= readBufferSize, "DATA exceeds SpdySession read buffer")
 		buffer = spdy.NewBuffer(data)
 		s.decreaseRecvWindowSize(len(data))
 		buffer.AddConsumeCallback(s.onReadBufferConsumed)
@@ -247,18 +270,22 @@ func (s *Session) OnStreamFrameData(streamID uint32, data []byte) {
 		}
 		return
 	}
+	base.Check(stream.streamID == streamID, "DATA for wrong SpdyStream")
 	stream.onDataReceived(buffer)
 }
 
 func (s *Session) OnStreamEnd(id uint32) {
+	base.Check(s.inIOLoop, "SpdySession.OnStreamEnd outside I/O loop")
 	stream := s.activeStreams[id]
 	if stream == nil {
 		return
 	}
+	base.Check(stream.streamID == id, "END_STREAM for wrong SpdyStream")
 	stream.onDataReceived(nil)
 }
 
 func (s *Session) OnStreamPadding(id uint32, n int) {
+	base.Check(s.inIOLoop, "SpdySession.OnStreamPadding outside I/O loop")
 	s.decreaseRecvWindowSize(n)
 	s.increaseRecvWindowSize(n)
 	stream := s.activeStreams[id]
@@ -269,19 +296,26 @@ func (s *Session) OnStreamPadding(id uint32, n int) {
 }
 
 func (s *Session) OnSettings() {
+	base.Check(s.inIOLoop, "SpdySession.OnSettings outside I/O loop")
 	settingsIR := wire.NewSettingsIR()
 	settingsIR.IsAck = true
 	frame := s.bufferedSpdyFramer.SerializeFrame(settingsIR)
 	s.enqueueSessionWrite(spdy.Highest, decoder.Settings, frame)
 }
 
-func (s *Session) OnSettingsAck() {}
+func (s *Session) OnSettingsAck() {
+	base.Check(s.inIOLoop, "SpdySession.OnSettingsAck outside I/O loop")
+}
 
-func (s *Session) OnSetting(id decoder.SettingsParameter, value uint32) { s.handleSetting(id, value) }
+func (s *Session) OnSetting(id decoder.SettingsParameter, value uint32) {
+	base.Check(s.inIOLoop, "SpdySession.OnSetting outside I/O loop")
+	s.handleSetting(id, value)
+}
 
 func (s *Session) OnSettingsEnd() { s.settingsFrameReceived = true }
 
 func (s *Session) OnWindowUpdate(streamID uint32, deltaWindowSize int) {
+	base.Check(s.inIOLoop, "SpdySession.OnWindowUpdate outside I/O loop")
 	if streamID == wire.SessionFlowControlStreamID {
 		if deltaWindowSize < 1 {
 			s.doDrainSession(netbase.ERR_HTTP2_PROTOCOL_ERROR,
@@ -294,6 +328,7 @@ func (s *Session) OnWindowUpdate(streamID uint32, deltaWindowSize int) {
 		if stream == nil {
 			return
 		}
+		base.Check(stream.streamID == streamID, "WINDOW_UPDATE for wrong SpdyStream")
 		if deltaWindowSize < 1 {
 			s.resetStreamIterator(stream, netbase.ERR_HTTP2_FLOW_CONTROL_ERROR)
 			return
@@ -303,14 +338,17 @@ func (s *Session) OnWindowUpdate(streamID uint32, deltaWindowSize int) {
 }
 
 func (s *Session) OnPushPromise(uint32, uint32, *common.HttpHeaderBlock) {
+	base.Check(s.inIOLoop, "SpdySession.OnPushPromise outside I/O loop")
 	s.doDrainSession(netbase.ERR_HTTP2_PROTOCOL_ERROR, "PUSH_PROMISE received")
 }
 
 func (s *Session) OnHeaders(streamID uint32, _ bool, _ int, _ uint32, _, _ bool, headers *common.HttpHeaderBlock, _ time.Time) {
+	base.Check(s.inIOLoop, "SpdySession.OnHeaders outside I/O loop")
 	stream := s.activeStreams[streamID]
 	if stream == nil {
 		return
 	}
+	base.Check(stream.streamID == streamID, "HEADERS for wrong SpdyStream")
 	stream.onHeadersReceived(headers)
 }
 
@@ -374,6 +412,7 @@ func (s *Session) increaseRecvWindowSize(deltaWindowSize int) {
 }
 
 func (s *Session) decreaseRecvWindowSize(deltaWindowSize int) {
+	base.Check(s.inIOLoop, "SpdySession.decreaseRecvWindowSize outside I/O loop")
 	receivingWindowSize := s.sessionRecvWindowSize - s.sessionUnackedRecvWindowBytes
 	if deltaWindowSize > receivingWindowSize {
 		s.doDrainSession(netbase.ERR_HTTP2_FLOW_CONTROL_ERROR, base.StrCat([]string{
@@ -390,6 +429,8 @@ func (s *Session) decreaseRecvWindowSize(deltaWindowSize int) {
 // stream before the next connection-level update pops its original ID.
 func (s *Session) queueSendStalledStream(stream *Stream) {
 	priority := stream.priority
+	base.Check(priority >= spdy.MinimumPriority, "invalid stalled SpdyStream priority")
+	base.Check(priority <= spdy.MaximumPriority, "invalid stalled SpdyStream priority")
 	s.streamSendUnstallQueue[priority].PushBack(stream.streamID)
 }
 
@@ -401,7 +442,7 @@ func (s *Session) resumeSendStalledStreams() {
 			break
 		}
 		if stream := s.activeStreams[streamID]; stream != nil {
-			if stream.possiblyResumeIfSendStalled() {
+			if stream.possiblyResumeIfSendStalled() == requeue {
 				streamsToRequeue.PushBack(stream)
 			}
 		}

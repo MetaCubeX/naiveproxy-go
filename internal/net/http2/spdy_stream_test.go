@@ -190,7 +190,8 @@ func TestRstAfterRemoteEndStream(t *testing.T) {
 		// needs the status retained by SpdyStream.
 		response.Clear()
 		stream.onDataReceived(nil)
-		s.OnRstStream(1, tc.code)
+		var f wire.Framer
+		s.readTestFrames(f.SerializeRstStream(wire.NewRstStreamIR(1, tc.code)))
 		s.runPostedTasks()
 		if !stream.isClosed() || stream.err != tc.wantError || len(s.activeStreams) != 0 || !s.writeQueue.isEmpty() {
 			t.Fatalf("status=%s reset=%d: state %d, err %v", tc.status, tc.code, stream.ioState, stream.err)

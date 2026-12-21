@@ -25,10 +25,11 @@ const (
 )
 
 type tcpConnector struct {
-	parent          *tcpConnectJob
-	currentAddress  netip.AddrPort
-	nextState       connectorState
-	transportSocket net.Conn
+	parent               *tcpConnectJob
+	currentAddress       netip.AddrPort
+	nextState            connectorState
+	transportSocket      net.Conn
+	finalServiceEndpoint *ServiceEndpoint
 }
 
 func (c *tcpConnector) isDone() bool { return c.nextState == connectorDone }
@@ -57,6 +58,12 @@ func (c *tcpConnector) passSocket() net.Conn {
 	socket := c.transportSocket
 	c.transportSocket = nil
 	return socket
+}
+
+func (c *tcpConnector) passFinalServiceEndpoint() *ServiceEndpoint {
+	endpoint := c.finalServiceEndpoint
+	c.finalServiceEndpoint = nil
+	return endpoint
 }
 
 func (c *tcpConnector) onIOComplete(result error) {
@@ -107,28 +114,7 @@ func (c *tcpConnector) doObtainIPEndPoint() error {
 func (c *tcpConnector) doTCPConnect() error {
 	c.nextState = tcpConnectComplete
 	c.parent.state.set(c.parent.getLoadState(), c.parent.hasEstablishedConnection)
-	j, ctx, address := c.parent, c.parent.Context, c.currentAddress
-	go func() {
-		conn, err := j.network.Dial(ctx, "tcp", address)
-		if !j.Runner.PostTask(func() {
-			if j.Delegate == nil {
-				// The host may deliver a socket after OnTimeout.
-				if conn != nil {
-					base.CloseHost(j.Runner, conn, nil)
-				}
-				return
-			}
-			c.transportSocket = conn
-			if err == base.ERR_IO_PENDING {
-				err = base.ERR_UNEXPECTED
-			}
-			c.onIOComplete(err)
-		}) && conn != nil {
-			// The sequence has shut down. This is the dial worker.
-			_ = conn.Close()
-		}
-	}()
-	return base.ERR_IO_PENDING
+	return c.connectTransportSocket()
 }
 
 func (c *tcpConnector) doTCPConnectComplete(result error) error {
@@ -142,10 +128,12 @@ func (c *tcpConnector) doTCPConnectComplete(result error) error {
 }
 
 func (c *tcpConnector) doVerifyIPEndPointUsable() error {
-	// FindServiceEndpoint searches one immutable, crypto-ready endpoint.
-	if c.parent.endpoint.AddrPort != c.currentAddress {
+	// This resolver delivers only crypto-ready endpoints.
+	serviceEndpoint := c.parent.findServiceEndpoint(c.currentAddress)
+	if serviceEndpoint == nil {
 		return c.onEndpointFailed(base.ERR_NAME_NOT_RESOLVED)
 	}
+	c.finalServiceEndpoint = serviceEndpoint
 	c.onDone()
 	return nil
 }

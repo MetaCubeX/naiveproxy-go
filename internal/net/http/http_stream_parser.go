@@ -50,13 +50,14 @@ type streamParser struct {
 	responseIsKeepAlive       bool
 	hasSeenStatusLine         bool
 	streamSocket              base.AsyncStream
+	ioCallback                func(int, error)
 	callback                  func(error)
 	connectionIsReused        bool
 	pendingReadErr            error
 }
 
 func newStreamParser(streamSocket base.AsyncStream, connectionIsReused bool, requestURL url.GURL, method string, readBuffer *base.GrowableIOBuffer) *streamParser {
-	return &streamParser{
+	p := &streamParser{
 		url:                       requestURL,
 		method:                    method,
 		readBuf:                   readBuffer,
@@ -65,9 +66,11 @@ func newStreamParser(streamSocket base.AsyncStream, connectionIsReused bool, req
 		streamSocket:              streamSocket,
 		connectionIsReused:        connectionIsReused,
 	}
+	p.ioCallback = p.onIOComplete
+	return p
 }
 
-func (p *streamParser) sendRequest(requestLine string, headers RequestHeaders, response *responseInfo) error {
+func (p *streamParser) sendRequest(requestLine string, headers RequestHeaders, response *responseInfo, callback func(error)) error {
 	p.response = response
 	// The supplied stream is connected. RemoteAddr has no error return
 	// and the proxy does not inspect HttpResponseInfo::remote_endpoint.
@@ -76,10 +79,14 @@ func (p *streamParser) sendRequest(requestLine string, headers RequestHeaders, r
 	// No upload data can be merged with CONNECT.
 	headersIOBuf := base.NewDrainableIOBuffer([]byte(request))
 	p.requestHeaders = &headersIOBuf
-	return p.doLoop(0, nil)
+	rv := p.doLoop(0, nil)
+	if rv == base.ERR_IO_PENDING {
+		p.callback = callback
+	}
+	return rv
 }
 
-func (p *streamParser) readResponseHeaders() error {
+func (p *streamParser) readResponseHeaders(callback func(error)) error {
 	if p.ioState == parserDone {
 		return base.ERR_CONNECTION_CLOSED
 	}
@@ -92,7 +99,11 @@ func (p *streamParser) readResponseHeaders() error {
 	if result > 0 {
 		p.ioState = parserReadHeadersComplete
 	}
-	return p.doLoop(result, nil)
+	rv := p.doLoop(result, nil)
+	if rv == base.ERR_IO_PENDING {
+		p.callback = callback
+	}
+	return rv
 }
 
 func (p *streamParser) onIOComplete(result int, err error) {
@@ -101,7 +112,9 @@ func (p *streamParser) onIOComplete(result int, err error) {
 		return
 	}
 	if rv := p.doLoop(result, err); rv != base.ERR_IO_PENDING {
-		p.callback(rv)
+		callback := p.callback
+		p.callback = nil
+		callback(rv)
 	}
 }
 
@@ -133,7 +146,7 @@ func (p *streamParser) doSendHeaders() (int, error) {
 	bytesRemaining := p.requestHeaders.BytesRemaining()
 	p.ioState = parserSendHeadersComplete
 	buf := p.requestHeaders.Data()[:bytesRemaining]
-	return p.streamSocket.WriteAsync(buf, p.onIOComplete)
+	return p.streamSocket.WriteAsync(buf, p.ioCallback)
 }
 
 func (p *streamParser) doSendHeadersComplete(result int, err error) error {
@@ -174,7 +187,7 @@ func (p *streamParser) readFromSocket(buf []byte) (int, error) {
 		p.pendingReadErr = nil
 		return 0, err
 	}
-	return p.streamSocket.ReadAsync(buf, p.onIOComplete)
+	return p.streamSocket.ReadAsync(buf, p.ioCallback)
 }
 
 func (p *streamParser) doReadHeadersComplete(result int, readErr error) error {

@@ -25,12 +25,15 @@ type pendingWrite struct {
 }
 
 type writeQueue struct {
+	// Discarding a buffer can enqueue another write. Allow it only after
+	// the last queue iterator has been released.
+	removingWrites        bool
 	numQueuedCappedFrames int
-	queues                [spdy.Highest + 1]base.CircularDeque[pendingWrite]
+	queues                [spdy.MaximumPriority + 1]base.CircularDeque[pendingWrite]
 }
 
 func (q *writeQueue) isEmpty() bool {
-	for i := spdy.Throttled; i <= spdy.Highest; i++ {
+	for i := spdy.MinimumPriority; i <= spdy.MaximumPriority; i++ {
 		if !q.queues[i].Empty() {
 			return false
 		}
@@ -39,6 +42,9 @@ func (q *writeQueue) isEmpty() bool {
 }
 
 func (q *writeQueue) enqueue(priority spdy.Priority, frameType decoder.FrameType, frameProducer spdy.BufferProducer, stream *Stream) {
+	base.Check(!q.removingWrites, "SpdyWriteQueue mutation during removal")
+	base.Check(priority >= spdy.MinimumPriority, "invalid write priority")
+	base.Check(priority <= spdy.MaximumPriority, "invalid write priority")
 	q.queues[priority].PushBack(pendingWrite{frameType: frameType, frameProducer: frameProducer, stream: stream})
 	if isSpdyFrameTypeWriteCapped(frameType) {
 		q.numQueuedCappedFrames++
@@ -46,7 +52,8 @@ func (q *writeQueue) enqueue(priority spdy.Priority, frameType decoder.FrameType
 }
 
 func (q *writeQueue) dequeue() (pendingWrite, bool) {
-	for i := spdy.Highest; i >= spdy.Throttled; i-- {
+	base.Check(!q.removingWrites, "SpdyWriteQueue mutation during removal")
+	for i := spdy.MaximumPriority; i >= spdy.MinimumPriority; i-- {
 		if !q.queues[i].Empty() {
 			pendingWrite := q.queues[i].Front()
 			q.queues[i].PopFront()
@@ -60,7 +67,11 @@ func (q *writeQueue) dequeue() (pendingWrite, bool) {
 }
 
 func (q *writeQueue) removePendingWritesForStream(stream *Stream) {
+	base.Check(!q.removingWrites, "SpdyWriteQueue mutation during removal")
+	q.removingWrites = true
 	priority := stream.priority
+	base.Check(priority >= spdy.MinimumPriority, "invalid write priority")
+	base.Check(priority <= spdy.MaximumPriority, "invalid write priority")
 	var erasedBufferProducers []spdy.BufferProducer
 	queue := &q.queues[priority]
 	for i := 0; i < queue.Size(); {
@@ -75,12 +86,15 @@ func (q *writeQueue) removePendingWritesForStream(stream *Stream) {
 			i++
 		}
 	}
+	q.removingWrites = false
 	discardErasedBufferProducers(erasedBufferProducers)
 }
 
 func (q *writeQueue) removePendingWritesForStreamsAfter(lastGoodStreamID uint32) {
+	base.Check(!q.removingWrites, "SpdyWriteQueue mutation during removal")
+	q.removingWrites = true
 	var erasedBufferProducers []spdy.BufferProducer
-	for i := spdy.Throttled; i <= spdy.Highest; i++ {
+	for i := spdy.MinimumPriority; i <= spdy.MaximumPriority; i++ {
 		queue := &q.queues[i]
 		for j := 0; j < queue.Size(); {
 			w := queue.At(j)
@@ -95,10 +109,12 @@ func (q *writeQueue) removePendingWritesForStreamsAfter(lastGoodStreamID uint32)
 			}
 		}
 	}
+	q.removingWrites = false
 	discardErasedBufferProducers(erasedBufferProducers)
 }
 
 func (q *writeQueue) changePriorityOfWritesForStream(stream *Stream, oldPriority, newPriority spdy.Priority) {
+	base.Check(!q.removingWrites, "SpdyWriteQueue mutation during removal")
 	oldQueue := &q.queues[oldPriority]
 	newQueue := &q.queues[newPriority]
 	for i := 0; i < oldQueue.Size(); {
@@ -113,14 +129,17 @@ func (q *writeQueue) changePriorityOfWritesForStream(stream *Stream, oldPriority
 }
 
 func (q *writeQueue) clear() {
+	base.Check(!q.removingWrites, "SpdyWriteQueue mutation during removal")
+	q.removingWrites = true
 	var erasedBufferProducers []spdy.BufferProducer
-	for i := spdy.Throttled; i <= spdy.Highest; i++ {
+	for i := spdy.MinimumPriority; i <= spdy.MaximumPriority; i++ {
 		for j := 0; j < q.queues[i].Size(); j++ {
 			pendingWrite := q.queues[i].At(j)
 			erasedBufferProducers = append(erasedBufferProducers, pendingWrite.frameProducer)
 		}
 		q.queues[i].Clear()
 	}
+	q.removingWrites = false
 	q.numQueuedCappedFrames = 0
 	discardErasedBufferProducers(erasedBufferProducers)
 }

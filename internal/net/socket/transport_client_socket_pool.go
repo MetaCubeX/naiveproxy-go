@@ -88,7 +88,9 @@ func (p *Pool) requestSocket(id GroupID, request *Request) error {
 	}
 	p.cleanupIdleSockets(false)
 	rv := p.requestSocketInternal(id, request)
-	if rv == base.ERR_IO_PENDING {
+	if rv != base.ERR_IO_PENDING {
+		chromium.Check(!request.handle.initialized, "socket handle already initialized")
+	} else {
 		g := p.getOrCreateGroup(id)
 		request.handle.group = g
 		g.insertUnboundRequest(request)
@@ -96,9 +98,10 @@ func (p *Pool) requestSocket(id GroupID, request *Request) error {
 	return rv
 }
 
-// No preconnect requests or layered socket pools are registered. A host
-// job is always asynchronous. An idle match completes synchronously.
+// No preconnect requests or layered socket pools are registered.
+// A reused session can complete Connect without posting another task.
 func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
+	handle := request.handle
 	p.updateExpandabilityBeforeAllocation()
 	_, g := p.findGroup(id)
 	if g != nil {
@@ -114,7 +117,8 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
 			return base.ERR_IO_PENDING
 		}
 		for p.idleSocketCount > 0 {
-			if !p.closeOneIdleSocketExceptInGroup(g) {
+			closed := p.closeOneIdleSocketExceptInGroup(g)
+			if !closed {
 				break
 			}
 			p.updateExpandabilityBeforeAllocation()
@@ -128,13 +132,24 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
 	}
 	g = p.getOrCreateGroup(id)
 	connectJob := p.createConnectJob(request, g)
-	connectJob.connect()
-	if g.isEmpty() {
-		g.startBackupJobTimer()
+	rv := connectJob.Connect(connectJob.connectInternal)
+	if rv == base.ERR_IO_PENDING {
+		if g.isEmpty() {
+			g.startBackupJobTimer()
+		}
+		g.addJob(connectJob)
+		p.connectingSocketCount++
+		return rv
 	}
-	g.addJob(connectJob)
-	p.connectingSocketCount++
-	return base.ERR_IO_PENDING
+
+	socket := connectJob.PassSocket()
+	if socket != nil {
+		p.handOutSocket(socket, handle, g)
+	}
+	if g.isEmpty() {
+		p.removeGroup(g)
+	}
+	return rv
 }
 
 // Every socket here has sent a CONNECT or preamble. There is no unused
@@ -229,9 +244,7 @@ func (p *Pool) getOrCreateGroup(id GroupID) *group {
 
 func (p *Pool) removeGroup(g *group) {
 	i, found := p.findGroup(g.id)
-	if found != g {
-		panic("socket group not in pool")
-	}
+	chromium.Check(found == g, "socket group not in pool")
 	p.removeGroupAt(i)
 }
 
@@ -245,13 +258,9 @@ func (p *Pool) removeGroupAt(i int) int {
 }
 
 func (p *Pool) releaseSocket(g *group, socket StreamSocket, disconnect bool) {
-	if p.handedOutSocketCount <= 0 {
-		panic("no socket handed out by pool")
-	}
+	chromium.Check(p.handedOutSocketCount > 0, "no socket handed out by pool")
 	p.handedOutSocketCount--
-	if g.activeSocketCount <= 0 {
-		panic("no active socket in group")
-	}
+	chromium.Check(g.activeSocketCount > 0, "no active socket in group")
 	g.activeSocketCount--
 	p.updateExpandabilityAfterRelease()
 	canReuseSocket := !disconnect && !p.closed && socket.IsConnectedAndIdle()
@@ -290,7 +299,8 @@ func (p *Pool) findTopStalledGroup() *group {
 			continue
 		}
 		if currGroup.canUseAdditionalSocketSlot(p.maxSocketsPerGroup) {
-			if topGroup == nil || currGroup.topPendingPriority() > topGroup.topPendingPriority() {
+			hasHigherPriority := topGroup == nil || currGroup.topPendingPriority() > topGroup.topPendingPriority()
+			if hasHigherPriority {
 				topGroup = currGroup
 			}
 		}
@@ -310,8 +320,8 @@ func (p *Pool) flushWithError(err error) {
 func (p *Pool) removeConnectJob(job *poolConnectJob, g *group) {
 	p.connectingSocketCount--
 	ownedJob := g.removeUnboundJob(job)
-	ownedJob.delegate = nil
-	ownedJob.cancel()
+	ownedJob.Delegate = nil
+	ownedJob.cancelJob()
 }
 
 func (p *Pool) onAvailableSocketSlot(g *group) {
@@ -404,25 +414,21 @@ func (p *Pool) onConnectJobComplete(g *group, result error, job *poolConnectJob)
 }
 
 func (p *Pool) invokeUserCallbackLater(handle *ClientSocketHandle, rv error) {
-	if p.pendingCallbackMap[handle] != nil {
-		panic("socket handle already awaiting completion")
-	}
+	chromium.Check(p.pendingCallbackMap[handle] == nil, "socket handle already awaiting completion")
 	pending := &callbackResultPair{handle: handle, result: rv}
 	p.pendingCallbackMap[handle] = pending
-	p.postUserCallback(pending)
+	p.runner.PostTask(func() { p.invokeUserCallback(pending) })
 }
 
 // A canceled handle can be initialized again before its posted task runs.
 // Match both the handle and the specific task that was posted.
-func (p *Pool) invokeUserCallback(pending *callbackResultPair) func(error) {
+func (p *Pool) invokeUserCallback(pending *callbackResultPair) {
 	handle := pending.handle
 	if p.pendingCallbackMap[handle] != pending {
-		return nil
+		return
 	}
-	if handle.initialized {
-		panic("socket handle already initialized")
-	}
+	chromium.Check(!handle.initialized, "socket handle already initialized")
 	result := pending.result
 	delete(p.pendingCallbackMap, handle)
-	return handle.onIOComplete(result)
+	handle.onIOComplete(result)
 }

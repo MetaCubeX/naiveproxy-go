@@ -1,4 +1,4 @@
-// Copyright 2018 The Abseil Authors.
+// Copyright 2017-2018 The Abseil Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,6 +13,7 @@
 // limitations under the License.
 //
 // Go translation of third_party/abseil-cpp/absl/strings/charconv.cc
+// and the absl/numeric/int128.h operations used by the decimal conversion
 // in NaiveProxy v154.0.8037.49-5.
 
 package common
@@ -63,12 +64,33 @@ type calculatedFloat struct {
 	exponent int
 }
 
-// Abseil uses uint128. Keep its high and low words separate.
-func bitWidth(high, low uint64) int {
-	if high == 0 {
-		return bits.Len64(low)
+// The Abseil decimal parser and formatter only multiply 64-bit factors,
+// add a single word, and shift the product by less than one word.
+type uint128 struct {
+	high, low uint64
+}
+
+func multiply64(a, b uint64) uint128 {
+	high, low := bits.Mul64(a, b)
+	return uint128{high, low}
+}
+
+func (v *uint128) add64(word uint64) {
+	var carry uint64
+	v.low, carry = bits.Add64(v.low, word, 0)
+	v.high += carry
+}
+
+func (v *uint128) shiftRight(amount int) {
+	v.low = v.low>>amount | v.high<<(64-amount)
+	v.high >>= amount
+}
+
+func bitWidth(value uint128) int {
+	if value.high == 0 {
+		return bits.Len64(value.low)
 	}
-	return 128 - bits.LeadingZeros64(high)
+	return 128 - bits.LeadingZeros64(value.high)
 }
 
 func normalizedShiftSize(mantissaWidth, binaryExponent int) int {
@@ -80,11 +102,10 @@ func normalizedShiftSize(mantissaWidth, binaryExponent int) int {
 	return normalShift
 }
 
-func truncateToBitWidth(width int, high, low *uint64) int {
-	currentBitWidth := bitWidth(*high, *low)
+func truncateToBitWidth(width int, value *uint128) int {
+	currentBitWidth := bitWidth(*value)
 	shift := currentBitWidth - width
-	*low = *low>>shift | *high<<(64-shift)
-	*high = 0
+	value.shiftRight(shift)
 	return shift
 }
 
@@ -96,40 +117,40 @@ func handleEdgeCase(input parsedFloat, value *float64) bool {
 	return false
 }
 
-func encodeResult(calculated calculatedFloat) float64 {
+func encodeResult(calculated calculatedFloat, value *float64) {
 	// The nonzero input is within the structured decimal bounds.
-	return makeDouble(calculated.mantissa, calculated.exponent)
+	*value = makeDouble(calculated.mantissa, calculated.exponent)
 }
 
 // The decimal mantissa has at most 50 bits. After multiplication by
 // the normalized power of ten every shift is positive and less than 64.
-func shiftRightAndRound(high, low uint64, shift int, inputExact bool, outputExact *bool) uint64 {
+func shiftRightAndRound(value uint128, shift int, inputExact bool, outputExact *bool) uint64 {
 	*outputExact = true
 	shiftMask := uint64(1)<<shift - 1
 	halfwayPoint := uint64(1) << (shift - 1)
-	shiftedBits := low & shiftMask
-	value := low>>shift | high<<(64-shift)
+	shiftedBits := value.low & shiftMask
+	value.shiftRight(shift)
 	if shiftedBits > halfwayPoint {
-		return value + 1
+		return value.low + 1
 	}
 	if shiftedBits == halfwayPoint {
-		if value&1 == 1 || !inputExact {
-			value++
+		if value.low&1 == 1 || !inputExact {
+			value.low++
 		}
-		return value
+		return value.low
 	}
 	if !inputExact && shiftedBits == halfwayPoint-1 {
 		*outputExact = false
 	}
-	return value
+	return value.low
 }
 
 // MustRoundUp specializes BigUnsigned for the decimal path. Both sides of the
 // midpoint comparison fit in uint64 since 2^54 * 5^3 < 2^64.
-func mustRoundUp(guessMantissa uint64, guessExponent int, decimal parsedFloat) bool {
+func mustRoundUp(guessMantissa uint64, guessExponent int, parsedDecimal parsedFloat) bool {
 	// BigUnsigned::ReadFloatMantissa takes the already exact mantissa
 	// and returns the parsed exponent when subrange_begin is null.
-	exactMantissa, exactExponent := decimal.mantissa, decimal.exponent
+	exactMantissa, exactExponent := parsedDecimal.mantissa, parsedDecimal.exponent
 	guessMantissa = guessMantissa*2 + 1
 	guessExponent--
 	lhs := exactMantissa
@@ -158,25 +179,25 @@ func calculatedFloatFromRawValues(mantissa uint64, exponent int) calculatedFloat
 	return calculatedFloat{mantissa, exponent}
 }
 
-func calculateFromParsedDecimal(decimal parsedFloat) calculatedFloat {
-	high, low := bits.Mul64(decimal.mantissa, power10Mantissa(decimal.exponent))
-	binaryExponent := power10Exponent(decimal.exponent)
+func calculateFromParsedDecimal(parsedDecimal parsedFloat) calculatedFloat {
+	wideBinaryMantissa := multiply64(parsedDecimal.mantissa, power10Mantissa(parsedDecimal.exponent))
+	binaryExponent := power10Exponent(parsedDecimal.exponent)
 	var mantissaExact bool
 	var mantissaWidth int
-	if !power10Exact(decimal.exponent) {
+	if !power10Exact(parsedDecimal.exponent) {
 		mantissaWidth = 63
 		mantissaExact = false
-		binaryExponent += truncateToBitWidth(mantissaWidth, &high, &low)
+		binaryExponent += truncateToBitWidth(mantissaWidth, &wideBinaryMantissa)
 	} else {
-		mantissaWidth = bitWidth(high, low)
+		mantissaWidth = bitWidth(wideBinaryMantissa)
 		mantissaExact = true
 	}
 	shift := normalizedShiftSize(mantissaWidth, binaryExponent)
 	var resultExact bool
 	binaryExponent += shift
-	binaryMantissa := shiftRightAndRound(high, low, shift, mantissaExact, &resultExact)
+	binaryMantissa := shiftRightAndRound(wideBinaryMantissa, shift, mantissaExact, &resultExact)
 	if !resultExact {
-		if mustRoundUp(binaryMantissa, binaryExponent, decimal) {
+		if mustRoundUp(binaryMantissa, binaryExponent, parsedDecimal) {
 			binaryMantissa++
 		}
 	}
@@ -192,22 +213,19 @@ func eiselLemire(input parsedFloat, value *float64) bool {
 	man <<= clz
 	retExp2 := uint64((217706 * exp10 >> 16) + 64 + exponentBias - clz)
 
-	xHigh, xLow := bits.Mul64(man, power10MantissaHighTable[exp10-power10TableMinInclusive])
+	x := multiply64(man, power10MantissaHighTable[exp10-power10TableMinInclusive])
 	const high64Mask = eiselLemireMask
-	if xHigh&high64Mask == high64Mask && man > math.MaxUint64-xLow {
-		yHigh, yLow := bits.Mul64(man, power10MantissaLowTable[exp10-power10TableMinInclusive])
-		// x += Uint128High64(y), including carry into the high word.
-		var carry uint64
-		xLow, carry = bits.Add64(xLow, yHigh, 0)
-		xHigh += carry
-		if xHigh&high64Mask == high64Mask && xLow+1 == 0 && man > math.MaxUint64-yLow {
+	if x.high&high64Mask == high64Mask && man > math.MaxUint64-x.low {
+		y := multiply64(man, power10MantissaLowTable[exp10-power10TableMinInclusive])
+		x.add64(y.high)
+		if x.high&high64Mask == high64Mask && x.low+1 == 0 && man > math.MaxUint64-y.low {
 			return false
 		}
 	}
-	msb := xHigh >> 63
-	retMan := xHigh >> (msb + eiselLemireShift)
+	msb := x.high >> 63
+	retMan := x.high >> (msb + eiselLemireShift)
 	retExp2 -= 1 ^ msb
-	if xLow == 0 && xHigh&high64Mask == 0 && retMan&3 == 1 {
+	if x.low == 0 && x.high&high64Mask == 0 && retMan&3 == 1 {
 		return false
 	}
 	retMan += retMan & 1
@@ -248,6 +266,6 @@ func fromCharsImpl(input string, value *float64) int {
 		return result
 	}
 	calculated := calculateFromParsedDecimal(decimalParse)
-	*value = encodeResult(calculated)
+	encodeResult(calculated, value)
 	return result
 }

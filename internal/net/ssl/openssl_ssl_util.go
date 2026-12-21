@@ -69,18 +69,22 @@ func mapOpenSSLErrorSSL(reason bssl.Reason, err error) base.NetError {
 // The second result is the SSL reason in OpenSSLErrorInfo, or zero if the
 // error is a retry, a net error, or a host transport failure.
 func mapOpenSSLErrorWithDetails(err error) (base.NetError, bssl.Reason) {
+	switch {
+	case err == nil:
+		return base.OK, 0
+	case err == bssl.ErrWantRead || err == bssl.ErrWantWrite:
+		return base.ERR_IO_PENDING, 0
+	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed):
+		return base.ERR_ABORTED, 0
+	case errors.Is(err, bssl.ErrEarlyDataRejected):
+		return base.ERR_EARLY_DATA_REJECTED, 0
+	}
+
+	// Only walk the error chain after dispatching SSL_get_error results.
 	var code base.NetError
 	var alert *bssl.AlertError
 	var reason bssl.Reason
 	switch {
-	case err == nil:
-		return base.OK, 0
-	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed):
-		return base.ERR_ABORTED, 0
-	case err == bssl.ErrWantRead || err == bssl.ErrWantWrite:
-		return base.ERR_IO_PENDING, 0
-	case errors.Is(err, bssl.ErrEarlyDataRejected):
-		return base.ERR_EARLY_DATA_REJECTED, 0
 	case errors.As(err, &code):
 		// Includes the net error saved by the certificate verifier.
 		return code, 0

@@ -4,7 +4,23 @@
 
 package ssl
 
-// The outbound only consumes connection_status from SSLInfo.
+import "github.com/metacubex/naiveproxy-go/internal/net/cert"
+
+type HandshakeType uint8
+
+const (
+	HandshakeUnknown HandshakeType = iota
+	HandshakeResume
+	HandshakeFull
+)
+
+// Info retains the peer's original chain separately from the verifier's
+// selected chain. Both refer to immutable certificate buffers.
 type Info struct {
-	ConnectionStatus int
+	Cert, UnverifiedCert *cert.X509Certificate
+	CertStatus           cert.CertStatus
+	ConnectionStatus     int
+	IsIssuedByKnownRoot  bool
+	EncryptedClientHello bool
+	HandshakeType        HandshakeType
 }

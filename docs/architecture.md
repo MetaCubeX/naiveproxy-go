@@ -25,7 +25,9 @@ proxy, including its protocol state, authentication and trust policy.
    or [QUIC job](../internal/net/http3/quic_session_pool_direct_job.go)
    asks the [host](../transport.go) for one proxy endpoint. It contains an IP
    address, port and optional [ECH configuration](protocols/tls.md#ech).
-   Only the proxy address reaches the host dialer.
+   The [TCP](../internal/net/socket/tcp_connect_job_io.go) and
+   [QUIC](../internal/net/http3/quic_session_pool_io.go) workers dial only
+   that endpoint and return the result to the client's network sequence.
 5. **Set up the tunnel.** The [delegate](../internal/net/tools/naive/naive_proxy_delegate.go)
    supplies request headers and records the negotiated padding. The
    [relay](../internal/net/tools/naive/naive_connection.go) moves bytes

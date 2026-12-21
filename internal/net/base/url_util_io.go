@@ -27,7 +27,7 @@ func EscapeProxyUserInfo(s string) string {
 		if isHostCharAlphanumeric(c) || c >= 'A' && c <= 'Z' || strings.IndexByte("$&+-._~", c) >= 0 {
 			out = append(out, c)
 		} else {
-			out = url.AppendEscapedChar(out, c)
+			url.AppendEscapedChar(c, &out)
 		}
 	}
 	return string(out)

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -25,7 +26,7 @@ func TestSessionClockEdges(t *testing.T) {
 	c := testClientConnection(&testOptions{Now: func() time.Time { return time.Unix(-1, 999999999) }}, nil, nil)
 	c.version = TLS13
 	c.hs.getNewSession()
-	if !c.now().Equal(time.Unix(0, 0)) || c.hs.newSession.Time() != 0 {
+	if !c.ctx.getCurrentTime().Equal(time.Unix(0, 0)) || c.hs.newSession.Time() != 0 {
 		t.Fatal("negative clock")
 	}
 	s := testPSK()
@@ -41,11 +42,15 @@ func TestSessionClockEdges(t *testing.T) {
 
 func TestSessionClockPrecision(t *testing.T) {
 	c := testClientConnection(&testOptions{Now: func() time.Time { return time.Unix(123, 456789999) }}, nil, nil)
-	if got := c.now(); got != time.Unix(123, 456789000) {
+	if got := c.ctx.getCurrentTime(); got != time.Unix(123, 456789000) {
 		t.Errorf("timeval callback returned %v", got)
 	}
 	c.ctx.Now = nil
-	if got := c.now(); got != got.Truncate(time.Microsecond) {
+	precision := time.Microsecond
+	if runtime.GOOS == "windows" {
+		precision = time.Millisecond
+	}
+	if got := c.ctx.getCurrentTime(); got != got.Truncate(precision) {
 		t.Errorf("system clock returned %v", got)
 	}
 }
@@ -309,7 +314,7 @@ func TestNewSessionTicket(t *testing.T) {
 			expectAlert(t, err, tc.alert)
 		})
 	}
-	c.writeShutdown.Store(shutdownError)
+	c.writeShutdown = shutdownError
 	if err := c.processNewSessionTicket(messageForTest(mtNewSessionTicket, 1)); err != nil {
 		t.Fatalf("parsed ticket after close: %v", err)
 	}
@@ -658,7 +663,7 @@ func TestSetSessionBeforeHandshakeOnly(t *testing.T) {
 			case "started":
 				c.hs.state = stateReadServerHello
 			case "complete":
-				c.handshakeComplete.Store(true)
+				c.initialHandshakeComplete = true
 			case "released":
 				c.hs = nil
 			}
@@ -936,7 +941,7 @@ func TestQUICCallbackAlertOwnership(t *testing.T) {
 	if err := q.Start(context.Background()); !errors.Is(err, cause) || !errors.Is(err, SSL_R_CERTIFICATE_VERIFY_FAILED) {
 		t.Fatalf("early verification error = %v", err)
 	}
-	if len(rec.alerts) != 0 || q.writeShutdown.Load() != shutdownNone {
+	if len(rec.alerts) != 0 || q.writeShutdown != shutdownNone {
 		t.Fatalf("early verification sent %v", rec.alerts)
 	}
 }

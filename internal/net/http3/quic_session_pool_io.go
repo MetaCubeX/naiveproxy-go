@@ -33,6 +33,26 @@ func (s *SessionPool) cancelAndWaitForJobs() {
 	}
 }
 
+// Request shutdown for all sessions on the network sequence before
+// waiting on any host socket. Neither wait may run on that sequence.
+func (s *SessionPool) closeAllSessionsAndWait(netError error, quicError uint32) {
+	var sessions []*Session
+	s.Runner.Call(func() { sessions = s.closeAllSessions(netError, quicError) })
+	for _, session := range sessions {
+		<-session.done
+		<-session.conn.Done()
+	}
+}
+
+// Host dialing may block. As with ConnectAsync, deliver even an immediate
+// error on the owning sequence after CreateSessionAsync has returned.
+func (s *SessionPool) connectAndConfigureSocket(ctx context.Context, callback func(net.Conn, error), addr netip.AddrPort) {
+	go func() {
+		udp, rv := s.configureSocket(ctx, addr)
+		s.Runner.PostTask(func() { callback(udp, rv) })
+	}()
+}
+
 // QuicSessionPool::ConfigureSocket. The host dialer creates and connects
 // the socket, including any platform socket options. net.Conn provides no
 // socket tags, DF, ECN or buffer-size controls.
@@ -58,12 +78,12 @@ func (s *SessionPool) configureSocket(ctx context.Context, addr netip.AddrPort) 
 
 // The job, not its first waiter, owns the resolver and dialer context.
 // Both host operations return a final result and never schedule callbacks.
-func (j *directJob) startResolveHost(ctx context.Context) error {
+func (j *directJob) startResolveHost() error {
 	if j.key.Destination.Host == "" {
 		return base.ERR_NAME_NOT_RESOLVED
 	}
-	dial, cancel := context.WithCancel(socket.JobValues{Context: ctx})
-	j.cancel = cancel
+	dial, cancel := context.WithCancel(socket.JobValues{Context: j.ctx})
+	j.ctx, j.cancel = dial, cancel
 	j.done = make(chan struct{})
 	go func() {
 		endpoint, rv := j.pool.network.Resolve(dial)
@@ -72,7 +92,7 @@ func (j *directJob) startResolveHost(ctx context.Context) error {
 		}
 		j.pool.Runner.PostTask(func() {
 			j.endpoint = endpoint
-			j.onResolveHostComplete(dial, rv)
+			j.onResolveHostComplete(rv)
 		})
 	}()
 	return base.ERR_IO_PENDING

@@ -21,6 +21,16 @@ func OIDToString(oid der.Input) string {
 	return text
 }
 
+// The same parse_name.h identifiers are used by Chromium's CertPrincipal.
+const (
+	TypeCommonNameOID           = kTypeCommonNameOid
+	TypeLocalityNameOID         = kTypeLocalityNameOid
+	TypeStateOrProvinceNameOID  = kTypeStateOrProvinceNameOid
+	TypeCountryNameOID          = kTypeCountryNameOid
+	TypeOrganizationNameOID     = kTypeOrganizationNameOid
+	TypeOrganizationUnitNameOID = kTypeOrganizationUnitNameOid
+)
+
 type PrintableStringHandling int
 
 const (

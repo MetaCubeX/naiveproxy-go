@@ -82,9 +82,7 @@ func (g *group) addJob(job *poolConnectJob) {
 
 func (g *group) removeUnboundJob(job *poolConnectJob) *poolConnectJob {
 	it := findJob(&g.jobs, job)
-	if it == nil {
-		panic("connect job not in group")
-	}
+	chromium.Check(it != nil, "connect job not in group")
 	it2 := findJob(&g.unassignedJobs, job)
 	if it2 != nil {
 		g.unassignedJobs.Remove(it2)
@@ -102,9 +100,7 @@ func (g *group) removeUnboundJob(job *poolConnectJob) *poolConnectJob {
 }
 
 func (g *group) onBackupJobTimerFired() {
-	if g.jobs.Len() == 0 {
-		panic("backup timer fired without a pending connect job")
-	}
+	chromium.Check(g.jobs.Len() != 0, "backup timer fired without a pending connect job")
 	state, established := g.jobs.Front().Value.(*poolConnectJob).state.snapshot()
 	if established {
 		return
@@ -121,7 +117,11 @@ func (g *group) onBackupJobTimerFired() {
 	backupJob := p.createConnectJob(request, g)
 	g.addJob(backupJob)
 	p.connectingSocketCount++
-	backupJob.connect()
+	rv := backupJob.Connect(backupJob.connectInternal)
+	if rv != base.ERR_IO_PENDING {
+		p.onConnectJobComplete(g, rv, backupJob)
+		p.closeRetiredSockets()
+	}
 }
 
 func (g *group) removeAllUnboundJobs() {
@@ -133,8 +133,8 @@ func (g *group) removeAllUnboundJobs() {
 	g.unassignedJobs.Init()
 	for it := g.jobs.Front(); it != nil; it = it.Next() {
 		job := it.Value.(*poolConnectJob)
-		job.delegate = nil
-		job.cancel()
+		job.Delegate = nil
+		job.cancelJob()
 	}
 	g.jobs.Init()
 	g.stopBackupJobTimer()

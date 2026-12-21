@@ -17,7 +17,7 @@ type coalescedPacket struct {
 
 	minimum int
 	buffer  []byte
-	// The Go writer receives a completed datagram after the session lock is released.
+	// The socket writer receives a complete datagram.
 	// Keep its sealed slice here when the handshake has ended and no coalescing is needed.
 	direct []byte
 }
@@ -30,8 +30,8 @@ func (c *coalescedPacket) packetLengthLimit(creator *packetCreator, level encryp
 	if remaining >= c.minimum || level == initial || level == handshake {
 		return remaining, true
 	}
-	header := creator.fillPacketHeader(level, creator.packetNumberLength)
-	if creator.framer.getMaxPlaintextSize(remaining) < header.getPacketHeaderSize()+minPlaintextPacketSize(creator.packetNumberLength) {
+	headerSize := creator.packetHeaderSize(level, creator.packetNumberLength)
+	if creator.framer.getMaxPlaintextSize(remaining) < headerSize+minPlaintextPacketSize(creator.packetNumberLength) {
 		return 0, false
 	}
 	return int(c.limit), true
@@ -85,7 +85,7 @@ func (c *coalescedPacket) maybeCoalescePacket(packet *packetBuilder, currentMaxP
 	c.length += uint16(len(encrypted))
 	c.transmissionTypes[level] = packet.transmissionType
 	// SetSoftMaxPacketLength runs before changing encryption level.
-	c.minimum = packet.header.getPacketHeaderSize() + authTagSize + minPlaintextPacketSize(packet.header.packetNumberLength)
+	c.minimum = packet.headerSize + authTagSize + minPlaintextPacketSize(packet.packetNumberLength)
 	if level == initial {
 		c.initialPacket = copySerializedPacket(packet)
 		return true

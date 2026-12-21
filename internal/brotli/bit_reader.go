@@ -6,7 +6,10 @@ package brotli
 
 import "encoding/binary"
 
-const fastInputSlack = 28
+const (
+	shortFillBitWindowRead = 4 // sizeof(brotli_reg_t) >> 1 on the 64-bit path
+	fastInputSlack         = 28
+)
 
 type bitReader struct {
 	val     uint64
@@ -19,7 +22,8 @@ type bitReader struct {
 type bitReaderState struct {
 	val    uint64
 	bitPos int
-	input  []byte // next_in and avail_in
+	in     []byte
+	nextIn int
 }
 
 func bitMask(n int) uint64 {
@@ -47,23 +51,31 @@ func (br *bitReader) getAvailIn() int {
 }
 
 func (br *bitReader) saveState() bitReaderState {
-	return bitReaderState{br.val, br.bitPos, br.in[br.nextIn:]}
+	// Keep the input base. Unload can return prefetched bytes from before
+	// the saved next_in when a read transaction is rolled back.
+	return bitReaderState{
+		val:    br.val,
+		bitPos: br.bitPos,
+		in:     br.in,
+		nextIn: br.nextIn,
+	}
 }
 
-func (br *bitReader) setInput(input []byte) {
+func (br *bitReader) setInput(input []byte, nextIn int) {
 	br.in = input
-	br.nextIn = 0
-	if len(input) > fastInputSlack-1 {
-		br.guardIn = len(input) - (fastInputSlack - 1)
+	br.nextIn = nextIn
+	availIn := len(input) - nextIn
+	if availIn > fastInputSlack-1 {
+		br.guardIn = nextIn + (availIn - (fastInputSlack - 1))
 	} else {
-		br.guardIn = 0
+		br.guardIn = nextIn
 	}
 }
 
 func (br *bitReader) restoreState(state bitReaderState) {
 	br.val = state.val
 	br.bitPos = state.bitPos
-	br.setInput(state.input)
+	br.setInput(state.in, state.nextIn)
 }
 
 func (br *bitReader) getAvailableBits() int {
@@ -83,10 +95,13 @@ func (br *bitReader) checkInputAmount() bool {
 	return br.nextIn < br.guardIn
 }
 
+// BrotliBitReaderLoadBits uses its count argument only in a debug check.
 func loadBits(val, newBits uint64, offset int) uint64 {
 	return val | (newBits << offset)
 }
 
+// The fast unaligned 64-bit path uses the two wider loads only for
+// constant widths. readBits24 and readBits32 select the short load.
 func (br *bitReader) fillBitWindow(nBits int) {
 	bitPos := br.bitPos
 	if nBits <= 8 {
@@ -104,7 +119,7 @@ func (br *bitReader) fillBitWindow(nBits int) {
 	} else if bitPos <= 32 {
 		br.val = loadBits(br.val, uint64(binary.LittleEndian.Uint32(br.in[br.nextIn:])), bitPos)
 		br.bitPos = bitPos + 32
-		br.nextIn += 4
+		br.nextIn += shortFillBitWindowRead
 	}
 }
 
@@ -171,8 +186,7 @@ func (br *bitReader) takeBits(nBits int) int {
 	return int(val)
 }
 
-// BROTLI_IS_CONSTANT is false for the widths in the command, block and
-// distance tables. Both reads use the 32-bit fill on a 64-bit accumulator.
+// Command, block and distance widths are read from tables.
 func (br *bitReader) readBits24(nBits int) int {
 	br.fillBitWindow(32)
 	return br.takeBits(nBits)

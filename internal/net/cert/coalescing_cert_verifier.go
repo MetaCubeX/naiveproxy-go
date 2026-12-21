@@ -26,9 +26,8 @@ func (n *requestLink) removeFromList() {
 }
 
 func (n *requestLink) insertBefore(e *requestLink) {
-	if n.previous != nil || n.next != nil {
-		panic("verification request is already attached")
-	}
+	chromium.Check(n.previous == nil, "verification request is already attached")
+	chromium.Check(n.next == nil, "verification request is already attached")
 	n.next = e
 	n.previous = e.previous
 	e.previous.next = n

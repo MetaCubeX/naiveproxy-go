@@ -126,15 +126,18 @@ func (q *quicFramer) processPacketInternal(packet []byte) (bool, error) {
 		return false, q.raiseError(qPacketWrongVersion)
 	}
 
+	var rv bool
+	var err error
 	if header.longPacketType == retryPacket {
-		return q.processRetryPacket(&reader, &header)
+		rv, err = q.processRetryPacket(&reader, &header)
 	} else if len(packet) <= maxIncomingPacketSize {
 		var buffer [maxIncomingPacketSize]byte
-		return q.processIETFDataPacket(&reader, &header, packet, buffer[:])
+		rv, err = q.processIETFDataPacket(&reader, &header, packet, buffer[:])
 	} else {
 		largeBuffer := make([]byte, len(packet))
-		return q.processIETFDataPacket(&reader, &header, packet, largeBuffer)
+		rv, err = q.processIETFDataPacket(&reader, &header, packet, largeBuffer)
 	}
+	return rv, err
 }
 
 func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *packetHeader, packet, decryptedBuffer []byte) (bool, error) {
@@ -144,46 +147,51 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 		remaining := encryptedReader.PeekRemainingPayload()
 		if len(remaining) >= len(header.possibleStatelessResetToken) {
 			header.hasPossibleStatelessResetToken = true
-			copy(header.possibleStatelessResetToken[:], remaining[len(remaining)-len(header.possibleStatelessResetToken):])
+			copy(header.possibleStatelessResetToken[:],
+				remaining[len(remaining)-len(header.possibleStatelessResetToken):])
 		}
 	}
 	if !q.maybeProcessIETFLength(encryptedReader, header) {
 		return false, q.raiseError(qInvalidPacketHeader)
 	}
 
-	// This client always uses IETF packet number spaces.
+	// Version negotiation and Retry have already been dispatched. All
+	// data packets on this client use IETF packet number spaces.
+	var associatedData []byte
 	pnSpace := header.getPacketNumberSpace()
 	if pnSpace == spaceCount {
 		return false, q.raiseError(qInvalidPacketHeader)
 	}
 	basePacketNumber := q.largestDecryptedPacketNumbers[pnSpace]
 	var fullPacketNumber uint64
-	expectedDecryptionLevel := header.getEncryptionLevel()
-	var associatedData []byte
 	hpRemovalFailed := false
+	expectedDecryptionLevel := header.getEncryptionLevel()
 	decrypter := q.decrypter[expectedDecryptionLevel]
 	if decrypter == nil {
 		hpRemovalFailed = true
 	} else {
 		var ok bool
-		associatedData, ok = removeHeaderProtection(encryptedReader, header, basePacketNumber, decrypter, &fullPacketNumber, decryptedBuffer)
-		if !ok {
-			hpRemovalFailed = true
-		}
+		associatedData, ok = removeHeaderProtection(encryptedReader, header, basePacketNumber,
+			decrypter, &fullPacketNumber, decryptedBuffer)
+		hpRemovalFailed = !ok
 	}
 	if hpRemovalFailed || !isValidFullPacketNumber(fullPacketNumber, q.version) {
 		if q.isIETFStatelessResetPacket(header) {
 			return true, q.visitor.onAuthenticatedIETFStatelessResetPacket()
 		}
 		if hpRemovalFailed {
-			if err := q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(), expectedDecryptionLevel, decrypter != nil); err != nil {
+			decryptionLevel := header.getEncryptionLevel()
+			hasDecryptionKey := q.decrypter[decryptionLevel] != nil
+			if err := q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(),
+				decryptionLevel, hasDecryptionKey); err != nil {
 				return false, err
 			}
 			missingKey := ""
-			if decrypter == nil {
+			if !hasDecryptionKey {
 				missingKey = " (missing key)"
 			}
-			q.detailedError = fmt.Sprintf("Unable to decrypt %s header protection%s.", expectedDecryptionLevel, missingKey)
+			q.detailedError = fmt.Sprintf("Unable to decrypt %s header protection%s.",
+				decryptionLevel, missingKey)
 			return false, q.raiseError(qDecryptionFailure)
 		}
 		q.detailedError = "packet numbers cannot be 0."
@@ -195,7 +203,9 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 		return false, err
 	}
 	encrypted := encryptedReader.ReadRemainingPayload()
-	decrypted, err := q.decryptPayload(encrypted, associatedData, header, decryptedBuffer[len(associatedData):])
+	var decryptedLevel encryptionLevel
+	decrypted, err := q.decryptPayload(encrypted, associatedData, header,
+		decryptedBuffer[len(associatedData):], &decryptedLevel)
 	if err != nil {
 		return false, err
 	}
@@ -203,10 +213,20 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 		if q.isIETFStatelessResetPacket(header) {
 			return true, q.visitor.onAuthenticatedIETFStatelessResetPacket()
 		}
-		if err := q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(), expectedDecryptionLevel, decrypter != nil); err != nil {
+		decryptionLevel := header.getEncryptionLevel()
+		hasDecryptionKey := q.decrypter[decryptionLevel] != nil
+		if err := q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(),
+			decryptionLevel, hasDecryptionKey); err != nil {
 			return false, err
 		}
-		q.detailedError = fmt.Sprintf("Unable to decrypt %s payload with reconstructed packet number %s (largest decrypted was %s).", expectedDecryptionLevel, packetNumberToString(header.packetNumber), packetNumberToString(basePacketNumber))
+		missingKey := ""
+		if !hasDecryptionKey {
+			missingKey = " (missing key)"
+		}
+		q.detailedError = fmt.Sprintf(
+			"Unable to decrypt %s payload with reconstructed packet number %s (largest decrypted was %s)%s.",
+			decryptionLevel, packetNumberToString(header.packetNumber),
+			packetNumberToString(basePacketNumber), missingKey)
 		return false, q.raiseError(qDecryptionFailure)
 	}
 	if len(packet) > maxIncomingPacketSize {
@@ -214,7 +234,6 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 		return false, q.raiseError(qPacketTooLarge)
 	}
 	reader := newReader(decrypted)
-	decryptedLevel := q.visitor.lastReceivedPacketInfo.decryptedLevel
 	updateMaxPacketNumber(&q.largestDecryptedPacketNumbers[getPacketNumberSpace(decryptedLevel)], header.packetNumber)
 	if !q.visitor.onPacketHeader(header) {
 		return true, nil
@@ -231,7 +250,9 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 }
 
 func (q *quicFramer) isIETFStatelessResetPacket(header *packetHeader) bool {
-	return header.form == ietfShortHeaderPacket && header.hasPossibleStatelessResetToken && q.visitor.isValidStatelessResetToken(header.possibleStatelessResetToken[:])
+	return header.form == ietfShortHeaderPacket &&
+		header.hasPossibleStatelessResetToken &&
+		q.visitor.isValidStatelessResetToken(header.possibleStatelessResetToken[:])
 }
 
 func (q *quicFramer) raiseError(code quicErrorCode) error {

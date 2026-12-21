@@ -68,12 +68,8 @@ func (h *RequestHeaders) Clear() {
 }
 
 func (h *RequestHeaders) SetHeader(key, value string) {
-	if !httputil.IsValidHeaderName(key) {
-		panic("invalid HTTP header name")
-	}
-	if !httputil.IsValidHeaderValue(value) {
-		panic("invalid HTTP header value")
-	}
+	base.Check(httputil.IsValidHeaderName(key), "invalid HTTP header name")
+	base.Check(httputil.IsValidHeaderValue(value), "invalid HTTP header value")
 	h.setHeaderInternal(key, value)
 }
 
@@ -140,9 +136,7 @@ func (h RequestHeaders) ToString() string {
 		pieces = append(pieces, header.Name, colon, header.Value, crNl)
 	}
 	pieces = append(pieces, crNl)
-	if len(pieces) != expectedSize {
-		panic("invalid number of HTTP request header pieces")
-	}
+	base.Check(len(pieces) == expectedSize, "invalid number of HTTP request header pieces")
 	return base.StrCat(pieces)
 }
 

@@ -18,8 +18,11 @@ connection attempt among concurrent requests in a partition. Canceling
 one waiter leaves the other requests in place. The
 [direct job](../../internal/net/http3/quic_session_pool_direct_job.go)
 resolves the proxy and the [session attempt](../../internal/net/http3/quic_session_attempt.go)
-asks the pool to open a connected UDP socket through the host dialer.
-A failed handshake closes the socket.
+calls the pool's `createSessionAsync`. The [dial worker](../../internal/net/http3/quic_session_pool_io.go)
+opens a connected UDP socket through the host dialer. On the network
+sequence, `finishCreateSession` checks the result before
+`createSessionHelper` takes ownership of the socket. A failed handshake
+closes the socket.
 
 A client starts with an empty source connection ID. The pool brings a
 connection into service in three steps.
@@ -29,9 +32,11 @@ connection into service in three steps.
    keepalive and confirmation policy. The [client session](../../internal/quiche/quic/core/quic_chromium_client_session.go)
    initializes the [stream ID manager](../../internal/quiche/quic/core/uber_quic_stream_id_manager.go),
    takes ownership of UDP and creates the [CRYPTO stream](../../internal/quiche/quic/core/quic_crypto_client_stream.go).
-   The [TLS connection](../../internal/quiche/quic/core/tls_client_connection.go)
-   receives its verification and ticket callbacks, groups, key shares
-   and ALPS settings. The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
+   The [TLS connection](../../internal/quiche/quic/core/tls_connection.go)
+   translates encryption levels and passes secrets, handshake data and
+   alerts to the handshaker. The [client connection](../../internal/quiche/quic/core/tls_client_connection.go)
+   installs certificate and ticket callbacks. The handshaker then sets
+   the groups, key shares and ALPS codepoint. The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
    has the socket but has yet to start.
 2. The pool registers the connection in `allSessions` without a reusable
    alias. [HTTP/3 initialization](../../internal/net/http3/quic_chromium_client_session.go)
@@ -140,7 +145,10 @@ ACK-only packets count when deciding whether to append window updates.
 For retransmission, the session checks which frames still need delivery,
 skipping acknowledged or deleted streams. Before the outer flush it can
 add eligible data from higher packet number spaces. This allows a pending
-1-RTT ACK to share a packet with retransmitted STREAM data.
+1-RTT ACK to share a packet with retransmitted STREAM data. The
+[packet creator](../../internal/quiche/quic/core/quic_packet_creator.go)
+retains the transmission type across packet boundaries until the outer
+flusher finishes.
 
 The [HTTP/3 session](../../internal/quiche/quic/core/quic_spdy_session.go)
 flushes the QPACK decoder stream when writing ordinary streams or control

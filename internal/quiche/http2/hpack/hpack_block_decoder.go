@@ -4,21 +4,21 @@
 
 package hpack
 
-type HpackBlockDecoder struct {
-	entryDecoder HpackEntryDecoder
-	listener     HpackEntryDecoderListener
+type HpackBlockDecoder[L HpackEntryDecoderListener] struct {
+	entryDecoder HpackEntryDecoder[L]
+	listener     L
 	beforeEntry  bool
 }
 
-func newHpackBlockDecoder(listener HpackEntryDecoderListener) HpackBlockDecoder {
-	return HpackBlockDecoder{listener: listener, beforeEntry: true}
+func newHpackBlockDecoder[L HpackEntryDecoderListener](listener L) HpackBlockDecoder[L] {
+	return HpackBlockDecoder[L]{listener: listener, beforeEntry: true}
 }
 
-func (d *HpackBlockDecoder) errorCode() HpackDecodingError { return d.entryDecoder.err }
+func (d *HpackBlockDecoder[L]) errorCode() HpackDecodingError { return d.entryDecoder.err }
 
-func (d *HpackBlockDecoder) Reset() { d.beforeEntry = true }
+func (d *HpackBlockDecoder[L]) Reset() { d.beforeEntry = true }
 
-func (d *HpackBlockDecoder) Decode(db *DecodeBuffer) DecodeStatus {
+func (d *HpackBlockDecoder[L]) Decode(db *DecodeBuffer) DecodeStatus {
 	if !d.beforeEntry {
 		status := d.entryDecoder.Resume(db, d.listener)
 		switch status {

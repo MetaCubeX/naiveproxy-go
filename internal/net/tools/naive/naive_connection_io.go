@@ -28,24 +28,6 @@ func (c *connection) Close() error {
 	return nil
 }
 
-// Invalidate outstanding callbacks before disconnecting either endpoint.
-// A blocking host operation can still own a buffer. Drop that reference
-// without returning it to the pool until the host is done with it.
-func (c *connection) finishOnce(f func()) {
-	if c.disconnected {
-		return
-	}
-	c.disconnected = true
-	f()
-	if c.server != nil {
-		c.server.cancelPendingIO()
-	}
-	c.readBuffers = [numDirections]*relayBuffer{}
-	c.writeBuffers = [numDirections]base.DrainableIOBuffer{}
-	c.serverSocketHandle.Disconnect()
-	c.serverSocketHandle.Reset()
-}
-
 // Go can report both a prefix and a terminal error. Never advance
 // a DrainableIOBuffer by an invalid count or retry a stalled Write.
 func writeResult(size, n int, err error) (int, error) {
@@ -66,6 +48,41 @@ func writtenPayload(sent, payloadLen int) int {
 		return payloadLen
 	}
 	return sent
+}
+
+func (c *connection) read(from direction) (int, error) {
+	if err := c.readErrors[from]; err != nil {
+		c.readErrors[from] = nil
+		return 0, err
+	}
+	// The application hands off its queued block. Reuse the server block
+	// only after the preceding Push has released it.
+	if from == clientSide {
+		buf, n, err := c.clientSocket.pull(c.resumeClientPull)
+		c.readBuffers[from] = buf
+		return n, err
+	}
+	if c.readBuffers[from] == nil {
+		c.readBuffers[from] = relayBuffers.Get().(*relayBuffer)
+	}
+	return c.server.Read(c.readBuffers[from][:], c.onServerRead)
+}
+
+func (c *connection) releaseWriteBuffer(from, to direction) {
+	c.writeBuffers[to] = base.DrainableIOBuffer{}
+	if from == clientSide {
+		recycleBuffer(c.readBuffers[from])
+		c.readBuffers[from] = nil
+	}
+}
+
+// CloseWrite drains every accepted application write before FIN.
+// There will be no further Pull in this direction.
+func (c *connection) finishWrite() {
+	c.finPending = true
+	if rv := c.server.transportSocket.CloseWriteAsync(c.onFinishWrite); rv != base.ERR_IO_PENDING {
+		c.onFinishWrite(0, rv)
+	}
 }
 
 func (c *connection) write(to direction, data []byte) (int, error) {

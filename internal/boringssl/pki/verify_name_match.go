@@ -19,41 +19,41 @@ const (
 	enforceASCII
 )
 
-func normalizeDirectoryString(enforcement charsetEnforcement, out *string) bool {
-	buf := []byte(*out)
-	read, write := 0, 0
-	for read < len(buf) && buf[read] == ' ' {
-		read++
+func normalizeDirectoryString(enforcement charsetEnforcement, output *string) bool {
+	buf := []byte(*output)
+	readIter, writeIter := 0, 0
+	for readIter < len(buf) && buf[readIter] == ' ' {
+		readIter++
 	}
-	for ; read < len(buf); read++ {
-		c := buf[read]
-		switch {
-		case c == ' ':
-			if read+1 < len(buf) && buf[read+1] != ' ' {
-				buf[write] = ' '
-				write++
+	for ; readIter < len(buf); readIter++ {
+		c := buf[readIter]
+		if c == ' ' {
+			nextIter := readIter + 1
+			if nextIter < len(buf) && buf[nextIter] != ' ' {
+				buf[writeIter] = ' '
+				writeIter++
 			}
-		case c >= 'A' && c <= 'Z':
-			buf[write] = c + ('a' - 'A')
-			write++
-		default:
+		} else if c >= 'A' && c <= 'Z' {
+			buf[writeIter] = c + ('a' - 'A')
+			writeIter++
+		} else {
 			switch enforcement {
 			case enforcePrintableString:
 				if !((c >= 'a' && c <= 'z') || (c >= '\'' && c <= ':') || c == '=' || c == '?') {
-					*out = string(buf)
+					*output = string(buf)
 					return false
 				}
 			case enforceASCII:
 				if c > 0x7f {
-					*out = string(buf)
+					*output = string(buf)
 					return false
 				}
 			}
-			buf[write] = c
-			write++
+			buf[writeIter] = c
+			writeIter++
 		}
 	}
-	*out = string(buf[:write])
+	*output = string(buf[:writeIter])
 	return true
 }
 

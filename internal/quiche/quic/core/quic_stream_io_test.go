@@ -20,29 +20,33 @@ type testStreamReader struct {
 
 func newTestStreamReader(st *Stream, timeout time.Duration) *testStreamReader {
 	r := &testStreamReader{stream: st, ready: make(chan struct{}, 1), deadline: time.Now().Add(timeout)}
-	st.session.mu.Lock()
-	defer st.session.mu.Unlock()
-	st.onDataAvailable = func() error {
-		select {
-		case r.ready <- struct{}{}:
-		default:
+	st.session.onTestSequence(func() {
+		st.onDataAvailable = func() error {
+			select {
+			case r.ready <- struct{}{}:
+			default:
+			}
+			return nil
 		}
-		return nil
-	}
+	})
 	return r
 }
 
 func (r *testStreamReader) Read(dst []byte) (int, error) {
 	for {
-		data, err := r.stream.PeekRegion(r.offset)
-		if err != nil {
-			return 0, err
-		}
-		if len(data) != 0 {
-			n := copy(dst, data)
-			r.offset += uint64(n)
-			r.stream.MarkConsumed(uint64(n))
-			return n, nil
+		var n int
+		var err error
+		r.stream.session.onTestSequence(func() {
+			var data []byte
+			data, err = r.stream.PeekRegion(r.offset)
+			if err == nil && len(data) != 0 {
+				n = copy(dst, data)
+				r.offset += uint64(n)
+				r.stream.MarkConsumed(uint64(n))
+			}
+		})
+		if err != nil || n != 0 || len(dst) == 0 {
+			return n, err
 		}
 		timer := time.NewTimer(time.Until(r.deadline))
 		select {
@@ -59,8 +63,6 @@ func (r *testStreamReader) Read(dst []byte) (int, error) {
 
 func (st *Stream) CancelRead(code uint64) {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if st.readSideClosed {
 		return
 	}
@@ -74,8 +76,6 @@ func (st *Stream) CancelRead(code uint64) {
 
 func (st *Stream) CancelWrite(code uint64) {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.streamMap[st.id] != st {
 		return
 	}
@@ -83,13 +83,16 @@ func (st *Stream) CancelWrite(code uint64) {
 }
 
 func (st *Stream) WriteErr() error {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := st.writeError(); err != nil {
-		return err
-	}
-	return s.err
+	return testResult(st.session, func() error {
+		if err := st.writeError(); err != nil {
+			return err
+		}
+		return st.session.err
+	})
+}
+
+func (st *Stream) testWrite(data []byte, fin bool) error {
+	return testResult(st.session, func() error { return st.WriteOrBufferData(data, fin) })
 }
 
 func (st *Stream) waitForTestState(ctx context.Context, ready func() bool) error {
@@ -97,10 +100,7 @@ func (st *Stream) waitForTestState(ctx context.Context, ready func() bool) error
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		s.mu.Lock()
-		ok := ready()
-		s.mu.Unlock()
-		if ok {
+		if testResult(s, ready) {
 			return nil
 		}
 		select {

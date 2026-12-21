@@ -4,7 +4,11 @@
 
 package naive
 
-import "math"
+import (
+	"math"
+
+	"github.com/metacubex/naiveproxy-go/internal/base"
+)
 
 type readState uint8
 
@@ -40,9 +44,7 @@ type paddingFramer struct {
 // cursor, and Go copy handles overlapping ranges. The transition through
 // kPadding for zero padding is made on the next nonempty input.
 func (f *paddingFramer) read(padded, payloadBuf []byte) int {
-	if len(payloadBuf) < len(padded) {
-		panic("short payload buffer")
-	}
+	base.Check(len(payloadBuf) >= len(padded), "short payload buffer")
 	writePtr := 0
 	for len(padded) > 0 {
 		switch f.state {
@@ -87,9 +89,8 @@ func (f *paddingFramer) read(padded, payloadBuf []byte) int {
 }
 
 func (f *paddingFramer) write(payloadBuf []byte, paddingSize int, padded []byte) (paddedBufLen, payloadConsumedLen int) {
-	if paddingSize > maxPaddingSize || paddingSize < 0 {
-		panic("invalid padding size")
-	}
+	base.Check(paddingSize <= maxPaddingSize, "invalid padding size")
+	base.Check(paddingSize >= 0, "invalid padding size")
 
 	payloadConsumedLen = minInt(len(payloadBuf), len(padded)-frameHeaderSize-paddingSize)
 	paddedBufLen = frameHeaderSize + payloadConsumedLen + paddingSize

@@ -39,7 +39,7 @@ func (v *Verifier) startVerification(runner *chromium.SingleThreadTaskRunner, pa
 
 func (v *Verifier) VerifyCachedCertificate(ctx context.Context, runner *chromium.SingleThreadTaskRunner, cert *X509Certificate, hostname string,
 	ocspResponse, sctList []byte, now time.Time) (CertVerifyResult, error) {
-	result := newCertVerifyResult()
+	result := NewCertVerifyResult()
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -51,7 +51,7 @@ func (v *Verifier) VerifyCachedCertificate(ctx context.Context, runner *chromium
 		case err = <-done:
 		case <-ctx.Done():
 			runner.Call(request.Cancel)
-			return newCertVerifyResult(), ctx.Err()
+			return NewCertVerifyResult(), ctx.Err()
 		}
 	}
 	return result, err
@@ -80,7 +80,7 @@ func TestIncompleteVerificationNeverReportsGoodOCSP(t *testing.T) {
 	result, err = v.VerifyCachedCertificate(context.Background(), runner, nil, "proxy.example", nil, nil, now)
 	check(result, err, base.ERR_CERT_INVALID)
 	params := NewRequestParams(cert, "proxy.example", nil, nil)
-	result = newCertVerifyResult()
+	result = NewCertVerifyResult()
 	_, err = v.startVerification(runner, params, &result, nil, fixedVerificationTime(now))
 	check(result, err, base.ERR_INVALID_ARGUMENT)
 	done := make(chan error, 1)
@@ -217,7 +217,7 @@ func TestPublicRootVerificationMetadata(t *testing.T) {
 		data.scts = []signedCertificateTimestampAndStatus{{status: sctStatusOK}}
 		data.ctPolicyCompliance = ctPolicyBuildNotTimely
 		data.ctRequirementStatus = ctRequirementsMet
-		result := newCertVerifyResult()
+		result := NewCertVerifyResult()
 		if code := assignVerifyResult(target, path, verificationDV, true, trust, &result); code != base.OK ||
 			!result.IsIssuedByKnownRoot || result.CRSRootID != info.crsRootID ||
 			len(result.SCTs) != 1 || result.SCTs[0].status != sctStatusOK || result.PolicyCompliance != ctPolicyBuildNotTimely ||
@@ -426,6 +426,20 @@ func TestEnforcedNameConstraints(t *testing.T) {
 	}
 }
 
+func TestANSSINameConstraints(t *testing.T) {
+	hashes := [][32]byte{{}, {
+		0x86, 0xc1, 0x3a, 0x34, 0x08, 0xdd, 0x1a, 0xa7,
+		0x7e, 0xe8, 0xb6, 0x94, 0x7c, 0x03, 0x95, 0x87,
+		0x72, 0xf5, 0x31, 0x24, 0x8c, 0x16, 0x27, 0xbe,
+		0xfb, 0x2c, 0x4f, 0x4b, 0x04, 0xd0, 0x44, 0x96,
+	}}
+	if hasNameConstraintsViolation(hashes, "ignored.example.com", []string{"proxy.FR", "proxy.gp", "proxy.nc"}, nil) ||
+		!hasNameConstraintsViolation(hashes, "proxy.fr", []string{"proxy.fr", "proxyfr.com"}, nil) ||
+		!hasNameConstraintsViolation(hashes, "proxy.com", nil, nil) {
+		t.Fatal("the ANSSI restriction must check every relevant SAN before falling back to the common name")
+	}
+}
+
 func TestCertValidityLimits(t *testing.T) {
 	for _, tc := range []struct{ start, days int64 }{
 		{1773532799, 398}, {1773532800, 200}, {1805068799, 200},
@@ -476,7 +490,7 @@ func TestCertValidityCalendarEdges(t *testing.T) {
 }
 
 func TestCertVerifyResultReset(t *testing.T) {
-	r := newCertVerifyResult()
+	r := NewCertVerifyResult()
 	if r.CRSRootID != 0 {
 		t.Fatalf("new result already has a root ID %d", r.CRSRootID)
 	}

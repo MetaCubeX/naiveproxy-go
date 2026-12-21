@@ -81,8 +81,6 @@ func TestStreamPriorityChangeOrder(t *testing.T) {
 	next := HttpStreamPriority{1, true}
 	writeErr := errors.New("control stream closed")
 	err := st.SetPriority(next, func(p HttpStreamPriority) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		if p != next || st.priority != next || scheduler.streamInfos[st.id].priority != oldPriority {
 			t.Fatal("PRIORITY_UPDATE must follow the stream change and precede the scheduler change")
 		}

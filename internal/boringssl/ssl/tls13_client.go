@@ -78,12 +78,13 @@ func (h *handshake) doReadCertificateRequestTLS13() (hsWait, error) {
 }
 
 func (h *handshake) doReadServerCertificateTLS13() (hsWait, error) {
-	msg, ok := h.ssl.getMessage()
+	ssl := h.ssl
+	msg, ok := ssl.getMessage()
 	if !ok {
 		return hsReadMessage, nil
 	}
 	if msg.typ != mtCompressedCertificate {
-		if err := h.ssl.checkMessageType(msg, mtCertificate); err != nil {
+		if err := ssl.checkMessageType(msg, mtCertificate); err != nil {
 			return hsError, err
 		}
 	}
@@ -94,24 +95,26 @@ func (h *handshake) doReadServerCertificateTLS13() (hsWait, error) {
 	if !h.hashMessage(msg) {
 		return hsError, ERR_R_INTERNAL_ERROR
 	}
-	h.ssl.nextMessage()
+	ssl.nextMessage()
 	h.state13 = state13ReadServerCertificateVerify
 	return hsOK, nil
 }
 
 func (h *handshake) doReadServerCertificateVerify() (hsWait, error) {
-	msg, ok := h.ssl.getMessage()
+	ssl := h.ssl
+	msg, ok := ssl.getMessage()
 	if !ok {
 		return hsReadMessage, nil
 	}
-	if err := h.verifyPeerCert(); err != nil {
-		if err == ErrWantCertificateVerify {
-			h.state13 = state13ReadServerCertificateVerify
-			return hsCertificateVerify, nil
-		}
+	switch err := h.verifyPeerCert(); err {
+	case nil:
+	case ErrWantCertificateVerify:
+		h.state13 = state13ReadServerCertificateVerify
+		return hsCertificateVerify, nil
+	default:
 		return hsError, err
 	}
-	if err := h.ssl.checkMessageType(msg, mtCertificateVerify); err != nil {
+	if err := ssl.checkMessageType(msg, mtCertificateVerify); err != nil {
 		return hsError, err
 	}
 	if err := h.processCertificateVerify(msg); err != nil {
@@ -121,17 +124,18 @@ func (h *handshake) doReadServerCertificateVerify() (hsWait, error) {
 	if !h.hashMessage(msg) {
 		return hsError, ERR_R_INTERNAL_ERROR
 	}
-	h.ssl.nextMessage()
+	ssl.nextMessage()
 	h.state13 = state13ReadServerFinished
 	return hsOK, nil
 }
 
 func (h *handshake) doServerCertificateReverify() (hsWait, error) {
-	if err := h.reverifyPeerCert(true); err != nil {
-		if err == ErrWantCertificateVerify {
-			h.state13 = state13ServerCertificateReverify
-			return hsCertificateVerify, nil
-		}
+	switch err := h.reverifyPeerCert(true); err {
+	case nil:
+	case ErrWantCertificateVerify:
+		h.state13 = state13ServerCertificateReverify
+		return hsCertificateVerify, nil
+	default:
 		return hsError, err
 	}
 	h.state13 = state13ReadServerFinished
@@ -291,7 +295,7 @@ func (h *handshake) tls13ClientHandshake() (hsWait, error) {
 }
 
 func (c *connection) processNewSessionTicket(msg message) error {
-	if c.writeShutdown.Load() != shutdownNone {
+	if c.writeShutdown != shutdownNone {
 		return nil
 	}
 
@@ -308,7 +312,7 @@ func (c *connection) processNewSessionTicket(msg message) error {
 
 func (c *connection) createSessionWithTicket(body bs.CBS) (*Session, error) {
 	session := c.established.duplicate(sessionIncludeNonAuth)
-	session.rebaseTime(uint64(c.now().Unix()))
+	session.rebaseTime(uint64(c.ctx.getCurrentTime().Unix()))
 
 	var serverTimeout uint32
 	var ticketNonce, ticket, extensions bs.CBS

@@ -58,9 +58,9 @@ func initializeTestStreams(s *Session) ClientApplication {
 }
 
 func testStaticStreams(s *Session) [3]*Stream {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return [3]*Stream{s.streamMap[2], s.streamMap[6], s.streamMap[10]}
+	return testResult(s, func() [3]*Stream {
+		return [3]*Stream{s.streamMap[2], s.streamMap[6], s.streamMap[10]}
+	})
 }
 
 func newTestSessionPool() *QuicSessionPool {
@@ -83,13 +83,15 @@ func testOrigin(key quic.SessionKey) url.SchemeHostPort {
 }
 
 func (s *Session) ConfirmConnection(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.requireConfirmation && !s.OneRTTKeysAvailable() {
-		return errors.New("activation before handshake confirmation")
-	}
-	return s.Activate()
+	return testResult(s, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.requireConfirmation && !s.OneRTTKeysAvailable() {
+			return errors.New("activation before handshake confirmation")
+		}
+		return s.Activate()
+	})
 }
 
 func dialTestClient(t *testing.T, ctx context.Context, udp net.Conn, cfg *qcrypto.ClientConfig) (*Session, error) {
@@ -117,8 +119,8 @@ func TestServerNetworkStats(t *testing.T) {
 		s := activeTestSession(t)
 		s.pool, s.sessionKey = pool, key
 		s.requireConfirmation = s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
-		s.sent.setFromConfig(s.config())
-		b, err := (&TLSClientHandshaker{session: s}).setTransportParameters()
+		s.sentPacketManager.setFromConfig(s.config())
+		b, err := s.cryptoStream.setTransportParameters()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -129,18 +131,18 @@ func TestServerNetworkStats(t *testing.T) {
 		if got := p.initialRoundTripTimeUS.value; got != uint64(tt.srtt) {
 			t.Fatalf("initial_round_trip_time = %d, want %d", got, tt.srtt)
 		}
-		if got := s.sent.rtt.smoothedOrInitialRTT(); got != tt.initial {
+		if got := s.sentPacketManager.rttStats.smoothedOrInitialRTT(); got != tt.initial {
 			t.Fatalf("sender RTT = %s, want %s", got, tt.initial)
 		}
-		if got := s.sent.probeTimeoutDelay(getPacketNumberSpace(initial)); got != 3*tt.initial {
+		if got := s.sentPacketManager.probeTimeoutDelay(getPacketNumberSpace(initial)); got != 3*tt.initial {
 			t.Fatalf("first PTO = %s, want %s", got, 3*tt.initial)
 		}
-		s.sent.handshakeFinished = false // 1-RTT keys installed, HANDSHAKE_DONE outstanding
+		s.sentPacketManager.handshakeFinished = false // 1-RTT keys installed, HANDSHAKE_DONE outstanding
 		s.NotifySessionGoingAway()
 		if got := pool.getServerNetworkStatsSmoothedRTT(key).Microseconds(); got != tt.initial.Microseconds() {
 			t.Fatalf("GOAWAY cached %d", got)
 		}
-		s.sent.rtt.updateRTT(51*time.Millisecond, 0, time.Now())
+		s.sentPacketManager.rttStats.updateRTT(51*time.Millisecond, 0, time.Now())
 		s.fail(errors.New("close"), false)
 		s.tearDownLocalConnectionState()
 		if got := pool.getServerNetworkStatsSmoothedRTT(key).Microseconds(); got != 51000 {
@@ -164,7 +166,7 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 		s := activeTestSession(t)
 		s.pool, s.sessionKey = pool, key
 		s.cryptoStream.state = handshakeStart
-		s.sent.handshakeFinished = false
+		s.sentPacketManager.handshakeFinished = false
 		s.requireConfirmation = s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
 		return s
 	}
@@ -264,7 +266,7 @@ func (p *interopServer) startGated(t *testing.T, ctx context.Context) (*Session,
 	g := &gatedHandshake{earlyGate: earlyGate{gate: make(chan struct{})}, release: make(chan struct{}), stop: make(chan struct{})}
 	s := p.newTransport(t, func(c net.Conn) net.Conn { g.Conn = c; return g })
 	result := s.startCryptoConnect(ctx)
-	if s.EarlyApplicationState() == nil {
+	if testResult(s, s.EarlyApplicationState) == nil {
 		t.Fatal("missing cached state")
 	}
 	return s, g, result
@@ -280,7 +282,7 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			if err := first.ConfirmConnection(ctx); err != nil {
 				t.Fatal(err)
 			}
-			first.SetApplicationState([]byte("settings"))
+			first.onTestSequence(func() { first.SetApplicationState([]byte("settings")) })
 			p.echo(t, first, []byte("two tickets"))
 			first.Close()
 
@@ -300,7 +302,7 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.WriteOrBufferData([]byte("early request"), false); err != nil {
+			if err := st.testWrite([]byte("early request"), false); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -326,7 +328,7 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			}
 			control := testStaticStreams(s)[0]
 
-			if err := control.WriteOrBufferData([]byte{0, 4, 0}, false); err != nil {
+			if err := control.testWrite([]byte{0, 4, 0}, false); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -356,10 +358,11 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 					t.Fatalf("confirmation: %v, want %v", err, want)
 				}
 			case <-time.After(4 * time.Second):
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				t.Fatalf("hung confirmation: next packet %d, received %v, PTOs %d, err %v",
-					s.creator.nextSendingPacketNumber(), s.framer.largestDecryptedPacketNumbers, s.sent.stats.ptoCount, s.err)
+				s.onTestSequence(func() {
+					t.Errorf("hung confirmation: next packet %d, received %v, PTOs %d, err %v",
+						s.packetCreator.nextSendingPacketNumber(), s.framer.largestDecryptedPacketNumbers, s.stats.ptoCount, s.err)
+				})
+				t.FailNow()
 			}
 			if mode != "complete" {
 				s.Close()
@@ -371,12 +374,12 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			if err := s.ConfirmConnection(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if !s.EarlyDataAccepted() || !p.recentlyBroken() {
+			if !testResult(s, s.EarlyDataAccepted) || !p.recentlyBroken() {
 				t.Fatal("expected accepted 0-RTT and deferred service confirmation")
 			}
-			s.SetApplicationState([]byte("settings"))
+			s.onTestSequence(func() { s.SetApplicationState([]byte("settings")) })
 			p.echo(t, s, []byte("confirmed request"))
-			s.NotifySessionGoingAway()
+			s.onTestSequence(s.NotifySessionGoingAway)
 			if p.recentlyBroken() {
 				t.Fatal("GOAWAY did not confirm recovered session")
 			}
@@ -408,7 +411,7 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	if err := s.ConfirmConnection(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	s.sent.rtt.updateRTT(38*time.Millisecond, 0, s.start)
+	s.sentPacketManager.rttStats.updateRTT(38*time.Millisecond, 0, s.stats.start)
 	req := newTestStreamRequest()
 	if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("request not queued", err)
@@ -417,15 +420,13 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	if pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 38000 || s.poolActive || s.goingAway || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("clock rotation cancelled pending work or kept the alias")
 	}
-	s.sent.rtt.updateRTT(80*time.Millisecond, 0, s.start.Add(time.Second))
+	s.sentPacketManager.rttStats.updateRTT(80*time.Millisecond, 0, s.stats.start.Add(time.Second))
 	s.OnSessionGoingAway()
 	if pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 38000 {
 		t.Fatal("rotated the same alias twice")
 	}
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams = 1
-	s.mu.Lock()
 	s.onCanCreateNewOutgoingStream(false)
-	s.mu.Unlock()
 	select {
 	case <-req.done:
 		if req.err != nil || req.stream == nil {
@@ -440,9 +441,7 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	}
 	s.NotifySessionGoingAway()
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams++
-	s.mu.Lock()
 	s.onCanCreateNewOutgoingStream(false)
-	s.mu.Unlock()
 	if _, err := s.TryCreateStream(newTestStreamRequest()); !errors.Is(err, net.ErrClosed) || !s.goingAway {
 		t.Fatal("new stream opened after GOAWAY", err)
 	}
@@ -498,7 +497,7 @@ func TestPoolPingTimeoutAfterBlackhole(t *testing.T) {
 			if tc.complete {
 				s.cryptoStream.state = handshakeComplete
 			}
-			s.sent.handshakeFinished = false
+			s.sentPacketManager.handshakeFinished = false
 			s.pendingStreamMap.insert(3, newPendingStream(3, s))
 			if tc.active {
 				s.createStream(0)
@@ -511,8 +510,8 @@ func TestPoolPingTimeoutAfterBlackhole(t *testing.T) {
 			}
 			next := session()
 			next.createStream(0)
-			next.setPingAlarm(next.start)
-			if got := next.pingManager.alarm.Sub(next.start); got != tc.want {
+			next.setPingAlarm(next.stats.start)
+			if got := next.pingManager.alarm.deadline().Sub(next.stats.start); got != tc.want {
 				t.Fatalf("new ping interval %s, want %s", got, tc.want)
 			}
 		})
@@ -539,7 +538,7 @@ func TestSessionPoolSharesNetworkStateAcrossKeys(t *testing.T) {
 	if !attempt(newTestSessionPool(), a).requireConfirmation {
 		t.Fatal("unrelated pool's network state changed")
 	}
-	first.sent.rtt.updateRTT(37*time.Millisecond, 0, first.start)
+	first.sentPacketManager.rttStats.updateRTT(37*time.Millisecond, 0, first.stats.start)
 	p.reducedPingTimeout = 4 * time.Second
 	first.fail(newConnectionCloseFrame(qTooManyRTOS, 0, "blackhole", 0), true)
 	first.tearDownLocalConnectionState()
@@ -626,7 +625,7 @@ func TestCreateSessionAndCancelBeforeCryptoConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.visitor != nil || s.sent.unacked.packets.Capacity() != 0 || s.cryptoStream.session != s {
+	if s.visitor != nil || s.sentPacketManager.unackedPackets.packets.Capacity() != 0 || s.cryptoStream.session != s {
 		t.Fatal("transport initialized before the application registered its session")
 	}
 	h := &s.cryptoStream.TLSClientHandshaker
@@ -665,13 +664,13 @@ func TestSessionInitializationFailure(t *testing.T) {
 	if err := s.Initialize(nil); err == nil {
 		t.Fatal("accepted missing connection IDs")
 	}
-	if s.visitor != s || s.sent.unacked.packets.Capacity() == 0 {
+	if s.visitor != s || s.sentPacketManager.unackedPackets.packets.Capacity() == 0 {
 		t.Fatal("did not enter Initialize")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if s.sent.unacked.packets.Capacity() != 0 || s.reader != nil || s.cryptoStream.QUICConn != nil {
+	if s.sentPacketManager.unackedPackets.packets.Capacity() != 0 || s.reader != nil || s.cryptoStream.QUICConn != nil {
 		t.Fatal("connection retained transport resources")
 	}
 	if _, err := peer.Read(make([]byte, 1)); err == nil {
@@ -687,7 +686,7 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 	if err := first.ConfirmConnection(ctx); err != nil {
 		t.Fatal(err)
 	}
-	first.SetApplicationState([]byte("settings"))
+	first.onTestSequence(func() { first.SetApplicationState([]byte("settings")) })
 	p.echo(t, first, []byte("ticket"))
 	first.Close()
 
@@ -703,11 +702,11 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 	defer s.Close()
 	s.StartReading()
 	result := s.startCryptoConnect(ctx)
-	if s.EarlyApplicationState() == nil {
+	if testResult(s, s.EarlyApplicationState) == nil {
 		t.Fatal("missing 0-RTT state")
 	}
 	control := testStaticStreams(s)[0]
-	if err := control.WriteOrBufferData([]byte{0, 4, 0}, false); err != nil {
+	if err := control.testWrite([]byte{0, 4, 0}, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -731,10 +730,10 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if s.poolActive || !s.EarlyDataAccepted() {
+	if !testResult(s, func() bool { return !s.poolActive && s.EarlyDataAccepted() }) {
 		t.Fatal("wrong activation or early data state")
 	}
-	if err := s.Activate(); err != nil {
+	if err := testResult(s, s.Activate); err != nil {
 		t.Fatal(err)
 	}
 	p.echo(t, s, []byte("request"))

@@ -486,11 +486,40 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		maxGreaseLength                 = 16
 		typeAndValueLength              = 2 * 8
 		integerParameterLength          = typeAndValueLength + 8
-		statelessResetParameterLength   = typeAndValueLength + 16
+		statelessResetParameterLength   = typeAndValueLength + statelessResetTokenLength
 		connectionIDParameterLength     = typeAndValueLength + 255
-		preferredAddressParameterLength = typeAndValueLength + 4 + 2 + 16 + 1 + 255 + 16
-		knownTransportParamLength       = 3*connectionIDParameterLength + 14*integerParameterLength +
-			statelessResetParameterLength + preferredAddressParameterLength + 8*typeAndValueLength
+		preferredAddressParameterLength = typeAndValueLength + 4 + 2 + // IPv4 address and port
+			16 + 1 + // IPv6 address and connection ID length
+			255 + statelessResetTokenLength
+
+		// Keep one term per transport parameter, in the order used by QUICHE.
+		knownTransportParamLength = connectionIDParameterLength + // original_destination_connection_id
+			integerParameterLength + // max_idle_timeout
+			statelessResetParameterLength + // stateless_reset_token
+			integerParameterLength + // max_udp_payload_size
+			integerParameterLength + // initial_max_data
+			integerParameterLength + // initial_max_stream_data_bidi_local
+			integerParameterLength + // initial_max_stream_data_bidi_remote
+			integerParameterLength + // initial_max_stream_data_uni
+			integerParameterLength + // initial_max_streams_bidi
+			integerParameterLength + // initial_max_streams_uni
+			integerParameterLength + // ack_delay_exponent
+			integerParameterLength + // max_ack_delay
+			integerParameterLength + // min_ack_delay_us_draft10
+			typeAndValueLength + // disable_active_migration
+			preferredAddressParameterLength + // preferred_address
+			integerParameterLength + // active_connection_id_limit
+			connectionIDParameterLength + // initial_source_connection_id
+			connectionIDParameterLength + // retry_source_connection_id
+			integerParameterLength + // max_datagram_frame_size
+			typeAndValueLength + // reliable_stream_reset
+			typeAndValueLength + // scone_supported
+			integerParameterLength + // initial_round_trip_time_us
+			typeAndValueLength + // discard
+			typeAndValueLength + // google_handshake_message
+			typeAndValueLength + // debugging_sni
+			typeAndValueLength + // google_connection_options
+			typeAndValueLength // version_information
 	)
 	parameterIDs := make([]uint64, len(knownParameterIDs), len(knownParameterIDs)+len(customParameters)+1)
 	copy(parameterIDs, knownParameterIDs[:])
@@ -553,7 +582,8 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		case tpOriginalDestinationConnectionID:
 			if in.originalDestinationConnectionID != nil {
 				originalDestinationConnectionID := *in.originalDestinationConnectionID
-				if !writer.WriteVarInt62(tpOriginalDestinationConnectionID) || !writer.WriteStringPieceVarInt62([]byte(originalDestinationConnectionID)) {
+				if !writer.WriteVarInt62(tpOriginalDestinationConnectionID) ||
+					!writer.WriteStringPieceVarInt62([]byte(originalDestinationConnectionID)) {
 					return nil, writeError()
 				}
 			}
@@ -563,8 +593,8 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			}
 		case tpStatelessResetToken:
 			if len(in.statelessResetToken) != 0 {
-
-				if !writer.WriteVarInt62(tpStatelessResetToken) || !writer.WriteStringPieceVarInt62(in.statelessResetToken) {
+				if !writer.WriteVarInt62(tpStatelessResetToken) ||
+					!writer.WriteStringPieceVarInt62(in.statelessResetToken) {
 					return nil, writeError()
 				}
 			}
@@ -622,21 +652,23 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		case tpDiscard:
 			if in.discardLength >= 0 {
 				discardData := make([]byte, in.discardLength)
-				if !writer.WriteVarInt62(tpDiscard) || !writer.WriteStringPieceVarInt62(discardData) {
+				if !writer.WriteVarInt62(tpDiscard) ||
+					!writer.WriteStringPieceVarInt62(discardData) {
 					return nil, writeError()
 				}
 			}
 		case tpGoogleHandshakeMessage:
 			if in.googleHandshakeMessage != nil {
-
-				if !writer.WriteVarInt62(tpGoogleHandshakeMessage) || !writer.WriteStringPieceVarInt62(in.googleHandshakeMessage) {
+				if !writer.WriteVarInt62(tpGoogleHandshakeMessage) ||
+					!writer.WriteStringPieceVarInt62(in.googleHandshakeMessage) {
 					return nil, writeError()
 				}
 			}
 		case tpDebuggingSNI:
 			if in.debuggingSNI != nil {
 				obfuscatedSNI := obfuscateSNI(in.debuggingSNI)
-				if !writer.WriteVarInt62(tpDebuggingSNI) || !writer.WriteStringPieceVarInt62(obfuscatedSNI) {
+				if !writer.WriteVarInt62(tpDebuggingSNI) ||
+					!writer.WriteStringPieceVarInt62(obfuscatedSNI) {
 					return nil, writeError()
 				}
 			}
@@ -646,19 +678,22 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			}
 		case tpDisableActiveMigration:
 			if in.disableActiveMigration {
-				if !writer.WriteVarInt62(tpDisableActiveMigration) || !writer.WriteVarInt62(0) {
+				if !writer.WriteVarInt62(tpDisableActiveMigration) ||
+					!writer.WriteVarInt62(0) {
 					return nil, writeError()
 				}
 			}
 		case tpReliableStreamReset:
 			if in.reliableStreamReset {
-				if !writer.WriteVarInt62(tpReliableStreamReset) || !writer.WriteVarInt62(0) {
+				if !writer.WriteVarInt62(tpReliableStreamReset) ||
+					!writer.WriteVarInt62(0) {
 					return nil, writeError()
 				}
 			}
 		case tpSconeSupported:
 			if in.sconeSupported {
-				if !writer.WriteVarInt62(tpSconeSupported) || !writer.WriteVarInt62(0) {
+				if !writer.WriteVarInt62(tpSconeSupported) ||
+					!writer.WriteVarInt62(0) {
 					return nil, writeError()
 				}
 			}
@@ -666,8 +701,11 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			if in.preferredAddress != nil {
 				v4AddressBytes := in.preferredAddress.ipv4Address[:]
 				v6AddressBytes := in.preferredAddress.ipv6Address[:]
-				preferredAddressLength := uint64(len(v4AddressBytes) + 2 + len(v6AddressBytes) + 2 +
-					1 + len(in.preferredAddress.connectionID) + len(in.preferredAddress.statelessResetToken))
+				preferredAddressLength := uint64(len(v4AddressBytes) + 2 + // IPv4 port
+					len(v6AddressBytes) + 2 + // IPv6 port
+					1 + // connection ID length
+					len(in.preferredAddress.connectionID) +
+					len(in.preferredAddress.statelessResetToken))
 				if !writer.WriteVarInt62(tpPreferredAddress) ||
 					!writer.WriteVarInt62(preferredAddressLength) ||
 					!writer.WriteBytes(v4AddressBytes) ||
@@ -682,21 +720,24 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		case tpInitialSourceConnectionID:
 			if in.initialSourceConnectionID != nil {
 				initialSourceConnectionID := *in.initialSourceConnectionID
-				if !writer.WriteVarInt62(tpInitialSourceConnectionID) || !writer.WriteStringPieceVarInt62([]byte(initialSourceConnectionID)) {
+				if !writer.WriteVarInt62(tpInitialSourceConnectionID) ||
+					!writer.WriteStringPieceVarInt62([]byte(initialSourceConnectionID)) {
 					return nil, writeError()
 				}
 			}
 		case tpRetrySourceConnectionID:
 			if in.retrySourceConnectionID != nil {
 				retrySourceConnectionID := *in.retrySourceConnectionID
-				if !writer.WriteVarInt62(tpRetrySourceConnectionID) || !writer.WriteStringPieceVarInt62([]byte(retrySourceConnectionID)) {
+				if !writer.WriteVarInt62(tpRetrySourceConnectionID) ||
+					!writer.WriteStringPieceVarInt62([]byte(retrySourceConnectionID)) {
 					return nil, writeError()
 				}
 			}
 		case tpGoogleConnectionOptions:
 			if in.googleConnectionOptions != nil {
 				connectionOptionsLength := uint64(len(in.googleConnectionOptions)) * 4
-				if !writer.WriteVarInt62(tpGoogleConnectionOptions) || !writer.WriteVarInt62(connectionOptionsLength) {
+				if !writer.WriteVarInt62(tpGoogleConnectionOptions) ||
+					!writer.WriteVarInt62(connectionOptionsLength) {
 					return nil, writeError()
 				}
 				for _, connectionOption := range in.googleConnectionOptions {

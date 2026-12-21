@@ -167,7 +167,7 @@ func (p *Proxy) doAcceptComplete(result error) error {
 			old.reset(false)
 			p.nextState = proxyPreamble
 		} else {
-			_ = t.urlGetter.startOne()
+			t.urlGetter.startOne()
 			p.nextState = proxyConnect
 		}
 	} else {
@@ -232,16 +232,19 @@ func (p *Proxy) handleConnectResult(conn *connection, result error) {
 	if result != nil {
 		p.closeConnection(conn, result)
 		conn.disconnect(result)
-	} else {
-		p.doRun(conn)
+		d.complete(result)
+		return
 	}
-	d.complete(result)
+	p.doRun(conn)
+	d.complete(nil)
 }
 
-// Run always starts two pending Pulls. There is no synchronous early
-// read from an accepted SOCKS socket in the outbound API.
 func (p *Proxy) doRun(conn *connection) {
-	conn.run(p.onRunComplete)
+	result := conn.run(p.onRunComplete)
+	if result == base.ERR_IO_PENDING {
+		return
+	}
+	p.handleRunResult(conn, result)
 }
 
 func (p *Proxy) onRunComplete(conn *connection, result error) {
@@ -256,7 +259,8 @@ func (p *Proxy) handleRunResult(conn *connection, result error) {
 	p.closeConnection(conn, result)
 }
 
-// Drop ownership before finishOnce releases the socket to the pool.
+// A Go callback keeps its receiver alive until it unwinds. Drop the
+// map entry before releasing a failed Connect back to the socket pool.
 func (p *Proxy) closeConnection(conn *connection, _ error) {
 	if p.connectionByID[conn.id] != conn {
 		return

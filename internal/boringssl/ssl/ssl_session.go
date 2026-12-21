@@ -7,7 +7,6 @@ package ssl
 
 import (
 	"bytes"
-	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 )
@@ -63,42 +62,42 @@ type Session struct {
 	isQUIC, hasApplicationSettings, resumableAcrossNames  bool
 }
 
-func (s *Session) duplicate(flags sessionDupFlags) *Session {
-	n := new(Session)
-	n.version = s.version
-	n.isQUIC = s.isQUIC
-	n.secret = bytes.Clone(s.secret)
-	n.suite = s.suite
+func (s *Session) duplicate(dupFlags sessionDupFlags) *Session {
+	newSession := new(Session)
+	newSession.version = s.version
+	newSession.isQUIC = s.isQUIC
+	newSession.secret = bytes.Clone(s.secret)
+	newSession.suite = s.suite
 	if s.certs != nil {
 		// SSL_SESSION_dup copies the stack, retaining each immutable CRYPTO_BUFFER.
-		n.certs = append([][]byte(nil), s.certs...)
+		newSession.certs = append([][]byte(nil), s.certs...)
 	}
-	n.verifyResult = s.verifyResult
-	n.ocsp = s.ocsp
-	n.scts = s.scts
-	n.peerSignatureAlgorithm = s.peerSignatureAlgorithm
-	n.timeout = s.timeout
-	n.authTimeout = s.authTimeout
-	n.created = s.created
+	newSession.verifyResult = s.verifyResult
+	newSession.ocsp = s.ocsp
+	newSession.scts = s.scts
+	newSession.peerSignatureAlgorithm = s.peerSignatureAlgorithm
+	newSession.timeout = s.timeout
+	newSession.authTimeout = s.authTimeout
+	newSession.created = s.created
 
-	if flags&sessionIncludeNonAuth != 0 {
-		n.sessionID = bytes.Clone(s.sessionID)
-		n.groupID = s.groupID
-		n.originalHandshakeHash = bytes.Clone(s.originalHandshakeHash)
-		n.ticketLifetimeHint = s.ticketLifetimeHint
-		n.ticketAgeAdd = s.ticketAgeAdd
-		n.ticketMaxEarlyData = s.ticketMaxEarlyData
-		n.extendedMasterSecret = s.extendedMasterSecret
-		n.hasApplicationSettings = s.hasApplicationSettings
-		n.earlyALPN = s.earlyALPN
-		n.localApplicationSettings = bytes.Clone(s.localApplicationSettings)
-		n.peerApplicationSettings = bytes.Clone(s.peerApplicationSettings)
+	if dupFlags&sessionIncludeNonAuth != 0 {
+		newSession.sessionID = bytes.Clone(s.sessionID)
+		newSession.groupID = s.groupID
+		newSession.originalHandshakeHash = bytes.Clone(s.originalHandshakeHash)
+		newSession.ticketLifetimeHint = s.ticketLifetimeHint
+		newSession.ticketAgeAdd = s.ticketAgeAdd
+		newSession.ticketMaxEarlyData = s.ticketMaxEarlyData
+		newSession.extendedMasterSecret = s.extendedMasterSecret
+		newSession.hasApplicationSettings = s.hasApplicationSettings
+		newSession.earlyALPN = s.earlyALPN
+		newSession.localApplicationSettings = bytes.Clone(s.localApplicationSettings)
+		newSession.peerApplicationSettings = bytes.Clone(s.peerApplicationSettings)
 	}
-	if flags&sessionIncludeTicket != 0 {
-		n.ticket = bytes.Clone(s.ticket)
+	if dupFlags&sessionIncludeTicket != 0 {
+		newSession.ticket = bytes.Clone(s.ticket)
 	}
-	n.notResumable = true
-	return n
+	newSession.notResumable = true
+	return newSession
 }
 
 func (s *Session) rebaseTime(now uint64) {
@@ -138,27 +137,28 @@ func (s *Session) digest() digest.NID {
 }
 
 func (h *handshake) getNewSession() {
-	c := h.ssl
-	s := new(Session)
-	s.version = c.version
-	s.isQUIC = c.isQUIC()
-	s.created = uint64(c.now().Unix())
-	if c.version >= TLS13 {
-		s.timeout = c.ctx.sessionPSKDHETimeout
-		s.authTimeout = defaultAuthTimeout
+	ssl := h.ssl
+	session := new(Session)
+	session.version = ssl.version
+	session.isQUIC = ssl.isQUIC()
+	now := ssl.ctx.getCurrentTime()
+	session.created = uint64(now.Unix())
+	if ssl.version >= TLS13 {
+		session.timeout = ssl.ctx.sessionPSKDHETimeout
+		session.authTimeout = defaultAuthTimeout
 	} else {
-		s.timeout = c.ctx.SessionTimeout
-		s.authTimeout = c.ctx.SessionTimeout
+		session.timeout = ssl.ctx.SessionTimeout
+		session.authTimeout = ssl.ctx.SessionTimeout
 	}
-	s.notResumable = true
-	s.verifyResult = x509VErrInvalidCall
-	h.newSession = s
-	c.setSession(nil)
+	session.notResumable = true
+	session.verifyResult = x509VErrInvalidCall
+	h.newSession = session
+	ssl.setSession(nil)
 }
 
 // SetSession retains the session offered for the initial handshake.
 func (c *connection) SetSession(session *Session) {
-	if c.HandshakeComplete() || c.hs == nil || c.hs.state != stateStartConnect {
+	if c.initialHandshakeComplete || c.hs == nil || c.hs.state != stateStartConnect {
 		panic("SSL_set_session after handshake start")
 	}
 	c.setSession(session)
@@ -234,18 +234,6 @@ func (s *Session) CopyWithoutEarlyData() *Session {
 	n.ticketMaxEarlyData = 0
 	n.notResumable = s.notResumable
 	return n
-}
-
-func (c *connection) now() time.Time {
-	clock := c.ctx.Now
-	if clock == nil {
-		clock = time.Now
-	}
-	now := clock()
-	if now.Unix() < 0 {
-		return time.Unix(0, 0)
-	}
-	return now.Truncate(time.Microsecond)
 }
 
 // Client sessions are stored by the context's NewSession callback.

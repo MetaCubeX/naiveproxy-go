@@ -77,7 +77,7 @@ func (v *pathValidator) onRetryTimeout(now time.Time) {
 
 func (v *pathValidator) sendPathChallengeAndSetAlarm(now time.Time) {
 	payload := v.probingData[v.retryCount][:]
-	if err := v.conn.creator.random.randBytes(payload); err != nil || !v.conn.sendPathChallenge(v.path, payload, now) {
+	if err := v.conn.packetCreator.random.randBytes(payload); err != nil || !v.conn.sendPathChallenge(v.path, payload, now) {
 		v.cancelPathValidation()
 		return
 	}

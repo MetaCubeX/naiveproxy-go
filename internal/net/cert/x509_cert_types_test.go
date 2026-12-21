@@ -23,6 +23,39 @@ func principalName(rdns ...string) []byte {
 	return append([]byte{0x30, byte(len(s))}, s...)
 }
 
+func TestCloneWithDifferentIntermediates(t *testing.T) {
+	roots := compiledRoots(t)
+	cert := createFromBuffer(roots[0], roots[1:2])
+	if cert == nil || cert.SignatureAlgorithm == nil || len(cert.SerialNumber) == 0 {
+		t.Fatal("unusable test certificate")
+	}
+	if cert.cloneWithDifferentIntermediates(roots[1:2]) != cert {
+		t.Fatal("same buffer should retain the original certificate")
+	}
+	for _, principal := range []*CertPrincipal{&cert.Subject, &cert.Issuer} {
+		principal.OrganizationNames = []string{"org"}
+		principal.OrganizationUnitNames = []string{"unit"}
+	}
+	copyOfIssuer := bytes.Clone(roots[1])
+	other := cert.cloneWithDifferentIntermediates([][]byte{copyOfIssuer})
+	if other == cert || &other.CertBuffers[0][0] != &cert.CertBuffers[0][0] ||
+		&other.CertBuffers[1][0] != &copyOfIssuer[0] || &other.SerialNumber[0] != &cert.SerialNumber[0] {
+		t.Fatal("replacement must retain the original leaf DER and its serial number view")
+	}
+	if other.SignatureAlgorithm == cert.SignatureAlgorithm || *other.SignatureAlgorithm != *cert.SignatureAlgorithm {
+		t.Fatal("signature algorithm was not copied by value")
+	}
+	for _, principal := range []*CertPrincipal{&other.Subject, &other.Issuer} {
+		principal.OrganizationNames[0] = "other"
+		principal.OrganizationUnitNames[0] = "other"
+	}
+	for _, principal := range []*CertPrincipal{&cert.Subject, &cert.Issuer} {
+		if principal.OrganizationNames[0] != "org" || principal.OrganizationUnitNames[0] != "unit" {
+			t.Fatal("replacement mutated an original principal")
+		}
+	}
+}
+
 func TestCertPrincipal(t *testing.T) {
 	attr := principalAttribute
 	var p CertPrincipal

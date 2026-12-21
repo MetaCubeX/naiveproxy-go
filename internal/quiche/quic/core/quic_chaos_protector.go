@@ -55,9 +55,9 @@ func (c *chaosProtector) ingestFrames(frames []quicFrame) bool {
 	return hasCryptoFrame && hasPaddingFrame
 }
 
-func (c *chaosProtector) buildDataPacket(header *packetHeader, frames []quicFrame, dst []byte) int {
+func (c *chaosProtector) buildDataPacket(header *packetHeader, frames []quicFrame, dst []byte) (int, bool) {
 	if !c.ingestFrames(frames) {
-		return 0
+		return 0, false
 	}
 	c.splitCryptoFrame()
 	c.addPingFrames()
@@ -139,6 +139,10 @@ func (c *chaosProtector) spreadPadding() {
 
 // BuildPacket returns nullopt on a zero length. Both results select the
 // ordinary frame builder, so zero is also the absence sentinel in Go.
-func (c *chaosProtector) buildPacket(header *packetHeader, dst []byte) int {
-	return c.framer.buildDataPacket(header, c.frames, dst[:c.packetSize], c.level)
+func (c *chaosProtector) buildPacket(header *packetHeader, dst []byte) (int, bool) {
+	length := c.framer.buildDataPacket(header, c.frames, dst[:c.packetSize], c.level)
+	if length == 0 {
+		return 0, false
+	}
+	return length, true
 }

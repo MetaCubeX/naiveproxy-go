@@ -83,7 +83,7 @@ func newTestClientStream(t *testing.T, s *Session) *Stream {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = c.Close() })
+	t.Cleanup(func() { pool.closeTestTransport(c) })
 	if err := c.Initialize(s); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,10 @@ func TestCompletedPreambleHandle(t *testing.T) {
 	st := newTestClientStream(t, s)
 	s.active = map[uint64]*Stream{st.ID(): st}
 	s.h3.ControlStreamVisitor = s
-	st.readEOF, st.writeClosed = true, true
+	st.readEOF = true
+	if err := st.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 	checkStreamState(t, st, true, true)
 	if !s.h3.OnHttp3GoAway(4) || s.CanOpenStream() {
 		t.Fatal("first GOAWAY")
@@ -114,7 +117,10 @@ func TestCompletedPreambleHandle(t *testing.T) {
 	st = newTestClientStream(t, s)
 	s.active = map[uint64]*Stream{st.ID(): st}
 	s.h3.ControlStreamVisitor = s
-	st.readEOF, st.writeClosed = true, true
+	st.readEOF = true
+	if err := st.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 
 	st.onReadSideClosed()
 	checkStreamState(t, st, false, false)
@@ -123,6 +129,24 @@ func TestCompletedPreambleHandle(t *testing.T) {
 	s.err = net.ErrClosed
 	s.notifyAllStreamsOfError(s.err)
 	checkStreamState(t, st, false, false)
+}
+
+func TestWriteStreamDataFin(t *testing.T) {
+	s := &Session{conn: new(core.Session), h3: newTestSpdySession(quicMaxHeaderListSize)}
+	st := newTestClientStream(t, s)
+	// No packet pump runs in this fixture. FIN is buffered but not yet sent.
+	if rv := st.WriteStreamData([]byte("last"), true, func(error) { t.Error("unexpected completion") }); rv != base.ERR_IO_PENDING {
+		t.Fatalf("write with FIN = %v", rv)
+	}
+	if st.raw.WriteSideClosed() {
+		t.Fatal("FIN sent before packet creation")
+	}
+	if rv := st.WriteStreamData([]byte("late"), false, nil); rv != net.ErrClosed {
+		t.Fatalf("write after FIN = %v", rv)
+	}
+	if err := st.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDetachedHandleWrites(t *testing.T) {
@@ -148,10 +172,13 @@ func TestDetachedSocketDoesNotCloseDecoder(t *testing.T) {
 			s := &Session{conn: new(core.Session), h3: newTestSpdySession(quicMaxHeaderListSize)}
 			st := newTestClientStream(t, s)
 			s.active = map[uint64]*Stream{st.ID(): st}
-			st.onHTTP3GoAway(0)
+			st.readEOF = true
+			if err := st.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			s.OnHttp3GoAway(0)
 			// A transport reset can follow GOAWAY. The old proxy handle
 			// must not run OnClose on the detached stream.
-			st.writeClosed, st.readEOF = true, true
 
 			if action == "read" {
 				if n, err := st.ReadBody(make([]byte, 1), nil); n != 0 || err != st.err {
@@ -555,7 +582,7 @@ func TestDeliverEmptyInitialHeaders(t *testing.T) {
 		}
 		st.initialHeadersArrived = true
 		st.initialHeaders = new(common.HttpHeaderBlock)
-		s.runner.PostTask(st.notifyHandleOfInitialHeadersAvailable)
+		st.notifyHandleOfInitialHeadersAvailableLater()
 		s.runPostedTasks()
 		if s.pendingTasks() != 0 || st.headersDelivered != pending {
 			t.Fatalf("remaining notifications %d, delivered %v", s.pendingTasks(), st.headersDelivered)
@@ -566,7 +593,7 @@ func TestDeliverEmptyInitialHeaders(t *testing.T) {
 		if err != base.ERR_INVALID_RESPONSE || !st.headersDelivered {
 			t.Fatalf("read with pending=%v returned %v", pending, err)
 		}
-		st.invokeCallbacksOnClose()
+		st.invokeCallbacksOnClose(base.ERR_CONNECTION_CLOSED)
 		if pending && calls != 1 {
 			t.Fatalf("callbacks %d", calls)
 		}

@@ -31,7 +31,7 @@ func TestPostedTasksAtReaderYield(t *testing.T) {
 	}
 	s.writer = &chromiumPacketWriter{forceWriteBlocked: true}
 	events := &sessionIO{ctx: context.Background(), runner: runner, initial: r}
-	s.alarms = newAlarmMultiplexer(quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
+	s.alarms = newAlarmMultiplexer(&s.quicConnection, quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
 	s.events.Store(events)
 	observed := make(chan int, 1)
 	runner.Call(func() {
@@ -141,7 +141,7 @@ func TestChromiumReadErrorOnLastDatagram(t *testing.T) {
 	s := activeTestSession(t)
 	r := chromiumPacketReader{resume: make(chan struct{}, 2)}
 	s.reader = &r
-	now := s.start.Add(time.Second)
+	now := s.stats.start.Add(time.Second)
 	r.startReading(now)
 	r.startReading(now)
 	if !r.readPending || len(r.resume) != 1 {
@@ -230,7 +230,7 @@ func TestSessionDispatchWriteRetry(t *testing.T) {
 	if !w.retryTimer.IsRunning() || !s.migration.sendPacketAfterMigration || len(w.pending) != 0 {
 		t.Fatal("write unblocked while in backoff")
 	}
-	s.resumePacketWrites(time.Now().Add(time.Second), true)
+	s.resumePacketWrites(time.Now().Add(time.Second), false)
 	if len(w.pending) != 0 {
 		t.Fatal("packet pump ran the retry outside its timer callback")
 	}
@@ -248,7 +248,7 @@ func TestSessionDispatchWriteRetry(t *testing.T) {
 
 func TestSessionDispatchProbeWriteError(t *testing.T) {
 	s, c := pathTestSession(t, true)
-	s.finishStartProbing(c, s.start)
+	s.finishStartProbing(c, s.stats.start)
 	path := s.migration.validator.path
 	select {
 	case <-path.writer.completed:

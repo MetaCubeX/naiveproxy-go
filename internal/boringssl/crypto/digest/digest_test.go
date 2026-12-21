@@ -55,6 +55,29 @@ func TestDigestCopyEx(t *testing.T) {
 	}
 }
 
+func TestDigestCopyLifecycle(t *testing.T) {
+	var src, dst, empty Context
+	var out [MaxMDSize]byte
+	if !dst.InitEx(SHA256) || !dst.Update([]byte("prefix")) ||
+		dst.CopyEx(&empty) || dst.CopyEx(&dst) || !dst.Update([]byte("suffix")) ||
+		!dst.FinalEx(out[:], nil) {
+		t.Fatal("failed copy interrupted an active destination")
+	}
+	want := SHA256.HashFunc()()
+	want.Write([]byte("prefixsuffix"))
+	if !bytes.Equal(want.Sum(nil), out[:want.Size()]) {
+		t.Fatal("failed copy changed the destination")
+	}
+	if !src.InitEx(SHA384) || !src.FinalEx(out[:], nil) ||
+		!dst.CopyEx(&src) || dst.Get0MD() != SHA384 ||
+		dst.Update(nil) || dst.CopyAndFinal(out[:], nil) {
+		t.Fatal("copying after FinalEx must retain the method without reactivating it")
+	}
+	if !dst.InitEx(SHA384) || !dst.Final(out[:], nil) || dst.Get0MD() != Undef || src.CopyEx(&dst) {
+		t.Fatal("Final must clear the digest method")
+	}
+}
+
 func TestMethodTable(t *testing.T) {
 	for _, md := range []NID{SHA1, SHA224, SHA256, SHA384, SHA512, SHA512_256} {
 		m := methodForNID(md)

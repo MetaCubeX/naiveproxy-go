@@ -134,7 +134,7 @@ func (d *pathBuilderDelegateImpl) CheckPathAfterVerification(b *pki.CertPathBuil
 }
 
 func (d *pathBuilderDelegateImpl) checkPathAfterVerificationImpl(_ *pki.CertPathBuilder, path *pki.CertPathBuilderResultPath) {
-	data := getOrCreatePathBuilderDelegateData(path)
+	delegateData := getOrCreatePathBuilderDelegateData(path)
 	var certForCTVerify *X509Certificate
 	if path.TrustAnchor.MTC == nil {
 		var intermediates [][]byte
@@ -143,7 +143,7 @@ func (d *pathBuilderDelegateImpl) checkPathAfterVerificationImpl(_ *pki.CertPath
 		}
 		certForCTVerify = createFromBuffer(path.Certs[0].Cert, intermediates)
 		d.ctVerifier.verify(certForCTVerify, d.stapledLeafOCSPResponse, d.sctListFromTLSExtension,
-			d.currentTime, &data.scts)
+			d.currentTime, &delegateData.scts)
 	}
 	// The client configures no additional constrained trust anchors.
 	d.checkChromeRootConstraints(path)
@@ -172,29 +172,30 @@ func (d *pathBuilderDelegateImpl) checkPathAfterVerificationImpl(_ *pki.CertPath
 	if policy.checkRevocation {
 		*d.checkedRevocationForSomePath = true
 	}
-	checkValidatedChainRevocation(path.Certs, policy, d.stapledLeafOCSPResponse, d.currentTime.Unix(), &path.Errors, &data.stapledOCSPVerifyResult)
-	d.checkCertificateTransparency(path, certForCTVerify, data)
+	checkValidatedChainRevocation(path.Certs, policy, d.deadline, d.stapledLeafOCSPResponse, d.currentTime,
+		&path.Errors, &delegateData.stapledOCSPVerifyResult)
+	d.checkCertificateTransparency(path, certForCTVerify, delegateData)
 }
 
-func (d *pathBuilderDelegateImpl) checkCertificateTransparency(path *pki.CertPathBuilderResultPath, cert *X509Certificate, data *pathBuilderDelegateDataImpl) {
+func (d *pathBuilderDelegateImpl) checkCertificateTransparency(path *pki.CertPathBuilderResultPath, certForCTVerify *X509Certificate, delegateData *pathBuilderDelegateDataImpl) {
 	if !d.ctPolicyEnforcer.isCTEnabled() {
 		return
 	}
-	var verified []*signedCertificateTimestamp
-	for _, item := range data.scts {
-		if item.status == sctStatusOK {
-			verified = append(verified, item.sct)
+	var verifiedSCTs []*signedCertificateTimestamp
+	for _, sctAndStatus := range delegateData.scts {
+		if sctAndStatus.status == sctStatusOK {
+			verifiedSCTs = append(verifiedSCTs, sctAndStatus.sct)
 		}
 	}
-	data.ctPolicyCompliance = d.ctPolicyEnforcer.checkCompliance(cert, verified, d.currentTime)
-	var hashes [][32]byte
-	appendPublicKeyHashes(path, &hashes)
-	issuedByKnownRoot := false
-	if trusted := path.GetTrustedCert(); trusted != nil {
-		issuedByKnownRoot = d.trustStore.isKnownRoot(trusted)
+	delegateData.ctPolicyCompliance = d.ctPolicyEnforcer.checkCompliance(certForCTVerify, verifiedSCTs, d.currentTime)
+	var publicKeyHashes [][32]byte
+	appendPublicKeyHashes(path, &publicKeyHashes)
+	isIssuedByKnownRoot := false
+	if trustedCert := path.GetTrustedCert(); trustedCert != nil {
+		isIssuedByKnownRoot = d.trustStore.isKnownRoot(trustedCert)
 	}
-	data.ctRequirementStatus = checkCTRequirements(d.hostname, issuedByKnownRoot, hashes, cert, data.ctPolicyCompliance)
-	if data.ctRequirementStatus == ctRequirementsNotMetStatus {
+	delegateData.ctRequirementStatus = checkCTRequirements(d.hostname, isIssuedByKnownRoot, publicKeyHashes, certForCTVerify, delegateData.ctPolicyCompliance)
+	if delegateData.ctRequirementStatus == ctRequirementsNotMetStatus {
 		path.Errors.GetErrorsForCert(0).AddError(ctRequirementsNotMet)
 	}
 }
@@ -215,17 +216,17 @@ func (d *pathBuilderDelegateImpl) validSCTs(scts []signedCertificateTimestampAnd
 }
 
 func (d *pathBuilderDelegateImpl) checkPathSatisfiesChromeRootConstraint(path *pki.CertPathBuilderResultPath, constraint chromeRootCertConstraints) bool {
-	data := getOrCreatePathBuilderDelegateData(path)
+	delegateData := getOrCreatePathBuilderDelegateData(path)
 	if d.ctPolicyEnforcer.isCTEnabled() && d.ctPolicyEnforcer.isLogDataTimely(d.currentTime) {
 		if constraint.sctNotAfter != 0 {
-			found := false
-			for _, sct := range d.validSCTs(data.scts) {
+			foundMatchingSCT := false
+			for _, sct := range d.validSCTs(delegateData.scts) {
 				if !sct.timestamp.After(time.Unix(constraint.sctNotAfter, 0)) {
-					found = true
+					foundMatchingSCT = true
 					break
 				}
 			}
-			if !found {
+			if !foundMatchingSCT {
 				return false
 			}
 		}
@@ -411,9 +412,7 @@ func assignVerifyResult(inputCert *X509Certificate, bestPathPossiblyInvalid *pki
 	}
 	verifyResult.VerifiedCert = createVerifiedCertChain(inputCert, partialPath)
 	mapPathBuilderErrorsToCertStatus(&partialPath.Errors, &verifyResult.CertStatus)
-	if !pathIsValid && !IsCertStatusError(verifyResult.CertStatus) {
-		panic("invalid certificate path without an error status")
-	}
+	chromium.Check(pathIsValid || IsCertStatusError(verifyResult.CertStatus), "invalid certificate path without an error status")
 	if data := getPathBuilderDelegateData(partialPath); data != nil {
 		verifyResult.OCSPResult = data.stapledOCSPVerifyResult
 		verifyResult.SCTs = data.scts
@@ -450,7 +449,7 @@ func (v *Verifier) verifyInternal(ctx context.Context, inputCert *X509Certificat
 	// No network time tracker is installed. The path builder shares the
 	// DER verification time across attempts, but each delegate uses a fresh
 	// wall clock sample for OCSP and certificate transparency.
-	var attempts []verificationType
+	attempts := make([]verificationType, 0, 2)
 	if isEVCandidate(evMetadata, target) {
 		attempts = append(attempts, verificationEV)
 	}

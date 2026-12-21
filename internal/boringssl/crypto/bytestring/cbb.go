@@ -20,9 +20,10 @@ type cbbBuffer struct {
 }
 
 type cbbChild struct {
-	base                  *cbbBuffer
-	offset, pendingLenLen int
-	pendingIsASN1         bool
+	base          *cbbBuffer
+	offset        int
+	pendingLenLen uint8
+	pendingIsASN1 bool
 }
 
 // CBB shares a single buffer across a stack of length-prefixed children.
@@ -45,12 +46,12 @@ func (b *CBB) init(buf []byte, canResize bool) {
 	b.base.failed = false
 }
 
-func (b *CBB) Init(capacity int) bool {
+func (b *CBB) Init(initialCapacity int) bool {
 	b.Zero()
-	if capacity < 0 {
+	if initialCapacity < 0 {
 		return false
 	}
-	b.init(make([]byte, capacity), true)
+	b.init(make([]byte, initialCapacity), true)
 	return true
 }
 
@@ -147,7 +148,7 @@ func (b *CBB) Flush() bool {
 		return true
 	}
 	child := &b.child.link
-	childStart := child.offset + child.pendingLenLen
+	childStart := child.offset + int(child.pendingLenLen)
 	var length int
 	if !b.child.Flush() {
 		goto err
@@ -158,7 +159,7 @@ func (b *CBB) Flush() bool {
 	length = base.length - childStart
 
 	if child.pendingIsASN1 {
-		var lenLen int
+		var lenLen uint8
 		var initialLengthByte byte
 		if uint64(length) > 0xfffffffe {
 			goto err
@@ -180,7 +181,7 @@ func (b *CBB) Flush() bool {
 			length = 0
 		}
 		if lenLen != 1 {
-			extraBytes := lenLen - 1
+			extraBytes := int(lenLen - 1)
 			if !base.add(nil, extraBytes) {
 				goto err
 			}
@@ -190,7 +191,7 @@ func (b *CBB) Flush() bool {
 		child.offset++
 		child.pendingLenLen = lenLen - 1
 	}
-	for i := child.pendingLenLen - 1; i >= 0; i-- {
+	for i := int(child.pendingLenLen) - 1; i >= 0; i-- {
 		base.buf[child.offset+i] = byte(length)
 		length >>= 8
 	}
@@ -211,7 +212,7 @@ func (b *CBB) Data() []byte {
 		panic("unflushed child")
 	}
 	if b.isChild {
-		start := b.link.offset + b.link.pendingLenLen
+		start := b.link.offset + int(b.link.pendingLenLen)
 		return b.link.base.buf[start:b.link.base.length:b.link.base.length]
 	}
 	return b.base.buf[:b.base.length:b.base.length]
@@ -222,16 +223,16 @@ func (b *CBB) Len() int {
 		panic("unflushed child")
 	}
 	if b.isChild {
-		return b.link.base.length - b.link.offset - b.link.pendingLenLen
+		return b.link.base.length - b.link.offset - int(b.link.pendingLenLen)
 	}
 	return b.base.length
 }
 
-func (b *CBB) addChild(outChild *CBB, lenLen int, isASN1 bool) bool {
+func (b *CBB) addChild(outChild *CBB, lenLen uint8, isASN1 bool) bool {
 	base := b.getBase()
 	offset := base.length
 	var prefixBytes []byte
-	if !base.add(&prefixBytes, lenLen) {
+	if !base.add(&prefixBytes, int(lenLen)) {
 		return false
 	}
 	for i := range prefixBytes {
@@ -247,7 +248,7 @@ func (b *CBB) addChild(outChild *CBB, lenLen int, isASN1 bool) bool {
 	return true
 }
 
-func (b *CBB) addLengthPrefixed(outContents *CBB, lenLen int) bool {
+func (b *CBB) addLengthPrefixed(outContents *CBB, lenLen uint8) bool {
 	if !b.Flush() {
 		return false
 	}
@@ -319,15 +320,15 @@ func (b *CBB) AddZeros(n int) bool {
 	return true
 }
 
-func (b *CBB) AddSpace(out *[]byte, n int) bool {
-	if !b.Flush() || !b.getBase().add(out, n) {
+func (b *CBB) AddSpace(outData *[]byte, n int) bool {
+	if !b.Flush() || !b.getBase().add(outData, n) {
 		return false
 	}
 	return true
 }
 
-func (b *CBB) Reserve(out *[]byte, n int) bool {
-	if !b.Flush() || !b.getBase().reserve(out, n) {
+func (b *CBB) Reserve(outData *[]byte, n int) bool {
+	if !b.Flush() || !b.getBase().reserve(outData, n) {
 		return false
 	}
 	return true
@@ -384,7 +385,8 @@ func (b *CBB) DiscardChild() {
 	if b.child == nil {
 		return
 	}
-	b.getBase().length = b.child.link.offset
+	base := b.getBase()
+	base.length = b.child.link.offset
 	b.child.link.base = nil
 	b.child = nil
 }

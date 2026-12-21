@@ -29,8 +29,8 @@ func (s *NetworkSession) InitSocketHandleForHTTPRequest(ctx context.Context, end
 	if requestLoadFlags&socket.LoadIgnoreLimits != 0 {
 		respectLimits = false
 	}
-	connect := func(dial context.Context, state *socket.ConnectState, done socket.ConnectCallback) {
-		s.startConnect(dial, endpoint, key, state, done)
+	connect := func(dial context.Context, state *socket.ConnectState, done socket.ConnectCallback) (socket.StreamSocket, error) {
+		return s.startConnect(dial, endpoint, key, state, done)
 	}
 	return handle.Init(ctx, pool, connectionGroup, priority, respectLimits, connect, callback)
 }

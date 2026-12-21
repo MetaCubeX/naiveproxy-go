@@ -7,6 +7,7 @@ package spdy
 import (
 	"container/list"
 
+	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 )
 
@@ -60,6 +61,7 @@ func (d *PriorityDependencies) priorityLowerBound(priority uint8) (dependency, b
 
 func (d *PriorityDependencies) parentOfStream(id uint32) (dependency, bool) {
 	entry := d.entryByStreamID[id]
+	base.Check(entry != nil, "SPDY: unknown stream in dependency list")
 	priority := entry.Value.(dependency).priority
 	if entry != d.idPriorityLists[priority].Front() {
 		return entry.Prev().Value.(dependency), true
@@ -72,6 +74,7 @@ func (d *PriorityDependencies) parentOfStream(id uint32) (dependency, bool) {
 
 func (d *PriorityDependencies) childOfStream(id uint32) (dependency, bool) {
 	entry := d.entryByStreamID[id]
+	base.Check(entry != nil, "SPDY: unknown stream in dependency list")
 	priority := entry.Value.(dependency).priority
 	if child := entry.Next(); child != nil {
 		return child.Value.(dependency), true

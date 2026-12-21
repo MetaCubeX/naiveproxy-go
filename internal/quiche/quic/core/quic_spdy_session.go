@@ -4,8 +4,6 @@
 
 package core
 
-import "time"
-
 func (s *Session) shouldKeepConnectionAlive() bool {
 	return s.getNumActiveStreams()+s.pendingStreamMap.size() > 0 || s.numOutgoingDrainingStreams > 0
 }
@@ -33,10 +31,7 @@ func (s *Session) processReadUnidirectionalPendingStream(pending *pendingStream)
 
 	// The HTTP/3 session owns the control stream and two QPACK decoders.
 	// As in OnAlpsData, it may reenter the transport.
-	app := s.application
-	s.mu.Unlock()
-	onDataAvailable, err := app.ProcessReadUnidirectionalPendingStream(streamType, &pending.Stream)
-	s.mu.Lock()
+	onDataAvailable, err := s.application.ProcessReadUnidirectionalPendingStream(streamType, &pending.Stream)
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -60,69 +55,16 @@ func (s *Session) processReadUnidirectionalPendingStream(pending *pendingStream)
 
 // The HTTP/3 visitor may synchronously write QPACK instructions.
 func (s *Session) maybeBundleOpportunistically() {
-	app := s.application
-	if app == nil {
+	if s.application == nil {
 		return
 	}
-	s.mu.Unlock()
-	app.MaybeBundleOpportunistically()
-	s.mu.Lock()
-}
-
-// An opportunistic stream or control write shares the outer packet.
-// The QPACK sender emptied its buffer before calling WriteOrBufferData.
-// Its nested visit can bundle an ACK without reentering HTTP/3.
-func (s *Session) packetForBundledData() *packetBuilder {
-	if !s.creator.flusherAttached || !s.cryptoStream.encryptionEstablished || s.writer != nil && s.writer.isWriteBlocked() {
-		return nil
-	}
-	level := s.framer.getEncryptionLevelToSendApplicationData()
-	if p := &s.creator.packet; p.framer != nil && p.encryptionLevel != level {
-		return nil
-	}
-	now := time.Now()
-	// ConsumeData and ConsumeRetransmittableControlFrame check write
-	// permission after bundling. An ACK can start a packet during pacing.
-	f := s.scopedPacketFlusher(nil, now)
-	p := f.packetAtLevel(level)
-	if p != nil {
-		s.maybeBundleAck(p, now)
-	}
-	return p
-}
-
-// Use the same packet scope for a peer reset, a local reset and a
-// receive-window update. QPACK clears its buffer before reentering us.
-func (s *Session) bundleControlFrame() {
-	priorWrites := len(s.flusher.direct)
-	s.flusher.depth++
-	s.maybeBundleOpportunistically()
-	s.flusher.depth--
-	if s.framer.isProcessingPacket {
-		s.takeWriteCompletion()
-	}
-	if s.err != nil || !s.cryptoStream.encryptionEstablished {
-		return
-	}
-	// While the writer owns the packet buffer, OnCanWrite will resume
-	// these instructions before the control frame that triggered them.
-	if len(s.flusher.direct) > priorWrites {
-		s.flusher.beforeControl = len(s.flusher.direct)
-	}
-	if priorWrites == 0 && s.flusher.active.stream == nil {
-		if p := s.packetForBundledData(); p != nil {
-			s.flusher.flushDirectWrites(p)
-		}
-	}
+	s.application.MaybeBundleOpportunistically()
 }
 
 func (s *Session) onSpdyNewEncryptionKeyAvailable(level encryptionLevel, encrypter *packetCrypter) error {
 	s.onSessionNewEncryptionKeyAvailable(level, encrypter)
 	if s.cryptoStream.encryptionEstablished && s.application != nil {
-		app := s.application
-		s.mu.Unlock()
-		err := app.SendInitialData()
-		s.mu.Lock()
+		err := s.application.SendInitialData()
 		if s.err != nil {
 			return s.err
 		}
@@ -132,13 +74,10 @@ func (s *Session) onSpdyNewEncryptionKeyAvailable(level encryptionLevel, encrypt
 }
 
 func (s *Session) onDatagramReceived(datagram []byte) error {
-	app := s.application
-	if app == nil {
+	if s.application == nil {
 		return nil
 	}
-	s.mu.Unlock()
-	err := app.OnDatagramReceived(datagram)
-	s.mu.Lock()
+	err := s.application.OnDatagramReceived(datagram)
 	if s.err != nil {
 		return s.err
 	}

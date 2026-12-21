@@ -7,6 +7,7 @@ package socket
 import (
 	"context"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
@@ -17,7 +18,10 @@ type StreamSocket interface {
 }
 
 type ConnectCallback func(StreamSocket, error)
-type ConnectFunc func(context.Context, *ConnectState, ConnectCallback)
+
+// A connect job returns an immediate result or ERR_IO_PENDING. Only
+// the latter delivers a callback on the pool's network sequence.
+type ConnectFunc func(context.Context, *ConnectState, ConnectCallback) (StreamSocket, error)
 
 // One owner initializes and releases a handle. An asynchronous completion
 // transfers ownership of its socket to the callback. CancelRequest returns
@@ -37,12 +41,8 @@ func (h *ClientSocketHandle) passSocket() StreamSocket {
 }
 
 func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, priority spdy.Priority, respectLimits bool, connect ConnectFunc, callback func(error)) error {
-	if !id.destination.IsValid() {
-		panic("invalid socket group destination")
-	}
-	if callback == nil {
-		panic("socket request requires a callback")
-	}
+	chromium.Check(id.destination.IsValid(), "invalid socket group destination")
+	chromium.Check(callback != nil, "socket request requires a callback")
 	h.Reset()
 
 	// A posted result cannot overtake callback registration on this sequence.
@@ -77,17 +77,15 @@ func (h *ClientSocketHandle) Reset() {
 }
 
 // Commit the result before the callback can reuse this handle.
-func (h *ClientSocketHandle) onIOComplete(result error) func(error) {
+func (h *ClientSocketHandle) onIOComplete(result error) {
 	callback := h.callback
 	h.callback = nil
 	h.handleInitCompletion(result)
-	return callback
+	callback(result)
 }
 
 func (h *ClientSocketHandle) handleInitCompletion(result error) {
-	if result == base.ERR_IO_PENDING {
-		panic("pending socket request cannot complete")
-	}
+	chromium.Check(result != base.ERR_IO_PENDING, "pending socket request cannot complete")
 	if result != nil {
 		if h.Socket == nil {
 			h.resetInternal(false, false)

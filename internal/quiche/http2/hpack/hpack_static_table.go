@@ -4,6 +4,8 @@
 
 package hpack
 
+import "github.com/metacubex/naiveproxy-go/internal/base"
+
 const StaticTableSize = 61
 
 type HpackStaticTable struct {
@@ -13,9 +15,7 @@ type HpackStaticTable struct {
 }
 
 func (t *HpackStaticTable) Initialize(staticEntryTable []HpackStaticEntry) {
-	if t.IsInitialized() {
-		panic("duplicate static table initialization")
-	}
+	base.Check(!t.IsInitialized(), "duplicate static table initialization")
 	t.staticEntries = make([]HpackEntry, 0, len(staticEntryTable))
 	for _, it := range staticEntryTable {
 		name, value := it.Name, it.Value
@@ -26,9 +26,8 @@ func (t *HpackStaticTable) Initialize(staticEntryTable []HpackStaticEntry) {
 	var insertionCount uint64
 	for _, entry := range t.staticEntries {
 		key := HpackLookupEntry{entry.Name(), entry.Value()}
-		if _, exists := t.staticIndex[key]; exists {
-			panic("duplicate static entry")
-		}
+		_, exists := t.staticIndex[key]
+		base.Check(!exists, "duplicate static entry")
 		t.staticIndex[key] = insertionCount
 		if _, exists := t.staticNameIndex[entry.Name()]; !exists {
 			t.staticNameIndex[entry.Name()] = insertionCount

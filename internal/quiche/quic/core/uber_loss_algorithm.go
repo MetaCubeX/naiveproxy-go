@@ -27,7 +27,7 @@ func (a *uberLossAlgorithm) detectLosses(unackedPackets *unackedPacketMap, now t
 
 	for i := initialData; i < spaceCount; i++ {
 		largestAcked := unackedPackets.getLargestAckedOfPacketNumberSpace(i)
-		if largestAcked == noPacketNumber || unackedPackets.least > largestAcked {
+		if largestAcked == noPacketNumber || unackedPackets.leastUnacked > largestAcked {
 			continue
 		}
 		stats := a.generalLossAlgorithms[i].detectLosses(unackedPackets, now, rttStats, largestAcked, packetsAcked, packetsLost)

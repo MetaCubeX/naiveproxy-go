@@ -156,7 +156,7 @@ func (c *X509Certificate) cloneWithDifferentIntermediates(intermediates [][]byte
 	}
 	return &X509Certificate{
 		CertBuffers:  certBuffersFromCertAndIntermediates(c.CertBuffers[0], intermediates),
-		parsedFields: c.parsedFields,
+		parsedFields: c.parsedFields.clone(),
 	}
 }
 
@@ -299,6 +299,20 @@ func isSelfSigned(buf der.Input) bool {
 		return false
 	}
 	return pki.VerifyCertificateIsSelfSigned(parsed, nil, nil)
+}
+
+// ParsedFields' copy constructor retains the serial-number view into the
+// immutable leaf DER. The principals' vectors and optional algorithm are values.
+func (p parsedFields) clone() parsedFields {
+	for _, principal := range []*CertPrincipal{&p.Subject, &p.Issuer} {
+		principal.OrganizationNames = append([]string(nil), principal.OrganizationNames...)
+		principal.OrganizationUnitNames = append([]string(nil), principal.OrganizationUnitNames...)
+	}
+	if p.SignatureAlgorithm != nil {
+		algorithm := *p.SignatureAlgorithm
+		p.SignatureAlgorithm = &algorithm
+	}
+	return p
 }
 
 func (p *parsedFields) initialize(buf der.Input) bool {

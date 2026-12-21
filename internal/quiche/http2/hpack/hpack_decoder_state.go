@@ -4,13 +4,16 @@
 
 package hpack
 
-import "github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
+import (
+	"github.com/metacubex/naiveproxy-go/internal/base"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
+)
 
 func extractString(stringBuffer *HpackDecoderStringBuffer) string {
 	if stringBuffer.IsBuffered() {
 		return stringBuffer.ReleaseString()
 	}
-	result := string(stringBuffer.value)
+	result := string(stringBuffer.str())
 	stringBuffer.Reset()
 	return result
 }
@@ -34,9 +37,7 @@ func newHpackDecoderState(listener HpackDecoderListener) HpackDecoderState {
 	}
 	d.lowestHeaderTableSize = d.finalHeaderTableSize
 	d.allowDynamicTableSizeUpdate = true
-	if d.listener == nil {
-		panic("nil HPACK decoder listener")
-	}
+	base.Check(d.listener != nil, "nil HPACK decoder listener")
 	return d
 }
 
@@ -109,7 +110,8 @@ func (d *HpackDecoderState) OnLiteralNameAndValue(entryType HpackEntryType, name
 		return
 	}
 	d.allowDynamicTableSizeUpdate = false
-	name, value := extractString(nameBuffer), extractString(valueBuffer)
+	name := extractString(nameBuffer)
+	value := extractString(valueBuffer)
 	d.listener.OnHeader(name, value)
 	if entryType == IndexedLiteralHeader {
 		d.decoderTables.insert(name, value)

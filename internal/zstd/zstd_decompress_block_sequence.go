@@ -13,13 +13,6 @@ const (
 	setRepeat
 )
 
-const (
-	llFSELog  = 9
-	mlFSELog  = 9
-	offFSELog = 8
-	maxSeq    = 52
-)
-
 func (t *seqTable) buildSeqTableRLE(baseValue uint32, nbAddBits byte) {
 	t.tableLog = 0
 	t.fastMode = 0
@@ -34,7 +27,7 @@ func (t *seqTable) buildSeqTableRLE(baseValue uint32, nbAddBits byte) {
 // ZSTD_buildFSETable_body uses a single workspace for LL, OF, then ML.
 type buildFSETableWorkspace struct {
 	symbolNext [maxSeq + 1]uint16
-	spread     [1<<llFSELog + 8]byte
+	spread     [1<<maxFSELog + 8]byte
 }
 
 func (t *seqTable) buildFSETable(normalizedCounter []int16,
@@ -138,6 +131,7 @@ func buildSeqTable(dTableSpace *seqTable, dTablePtr **seqTable,
 		if !flagRepeatTable {
 			return errCorruption
 		}
+		// Keep the current DTablePtr. The client has no cold DDict to prefetch.
 		return 0
 	case setCompressed:
 		var tableLog uint32
@@ -163,6 +157,8 @@ func (dctx *DStream) decodeSeqHeaders(nbSeqPtr *int, src []byte) int {
 	if len(src) < minSequencesSize {
 		return errSrcSizeWrong
 	}
+
+	// A zero sequence count must end the section before the FSE descriptors.
 	nbSeq := int(src[ip])
 	ip++
 	if nbSeq > 0x7f {
@@ -194,13 +190,14 @@ func (dctx *DStream) decodeSeqHeaders(nbSeqPtr *int, src []byte) int {
 	if src[ip]&3 != 0 {
 		return errCorruption
 	}
+	// Build LL, OF and ML in order. A later error leaves earlier tables installed.
 	llType := symbolEncodingType(src[ip] >> 6)
 	ofType := symbolEncodingType((src[ip] >> 4) & 3)
 	mlType := symbolEncodingType((src[ip] >> 2) & 3)
 	ip++
 
 	llhSize := buildSeqTable(&dctx.entropy.llTable, &dctx.llTptr,
-		llType, uint32(len(llBase)-1), llFSELog, src[ip:iend],
+		llType, maxLL, llFSELog, src[ip:iend],
 		llBase[:], llBits[:], &llDefaultDTable, dctx.fseEntropy, &dctx.workspace.seq)
 	if llhSize < 0 {
 		return errCorruption
@@ -208,7 +205,7 @@ func (dctx *DStream) decodeSeqHeaders(nbSeqPtr *int, src []byte) int {
 	ip += llhSize
 
 	ofhSize := buildSeqTable(&dctx.entropy.ofTable, &dctx.ofTptr,
-		ofType, uint32(len(ofBase)-1), offFSELog, src[ip:iend],
+		ofType, maxOff, offFSELog, src[ip:iend],
 		ofBase[:], ofBits[:], &ofDefaultDTable, dctx.fseEntropy, &dctx.workspace.seq)
 	if ofhSize < 0 {
 		return errCorruption
@@ -216,7 +213,7 @@ func (dctx *DStream) decodeSeqHeaders(nbSeqPtr *int, src []byte) int {
 	ip += ofhSize
 
 	mlhSize := buildSeqTable(&dctx.entropy.mlTable, &dctx.mlTptr,
-		mlType, uint32(len(mlBase)-1), mlFSELog, src[ip:iend],
+		mlType, maxML, mlFSELog, src[ip:iend],
 		mlBase[:], mlBits[:], &mlDefaultDTable, dctx.fseEntropy, &dctx.workspace.seq)
 	if mlhSize < 0 {
 		return errCorruption

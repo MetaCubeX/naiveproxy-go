@@ -22,6 +22,7 @@ import (
 
 const (
 	maxFrameChunkSize            = 16*1024 - wire.DataFrameMinimumSize
+	defaultInitialWindowSize     = 65535
 	initialMaxConcurrentStreams  = 100
 	YieldAfterBytesRead          = 32 * 1024
 	YieldAfterDuration           = 20 * time.Millisecond
@@ -36,18 +37,27 @@ const (
 	timeToBufferSmallWindowUpdates = 5 * time.Second
 )
 
+// The SETTINGS defaults used by IsSpdySettingAtDefaultInitialValue are
+// distinct from the receive windows configured by HttpNetworkSession.
+const (
+	defaultInitialHeaderTableSize   uint32 = 4096
+	defaultInitialEnablePush        uint32 = 1
+	defaultInitialInitialWindowSize uint32 = 65535
+	defaultInitialMaxFrameSize      uint32 = 16384
+)
+
 func isSpdySettingAtDefaultInitialValue(settingID decoder.SettingsParameter, value uint32) bool {
 	switch settingID {
 	case decoder.HeaderTableSize:
-		return value == decoder.DefaultHeaderTableSize
+		return value == defaultInitialHeaderTableSize
 	case decoder.EnablePush:
-		return value == 1
+		return value == defaultInitialEnablePush
 	case decoder.MaxConcurrentStreams:
 		return false
 	case decoder.InitialWindowSize:
-		return value == decoder.DefaultInitialWindowSize
+		return value == defaultInitialInitialWindowSize
 	case decoder.MaxFrameSize:
-		return value == decoder.DefaultMaxFrameSize
+		return value == defaultInitialMaxFrameSize
 	case decoder.MaxHeaderListSize:
 		return false
 	case wire.EnableConnectProtocol:
@@ -152,6 +162,7 @@ type Session struct {
 
 	bufferedSpdyFramer       *spdy.BufferedFramer
 	availabilityState        availabilityState
+	inIOLoop                 bool
 	readState                readState
 	writeState               writeState
 	errorOnClose             error
@@ -204,7 +215,7 @@ func newSession(key SessionKey, properties *serverproperties.ServerProperties, i
 		maxConcurrentStreams:        initialMaxConcurrentStreams,
 		lastReadTime:                timeFunc(),
 		lastRecvWindowUpdate:        base.TimeTicksNow(),
-		streamInitialSendWindowSize: decoder.DefaultInitialWindowSize,
+		streamInitialSendWindowSize: defaultInitialWindowSize,
 		maxHeaderTableSize:          initialSettings[decoder.HeaderTableSize],
 		streamMaxRecvWindowSize:     int(initialSettings[decoder.InitialWindowSize]),
 		timeFunc:                    timeFunc,
@@ -278,6 +289,10 @@ func (s *Session) confirmHandshake() error {
 }
 
 func (s *Session) createHeaders(streamID uint32, priority spdy.Priority, flags byte, block *common.HttpHeaderBlock) []byte {
+	stream := s.activeStreams[streamID]
+	base.Check(stream != nil, "HEADERS for inactive SpdyStream")
+	base.Check(stream.streamID == streamID, "HEADERS for inactive SpdyStream")
+
 	s.maybeSendPrefacePing()
 	spdyPriority := priority.SpdyPriority()
 	hasPriority := true
@@ -300,6 +315,9 @@ func (s *Session) createDataBuffer(streamID uint32, data []byte, flags byte) *sp
 		return nil
 	}
 	stream := s.activeStreams[streamID]
+	base.Check(stream != nil, "DATA for inactive SpdyStream")
+	base.Check(stream.streamID == streamID, "DATA for inactive SpdyStream")
+
 	effectiveLen := len(data)
 	if effectiveLen > maxFrameChunkSize {
 		effectiveLen = maxFrameChunkSize
@@ -385,9 +403,8 @@ func (s *Session) isStreamActive(streamID uint32) bool {
 
 func (s *Session) sendStreamWindowUpdate(streamID, deltaWindowSize uint32) {
 	stream := s.activeStreams[streamID]
-	if stream == nil {
-		return
-	}
+	base.Check(stream != nil, "WINDOW_UPDATE for inactive SpdyStream")
+	base.Check(stream.streamID == streamID, "WINDOW_UPDATE for wrong SpdyStream")
 	s.sendWindowUpdateFrame(streamID, deltaWindowSize, stream.priority)
 }
 
@@ -433,9 +450,7 @@ func (s *Session) maybeFinishGoingAway() {
 
 func (s *Session) hasAcceptableTransportSecurity() bool {
 	var info ssl.Info
-	if !s.getSSLInfo(&info) {
-		panic("SpdySession: missing SSL info")
-	}
+	base.Check(s.getSSLInfo(&info), "SpdySession: missing SSL info")
 	if ssl.ConnectionStatusToVersion(info.ConnectionStatus) < ssl.ConnectionVersionTLS12 {
 		return false
 	}
@@ -446,8 +461,9 @@ func (s *Session) hasAcceptableTransportSecurity() bool {
 }
 
 func (s *Session) initializeInternal(pool *SessionPool) {
-	s.sessionSendWindowSize = decoder.DefaultInitialWindowSize
-	s.sessionRecvWindowSize = decoder.DefaultInitialWindowSize
+	base.Check(!s.inIOLoop, "SpdySession initialized during I/O")
+	s.sessionSendWindowSize = defaultInitialWindowSize
+	s.sessionRecvWindowSize = defaultInitialWindowSize
 	s.bufferedSpdyFramer = spdy.NewBufferedFramer(s.initialSettings[decoder.MaxHeaderListSize], s.timeFunc)
 	s.bufferedSpdyFramer.SetVisitor(s)
 	s.bufferedSpdyFramer.UpdateHeaderDecoderTableSize(s.maxHeaderTableSize)
@@ -455,7 +471,7 @@ func (s *Session) initializeInternal(pool *SessionPool) {
 	s.pool = pool
 
 	// Bootstrap the read loop after the preface write has been posted.
-	s.runner.PostTask(func() { s.pumpReadLoop(0, nil) })
+	s.runner.PostTask(func() { s.pumpReadLoop(readStateDoRead, 0, nil) })
 }
 
 func (s *Session) tryCreateStream(request *streamRequest) (*Stream, error) {
@@ -470,6 +486,8 @@ func (s *Session) tryCreateStream(request *streamRequest) (*Stream, error) {
 	}
 
 	priority := request.priority
+	base.Check(priority >= spdy.MinimumPriority, "invalid SpdyStreamRequest priority")
+	base.Check(priority <= spdy.MaximumPriority, "invalid SpdyStreamRequest priority")
 	s.pendingCreateStreamQueues[priority].PushBack(request)
 	return nil, netbase.ERR_IO_PENDING
 }
@@ -493,6 +511,8 @@ func (s *Session) createStream(request *streamRequest) (*Stream, error) {
 
 func (s *Session) cancelStreamRequest(request *streamRequest) bool {
 	priority := request.priority
+	base.Check(priority >= spdy.MinimumPriority, "invalid SpdyStreamRequest priority")
+	base.Check(priority <= spdy.MaximumPriority, "invalid SpdyStreamRequest priority")
 	queue := &s.pendingCreateStreamQueues[priority]
 	for i := 0; i < queue.Size(); i++ {
 		if queue.At(i) == request {
@@ -511,6 +531,7 @@ func (s *Session) getNextPendingStreamRequest() *streamRequest {
 		}
 		pendingRequest := queue.Front()
 		queue.PopFront()
+		base.Check(pendingRequest != nil, "missing pending SpdyStreamRequest")
 		return pendingRequest
 	}
 	return nil
@@ -599,6 +620,7 @@ func (s *Session) enqueuePriorityFrame(streamID, dependencyID uint32, weight int
 }
 
 func (s *Session) getNewStreamID() uint32 {
+	base.Check(s.streamHiWaterMark <= lastStreamID, "exhausted SpdyStream IDs")
 	id := s.streamHiWaterMark
 	s.streamHiWaterMark += 2
 	return id
@@ -623,16 +645,26 @@ func (s *Session) enqueueWrite(priority spdy.Priority, frameType decoder.FrameTy
 }
 
 func (s *Session) insertCreatedStream(stream *Stream) {
+	base.Check(stream.streamID == 0, "new SpdyStream already has an ID")
+	_, exists := s.createdStreams[stream]
+	base.Check(!exists, "duplicate created SpdyStream")
 	s.createdStreams[stream] = struct{}{}
 }
 
-func (s *Session) activateCreatedStream(stream *Stream) {
+func (s *Session) activateCreatedStream(stream *Stream) *Stream {
+	base.Check(stream.streamID == 0, "SpdyStream already activated")
+	_, created := s.createdStreams[stream]
+	base.Check(created, "missing created SpdyStream")
 	stream.streamID = s.getNewStreamID()
 	delete(s.createdStreams, stream)
+	return stream
 }
 
 func (s *Session) insertActivatedStream(stream *Stream) {
-	s.activeStreams[stream.streamID] = stream
+	streamID := stream.streamID
+	base.Check(streamID != 0, "invalid active SpdyStream ID")
+	base.Check(s.activeStreams[streamID] == nil, "invalid active SpdyStream ID")
+	s.activeStreams[streamID] = stream
 }
 
 func (s *Session) deleteStream(st *Stream, err error) {

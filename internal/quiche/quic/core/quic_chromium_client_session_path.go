@@ -32,9 +32,9 @@ func (p *pathValidationContext) challengeWritePending() bool {
 }
 
 type clientMigration struct {
-	peer                     netip.AddrPort
-	redial                   func(context.Context) (net.Conn, error)
-	dialReady                chan net.Conn
+	peer   netip.AddrPort
+	redial func(context.Context) (net.Conn, error)
+
 	cancelDial               context.CancelFunc
 	preferred                bool
 	validator                pathValidator
@@ -50,17 +50,15 @@ type clientMigration struct {
 // redial to the proxy address returned by its own resolver. No address from
 // a packet, transport parameter or session ticket can reach that callback.
 func (s *Session) SetPortMigrationDialer(endpoint netip.AddrPort, redial func(context.Context) (net.Conn, error)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.pool == nil || !s.sessionKey.ProxyChain.IsDirect() || s.err != nil || s.reader.completed != nil || s.cancel != nil || s.migration != nil ||
 		redial == nil || !endpoint.IsValid() || endpoint.Port() == 0 || socketAddress(s.remote) != endpoint ||
 		socketAddress(s.local).Port() == 0 {
 		return
 	}
 	s.migration = &clientMigration{
-		peer:      endpoint,
-		redial:    redial,
-		dialReady: make(chan net.Conn, 1),
+		peer:   endpoint,
+		redial: redial,
+
 		validator: newPathValidator(&s.quicConnection),
 	}
 }
@@ -88,7 +86,7 @@ func (s *Session) startProbing(preferred bool) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelDial, m.preferred = cancel, preferred
-	redial, current, ready := m.redial, s.reader.socket, m.dialReady
+	redial, current, runner := m.redial, s.reader.socket, s.pool.Runner
 	go func() {
 		wire, err := redial(ctx)
 		// A dialer must return a fresh socket. Never tear down the current
@@ -100,16 +98,18 @@ func (s *Session) startProbing(preferred bool) {
 			wire.Close()
 			wire = nil
 		}
-		// Serialize the handoff with cancellation. Once queued, shutdown
-		// owns even a dial result that has not yet reached the sequence.
-		s.mu.Lock()
-		if ctx.Err() == nil {
-			ready <- wire
-			s.signal()
-			wire = nil
-		}
-		s.mu.Unlock()
-		if wire != nil {
+		// FinishStartProbing runs on the session sequence. Cancellation
+		// can win before delivery or after the executor stops accepting work.
+		if !runner.PostTask(func() {
+			if ctx.Err() != nil {
+				if wire != nil {
+					s.pool.closeSocket(wire)
+				}
+				return
+			}
+			s.finishStartProbing(wire, time.Now())
+			s.resumeIO()
+		}) && wire != nil {
 			_ = wire.Close()
 		}
 	}()
@@ -139,7 +139,7 @@ func (s *Session) onPathValidationSuccess(path *pathValidationContext, now time.
 	m := s.migration
 	m.validator.resetPathValidation()
 	if path.preferred {
-		s.sent.stats.serverPreferredAddressValidated = true
+		s.stats.serverPreferredAddressValidated = true
 	} else if s.getNumActiveStreams()+s.numDrainingStreams == 0 {
 		s.onPathValidationFailureAtClient(path)
 		e := newConnectionCloseFrame(qConnectionMigrationNoMigratableStreams, 0, base.ERR_NETWORK_CHANGED.Error(), 0)
@@ -158,7 +158,7 @@ func (s *Session) migrateToSocket(path *pathValidationContext, now time.Time) {
 	}
 	// v154 would promote an empty CID when both IDs were retired
 	// and only the default path got a replacement. Keep that path.
-	if s.peerIssuedCIDManager.limit != 0 && m.alternative.connectionID.isEmpty() {
+	if s.peerIssuedCIDManager.activeConnectionIDLimit != 0 && m.alternative.connectionID.isEmpty() {
 		s.onPathValidationFailureAtClient(path)
 		return
 	}
@@ -177,7 +177,10 @@ func (s *Session) migrateToSocket(path *pathValidationContext, now time.Time) {
 	}
 	m.paths = append(m.paths, path)
 	s.reader = path.reader
-	s.local = s.reader.socket.LocalAddr()
+	local := s.reader.socket.LocalAddr()
+	s.localAddrMu.Lock()
+	s.local = local
+	s.localAddrMu.Unlock()
 }
 
 func (s *Session) writeToNewSocket(now time.Time) {
@@ -192,9 +195,9 @@ func (s *Session) writeToNewSocket(now time.Time) {
 	if data := path.pendingResponse; data != nil {
 		path.pendingResponse = nil
 		if s.err == nil && !s.writer.isWriteBlocked() {
-			f := s.scopedPacketFlusher(s.writer.buffer[:], now)
+			f := s.scopedPacketFlusher(nil, now)
 			s.sendPathResponse(data)
-			s.fail(f.submit(s.writer), false)
+			s.fail(f.submit(), false)
 		}
 	}
 	if !s.writer.isWriteBlocked() && s.err == nil {
@@ -258,13 +261,6 @@ func (p *pathValidationContext) close() {
 func (m *clientMigration) close() {
 	if m == nil {
 		return
-	}
-	select {
-	case wire := <-m.dialReady:
-		if wire != nil {
-			_ = wire.Close()
-		}
-	default:
 	}
 	if m.validator.path != nil {
 		m.validator.path.close()

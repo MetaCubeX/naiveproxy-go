@@ -46,7 +46,26 @@ func (s *Session) runPostedTasks() {
 	}
 }
 
-type synchronousFrameSocket struct{ testutil.SSLClientSocket }
+type synchronousFrameSocket struct {
+	testutil.SSLClientSocket
+	incoming []byte
+}
+
+// Make one batch of peer frames available. The next ReadIfReady suspends
+// the pump until the test supplies another batch.
+func (s *Session) readTestFrames(frames ...[]byte) {
+	s.conn.(*synchronousFrameSocket).incoming = bytes.Join(frames, nil)
+	s.pumpReadLoop(readStateDoRead, 0, nil)
+}
+
+func (c *synchronousFrameSocket) ReadIfReady(b []byte, _ func(error)) (int, error) {
+	if len(c.incoming) == 0 {
+		return 0, base.ERR_IO_PENDING
+	}
+	n := copy(b, c.incoming)
+	c.incoming = c.incoming[n:]
+	return n, nil
+}
 
 func (c *synchronousFrameSocket) WriteAsync(b []byte, _ func(int, error)) (int, error) {
 	return c.Write(b)
@@ -75,7 +94,7 @@ func (c *shortFrameConn) Close() error { return nil }
 
 func writeTestSession(t *testing.T, conn net.Conn, window int) *Session {
 	t.Helper()
-	s := &Session{conn: &synchronousFrameSocket{testutil.SSLClientSocket{Conn: conn}}, sessionSendWindowSize: window, activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
+	s := &Session{conn: &synchronousFrameSocket{SSLClientSocket: testutil.SSLClientSocket{Conn: conn}}, sessionSendWindowSize: window, activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
 	s.runner = newManualRunner()
 	s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
 	s.bufferedSpdyFramer.SetVisitor(s)
@@ -102,7 +121,7 @@ func TestDoWriteCompleteConsumesShortWritePrefix(t *testing.T) {
 		s := writeTestSession(t, conn, window)
 		stream := queueTestData(s, 1, window, data)
 		pending := stream.pendingSendData
-		s.doWriteLoop(0, nil)
+		s.doWriteLoop(writeStateDoWrite, 0, nil)
 		if s.writeState != writeStateIdle || s.inFlightWrite != nil || s.inFlightWriteFrameSize != 0 || !s.writeQueue.isEmpty() {
 			t.Fatalf("failAt=%d: incomplete write loop", failAt)
 		}
@@ -152,8 +171,7 @@ func TestDoWriteCompleteDrainsByNetError(t *testing.T) {
 		s.inFlightWriteStream = pending.stream
 		s.inFlightWriteFrameSize = s.inFlightWrite.GetRemainingSize()
 		s.writeState = writeStateDoWriteComplete
-		s.completeSocketWrite(0, tt.err)
-		s.doWriteLoop(0, nil)
+		s.doWriteLoop(writeStateDoWriteComplete, 0, tt.err)
 		if s.errorOnClose != tt.err || !bytes.Equal(conn.sent.Bytes(), tt.want) {
 			t.Fatalf("%v: drain error %v, sent %x", tt.err, s.errorOnClose, conn.sent.Bytes())
 		}
@@ -288,7 +306,8 @@ func TestGoingAwayDetachesPendingAndCreatedStreams(t *testing.T) {
 	if len(s.createdStreams) != 1 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Size() != 1 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Front() != second {
 		t.Fatal("cancelling a queued stream changed the reserved slot")
 	}
-	s.OnGoAway(0, decoder.NoError, "")
+	var f wire.Framer
+	s.readTestFrames(f.SerializeGoAway(wire.NewGoAwayIR(0, decoder.NoError, "")))
 	if len(s.createdStreams) != 0 || s.getNextPendingStreamRequest() != nil || !s.writeQueue.isEmpty() || s.availabilityState != draining {
 		t.Fatal("GOAWAY retained stream requests")
 	}
@@ -364,8 +383,7 @@ func TestHeadersProducerWaitsForActivationAndReprioritization(t *testing.T) {
 		if !ok || w.stream != want || w.stream.requestHeaders == nil {
 			t.Fatal("wrong queued stream", i)
 		}
-		s.activateCreatedStream(w.stream)
-		s.insertActivatedStream(w.stream)
+		s.insertActivatedStream(s.activateCreatedStream(w.stream))
 		buffer := w.frameProducer.ProduceBuffer()
 		frame := buffer.GetRemaining()
 		if len(frame) < 9 || frame[3] != byte(decoder.Headers) || frame[8] != byte(2*i+1) || w.stream.requestHeaders != nil {

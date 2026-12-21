@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 	"github.com/metacubex/naiveproxy-go/internal/url"
@@ -289,7 +290,7 @@ func TestHTTPAbort(t *testing.T) {
 type testStream struct {
 	headers   *common.HttpHeaderBlock
 	delegate  spdy.StreamDelegate
-	onHeaders spdy.HeadersCallback
+	onHeaders func(*common.HttpHeaderBlock, error)
 	onBody    func(error)
 
 	onClose    func()
@@ -357,7 +358,7 @@ func (s *testStream) WriteStreamData(data []byte, _ bool, _ func(error)) error {
 }
 func (s *testStream) CloseWrite() error { return nil }
 
-func (s *testStream) ReadInitialHeaders(done spdy.HeadersCallback) (*common.HttpHeaderBlock, error) {
+func (s *testStream) ReadInitialHeaders(done func(*common.HttpHeaderBlock, error)) (*common.HttpHeaderBlock, error) {
 	if s.headers == nil {
 		if s.onHeaders != nil {
 			panic("second ReadInitialHeaders while pending")
@@ -381,7 +382,7 @@ func (s *testSession) connect(ctx context.Context, session *NetworkSession, endp
 	j.Context = ctx
 	var err error
 	if session.Chain.Last().IsQUIC() {
-		q := newQuicProxyClientSocket(s.st, params.proxyChain, params.proxyChainIndex, params.endpoint, j.httpAuthController, session.ProxyDelegate)
+		q := newQuicProxyClientSocket(testQUICStream{s.st}, params.proxyChain, params.proxyChainIndex, params.endpoint, j.httpAuthController, session.ProxyDelegate)
 		j.transportSocket = q
 		err = q.connect(unexpectedCompletion)
 	} else {
@@ -389,13 +390,34 @@ func (s *testSession) connect(ctx context.Context, session *NetworkSession, endp
 		j.transportSocket = h2
 		err = s.st.runConnect(h2)
 	}
-	if err = j.doHTTPProxyConnectComplete(err); err != nil {
+	if err != base.ERR_IO_PENDING {
+		// A synchronous 407 still notifies the connect job asynchronously.
+		done := make(chan error, 1)
+		session.Runner.Call(func() {
+			j.Delegate = func(rv error) { done <- rv }
+			err = j.doHTTPProxyConnectComplete(err)
+		})
+		if err == base.ERR_IO_PENDING {
+			err = <-done
+		}
+	}
+	if err != nil {
 		if j.transportSocket != nil {
 			_ = j.transportSocket.Close()
 		}
 		return nil, err
 	}
 	return j.PassSocket(), nil
+}
+
+type testQUICStream struct{ *testStream }
+
+func (st testQUICStream) SetPriority(priority core.HttpStreamPriority) error {
+	if !priority.Incremental || priority.Urgency < 0 || priority.Urgency > int32(spdy.Highest) {
+		return base.ERR_INVALID_ARGUMENT
+	}
+	st.session.req.Priority = spdy.Highest - spdy.Priority(priority.Urgency)
+	return nil
 }
 
 func (st *testStream) SetPriority(value spdy.Priority) error {
@@ -475,7 +497,7 @@ func TestProxyClientSocketState(t *testing.T) {
 				connect(func(error)) error
 			}
 			if scheme == base.SchemeQUIC {
-				socket = newQuicProxyClientSocket(s.st, p.Chain, 0, endpoint, auth, p.ProxyDelegate)
+				socket = newQuicProxyClientSocket(testQUICStream{s.st}, p.Chain, 0, endpoint, auth, p.ProxyDelegate)
 			} else {
 				socket = newSpdyProxyClientSocket(s.st, p.Chain, 0, endpoint, auth, p.ProxyDelegate)
 			}
@@ -637,7 +659,7 @@ func TestQuicFastOpenSynchronousReply(t *testing.T) {
 		switch status {
 		case 200:
 			socket, ok := conn.(*quicProxyClientSocket)
-			if err != nil || !ok || socket.stream != s.st {
+			if err != nil || !ok || socket.stream != (testQUICStream{s.st}) {
 				t.Fatalf("synchronous success: %T %v", conn, err)
 			}
 			conn.Close()

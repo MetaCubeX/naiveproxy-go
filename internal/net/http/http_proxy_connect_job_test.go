@@ -198,19 +198,43 @@ func TestParallelTLSJobs(t *testing.T) {
 }
 
 func TestAuthChallengeStopsConnectTimer(t *testing.T) {
-	var j httpProxyConnectJob
-	j.Runner = testutil.NewTaskRunner()
-	defer j.Runner.Close()
-	ctx := context.Background()
-	j.Context = ctx
-	j.ResetTimer(time.Minute)
-	defer j.ResetTimer(0)
-	timer := j.Context
-	if result := j.doHTTPProxyConnectComplete(base.ERR_PROXY_AUTH_REQUESTED); result != base.ERR_PROXY_AUTH_REQUESTED {
-		t.Fatal(result)
-	}
-	if timer.Err() != context.Canceled || j.Context != ctx {
-		t.Fatal("timer retained on fixed proxy authentication failure")
+	for _, timeout := range []bool{false, true} {
+		var j httpProxyConnectJob
+		j.Runner = testutil.NewTaskRunner()
+		ctx := context.Background()
+		var timer context.Context
+		var result error
+		calls := 0
+		j.Runner.Call(func() {
+			j.Context = ctx
+			j.Delegate = func(rv error) {
+				calls++
+				result = rv
+			}
+			j.ResetTimer(time.Minute)
+			timer = j.Context
+			rv := j.doHTTPProxyConnectComplete(base.ERR_PROXY_AUTH_REQUESTED)
+			if rv != base.ERR_IO_PENDING || calls != 0 || !j.TimerIsRunning() {
+				t.Errorf("inline challenge: %v, calls=%d, timer=%v", rv, calls, j.TimerIsRunning())
+			}
+			if timeout {
+				j.NotifyDelegateOfCompletion(base.ERR_TIMED_OUT)
+			}
+		})
+		// Join the posted task even if the timeout invalidated it.
+		j.Runner.Call(func() {
+			if j.TimerIsRunning() || timer.Err() == nil || j.Context != ctx {
+				t.Error("timer retained on fixed proxy authentication failure")
+			}
+		})
+		j.Runner.Close()
+		want := base.ERR_PROXY_AUTH_REQUESTED
+		if timeout {
+			want = base.ERR_TIMED_OUT
+		}
+		if calls != 1 || result != want {
+			t.Fatalf("timeout=%t: calls=%d result=%v, want %v", timeout, calls, result, want)
+		}
 	}
 }
 
@@ -283,10 +307,13 @@ func TestNetworkKeyRotationDuringTLSJob(t *testing.T) {
 func (s *NetworkSession) connect(ctx context.Context, endpoint url.SchemeHostPort, key base.NetworkAnonymizationKey, state *socket.ConnectState) (conn socket.StreamSocket, rv error) {
 	done := make(chan struct{})
 	if !s.Runner.PostTask(func() {
-		s.startConnect(ctx, endpoint, key, state, func(c socket.StreamSocket, err error) {
+		conn, rv = s.startConnect(ctx, endpoint, key, state, func(c socket.StreamSocket, err error) {
 			conn, rv = c, err
 			close(done)
 		})
+		if rv != base.ERR_IO_PENDING {
+			close(done)
+		}
 	}) {
 		return nil, net.ErrClosed
 	}

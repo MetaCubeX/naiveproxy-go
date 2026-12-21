@@ -45,7 +45,7 @@ func (m *controlFrameManager) writeOrBufferQuicFrame(f quicFrame) {
 	if hadBufferedFrames {
 		return
 	}
-	m.writeBufferedFrames(nil)
+	m.writeBufferedFrames()
 }
 
 func (m *controlFrameManager) writeOrBufferRSTStream(id uint32, code resetStreamError, bytesWritten uint64) {
@@ -179,16 +179,18 @@ func (m *controlFrameManager) nextPendingRetransmission() quicFrame {
 	return *m.controlFrames.At(int(id - m.leastUnacked))
 }
 
-func (m *controlFrameManager) onCanWrite(p *packetBuilder) bool {
+func (m *controlFrameManager) onCanWrite() {
 	if m.hasPendingRetransmission() {
-		return m.writePendingRetransmission(p)
+		m.writePendingRetransmission()
+		return
 	}
-	return m.writeBufferedFrames(p)
+	m.writeBufferedFrames()
 }
 
 // RetransmitControlFrame does not consume the head of the loss queue or
 // advance leastUnsent. This control frame was already sent.
-func (m *controlFrameManager) retransmitControlFrame(flusher *scopedPacketFlusher, id uint32, typ transmissionType) bool {
+func (m *controlFrameManager) retransmitControlFrame(frame frameRecord, typ transmissionType) bool {
+	id := frame.controlID
 	if id == 0 {
 		return true
 	}
@@ -199,37 +201,30 @@ func (m *controlFrameManager) retransmitControlFrame(flusher *scopedPacketFlushe
 	if !m.isControlFrameOutstanding(id) {
 		return true
 	}
-	frame := *m.controlFrames.At(int(id - m.leastUnacked))
-	p := flusher.applicationPacket(typ)
-	return p != nil && m.delegate.writeControlFrame(p, copyQuicFrame(frame), typ)
+	frameCopy := copyQuicFrame(*m.controlFrames.At(int(id - m.leastUnacked)))
+	return m.delegate.writeControlFrame(frameCopy, typ)
 }
 
-func (m *controlFrameManager) writeBufferedFrames(p *packetBuilder) bool {
+func (m *controlFrameManager) writeBufferedFrames() {
 	for m.hasBufferedFrames() {
 		frameToSend := *m.controlFrames.At(int(m.leastUnsent - m.leastUnacked))
-		if !m.delegate.writeControlFrame(p, copyQuicFrame(frameToSend), notRetransmission) {
-			return false
+		frameCopy := copyQuicFrame(frameToSend)
+		if !m.delegate.writeControlFrame(frameCopy, notRetransmission) {
+			break
 		}
 		m.onControlFrameSent(frameToSend)
-		if m.delegate.err != nil {
-			return false
-		}
 	}
-	return true
 }
 
-func (m *controlFrameManager) writePendingRetransmission(p *packetBuilder) bool {
+func (m *controlFrameManager) writePendingRetransmission() {
 	for m.hasPendingRetransmission() {
 		pending := m.nextPendingRetransmission()
-		if !m.delegate.writeControlFrame(p, copyQuicFrame(pending), lossRetransmission) {
-			return false
+		frameCopy := copyQuicFrame(pending)
+		if !m.delegate.writeControlFrame(frameCopy, lossRetransmission) {
+			break
 		}
 		m.onControlFrameSent(pending)
-		if m.delegate.err != nil {
-			return false
-		}
 	}
-	return true
 }
 
 func (m *controlFrameManager) onControlFrameIDAcked(id uint32) bool {

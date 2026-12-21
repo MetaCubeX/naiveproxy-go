@@ -77,7 +77,6 @@ func TestSocketBIOAdapter(t *testing.T) {
 	if _, err := bio.Read(got); err != os.ErrDeadlineExceeded || raw.readCalls != 3 {
 		t.Fatalf("lost deferred transport error: %v", err)
 	}
-
 }
 
 type splitRecordsConn struct {
@@ -143,7 +142,7 @@ func TestSocketBIOReadReference(t *testing.T) {
 			}
 			split.enabled.Store(true)
 			defer conn.closeForTest()
-			conn.postHandshakePeek()
+			conn.context.Runner.Call(conn.postHandshakePeek)
 			var buf [64]byte
 			n, err := conn.Read(buf[:])
 			if err != nil || n < 10 || (cut == 0 || cut == secondSize) && split.calls.Load() != 1 {

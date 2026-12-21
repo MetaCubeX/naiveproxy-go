@@ -24,7 +24,7 @@ const (
 
 type AcceptCH struct{ Origin, Value string }
 
-func readUint16PrefixedStringPiece(payload *[]byte, output *string) bool {
+func readUint16PrefixedStringPiece(payload, output *[]byte) bool {
 	if len(*payload) < 2 {
 		return false
 	}
@@ -33,7 +33,7 @@ func readUint16PrefixedStringPiece(payload *[]byte, output *string) bool {
 	if len(*payload) < int(length) {
 		return false
 	}
-	*output = string((*payload)[:length])
+	*output = (*payload)[:length:length]
 	*payload = (*payload)[length:]
 	return true
 }
@@ -136,12 +136,12 @@ func (p *acceptCHParser) OnFrameHeader(streamID uint32, _ int, frameType decoder
 func (p *acceptCHParser) OnFramePayload(data []byte) {
 	payload := data
 	for len(payload) != 0 {
-		var origin, value string
+		var origin, value []byte
 		if !readUint16PrefixedStringPiece(&payload, &origin) ||
 			!readUint16PrefixedStringPiece(&payload, &value) {
 			p.errorBypass = AlpsAcceptCHMalformed
 			return
 		}
-		p.acceptCH = append(p.acceptCH, AcceptCH{origin, value})
+		p.acceptCH = append(p.acceptCH, AcceptCH{string(origin), string(value)})
 	}
 }

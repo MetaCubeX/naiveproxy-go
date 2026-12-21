@@ -68,8 +68,9 @@ func TestHTTP3GoAwayDetachesPendingWrite(t *testing.T) {
 	// Hold a real writer pending while delivering GOAWAY at its ID.
 	// Handle::OnError completes the caller, leaving the transport queue
 	// intact and sending neither RESET_STREAM nor QPACK cancellation.
-	flush := s.conn.ScopedPacketFlusher()
-	defer flush()
+	var flush func()
+	s.call(func() { flush = s.conn.ScopedPacketFlusher() })
+	defer s.call(flush)
 	var last uint64
 	s.call(func() { last = uint64(s.h3.QpackDecoderSendStream.NumBytesBuffered()) })
 	payload := bytes.Repeat([]byte{'A'}, 128)
@@ -95,8 +96,10 @@ func TestHTTP3GoAwayDetachesPendingWrite(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.raw.BufferedDataBytes(); got != want {
-		t.Fatalf("transport DATA dropped at GOAWAY: %d, want %d", got, want)
+	var buffered uint64
+	s.call(func() { buffered = st.raw.BufferedDataBytes() })
+	if buffered != want {
+		t.Fatalf("transport DATA dropped at GOAWAY: %d, want %d", buffered, want)
 	}
 	var got uint64
 	s.call(func() { got = uint64(s.h3.QpackDecoderSendStream.NumBytesBuffered()) })
@@ -228,7 +231,7 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { pool.closeTestTransport(conn) })
 	s := newClientSession(conn, nil, quic.SessionAliasKey{}, cryptoClientConfigHandle{})
 	s.runner = pool.Runner
 	if err := s.initialize(); err != nil {
@@ -238,7 +241,8 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 	if err := s.cryptoConnectAndWait(p.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.Activate(); err != nil {
+	s.call(func() { err = conn.Activate() })
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -253,9 +257,7 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 	}
 	waitForStream(t, resp.Body, (*qh.SpdyStream).HasBytesToRead)
 
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
+	pool.closeTestTransport(conn)
 	select {
 	case <-s.Done():
 		t.Error("HTTP/3 done with live body fragments and QPACK observer")
@@ -290,15 +292,17 @@ func TestHTTP3CloseWhileDataBuffered(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := stream.(*testStream)
-	flush := s.conn.ScopedPacketFlusher()
+	var flush func()
 	s.call(func() {
+		flush = s.conn.ScopedPacketFlusher()
 		if rv := st.WriteStreamData(make([]byte, 65537), false, func(error) { t.Error("callback after disconnect") }); rv != base.ERR_IO_PENDING {
 			t.Errorf("WriteStreamData %v", rv)
 		}
 	})
 	_ = st.Close()
-	flush()
-	if got := st.raw.BufferedDataBytes(); got != 0 {
+	var got uint64
+	s.call(func() { flush(); got = st.raw.BufferedDataBytes() })
+	if got != 0 {
 		t.Fatalf("retained %d bytes after reset", got)
 	}
 	good, err := p.connect(s, 0)

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
@@ -63,20 +64,17 @@ func newSpdyProxyClientSocket(spdyStream spdy.ClientStream, chain base.ProxyChai
 		proxyDelegate:   delegate,
 		preambleIndex:   -1,
 	}
-	spdyStream.SetDelegate(s)
 	s.request.method = "CONNECT"
 	s.request.url = url.NewGURL("https://" + endpoint.ToString())
 	if endpoint.Host == "preamble" {
 		s.preambleIndex = int(endpoint.Port)
-		if s.proxyChain.IsDirect() || s.proxyChainIndex != s.proxyChain.Length()-1 {
-			panic("preamble request requires the last proxy")
-		}
+		chromium.Check(!s.proxyChain.IsDirect(), "preamble request requires a proxy")
+		chromium.Check(s.proxyChainIndex == s.proxyChain.Length()-1, "preamble request requires the last proxy")
 		proxyServer := s.proxyChain.GetProxyServer(s.proxyChainIndex)
-		if !proxyServer.IsSecureHTTPLike() {
-			panic("preamble request requires a secure HTTP proxy")
-		}
+		chromium.Check(proxyServer.IsSecureHTTPLike(), "preamble request requires a secure HTTP proxy")
 		s.request.url = url.NewGURL("https://" + proxyServer.HostPortPair().ToString())
 	}
+	spdyStream.SetDelegate(s)
 	return s
 }
 
@@ -273,7 +271,10 @@ func (s *spdyProxyClientSocket) doSendRequest() error {
 	buildTunnelRequest(s.endpoint, s.authorizationHeaders, "", &requestLine, &s.request.extraHeaders)
 	headers := new(common.HttpHeaderBlock)
 	createSpdyHeadersFromHttpRequest(&s.request, s.request.extraHeaders, headers)
-	return s.spdyStream.SendRequestHeaders(headers, s.preambleIndex >= 0)
+	if s.preambleIndex >= 0 {
+		return s.spdyStream.SendRequestHeaders(headers, true)
+	}
+	return s.spdyStream.SendRequestHeaders(headers, false)
 }
 
 func (s *spdyProxyClientSocket) doSendRequestComplete(result error) error {

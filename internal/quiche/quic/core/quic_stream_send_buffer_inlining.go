@@ -130,10 +130,7 @@ func (b *streamSendBufferInlining) saveStreamData(data []byte) {
 		return
 	}
 	for len(data) > 0 {
-		sliceLen := len(data)
-		if sliceLen > streamSendBufferSliceSize {
-			sliceLen = streamSendBufferSliceSize
-		}
+		sliceLen := minInt(len(data), streamSendBufferSliceSize)
 		slice := bytes.Clone(data[:sliceLen])
 		b.saveMemSlice(slice)
 		data = data[sliceLen:]

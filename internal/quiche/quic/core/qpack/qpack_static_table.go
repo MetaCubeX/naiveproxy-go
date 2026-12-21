@@ -7,6 +7,7 @@ package qpack
 import (
 	"sync"
 
+	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/hpack"
 )
 
@@ -22,9 +23,7 @@ func ObtainQpackStaticTable() *QpackStaticTable {
 	initStaticTable.Do(func() {
 		table := new(QpackStaticTable)
 		table.Initialize(QpackStaticTableVector())
-		if !table.IsInitialized() {
-			panic("empty QPACK static table")
-		}
+		base.Check(table.IsInitialized(), "empty QPACK static table")
 		sharedStaticTable = table
 	})
 	return sharedStaticTable

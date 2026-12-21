@@ -63,14 +63,13 @@ func scanHostname(host string) (hasNonASCII, hasEscaped bool) {
 func doSimpleHost[I string | []uint16, O byte | uint16](host I, output *[]O, hasNonASCII *bool) bool {
 	*hasNonASCII = false
 	success := true
-	narrow, _ := any(host).(string)
-	wide, _ := any(host).([]uint16)
+	narrow, wide := codeUnits(host)
 	for i := 0; i < len(host); i++ {
 		source := codeUnitAt(narrow, wide, i)
 		if source == '%' {
-			decoded, ok := decodeEscaped(host, &i)
-			if !ok {
-				*output = AppendEscapedChar(*output, '%')
+			var decoded byte
+			if !decodeEscaped(host, &i, &decoded) {
+				AppendEscapedChar('%', output)
 				success = false
 				continue
 			}
@@ -79,11 +78,11 @@ func doSimpleHost[I string | []uint16, O byte | uint16](host I, output *[]O, has
 		if source < 0x80 {
 			replacement := hostCharLookup[source]
 			if replacement == 0 {
-				*output = AppendEscapedChar(*output, byte(source))
+				AppendEscapedChar(byte(source), output)
 				success = false
 			} else if replacement == hostEsc {
 				// kDisallowSpaceCharacterInURLHostParsing is disabled.
-				*output = AppendEscapedChar(*output, byte(source))
+				AppendEscapedChar(byte(source), output)
 			} else {
 				*output = append(*output, O(replacement))
 			}
@@ -164,7 +163,7 @@ func doOpaqueHost(host string, output *CanonOutput) bool {
 			return false
 		}
 		if isInC0ControlPercentEncodeSet(ch) {
-			*output = appendUTF8EscapedChar(*output, host, &i)
+			appendUTF8EscapedChar(host, &i, output)
 		} else {
 			output.pushBack(ch)
 		}

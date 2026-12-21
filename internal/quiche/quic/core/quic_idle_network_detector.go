@@ -15,13 +15,19 @@ type idleNetworkDetector struct {
 	timeOfLastReceivedPacket            time.Time
 	timeOfFirstPacketSentAfterReceiving time.Time
 	idleNetworkTimeout                  time.Duration
-	alarm                               time.Time
+	alarm                               alarmProxy
 	stopped                             bool
 }
 
 func newIdleNetworkDetector(delegate *quicConnection, now time.Time) idleNetworkDetector {
-	return idleNetworkDetector{delegate: delegate, startTime: now, handshakeTimeout: infiniteDuration,
-		timeOfLastReceivedPacket: now, idleNetworkTimeout: infiniteDuration}
+	return idleNetworkDetector{
+		delegate:                 delegate,
+		startTime:                now,
+		handshakeTimeout:         infiniteDuration,
+		timeOfLastReceivedPacket: now,
+		idleNetworkTimeout:       infiniteDuration,
+		alarm:                    alarmProxy{&delegate.alarms, idleNetworkDetectorSlot},
+	}
 }
 
 func (d *idleNetworkDetector) onAlarm(now time.Time) error {
@@ -44,7 +50,7 @@ func (d *idleNetworkDetector) setTimeouts(handshakeTimeout, idleNetworkTimeout t
 }
 
 func (d *idleNetworkDetector) stopDetection() {
-	d.alarm = time.Time{}
+	d.alarm.cancel()
 	d.handshakeTimeout = infiniteDuration
 	d.idleNetworkTimeout = infiniteDuration
 	d.stopped = true
@@ -75,7 +81,7 @@ func (d *idleNetworkDetector) setAlarm() {
 		idleNetworkDeadline := d.getIdleNetworkDeadline()
 		newDeadline = earlier(newDeadline, idleNetworkDeadline)
 	}
-	updateAlarm(&d.alarm, newDeadline, alarmGranularity)
+	d.alarm.update(newDeadline, alarmGranularity)
 }
 
 func (d *idleNetworkDetector) getIdleNetworkDeadline() time.Time {

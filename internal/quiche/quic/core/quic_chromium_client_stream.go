@@ -41,9 +41,6 @@ func (st *Stream) onFinAvailable() {
 // with the transport. The HTTP/3 decoder remains attached to process
 // a later QPACK insertion, trailers or RESET_STREAM.
 func (st *Stream) DetachHandle(err error) {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if st.handleErr != nil || err == nil {
 		return
 	}
@@ -53,15 +50,11 @@ func (st *Stream) DetachHandle(err error) {
 
 // QuicChromiumClientStream::OnCanWrite runs after QuicStream has returned.
 // The packet pump resumes a suspended WriteBufferedData in the same place.
-// Drop the session lock before the handle can write again or reset a stream.
 func (st *Stream) onHandleCanWrite() {
-	if st.hasBufferedData() || st.handleCanWrite == nil || st.writeErr != nil || st.session.err != nil {
+	if st.HasBufferedData() || st.handleCanWrite == nil || st.writeErr != nil || st.session.err != nil {
 		return
 	}
-	callback := st.handleCanWrite
-	st.session.mu.Unlock()
-	callback()
-	st.session.mu.Lock()
+	st.handleCanWrite()
 }
 
 // STOP_SENDING closes the transport's write side. The Chromium proxy
@@ -78,8 +71,5 @@ func (st *Stream) proxyWriteStopped() bool {
 // HasCleanFin takes one snapshot of the four fields checked by
 // QuicChromiumClientStream::Handle::OnClose and HandleIOComplete.
 func (st *Stream) HasCleanFin() bool {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return st.streamError.ok() && st.connectionError == qNoError && st.finSent && st.finReceived
 }

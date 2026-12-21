@@ -70,9 +70,7 @@ func (m UserAgentMetadata) SerializeBrandMajorVersionList() string {
 
 func getUserAgentBrandList(major, full string, outputVersionType userAgentBrandVersionType, additionalBrandVersion *userAgentBrandVersion) []userAgentBrandVersion {
 	majorVersionNumber, ok := base.StringToInt(major)
-	if !ok {
-		panic("invalid major version")
-	}
+	base.Check(ok, "invalid major version")
 	brand := version_info.GetProductName()
 	brandVersion := major
 	if outputVersionType == fullVersion {
@@ -98,9 +96,8 @@ func getUserAgentInternal() string {
 }
 
 func getRandomOrder(seed, size int) []int {
-	if size < 2 || size > 4 {
-		panic("invalid brand list size")
-	}
+	base.Check(size >= 2, "invalid brand list size")
+	base.Check(size <= 4, "invalid brand list size")
 	if size == 2 {
 		return []int{seed % size, (seed + 1) % size}
 	}
@@ -124,9 +121,7 @@ func getRandomOrder(seed, size int) []int {
 
 func shuffleBrandList(brandVersionList []userAgentBrandVersion, seed int) []userAgentBrandVersion {
 	order := getRandomOrder(seed, len(brandVersionList))
-	if len(brandVersionList) != len(order) {
-		panic("invalid brand order")
-	}
+	base.Check(len(brandVersionList) == len(order), "invalid brand order")
 	shuffledBrandVersionList := make([]userAgentBrandVersion, len(brandVersionList))
 	for i := 0; i < len(order); i++ {
 		shuffledBrandVersionList[order[i]] = brandVersionList[i]
@@ -166,9 +161,7 @@ func GetUserAgent() string {
 }
 
 func generateBrandVersionList(seed int, brand *string, version string, outputVersionType userAgentBrandVersionType, additionalBrandVersion *userAgentBrandVersion) []userAgentBrandVersion {
-	if seed < 0 {
-		panic("invalid brand seed")
-	}
+	base.Check(seed >= 0, "invalid brand seed")
 	greaseyBV := getGreasedUserAgentBrandVersion(seed, outputVersionType)
 	chromiumBV := userAgentBrandVersion{"Chromium", version}
 	brandVersionList := []userAgentBrandVersion{greaseyBV, chromiumBV}
@@ -184,9 +177,7 @@ func generateBrandVersionList(seed int, brand *string, version string, outputVer
 func getProcessedGreasedBrandVersion(greaseyBrand, greaseyVersion string, outputVersionType userAgentBrandVersionType) userAgentBrandVersion {
 	var greaseyMajorVersion, greaseyFullVersion string
 	version := base.NewVersion(greaseyVersion)
-	if !version.IsValid() {
-		panic("invalid greased version")
-	}
+	base.Check(version.IsValid(), "invalid greased version")
 	if len(version) > 1 {
 		greaseyMajorVersion = base.NumberToString(version[0])
 		greaseyFullVersion = greaseyVersion

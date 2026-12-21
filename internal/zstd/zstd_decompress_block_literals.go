@@ -59,18 +59,21 @@ func (dctx *DStream) allocateLiteralsBuffer(dst []byte, litSize int, streaming b
 	dctx.litBufferStart = 0
 	if !streaming && len(dst) > blockSizeMax+wildCopyOverlength+litSize+wildCopyOverlength {
 		dctx.litBufferStart = blockSizeMax + wildCopyOverlength
-		dctx.litBuffer = dst[dctx.litBufferStart : dctx.litBufferStart+litSize]
+		litBufferEnd := dctx.litBufferStart + litSize
+		dctx.litBuffer = dst[dctx.litBufferStart : litBufferEnd : litBufferEnd+wildCopyOverlength]
 		dctx.litBufferLocation = inDst
 	} else if litSize <= litBufferExtraSize {
-		dctx.litBuffer = dctx.litExtraBuffer[:litSize]
+		dctx.litBuffer = dctx.litExtraBuffer[: litSize : litSize+wildCopyOverlength]
 		dctx.litBufferLocation = notInDst
 	} else {
 		if splitImmediately {
 			dctx.litBufferStart = expectedWriteSize - litSize + litBufferExtraSize - wildCopyOverlength
-			dctx.litBuffer = dst[dctx.litBufferStart : dctx.litBufferStart+litSize-litBufferExtraSize]
+			litBufferEnd := dctx.litBufferStart + litSize - litBufferExtraSize
+			dctx.litBuffer = dst[dctx.litBufferStart:litBufferEnd:expectedWriteSize]
 		} else {
 			dctx.litBufferStart = expectedWriteSize - litSize
-			dctx.litBuffer = dst[dctx.litBufferStart:expectedWriteSize]
+			// Huffman decoding needs the full span until the tail is moved.
+			dctx.litBuffer = dst[dctx.litBufferStart:expectedWriteSize:expectedWriteSize]
 		}
 		dctx.litBufferLocation = split
 	}
@@ -97,10 +100,9 @@ func (dctx *DStream) decodeLiteralsBlock(src, dst []byte, streaming bool) int {
 		}
 		var lhSize, litSize, litCSize int
 		singleStream := false
-		lhlCode := (istart[0] >> 2) & 3
+		lhlCode := uint32(istart[0]>>2) & 3
 		lhc := le.Uint32(istart)
 		var hufSuccess int
-		// No external DDict, BMI2 dispatch, or assembly override.
 		expectedWriteSize := minInt(blockSizeMax, dstCapacity)
 
 		switch lhlCode {
@@ -136,8 +138,8 @@ func (dctx *DStream) decodeLiteralsBlock(src, dst []byte, streaming bool) int {
 			return errDstSizeTooSmall
 		}
 		dctx.allocateLiteralsBuffer(dst, litSize, streaming, expectedWriteSize, false)
-		// Without a dictionary HUFptr always selects the context table.
-		input := istart[lhSize : lhSize+litCSize]
+		// No cold dictionary, BMI2 dispatch, or HUF_FORCE_DECOMPRESS_X2.
+		input := istart[lhSize : lhSize+litCSize : lhSize+litCSize]
 		if litEncType == setRepeat {
 			if singleStream {
 				hufSuccess = dctx.hufPtr.decompress1XUsingDTable(dctx.litBuffer, input)
@@ -152,11 +154,13 @@ func (dctx *DStream) decodeLiteralsBlock(src, dst []byte, streaming bool) int {
 			}
 		}
 		if dctx.litBufferLocation == split {
-			copy(dctx.litExtraBuffer[:litBufferExtraSize], dctx.litBuffer[litSize-litBufferExtraSize:])
-			start := dctx.litBufferStart + litBufferExtraSize - wildCopyOverlength
-			copy(dst[start:], dctx.litBuffer[:litSize-litBufferExtraSize])
-			dctx.litBufferStart = start
-			dctx.litBuffer = dst[start : expectedWriteSize-wildCopyOverlength]
+			// Move the tail first. The remaining literals must leave room for
+			// wildCopy without crossing the original end of the block.
+			litBufferEnd := len(dctx.litBuffer)
+			copy(dctx.litExtraBuffer[:litBufferExtraSize], dctx.litBuffer[litBufferEnd-litBufferExtraSize:])
+			copy(dctx.litBuffer[litBufferExtraSize-wildCopyOverlength:], dctx.litBuffer[:litSize-litBufferExtraSize])
+			dctx.litBufferStart += litBufferExtraSize - wildCopyOverlength
+			dctx.litBuffer = dctx.litBuffer[litBufferExtraSize-wildCopyOverlength : litBufferEnd-wildCopyOverlength]
 		}
 		if hufSuccess < 0 {
 			return errCorruption
@@ -171,7 +175,7 @@ func (dctx *DStream) decodeLiteralsBlock(src, dst []byte, streaming bool) int {
 
 	case setBasic:
 		var litSize, lhSize int
-		lhlCode := (istart[0] >> 2) & 3
+		lhlCode := uint32(istart[0]>>2) & 3
 		expectedWriteSize := minInt(blockSizeMax, dstCapacity)
 		switch lhlCode {
 		case 0, 2:
@@ -211,13 +215,15 @@ func (dctx *DStream) decodeLiteralsBlock(src, dst []byte, streaming bool) int {
 			dctx.litSize = litSize
 			return lhSize + litSize
 		}
-		dctx.litPtr = istart[lhSize : lhSize+litSize]
+		// Direct references have the same overread allowance as copied literals.
+		litBufferEnd := lhSize + litSize
+		dctx.litPtr = istart[lhSize : litBufferEnd : litBufferEnd+wildCopyOverlength]
 		dctx.litSize = litSize
 		dctx.litBufferLocation = notInDst
 		return lhSize + litSize
 
 	case setRLE:
-		lhlCode := (istart[0] >> 2) & 3
+		lhlCode := uint32(istart[0]>>2) & 3
 		var litSize, lhSize int
 		expectedWriteSize := minInt(blockSizeMax, dstCapacity)
 		switch lhlCode {

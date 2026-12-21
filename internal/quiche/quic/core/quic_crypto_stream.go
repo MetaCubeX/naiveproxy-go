@@ -54,7 +54,7 @@ func (stream *quicCryptoStream) onDataAvailableInSequencer(sequencer *streamSequ
 		if len(data) == 0 {
 			return nil
 		}
-		if err := stream.parser.HandleData(boringLevel(level), data); err != nil {
+		if err := stream.parser.ProcessInput(data, level); err != nil {
 			return err
 		}
 		sequencer.markConsumed(uint64(len(data)))
@@ -83,7 +83,7 @@ func (stream *quicCryptoStream) writeCryptoData(level encryptionLevel, data []by
 	// packet scope (e.g. the first ClientHello) resumes on OnCanWrite.
 	s := stream.parser.session
 	var flusher *scopedPacketFlusher
-	if s.creator.flusherAttached && (s.writer == nil || !s.writer.isWriteBlocked()) {
+	if s.packetCreator.flusherAttached && (s.writer == nil || !s.writer.isWriteBlocked()) {
 		nested := s.scopedPacketFlusher(nil, time.Now())
 		flusher = &nested
 	}
@@ -134,7 +134,12 @@ func (stream *quicCryptoStream) writePendingCryptoRetransmission(flusher *scoped
 		sendBuffer := &stream.substreams[space].sendBuffer
 		for sendBuffer.hasPendingRetransmission() {
 			pending := sendBuffer.nextPendingRetransmission()
-			bytesConsumed := stream.retransmitCryptoData(flusher, space, pending.offset, pending.length, handshakeRetransmission)
+			level := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(space)
+			bytesConsumed, tailLength := stream.parser.session.sendCryptoData(flusher, level, pending.length, pending.offset, handshakeRetransmission)
+			sendBuffer.onStreamDataRetransmitted(pending.offset, bytesConsumed-tailLength)
+			if tailLength != 0 {
+				sendBuffer.onStreamDataRetransmitted(pending.offset+pending.length-tailLength, tailLength)
+			}
 			if bytesConsumed < pending.length {
 				flusher.conn.flusher.continuing = true
 				return
@@ -179,19 +184,6 @@ func (stream *quicCryptoStream) onCryptoFrameLost(level encryptionLevel, cryptoF
 	stream.substreams[getPacketNumberSpace(level)].sendBuffer.onStreamDataLost(cryptoFrame.offset, cryptoFrame.length)
 }
 
-func (stream *quicCryptoStream) retransmitCryptoData(flusher *scopedPacketFlusher, space packetNumberSpace, offset, length uint64, typ transmissionType) uint64 {
-	level := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(space)
-	bytesConsumed, tailLength := stream.parser.session.sendCryptoData(flusher, level, length, offset, typ)
-	sendBuffer := &stream.substreams[space].sendBuffer
-	// MultiPacketChaosProtect can flush the first and last frames before
-	// the middle. Retire just the two ranges carried in this datagram.
-	sendBuffer.onStreamDataRetransmitted(offset, bytesConsumed-tailLength)
-	if tailLength != 0 {
-		sendBuffer.onStreamDataRetransmitted(offset+length-tailLength, tailLength)
-	}
-	return bytesConsumed
-}
-
 func (stream *quicCryptoStream) retransmitData(flusher *scopedPacketFlusher, level encryptionLevel, cryptoFrame frameRecord, typ transmissionType) bool {
 	var retransmission intervalSet
 	retransmission.add(cryptoFrame.offset, cryptoFrame.offset+cryptoFrame.length)
@@ -203,7 +195,12 @@ func (stream *quicCryptoStream) retransmitData(flusher *scopedPacketFlusher, lev
 	for _, interval := range retransmission {
 		retransmissionOffset := interval.lo
 		retransmissionLength := interval.length()
-		bytesConsumed := stream.retransmitCryptoData(flusher, getPacketNumberSpace(level), retransmissionOffset, retransmissionLength, typ)
+		retransmissionEncryptionLevel := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(getPacketNumberSpace(level))
+		bytesConsumed, tailLength := stream.parser.session.sendCryptoData(flusher, retransmissionEncryptionLevel, retransmissionLength, retransmissionOffset, typ)
+		sendBuffer.onStreamDataRetransmitted(retransmissionOffset, bytesConsumed-tailLength)
+		if tailLength != 0 {
+			sendBuffer.onStreamDataRetransmitted(interval.hi-tailLength, tailLength)
+		}
 		if bytesConsumed < retransmissionLength {
 			return false
 		}

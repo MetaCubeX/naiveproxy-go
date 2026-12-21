@@ -66,13 +66,14 @@ func TestMultiPacketChaos(t *testing.T) {
 		b := &q.dataProducer.cryptoStream.substreams[initialData].sendBuffer
 		b.saveStreamData(input)
 		seq := newStreamSequencer()
-		builder := pc.startPacket(initial, 1, 1350)
-		middle, ok := builder.multiPacketChaosProtect(length, b.streamBytesWritten)
+		pc.packet = pc.startPacket(initial, 1, 1350)
+		middle, ok := pc.multiPacketChaosProtect(nil, length, b.streamBytesWritten)
 		if !ok || middle.lo < 55 || middle.lo > 86 || middle.hi >= b.streamOffset {
 			t.Fatal(middle)
 		}
+		builder := pc.packet
+		pc.packet = packetBuilder{}
 		for {
-			builder.packetNumber = pc.assignPacketNumber(&builder.header)
 			c := coalescedPacket{limit: 1350}
 			if !builder.serializePacket(c.getPacketBuffer(builder.limit), false) || !c.maybeCoalescePacket(&builder, c.limit) {
 				t.Fatal("coalesce")

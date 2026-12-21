@@ -77,9 +77,7 @@ func (p *SessionPool) CloseAllSessions() {
 }
 
 func (p *SessionPool) mapKeyToAvailableSession(key SessionKey, session *Session) {
-	if p.availableSessions[key] != nil {
-		panic("duplicate SPDY session")
-	}
+	chromium.Check(p.availableSessions[key] == nil, "duplicate SPDY session")
 	p.availableSessions[key] = session
 }
 

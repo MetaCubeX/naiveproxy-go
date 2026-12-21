@@ -639,16 +639,16 @@ func (q *quicFramer) processRetireConnectionIDFrame(r *dataReader, frame *quicFr
 	return true
 }
 
-func (q *quicFramer) readUint32FromVarInt62(r *dataReader, typ uint64, v *uint32) bool {
-	var x uint64
-	if !r.ReadVarInt62(&x) {
+func (q *quicFramer) readUint32FromVarInt62(reader *dataReader, typ uint64, id *uint32) bool {
+	var tempUint64 uint64
+	if !reader.ReadVarInt62(&tempUint64) {
 		q.detailedError = "Unable to read " + ietfFrameTypeString(typ) + " frame stream id/count."
 		return false
 	}
-	if x > maxQuicStreamID {
+	if tempUint64 > maxQuicStreamID {
 		q.detailedError = "Stream id/count of " + ietfFrameTypeString(typ) + "frame is too large."
 		return false
 	}
-	*v = uint32(x)
+	*id = uint32(tempUint64)
 	return true
 }

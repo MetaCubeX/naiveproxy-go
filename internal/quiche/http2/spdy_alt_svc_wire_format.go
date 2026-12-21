@@ -9,20 +9,20 @@ import (
 	"strings"
 )
 
-func parsePositiveIntegerImpl[T uint16 | uint32](data string) (T, bool) {
-	var value T
+func parsePositiveIntegerImpl[T uint16 | uint32](data string, value *T) bool {
+	*value = 0
 	c := 0
 	for ; c != len(data) && data[c] >= '0' && data[c] <= '9'; c++ {
-		if value > ^T(0)/10 {
-			return value, false
+		if *value > ^T(0)/10 {
+			return false
 		}
-		value *= 10
-		if value > ^T(0)-T(data[c]-'0') {
-			return value, false
+		*value *= 10
+		if *value > ^T(0)-T(data[c]-'0') {
+			return false
 		}
-		value += T(data[c] - '0')
+		*value += T(data[c] - '0')
 	}
-	return value, c == len(data) && value > 0
+	return c == len(data) && *value > 0
 }
 
 type AlternativeService struct {
@@ -32,36 +32,35 @@ type AlternativeService struct {
 	Version          []uint32
 }
 
-// ParseAltSvcHeaderFieldValue preserves preceding complete entries on
-// a subsequent parse error, as in the C++ output vector. OnAltSvcEnd
-// only passes that vector to the visitor if the whole field is valid.
-func ParseAltSvcHeaderFieldValue(value string) ([]AlternativeService, bool) {
+// ParseAltSvcHeaderFieldValue leaves the vector untouched for an empty
+// field. For a nonempty field it keeps complete entries up to the first error.
+func ParseAltSvcHeaderFieldValue(value string, altSvcVector *[]AlternativeService) bool {
 	if value == "" {
-		return nil, false
+		return false
 	}
-	var altSvcVector []AlternativeService
+	for i := range *altSvcVector {
+		(*altSvcVector)[i] = AlternativeService{}
+	}
+	*altSvcVector = (*altSvcVector)[:0]
 	if value == "clear" {
-		return altSvcVector, true
+		return true
 	}
 
 	c := 0
 	for c != len(value) {
 		percentEncodedProtocolIDEnd := findByte(value, c, '=')
-		if percentEncodedProtocolIDEnd == c {
-			return altSvcVector, false
+		var protocolID strings.Builder
+		if percentEncodedProtocolIDEnd == c || !percentDecode(value[c:percentEncodedProtocolIDEnd], &protocolID) {
+			return false
 		}
-		protocolID, ok := percentDecode(value[c:percentEncodedProtocolIDEnd])
-		if !ok {
-			return altSvcVector, false
-		}
-		isIETFFormatQUIC := protocolID == "hq"
+		isIETFFormatQUIC := protocolID.String() == "hq"
 		c = percentEncodedProtocolIDEnd
 		if c == len(value) {
-			return altSvcVector, false
+			return false
 		}
 		c++
 		if c == len(value) || value[c] != '"' {
-			return altSvcVector, false
+			return false
 		}
 		c++
 		altAuthorityBegin := c
@@ -71,15 +70,16 @@ func ParseAltSvcHeaderFieldValue(value string) ([]AlternativeService, bool) {
 			}
 			c++
 			if c == len(value) {
-				return altSvcVector, false
+				return false
 			}
 		}
 		if c == altAuthorityBegin || c == len(value) {
-			return altSvcVector, false
+			return false
 		}
-		host, port, ok := parseAltAuthority(value[altAuthorityBegin:c])
-		if !ok {
-			return altSvcVector, false
+		var host strings.Builder
+		var port uint16
+		if !parseAltAuthority(value[altAuthorityBegin:c], &host, &port) {
+			return false
 		}
 		c++
 
@@ -92,7 +92,7 @@ func ParseAltSvcHeaderFieldValue(value string) ([]AlternativeService, bool) {
 				break
 			}
 			if value[c] != ';' {
-				return altSvcVector, false
+				return false
 			}
 			c++
 			skipWhiteSpace(value, &c, parametersEnd)
@@ -110,7 +110,7 @@ func ParseAltSvcHeaderFieldValue(value string) ([]AlternativeService, bool) {
 			}
 			skipWhiteSpace(value, &c, parametersEnd)
 			if c == parametersEnd || value[c] != '=' {
-				return altSvcVector, false
+				return false
 			}
 			c++
 			skipWhiteSpace(value, &c, parametersEnd)
@@ -118,21 +118,20 @@ func ParseAltSvcHeaderFieldValue(value string) ([]AlternativeService, bool) {
 			for ; c != parametersEnd && value[c] != ';' && value[c] != ' ' && value[c] != '\t'; c++ {
 			}
 			if c == parameterValueBegin {
-				return altSvcVector, false
+				return false
 			}
 
 			if parameterName.String() == "ma" {
-				maxAgeSeconds, ok = parsePositiveInteger32(value[parameterValueBegin:c])
-				if !ok {
-					return altSvcVector, false
+				if !parsePositiveInteger32(value[parameterValueBegin:c], &maxAgeSeconds) {
+					return false
 				}
 			} else if !isIETFFormatQUIC && parameterName.String() == "v" {
 				if value[parameterValueBegin] != '"' {
-					return altSvcVector, false
+					return false
 				}
 				c = findByte(value, parameterValueBegin+1, '"')
 				if c == len(value) {
-					return altSvcVector, false
+					return false
 				}
 				c++
 				parametersEnd = findByte(value, c, ',')
@@ -142,33 +141,33 @@ func ParseAltSvcHeaderFieldValue(value string) ([]AlternativeService, bool) {
 					for vEnd < c-1 && value[vEnd] != ',' {
 						vEnd++
 					}
-					v, ok := parsePositiveInteger16(value[vBegin:vEnd])
-					if !ok {
-						return altSvcVector, false
+					var v uint16
+					if !parsePositiveInteger16(value[vBegin:vEnd], &v) {
+						return false
 					}
 					version = append(version, uint32(v))
 					vBegin = vEnd + 1
 					if vBegin == c-1 {
-						return altSvcVector, false
+						return false
 					}
 				}
 			} else if isIETFFormatQUIC && parameterName.String() == "quic" {
 				if value[parameterValueBegin] == '0' {
-					return altSvcVector, false
+					return false
 				}
-				quicVersion, ok := hexDecodeToUInt32(value[parameterValueBegin:c])
-				if !ok || quicVersion == 0 {
-					return altSvcVector, false
+				var quicVersion uint32
+				if !hexDecodeToUInt32(value[parameterValueBegin:c], &quicVersion) || quicVersion == 0 {
+					return false
 				}
 				version = append(version, quicVersion)
 			}
 		}
 
-		altSvcVector = append(altSvcVector, AlternativeService{protocolID, host, port, maxAgeSeconds, version})
+		*altSvcVector = append(*altSvcVector, AlternativeService{protocolID.String(), host.String(), port, maxAgeSeconds, version})
 		for ; c != len(value) && (value[c] == ' ' || value[c] == '\t' || value[c] == ','); c++ {
 		}
 	}
-	return altSvcVector, true
+	return true
 }
 
 func SerializeAltSvcHeaderFieldValue(altSvcVector []AlternativeService) string {
@@ -193,6 +192,7 @@ func SerializeAltSvcHeaderFieldValue(altSvcVector []AlternativeService) string {
 				value.WriteByte(c)
 			default:
 				value.WriteByte('%')
+				// As on unsigned-char targets, both nibble indices are nonnegative.
 				value.WriteByte(nibbleToHex[c>>4])
 				value.WriteByte(nibbleToHex[c&0x0f])
 			}
@@ -245,8 +245,8 @@ func skipWhiteSpace(data string, c *int, end int) {
 	}
 }
 
-func percentDecode(data string) (string, bool) {
-	var output strings.Builder
+func percentDecode(data string, output *strings.Builder) bool {
+	output.Reset()
 	for c := 0; c != len(data); c++ {
 		if data[c] != '%' {
 			output.WriteByte(data[c])
@@ -254,65 +254,64 @@ func percentDecode(data string) (string, bool) {
 		}
 		c++
 		if c == len(data) || !isHexDigit(data[c]) {
-			return output.String(), false
+			return false
 		}
 		decoded := hexDigitToInt(data[c]) << 4
 		c++
 		if c == len(data) || !isHexDigit(data[c]) {
-			return output.String(), false
+			return false
 		}
 		decoded += hexDigitToInt(data[c])
 		output.WriteByte(decoded)
 	}
-	return output.String(), true
+	return true
 }
 
-func parseAltAuthority(data string) (string, uint16, bool) {
+func parseAltAuthority(data string, host *strings.Builder, port *uint16) bool {
+	host.Reset()
 	if len(data) == 0 {
-		return "", 0, false
+		return false
 	}
 	c := 0
-	var host strings.Builder
-	if data[0] == '[' {
-		for ; c < len(data) && data[c] != ']'; c++ {
+	if data[c] == '[' {
+		for ; c != len(data) && data[c] != ']'; c++ {
 			if data[c] == '"' {
-				return host.String(), 0, false
+				return false
 			}
 			host.WriteByte(data[c])
 		}
 		if c == len(data) {
-			return host.String(), 0, false
+			return false
 		}
 		host.WriteByte(data[c])
 		c++
 	} else {
-		for ; c < len(data) && data[c] != ':'; c++ {
+		for ; c != len(data) && data[c] != ':'; c++ {
 			if data[c] == '"' {
-				return host.String(), 0, false
+				return false
 			}
 			if data[c] == '\\' {
 				c++
 				if c == len(data) {
-					return host.String(), 0, false
+					return false
 				}
 			}
 			host.WriteByte(data[c])
 		}
 	}
 	if c == len(data) || data[c] != ':' {
-		return host.String(), 0, false
+		return false
 	}
 	c++
-	port, ok := parsePositiveInteger16(data[c:])
-	return host.String(), port, ok
+	return parsePositiveInteger16(data[c:], port)
 }
 
-func parsePositiveInteger16(data string) (uint16, bool) {
-	return parsePositiveIntegerImpl[uint16](data)
+func parsePositiveInteger16(data string, value *uint16) bool {
+	return parsePositiveIntegerImpl[uint16](data, value)
 }
 
-func parsePositiveInteger32(data string) (uint32, bool) {
-	return parsePositiveIntegerImpl[uint32](data)
+func parsePositiveInteger32(data string, value *uint32) bool {
+	return parsePositiveIntegerImpl[uint32](data, value)
 }
 
 func isHexDigit(c byte) bool {
@@ -332,18 +331,18 @@ func hexDigitToInt(c byte) byte {
 	return 0
 }
 
-func hexDecodeToUInt32(data string) (uint32, bool) {
+func hexDecodeToUInt32(data string, value *uint32) bool {
 	if len(data) == 0 || len(data) > 8 {
-		return 0, false
+		return false
 	}
-	var value uint32
+	*value = 0
 	for i := 0; i < len(data); i++ {
 		c := data[i]
 		if !isHexDigit(c) {
-			return value, false
+			return false
 		}
-		value <<= 4
-		value += uint32(hexDigitToInt(c))
+		*value <<= 4
+		*value += uint32(hexDigitToInt(c))
 	}
-	return value, true
+	return true
 }

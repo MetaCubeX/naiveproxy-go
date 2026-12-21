@@ -29,49 +29,47 @@ func encryptionLevelToLongHeaderType(level encryptionLevel) quicLongHeaderType {
 // QUICHE uses a single, monotonically increasing sending packet number.
 // Acknowledgement, loss and decryption have three separate spaces.
 type packetCreator struct {
-	framer              *quicFramer
-	random              *quicheRandom
-	maxPacketLength     uint64
-	nextMaxPacketLength uint64
-	maxPlaintextSize    int
-	serverID, clientID  connectionID
+	framer                                 *quicFramer
+	random                                 *quicheRandom
+	maxPacketLength                        uint64
+	nextMaxPacketLength                    uint64
+	maxPlaintextSize                       int
+	serverConnectionID, clientConnectionID connectionID
 
 	// The sequence fields of packet_ survive a move of the current packet.
 	packetNumber         uint64
 	packetNumberLength   uint8
 	packet               packetBuilder
-	token                []byte
+	nextTransmissionType transmissionType
+	retryToken           []byte
 	flusherAttached      bool
 	maxDatagramFrameSize uint64
 }
 
-// The stream scheduler suspends ConsumeData between individual UDP writes.
+// One builder holds the frames of the current packet across nested writes.
 // As in QuicPacketCreator, size counts plaintext bytes and limit is the
 // maximum ciphertext size. Only a successful write sets encryptedBuffer.
 type packetBuilder struct {
-	framer                  *quicFramer
-	random                  *quicheRandom
+	creator                 *packetCreator
 	limit, maxPlaintextSize int
-	frames                  []quicFrame
+	queuedFrames            []quicFrame
 	size                    int
 	serializedPacket
 	pendingPaddingBytes        uint64
 	needsFullPadding           bool
-	nextTransmissionType       transmissionType
 	latchedHardMaxPacketLength uint64
 
-	header   packetHeader
-	fastPath bool
-	err      error
+	headerSize int
+	err        error
 
-	// Only the live packet can flush itself through the connection. Copies
-	// used for serialization (including a rebuilt Initial) have no delegate.
+	// The live queue and its flush use the connection's delegate.
+	// Reserializing a coalesced Initial must not query the live connection.
 	delegate *quicConnection
 	now      time.Time
 }
 
 func newPacketCreator(random *quicheRandom, framer *quicFramer, server connectionID) packetCreator {
-	p := packetCreator{random: random, framer: framer, packetNumber: noPacketNumber, packetNumberLength: 1, serverID: server}
+	p := packetCreator{random: random, framer: framer, packetNumber: noPacketNumber, packetNumberLength: 1, serverConnectionID: server}
 	p.setMaxPacketLength(defaultMaxPacketSize)
 	return p
 }
@@ -82,14 +80,19 @@ func (p *packetCreator) setEncrypter(level encryptionLevel, encrypter *packetCry
 }
 
 func (p *packetCreator) startPacket(level encryptionLevel, n uint8, limit int) packetBuilder {
-	h := p.fillPacketHeader(level, n)
 	packet := newSerializedPacket(noPacketNumber, n, nil, false)
 	packet.encryptionLevel = level
 	maxPlaintextSize := p.maxPlaintextSize
 	if limit != int(p.maxPacketLength) {
 		maxPlaintextSize = p.framer.getMaxPlaintextSize(limit)
 	}
-	return packetBuilder{serializedPacket: packet, header: h, framer: p.framer, random: p.random, limit: limit, maxPlaintextSize: maxPlaintextSize}
+	return packetBuilder{
+		serializedPacket: packet,
+		headerSize:       p.packetHeaderSize(level, n),
+		creator:          p,
+		limit:            limit,
+		maxPlaintextSize: maxPlaintextSize,
+	}
 }
 
 func (p *packetCreator) hasPendingStreamFramesOfStream(id uint32) bool {
@@ -102,7 +105,7 @@ func (p *packetCreator) hasPendingStreamFramesOfStream(id uint32) bool {
 }
 
 func (p *packetBuilder) canSetMaxPacketLength() bool {
-	return len(p.frames) == 0
+	return len(p.queuedFrames) == 0
 }
 
 func (p *packetCreator) setMaxPacketLength(length uint64) {
@@ -114,14 +117,14 @@ func (p *packetCreator) setMaxPacketLength(length uint64) {
 	// across writes, even before the first frame has been queued.
 	b := &p.packet
 	current := p.maxPacketLength
-	if b.framer != nil {
+	if b.creator != nil {
 		current = uint64(b.limit)
 	}
 	if length == current {
 		return
 	}
 	plain := p.framer.getMaxPlaintextSize(int(length))
-	if b.framer != nil {
+	if b.creator != nil {
 		b.limit, b.maxPlaintextSize = int(length), plain
 		// OnSerializedPacket removes a soft limit before calling its
 		// delegate. Keep the latched hard limit on the creator.
@@ -145,23 +148,26 @@ func (p *packetBuilder) setSoftMaxPacketLength(length int) bool {
 	if length > p.limit {
 		return false
 	}
-	if p.framer.getMaxPlaintextSize(length) < p.header.getPacketHeaderSize()+minPlaintextPacketSize(p.header.packetNumberLength) {
+	if p.creator.framer.getMaxPlaintextSize(length) < p.headerSize+minPlaintextPacketSize(p.packetNumberLength) {
 		p.removeSoftMaxPacketLength()
 		return false
 	}
 	p.latchedHardMaxPacketLength = uint64(p.limit)
 	p.limit = length
-	p.maxPlaintextSize = p.framer.getMaxPlaintextSize(length)
+	p.maxPlaintextSize = p.creator.framer.getMaxPlaintextSize(length)
 	return true
 }
 
-// The flusher already moved the current packet into the argument,
-// leaving the creator's queue empty before the delegate runs.
-func (p *packetCreator) onSerializedPacket(delegate *quicConnection, packet *packetBuilder, now time.Time) error {
-	if packet.transmissionType == notRetransmission {
-		packet.bytesNotRetransmitted = 0
+// Move the packet out of the creator before calling the delegate. A
+// nested write can then start a new packet without the old soft limit.
+func (p *packetCreator) onSerializedPacket(delegate *quicConnection, current *packetBuilder, now time.Time) error {
+	if current.transmissionType == notRetransmission {
+		current.bytesNotRetransmitted = 0
 	}
-	err := delegate.onSerializedPacket(packet, now)
+	packet := *current
+	*current = packetBuilder{}
+	packet.delegate = nil
+	err := delegate.onSerializedPacket(&packet, now)
 	if p.nextMaxPacketLength != 0 {
 		p.setMaxPacketLength(p.nextMaxPacketLength)
 		p.nextMaxPacketLength = 0
@@ -175,18 +181,23 @@ func (p *packetBuilder) flushCurrentPacket(conn *quicConnection, now time.Time) 
 	if p.err != nil {
 		return p.err
 	}
-	if len(p.frames) == 0 && p.pendingPaddingBytes == 0 {
+	if len(p.queuedFrames) == 0 && p.pendingPaddingBytes == 0 {
 		*p = packetBuilder{}
 		return nil
 	}
-	packet := *p
-	packet.delegate = nil
-	*p = packetBuilder{}
-	return conn.serializePacket(packet, now)
+	buffer := conn.coalescedPacket.getPacketBuffer(p.limit)
+	p.delegate = conn
+	if !p.serializePacket(buffer, true) {
+		if p.err != nil {
+			return p.err
+		}
+		return newConnectionCloseFrame(qFailedToSerializePacket, 0, "Failed to serialize packet", 0)
+	}
+	return conn.packetCreator.onSerializedPacket(conn, p, now)
 }
 
 func (p *packetCreator) hasPendingFrames() bool {
-	return len(p.packet.frames) != 0
+	return len(p.packet.queuedFrames) != 0
 }
 
 func (p *packetCreator) updatePacketNumberLength(leastPacketAwaitedByPeer, maxPacketsInFlight uint64) {
@@ -252,7 +263,13 @@ func (p *packetBuilder) createStreamFrame(id uint32, dataSize, offset uint64, fi
 	minFrameSize := getMinStreamFrameSize(id, offset, true, int(dataSize))
 	bytesConsumed := minBytes(uint64(p.bytesFree()-minFrameSize), dataSize)
 	setFin := fin && bytesConsumed == dataSize
-	return quicFrame{typ: fStream, id: id, offset: offset, dataLength: uint16(bytesConsumed), fin: setFin}
+	return quicFrame{
+		typ:        fStream,
+		id:         id,
+		fin:        setFin,
+		offset:     offset,
+		dataLength: uint16(bytesConsumed),
+	}
 }
 
 func (p *packetBuilder) createCryptoFrame(writeLength, offset uint64) (quicFrame, bool) {
@@ -265,21 +282,30 @@ func (p *packetBuilder) createCryptoFrame(writeLength, offset uint64) (quicFrame
 	return quicFrame{typ: fCrypto, level: p.encryptionLevel, offset: offset, dataLength: uint16(bytesConsumed)}, true
 }
 
-func (p *packetBuilder) reserializeInitialPacketInCoalescedPacket(dst []byte, paddingSize int) ([]byte, bool) {
-	packet := newSerializedPacket(p.packetNumber, p.packetNumberLength, nil, false)
-	rebuilt := packetBuilder{serializedPacket: packet, header: p.header, framer: p.framer, random: p.random, limit: len(dst), maxPlaintextSize: p.framer.getMaxPlaintextSize(len(dst))}
-	for _, frame := range p.nonretransmittableFrames {
-		if !rebuilt.addFrame(frame, p.transmissionType) {
-			return nil, false
-		}
-	}
-	for _, frame := range p.frames {
-		if !rebuilt.addFrame(frame, p.transmissionType) {
-			return nil, false
-		}
-	}
-	if paddingSize > 0 && !rebuilt.addFrame(quicFrame{typ: fPadding, value: uint64(paddingSize)}, p.transmissionType) {
+func (p *packetCreator) reserializeInitialPacketInCoalescedPacket(packet *packetBuilder, paddingSize int, dst []byte) ([]byte, bool) {
+	if p.hasPendingFrames() {
 		return nil, false
+	}
+	// ScopedPacketContextSwitcher. The temporary builder owns the level
+	// and width. FillPacketHeader advances the creator's packet number.
+	savedPacketNumber := p.packetNumber
+	p.packetNumber = packet.packetNumber - 1
+	defer func() { p.packetNumber = savedPacketNumber }()
+	rebuilt := p.startPacket(packet.encryptionLevel, packet.packetNumberLength, len(dst))
+	for _, frame := range packet.nonretransmittableFrames {
+		if !rebuilt.addFrame(frame, packet.transmissionType) {
+			return nil, false
+		}
+	}
+	for _, frame := range packet.queuedFrames {
+		if !rebuilt.addFrame(frame, packet.transmissionType) {
+			return nil, false
+		}
+	}
+	if paddingSize > 0 {
+		if !rebuilt.addFrame(quicFrame{typ: fPadding, value: uint64(paddingSize)}, packet.transmissionType) {
+			return nil, false
+		}
 	}
 	if !rebuilt.serializePacket(dst, false) {
 		return nil, false
@@ -289,52 +315,76 @@ func (p *packetBuilder) reserializeInitialPacketInCoalescedPacket(dst []byte, pa
 
 // The short tail of a fast-path write also uses the direct writer. Padding
 // precedes STREAM, so its length field can be omitted.
-func (p *packetBuilder) createAndSerializeStreamFrame(dst []byte) bool {
+func (creator *packetCreator) createAndSerializeStreamFrame(id uint32, writeLength, iovOffset, streamOffset uint64, fin bool, typ transmissionType) uint64 {
+	p := &creator.packet
 	level := p.encryptionLevel
-	frame := p.frames[len(p.frames)-1]
-	w := newWriter(dst)
-	lengthOffset, ok := p.framer.appendIETFPacketHeader(&p.header, &w)
-	if !ok {
-		return false
+	header := creator.fillPacketHeader(level, p.packetNumberLength)
+	p.packetNumber = header.packetNumber
+	var encryptedBuffer []byte
+	if p.delegate != nil {
+		p.fate = p.delegate.getSerializedPacketFate(level)
+		encryptedBuffer = p.delegate.coalescedPacket.getPacketBuffer(p.limit)
 	}
-	// ConsumeDataFastPath has already reserved the stream range while the
-	// Go writer waited for the output datagram buffer.
-	minFrameSize := getMinStreamFrameSize(frame.id, frame.offset, true, int(frame.dataLength))
-	plaintextBytesWritten := minFrameSize + int(frame.dataLength)
-	minimum := minPlaintextPacketSize(p.packetNumberLength)
-	needsPadding := plaintextBytesWritten < minimum
+	if encryptedBuffer == nil {
+		encryptedBuffer = make([]byte, p.limit)
+	}
+
+	writer := newWriter(encryptedBuffer)
+	lengthFieldOffset, ok := creator.framer.appendIETFPacketHeader(&header, &writer)
+	if !ok {
+		return 0
+	}
+	remainingDataSize := writeLength - iovOffset
+	minFrameSize := getMinStreamFrameSize(id, streamOffset, true, int(remainingDataSize))
+	availableSize := p.maxPlaintextSize - writer.Length() - minFrameSize
+	if availableSize <= 0 {
+		return 0
+	}
+	bytesConsumed := minBytes(uint64(availableSize), remainingDataSize)
+	plaintextBytesWritten := minFrameSize + int(bytesConsumed)
+	minPlaintextSize := minPlaintextPacketSize(p.packetNumberLength)
+	needsPadding := plaintextBytesWritten < minPlaintextSize
+
+	setFin := fin && bytesConsumed == remainingDataSize
+	frame := quicFrame{typ: fStream, id: id, fin: setFin, offset: streamOffset, dataLength: uint16(bytesConsumed)}
 	if needsPadding {
-		if !w.WritePaddingBytes(minimum - plaintextBytesWritten) {
-			return false
+		if !writer.WritePaddingBytes(minPlaintextSize - plaintextBytesWritten) {
+			return 0
 		}
 		needsPadding = false
 	}
 	omitFrameLength := !needsPadding
-	if !p.framer.appendIETFFrameType(&w, frame, omitFrameLength) {
-		return false
+	if !creator.framer.appendIETFFrameType(frame, omitFrameLength, &writer) {
+		return 0
 	}
-	if !p.framer.appendIETFStreamFrame(&w, frame, omitFrameLength) {
-		return false
+	if !creator.framer.appendIETFStreamFrame(frame, omitFrameLength, &writer) {
+		return 0
 	}
-	if !p.framer.writeIETFLongHeaderLength(&p.header, &w, lengthOffset, level) {
-		return false
+	if !creator.framer.writeIETFLongHeaderLength(&header, &writer, lengthFieldOffset, level) {
+		return 0
 	}
-	p.transmissionType = p.nextTransmissionType
-	encrypted, ok := p.framer.encryptInPlace(level, p.packetNumber, p.header.getPacketHeaderSize(), w.Length(), dst)
+	p.transmissionType = typ
+	encrypted, ok := creator.framer.encryptInPlace(level, p.packetNumber, header.getPacketHeaderSize(), writer.Length(), encryptedBuffer)
 	if !ok {
-		return false
+		return 0
 	}
 	p.size = 0
 	p.encryptedBuffer = encrypted
 	p.retransmittableFrames = append(p.retransmittableFrames, frame.record())
-	return true
+	if p.delegate != nil {
+		if err := creator.onSerializedPacket(p.delegate, p, p.now); err != nil {
+			p.err = err
+			return 0
+		}
+	}
+	return bytesConsumed
 }
 
 func (p *packetBuilder) expansionOnNewFrame() int {
-	if len(p.frames) == 0 {
+	if len(p.queuedFrames) == 0 {
 		return 0
 	}
-	return expansionOnNewFrameWithLastFrame(p.frames[len(p.frames)-1])
+	return expansionOnNewFrameWithLastFrame(p.queuedFrames[len(p.queuedFrames)-1])
 }
 
 func expansionOnNewFrameWithLastFrame(last quicFrame) int {
@@ -364,8 +414,8 @@ func (p *packetBuilder) bytesFreeForPadding() int {
 }
 
 func (p *packetBuilder) packetSize() int {
-	if len(p.frames) == 0 {
-		return p.header.getPacketHeaderSize()
+	if len(p.queuedFrames) == 0 {
+		return p.headerSize
 	}
 	return p.size
 }
@@ -378,12 +428,12 @@ func (p *packetBuilder) addPaddedSavedFrame(frame quicFrame, typ transmissionTyp
 	return false
 }
 
-func (p *packetBuilder) maybeBuildDataPacketWithChaosProtection(dst []byte) int {
-	if p.encryptionLevel != initial || p.framer.dataProducer == nil || p.random == nil {
-		return 0
+func (p *packetBuilder) maybeBuildDataPacketWithChaosProtection(header *packetHeader, dst []byte) (int, bool) {
+	if p.encryptionLevel != initial || p.creator.framer.dataProducer == nil || p.creator.random == nil {
+		return 0, false
 	}
-	c := newChaosProtector(len(dst), p.encryptionLevel, p.framer, p.random)
-	return c.buildDataPacket(&p.header, p.frames, dst)
+	c := newChaosProtector(len(dst), p.encryptionLevel, p.creator.framer, p.creator.random)
+	return c.buildDataPacket(header, p.queuedFrames, dst)
 }
 
 func (p *packetBuilder) serializePacket(dst []byte, allowPadding bool) bool {
@@ -394,32 +444,35 @@ func (p *packetBuilder) serializePacket(dst []byte, allowPadding bool) bool {
 	if p.err != nil {
 		return false
 	}
-	if p.fastPath {
-		return p.createAndSerializeStreamFrame(dst)
+	creator := p.creator
+	header := creator.fillPacketHeader(p.encryptionLevel, p.packetNumberLength)
+	p.packetNumber = header.packetNumber
+	if p.delegate != nil {
+		p.fate = p.delegate.getSerializedPacketFate(p.encryptionLevel)
 	}
 	if allowPadding {
 		p.maybeAddPadding()
 	}
 	level := p.encryptionLevel
-	if p.framer.encrypter[level] == nil {
+	if creator.framer.encrypter[level] == nil {
 		return false
 	}
 	if p.size == 0 || p.size > len(dst) {
 		return false
 	}
 	plaintext := dst[:p.size]
-	length := p.maybeBuildDataPacketWithChaosProtection(plaintext)
-	if length == 0 {
-		length = p.framer.buildDataPacket(&p.header, p.frames, plaintext, level)
+	length, protected := p.maybeBuildDataPacketWithChaosProtection(&header, plaintext)
+	if !protected {
+		length = creator.framer.buildDataPacket(&header, p.queuedFrames, plaintext, level)
 	}
 	if length == 0 {
 		return false
 	}
-	possiblyTruncated := p.size == p.maxPlaintextSize && len(p.frames) == 1 && isIETFAckFrame(p.frames[0].typ)
-	if !possiblyTruncated && length != p.size {
+	possiblyTruncatedByLength := p.size == p.maxPlaintextSize && len(p.queuedFrames) == 1 && isIETFAckFrame(p.queuedFrames[0].typ)
+	if !possiblyTruncatedByLength && length != p.size {
 		return false
 	}
-	encrypted, ok := p.framer.encryptInPlace(level, p.packetNumber, p.header.getPacketHeaderSize(), length, dst)
+	encrypted, ok := creator.framer.encryptInPlace(level, p.packetNumber, header.getPacketHeaderSize(), length, dst)
 	if !ok {
 		return false
 	}
@@ -431,23 +484,22 @@ func (p *packetBuilder) serializePacket(dst []byte, allowPadding bool) bool {
 func (p *packetCreator) serializePathChallengeConnectivityProbingPacket(dst []byte, payload []byte) (serializedPacket, bool) {
 	p.packet.removeSoftMaxPacketLength()
 	// This client probes only after application keys are installed.
-	h := p.fillPacketHeader(application, p.packetNumberLength)
-	p.assignPacketNumber(&h)
+	header := p.fillPacketHeader(application, p.packetNumberLength)
 	if p.framer.encrypter[application] == nil {
 		return serializedPacket{}, false
 	}
-	length := p.buildPaddedPathChallengePacket(&h, dst[:p.framer.getMaxPlaintextSize(len(dst))], payload)
+	length := p.buildPaddedPathChallengePacket(&header, dst[:p.framer.getMaxPlaintextSize(len(dst))], payload)
 	if length == 0 {
 		return serializedPacket{}, false
 	}
-	encrypted, ok := p.framer.encryptInPlace(application, h.packetNumber, h.getPacketHeaderSize(), length, dst)
+	encrypted, ok := p.framer.encryptInPlace(application, header.packetNumber, header.getPacketHeaderSize(), length, dst)
 	if !ok {
 		return serializedPacket{}, false
 	}
-	packet := newSerializedPacket(h.packetNumber, h.packetNumberLength, encrypted, false)
-	packet.encryptionLevel = application
-	packet.transmissionType = notRetransmission
-	return packet, true
+	probe := newSerializedPacket(header.packetNumber, header.packetNumberLength, encrypted, false)
+	probe.encryptionLevel = application
+	probe.transmissionType = notRetransmission
+	return probe, true
 }
 
 func (p *packetCreator) buildPaddedPathChallengePacket(h *packetHeader, dst []byte, payload []byte) int {
@@ -464,7 +516,7 @@ func (p *packetCreator) serializeCoalescedPacket(c *coalescedPacket, dst []byte)
 	packetLength := 0
 	if c.containsPacketOfEncryptionLevel(initial) {
 		paddingSize := int(c.limit - c.length)
-		packet, ok := c.initialPacket.reserializeInitialPacketInCoalescedPacket(dst, paddingSize)
+		packet, ok := p.reserializeInitialPacketInCoalescedPacket(c.initialPacket, paddingSize, dst)
 		if !ok {
 			return nil, newConnectionCloseFrame(qFailedToSerializePacket, 0, "Failed to serialize coalesced packet.", 0)
 		}
@@ -494,98 +546,160 @@ func (p *packetCreator) getRetryTokenLengthLength(level encryptionLevel) uint8 {
 
 func (p *packetCreator) getRetryToken(level encryptionLevel) []byte {
 	if hasIETFLongHeader(level) && encryptionLevelToLongHeaderType(level) == initialPacket {
-		return p.token
+		return p.retryToken
 	}
 	return nil
 }
 
 func (p *packetCreator) setRetryToken(token []byte) {
-	p.token = bytes.Clone(token)
+	p.retryToken = bytes.Clone(token)
 }
 
-func (p *packetBuilder) consumeRetransmittableControlFrame(frame quicFrame) bool {
-	p.maybeBundleOpportunistically()
-	if len(p.frames) != 0 && p.addFrame(frame, p.nextTransmissionType) {
-		return true
+func (creator *packetCreator) consumeRetransmittableControlFrame(frame quicFrame) bool {
+	p := &creator.packet
+	creator.maybeBundleOpportunistically()
+	if p.err != nil || p.creator == nil {
+		return false
+	}
+	if creator.hasPendingFrames() {
+		if p.addFrame(frame, creator.nextTransmissionType) {
+			return true
+		}
 	}
 	if frame.typ != fPing && frame.typ != fConnectionClose && frame.typ != fApplicationClose &&
 		p.delegate != nil && !p.delegate.shouldGeneratePacket(hasRetransmittableData, p.now) {
 		return false
 	}
-	return p.addFrame(frame, p.nextTransmissionType)
+	return p.addFrame(frame, creator.nextTransmissionType)
 }
 
-func (p *packetBuilder) maybeBundleOpportunistically() {
+func (creator *packetCreator) maybeBundleOpportunistically() {
+	p := &creator.packet
 	if p.delegate == nil || p.delegate.sendingConnectionClose {
 		return
 	}
 	// A nested write may set a different transmission type.
-	typ := p.nextTransmissionType
-	p.delegate.maybeBundleOpportunistically(p, typ, p.now)
-	p.nextTransmissionType = typ
+	nextTransmissionType := creator.nextTransmissionType
+	p.delegate.maybeBundleOpportunistically(nextTransmissionType, p.now)
+	creator.nextTransmissionType = nextTransmissionType
 }
 
-// The connection grants one datagram at a time. When ConsumeData resumes,
-// keep the fast path until the final short write from this request.
-func (p *packetBuilder) consumeData(id uint32, writeLength, offset uint64, fin bool, fast *bool) (uint64, bool) {
-	if p.nextTransmissionType == notRetransmission {
-		if sendWindow := p.framer.dataProducer.getFlowControlSendWindowSize(id); writeLength > sendWindow {
+// FlushCurrentPacket can continue in the same call while the writer
+// accepts another datagram. Do not split coalesced handshake packets or
+// borrow the writer's last slot, which belongs to the enclosing flusher.
+func (p *packetBuilder) flushStreamPacket() bool {
+	conn := p.delegate
+	if conn == nil || len(p.queuedFrames) == 0 {
+		return false
+	}
+	level, now := p.encryptionLevel, p.now
+	if conn.flusher.batchWriter == nil || conn.getSerializedPacketFate(level) != sendToWriter {
+		return false
+	}
+	if err := p.flushCurrentPacket(conn, now); err != nil {
+		p.err = err
+		return false
+	}
+	return conn.startNextPacket(level, now)
+}
+
+// A full writer suspends ConsumeData. Remember the fast path for a
+// remaining short tail, even after the network sequence yields.
+func (creator *packetCreator) consumeData(id uint32, writeLength, offset uint64, fin bool, runFastPath *bool) (uint64, bool) {
+	p := &creator.packet
+	creator.maybeBundleOpportunistically()
+	if p.err != nil || p.creator == nil {
+		return 0, false
+	}
+	if creator.nextTransmissionType == notRetransmission {
+		if sendWindow := creator.framer.dataProducer.getFlowControlSendWindowSize(id); writeLength > sendWindow {
 			writeLength = sendWindow
 			fin = false
 		}
 	}
+	var totalBytesConsumed uint64
+	var finConsumed bool
 	if !p.hasRoomForStreamFrame(id, offset, writeLength) {
-		return 0, false
+		if !p.flushStreamPacket() {
+			return 0, false
+		}
 	}
 	if !fin && writeLength == 0 {
 		return 0, false
 	}
-	if len(p.frames) != 0 || p.hasSoftMaxPacketLength() {
-		*fast = false
-	} else if writeLength > maxOutgoingPacketSize {
-		*fast = true
+	*runFastPath = !creator.hasPendingFrames() &&
+		(*runFastPath || writeLength-totalBytesConsumed > maxOutgoingPacketSize) &&
+		!p.hasSoftMaxPacketLength()
+	for !*runFastPath && (p.delegate == nil || p.delegate.shouldGeneratePacket(hasRetransmittableData, p.now)) {
+		bytesConsumed, sentFin := p.consumeDataToFillCurrentPacket(id, writeLength-totalBytesConsumed,
+			offset+totalBytesConsumed, fin, creator.nextTransmissionType)
+		if bytesConsumed == 0 && !sentFin {
+			return totalBytesConsumed, false
+		}
+		totalBytesConsumed += bytesConsumed
+		finConsumed = fin && totalBytesConsumed == writeLength
+		if totalBytesConsumed == writeLength {
+			break
+		}
+		if !p.flushStreamPacket() {
+			break
+		}
+		*runFastPath = !creator.hasPendingFrames() &&
+			writeLength-totalBytesConsumed > maxOutgoingPacketSize &&
+			!p.hasSoftMaxPacketLength()
 	}
-	if *fast {
-		return p.consumeDataFastPath(id, writeLength, offset, fin)
+	if *runFastPath {
+		return creator.consumeDataFastPath(id, writeLength, offset, fin, totalBytesConsumed)
 	}
-	if p.delegate != nil && !p.delegate.shouldGeneratePacket(hasRetransmittableData, p.now) {
-		return 0, false
-	}
-	return p.consumeDataToFillCurrentPacket(id, writeLength, offset, fin, p.nextTransmissionType)
+	return totalBytesConsumed, finConsumed
 }
 
-func (p *packetBuilder) consumeDataFastPath(id uint32, writeLength, offset uint64, fin bool) (uint64, bool) {
+func (creator *packetCreator) consumeDataFastPath(id uint32, writeLength, offset uint64, fin bool, totalBytesConsumed uint64) (uint64, bool) {
+	p := &creator.packet
 	if p.attemptingToSendUnencryptedStreamData() {
-		return 0, false
+		return totalBytesConsumed, fin && totalBytesConsumed == writeLength
 	}
-	if p.delegate != nil && !p.delegate.shouldGeneratePacket(hasRetransmittableData, p.now) {
-		return 0, false
+	conn, level, now := p.delegate, p.encryptionLevel, p.now
+	for totalBytesConsumed < writeLength && (conn == nil || conn.shouldGeneratePacket(hasRetransmittableData, now)) {
+		bytesConsumed := creator.createAndSerializeStreamFrame(id, writeLength, totalBytesConsumed, offset+totalBytesConsumed, fin, creator.nextTransmissionType)
+		if bytesConsumed == 0 {
+			if p.err == nil {
+				p.err = newConnectionCloseFrame(qFailedToSerializePacket, 0, "Failed in CreateAndSerializeStreamFrame.", 0)
+			}
+			break
+		}
+		totalBytesConsumed += bytesConsumed
+		if totalBytesConsumed == writeLength || conn == nil || !conn.startNextPacket(level, now) {
+			break
+		}
 	}
-	frame := p.createStreamFrame(id, writeLength, offset, fin)
-	if frame.dataLength == 0 {
-		return 0, false
-	}
-	p.fastPath = true
-	p.frames = append(p.frames, frame)
-	p.size = p.header.getPacketHeaderSize() + getMinStreamFrameSize(id, offset, true, int(writeLength)) + int(frame.dataLength)
-	return uint64(frame.dataLength), frame.fin
+	return totalBytesConsumed, fin && totalBytesConsumed == writeLength
 }
 
-func (p *packetBuilder) generateRemainingCryptoFrames(writeLength, offset, totalBytesConsumed uint64) uint64 {
-	// Yield at FlushCurrentPacket. The substream retains the cursor until
-	// the writer permits the next packet of this encryption level.
-	if totalBytesConsumed < writeLength && (p.delegate == nil || p.delegate.shouldGeneratePacket(hasRetransmittableData, p.now)) {
-		n := p.consumeCryptoDataToFillCurrentPacket(writeLength-totalBytesConsumed, offset+totalBytesConsumed, p.nextTransmissionType)
+func (creator *packetCreator) generateRemainingCryptoFrames(flusher *scopedPacketFlusher, writeLength, offset, totalBytesConsumed uint64) uint64 {
+	p := &creator.packet
+	conn, level, now := p.delegate, p.encryptionLevel, p.now
+	for totalBytesConsumed < writeLength && (conn == nil || conn.shouldGeneratePacket(hasRetransmittableData, now)) {
+		n := p.consumeCryptoDataToFillCurrentPacket(writeLength-totalBytesConsumed, offset+totalBytesConsumed, creator.nextTransmissionType)
 		if n == 0 {
 			return 0
 		}
 		totalBytesConsumed += n
+		if level != initial || n < writeLength {
+			if flusher == nil || !flusher.flushCurrentPacket() {
+				break
+			}
+			if totalBytesConsumed < writeLength && !conn.startNextPacket(level, now) {
+				break
+			}
+		}
 	}
 	return totalBytesConsumed
 }
 
-func (p *packetBuilder) multiPacketChaosProtect(writeLength int, offset uint64) (interval, bool) {
-	if p.encryptionLevel != initial || p.framer.dataProducer == nil || p.random == nil || offset != 0 || writeLength == 0 ||
+func (creator *packetCreator) multiPacketChaosProtect(flusher *scopedPacketFlusher, writeLength int, offset uint64) (interval, bool) {
+	p := &creator.packet
+	if p.encryptionLevel != initial || creator.framer.dataProducer == nil || creator.random == nil || offset != 0 || writeLength == 0 ||
 		p.delegate != nil && !p.delegate.shouldGeneratePacket(hasRetransmittableData, p.now) {
 		return interval{}, false
 	}
@@ -595,10 +709,10 @@ func (p *packetBuilder) multiPacketChaosProtect(writeLength int, offset uint64) 
 	}
 	maxCryptoDataLengthFirstPacket := p.bytesFree() - 2*minCryptoFrameSize
 	maxPlaintextSize := p.maxPlaintextSize
-	if maxPlaintextSize < p.header.getPacketHeaderSize()+minCryptoFrameSize {
+	if maxPlaintextSize < p.headerSize+minCryptoFrameSize {
 		return interval{}, false
 	}
-	maxCryptoDataLengthOtherPackets := maxPlaintextSize - p.header.getPacketHeaderSize() - minCryptoFrameSize
+	maxCryptoDataLengthOtherPackets := maxPlaintextSize - p.headerSize - minCryptoFrameSize
 	if writeLength <= maxCryptoDataLengthFirstPacket {
 		return interval{}, false
 	}
@@ -613,7 +727,7 @@ func (p *packetBuilder) multiPacketChaosProtect(writeLength int, offset uint64) 
 	}
 	dataInFirstPacket := dataInOtherPackets - firstPacketOccupiedSpace
 	const minFirstFrameLength, firstFrameLengthRandom = 55, 32
-	firstFrameLength := minFirstFrameLength + int(p.random.insecureRandUint64()%firstFrameLengthRandom)
+	firstFrameLength := minFirstFrameLength + int(creator.random.insecureRandUint64()%firstFrameLengthRandom)
 	if writeLength <= firstFrameLength {
 		return interval{}, false
 	}
@@ -631,77 +745,85 @@ func (p *packetBuilder) multiPacketChaosProtect(writeLength int, offset uint64) 
 	if !ok {
 		return interval{}, false
 	}
-	if !p.addFrame(firstFrame, p.nextTransmissionType) {
+	if !p.addFrame(firstFrame, creator.nextTransmissionType) {
 		return interval{}, false
 	}
-	if !p.addFrame(lastFrame, p.nextTransmissionType) {
+	if !p.addFrame(lastFrame, creator.nextTransmissionType) {
 		return interval{}, false
 	}
 	p.needsFullPadding = true
-	// FlushCurrentPacket yields to the writer. GenerateRemainingCryptoFrames
-	// resumes at the unsent middle of the original range.
+	if flusher != nil && flusher.flushCurrentPacket() && flusher.conn.startNextPacket(initial, flusher.now) {
+		totalBytesConsumed = creator.generateRemainingCryptoFrames(flusher, uint64(writeLength-lastFrameLength), offset, totalBytesConsumed)
+		if totalBytesConsumed == 0 {
+			return interval{}, false
+		}
+	}
+	// Only the unsent middle is left if the socket or pacing intervened.
 	return interval{offset + totalBytesConsumed, lastOffset}, true
 }
 
 // At a packet boundary totalBytesConsumed can include a frame from the end
 // of the input. Report that length separately for retransmission accounting.
-func (p *packetBuilder) consumeCryptoData(flusher *scopedPacketFlusher, substream *cryptoSubstream, writeLength, offset uint64) (totalBytesConsumed, tailLength uint64) {
-	level, typ := p.encryptionLevel, p.nextTransmissionType
-	p.maybeBundleOpportunistically()
-	if p.err != nil || p.framer == nil {
+func (creator *packetCreator) consumeCryptoData(flusher *scopedPacketFlusher, substream *cryptoSubstream, writeLength, offset uint64) (totalBytesConsumed, tailLength uint64) {
+	p := &creator.packet
+	level := p.encryptionLevel
+	creator.maybeBundleOpportunistically()
+	if p.err != nil || p.creator == nil {
 		return 0, 0
 	}
 	if p.hasPendingRetransmittableFrames() && level != initial {
 		if flusher == nil || !flusher.flushCurrentPacket() {
 			return 0, 0
 		}
-		p = flusher.packetAtLevel(level)
-		if p == nil {
+		if flusher.packetAtLevel(level) == nil {
 			return 0, 0
 		}
-		p.setTransmissionType(typ)
 	}
 
-	if typ == notRetransmission && !substream.middle.empty() {
+	// On resumption the end of the ClientHello has already been sent.
+	// For retransmissions the pending interval set retains this range.
+	if creator.nextTransmissionType == notRetransmission && !substream.middle.empty() {
 		start := substream.middle.lo
-		if consumed := p.generateRemainingCryptoFrames(substream.middle.hi, 0, start); consumed > start {
-			substream.middle.lo = consumed
-			totalBytesConsumed = consumed - start
+		consumed := creator.generateRemainingCryptoFrames(flusher, substream.middle.hi, 0, start)
+		if consumed <= start {
+			return 0, 0
 		}
-	} else if middle, ok := p.multiPacketChaosProtect(int(writeLength), offset); ok {
-		// For a retransmission the pending interval set retains the middle.
-		// Only a new ClientHello needs a separate continuation cursor.
-		if typ == notRetransmission {
+		substream.middle.lo = consumed
+		return consumed - start, 0
+	}
+
+	if middle, ok := creator.multiPacketChaosProtect(flusher, int(writeLength), offset); ok {
+		if middle.empty() {
+			return writeLength, 0
+		}
+		if creator.nextTransmissionType == notRetransmission {
 			substream.middle = middle
 		}
-		tailLength = offset + writeLength - middle.hi
-		totalBytesConsumed = writeLength - middle.length()
-	} else {
-		totalBytesConsumed = p.generateRemainingCryptoFrames(writeLength, offset, 0)
+		return writeLength - middle.length(), offset + writeLength - middle.hi
 	}
-	// A standalone builder transfers its packet to the caller. A live
-	// creator flushes at each split and after non-Initial CRYPTO data.
-	if flusher != nil && (level != initial || totalBytesConsumed < writeLength) {
+	totalBytesConsumed = creator.generateRemainingCryptoFrames(flusher, writeLength, offset, totalBytesConsumed)
+	if level != initial && flusher != nil {
 		flusher.flushCurrentPacket()
 	}
-	return totalBytesConsumed, tailLength
+	return totalBytesConsumed, 0
 }
 
-func (p *packetBuilder) flushAckFrame(frame quicFrame) bool {
+func (creator *packetCreator) flushAckFrame(frame quicFrame) bool {
+	p := &creator.packet
 	if frame.ack == nil || frame.ack.packets.empty() {
 		return false
 	}
-	if len(p.frames) != 0 && p.addFrame(frame, p.nextTransmissionType) {
+	if creator.hasPendingFrames() && p.addFrame(frame, creator.nextTransmissionType) {
 		return true
 	}
 	if p.delegate != nil && !p.delegate.shouldGeneratePacket(noRetransmittableData, p.now) {
 		return false
 	}
-	return p.addFrame(frame, p.nextTransmissionType)
+	return p.addFrame(frame, creator.nextTransmissionType)
 }
 
-func (p *packetBuilder) setTransmissionType(typ transmissionType) {
-	p.nextTransmissionType = typ
+func (creator *packetCreator) setTransmissionType(typ transmissionType) {
+	creator.nextTransmissionType = typ
 }
 
 func getLengthLength(level encryptionLevel) uint8 {
@@ -714,39 +836,47 @@ func getLengthLength(level encryptionLevel) uint8 {
 	return 0
 }
 
-func (p *packetCreator) fillPacketHeader(level encryptionLevel, n uint8) packetHeader {
-	h := newPacketHeader()
-	h.destinationConnectionID = p.serverID
-	h.destinationConnectionIDIncluded = connectionIDPresent
-	h.sourceConnectionID = p.clientID
-	h.sourceConnectionIDIncluded = p.getSourceConnectionIDIncluded(level)
-	h.versionFlag = includeVersionInHeader(level)
-	// Sizing a packet only needs the number's width. A path probe can
-	// advance the counter while frames are queued, so the number itself
-	// is assigned by the serializer.
-	h.packetNumberLength = n
-	h.retryTokenLengthLength = p.getRetryTokenLengthLength(level)
-	h.retryToken = p.getRetryToken(level)
-	h.lengthLength = getLengthLength(level)
+// PacketHeaderSize is also used while a packet is queued. Only
+// FillPacketHeader at serialization may advance the packet number.
+func (p *packetCreator) packetHeaderSize(level encryptionLevel, packetNumberLength uint8) int {
+	return getPacketHeaderSize(len(p.serverConnectionID),
+		getIncludedConnectionIDLength(p.clientConnectionID, p.getSourceConnectionIDIncluded(level)),
+		includeVersionInHeader(level), packetNumberLength,
+		p.getRetryTokenLengthLength(level), len(p.getRetryToken(level)), getLengthLength(level))
+}
+
+func (p *packetCreator) fillPacketHeader(level encryptionLevel, packetNumberLength uint8) packetHeader {
+	header := newPacketHeader()
+	header.destinationConnectionID = p.serverConnectionID
+	header.destinationConnectionIDIncluded = connectionIDPresent
+	header.sourceConnectionID = p.clientConnectionID
+	header.sourceConnectionIDIncluded = p.getSourceConnectionIDIncluded(level)
+	header.versionFlag = includeVersionInHeader(level)
+	p.packetNumber = p.nextSendingPacketNumber()
+	header.packetNumber = p.packetNumber
+	header.packetNumberLength = packetNumberLength
+	header.retryTokenLengthLength = p.getRetryTokenLengthLength(level)
+	header.retryToken = p.getRetryToken(level)
+	header.lengthLength = getLengthLength(level)
 	// Spin is disabled by default in this client. Keep form and version for
 	// the common packet-header reader and writer.
-	if !h.versionFlag {
-		h.form = ietfShortHeaderPacket
-		return h
+	if !header.versionFlag {
+		header.form = ietfShortHeaderPacket
+		return header
 	}
-	h.form = ietfLongHeaderPacket
-	h.version = supportedQuicVersionForProxying
-	h.longPacketType = encryptionLevelToLongHeaderType(level)
-	return h
+	header.form = ietfLongHeaderPacket
+	header.version = p.framer.version
+	header.longPacketType = encryptionLevelToLongHeaderType(level)
+	return header
 }
 
 func (p *packetBuilder) getSerializedFrameLength(frame quicFrame) int {
-	length := p.framer.getSerializedFrameLength(frame, p.bytesFree(), len(p.frames) == 0, true)
+	length := p.creator.framer.getSerializedFrameLength(frame, p.bytesFree(), len(p.queuedFrames) == 0, true)
 	if length == 0 {
 		return 0
 	}
-	frameBytes := p.packetSize() - p.header.getPacketHeaderSize() + p.expansionOnNewFrame() + length
-	minimum := minPlaintextPacketSize(p.header.packetNumberLength)
+	frameBytes := p.packetSize() - p.headerSize + p.expansionOnNewFrame() + length
+	minimum := minPlaintextPacketSize(p.packetNumberLength)
 	if frameBytes >= minimum {
 		return length
 	}
@@ -767,28 +897,24 @@ func (p *packetBuilder) getSerializedFrameLength(frame quicFrame) int {
 // FlushCurrentPacket clears the queued frames but keeps the creator's
 // encryption level and transmission type for a retry of the same frame.
 func (p *packetBuilder) flushForRetry() {
-	if p.delegate == nil || len(p.frames) == 0 {
+	if p.delegate == nil || len(p.queuedFrames) == 0 {
 		return
 	}
 	conn, now := p.delegate, p.now
-	level, typ := p.encryptionLevel, p.nextTransmissionType
+	level := p.encryptionLevel
 	if err := p.flushCurrentPacket(conn, now); err != nil {
 		p.err = err
 		return
 	}
 	*p, _ = conn.startPacket(level, conn.maxPacketLength())
-	p.delegate, p.now, p.nextTransmissionType = conn, now, typ
+	p.delegate, p.now = conn, now
 }
 
 func (p *packetBuilder) addFrame(frame quicFrame, typ transmissionType) bool {
-	if p.err != nil || p.framer == nil {
+	if p.err != nil || p.creator == nil {
 		return false
 	}
 	// CreateAndSerializeStreamFrame already owns the whole packet.
-	if p.fastPath {
-		p.flushForRetry()
-		return false
-	}
 	if frame.typ == fStream {
 		if p.attemptingToSendUnencryptedStreamData() {
 			return false
@@ -805,13 +931,13 @@ func (p *packetBuilder) addFrame(frame quicFrame, typ transmissionType) bool {
 		p.flushForRetry()
 		return false
 	}
-	if len(p.frames) == 0 {
-		p.size = p.header.getPacketHeaderSize()
+	if len(p.queuedFrames) == 0 {
+		p.size = p.headerSize
 	}
 	p.size += p.expansionOnNewFrame() + frameLen
 	if isRetransmittableFrame(frame.typ) {
 		p.retransmittableFrames = append(p.retransmittableFrames, frame.record())
-		p.frames = append(p.frames, frame)
+		p.queuedFrames = append(p.queuedFrames, frame)
 		if isHandshakeFrame(frame) {
 			p.hasCryptoHandshake = true
 		}
@@ -823,7 +949,7 @@ func (p *packetBuilder) addFrame(frame quicFrame, typ transmissionType) bool {
 			}
 			p.nonretransmittableFrames = append(p.nonretransmittableFrames, saved)
 		}
-		p.frames = append(p.frames, frame)
+		p.queuedFrames = append(p.queuedFrames, frame)
 	}
 	if isIETFAckFrame(frame.typ) {
 		p.hasAck = true
@@ -848,7 +974,7 @@ func (p *packetBuilder) maybeAddExtraPaddingForHeaderProtection() {
 	if p.needsFullPadding {
 		return
 	}
-	frameBytes := p.packetSize() - p.header.getPacketHeaderSize()
+	frameBytes := p.packetSize() - p.headerSize
 	minimum := minPlaintextPacketSize(p.packetNumberLength)
 	if frameBytes >= minimum {
 		return
@@ -862,10 +988,10 @@ func (p *packetBuilder) maybeAddExtraPaddingForHeaderProtection() {
 // HasRoomForStreamFrame and CreateStreamFrame have already reserved a
 // STREAM header. Merging does not add that reservation to this write.
 func (p *packetBuilder) maybeCoalesceStreamFrame(frame quicFrame) bool {
-	if len(p.frames) == 0 || p.frames[len(p.frames)-1].typ != fStream {
+	if len(p.queuedFrames) == 0 || p.queuedFrames[len(p.queuedFrames)-1].typ != fStream {
 		return false
 	}
-	candidate := &p.frames[len(p.frames)-1]
+	candidate := &p.queuedFrames[len(p.queuedFrames)-1]
 	if candidate.id != frame.id || candidate.offset+uint64(candidate.dataLength) != frame.offset || int(frame.dataLength) > p.bytesFree() {
 		return false
 	}
@@ -886,9 +1012,8 @@ func (p *packetBuilder) removeSoftMaxPacketLength() bool {
 		return false
 	}
 	p.limit = int(p.latchedHardMaxPacketLength)
-	p.maxPlaintextSize = p.framer.getMaxPlaintextSize(p.limit)
+	p.maxPlaintextSize = p.creator.framer.getMaxPlaintextSize(p.limit)
 	p.latchedHardMaxPacketLength = 0
-
 	return true
 }
 
@@ -912,14 +1037,14 @@ func (p *packetBuilder) maybeAddPadding() {
 		paddingBytes = int(minBytes(p.pendingPaddingBytes, uint64(p.bytesFreeForPadding())))
 		p.pendingPaddingBytes -= uint64(paddingBytes)
 	}
-	if len(p.frames) != 0 {
+	if len(p.queuedFrames) != 0 {
 		if p.needsFullPadding {
 			paddingBytes = p.bytesFreeForPadding()
 		}
 		frame := quicFrame{typ: fPadding, value: uint64(paddingBytes)}
-		p.frames = append(p.frames, quicFrame{})
-		copy(p.frames[1:], p.frames[:len(p.frames)-1])
-		p.frames[0] = frame
+		p.queuedFrames = append(p.queuedFrames, quicFrame{})
+		copy(p.queuedFrames[1:], p.queuedFrames[:len(p.queuedFrames)-1])
+		p.queuedFrames[0] = frame
 		p.size += paddingBytes
 		if p.encryptionLevel == initial {
 			p.nonretransmittableFrames = append(p.nonretransmittableFrames, frame)
@@ -934,7 +1059,7 @@ func (p *packetBuilder) maybeAddPadding() {
 
 func includeVersionInHeader(level encryptionLevel) bool { return level < application }
 func (p *packetCreator) setServerConnectionID(serverConnectionID connectionID) {
-	p.serverID = serverConnectionID
+	p.serverConnectionID = serverConnectionID
 }
 
 func (p *packetBuilder) attemptingToSendUnencryptedStreamData() bool {
@@ -966,7 +1091,7 @@ func (p *packetBuilder) addPathResponseFrame(dataBuffer []byte) bool {
 }
 
 func (p *packetBuilder) addPaddedFrameWithRetry(frame quicFrame) bool {
-	if len(p.frames) != 0 && p.addPaddedSavedFrame(frame, notRetransmission) {
+	if len(p.queuedFrames) != 0 && p.addPaddedSavedFrame(frame, notRetransmission) {
 		return true
 	}
 	if p.delegate != nil && !p.delegate.shouldGeneratePacket(noRetransmittableData, p.now) {
@@ -975,11 +1100,4 @@ func (p *packetBuilder) addPaddedFrameWithRetry(frame quicFrame) bool {
 	return p.addPaddedSavedFrame(frame, notRetransmission)
 }
 
-func (p *packetCreator) hasRetryToken() bool { return len(p.token) != 0 }
-
-// FillPacketHeader advances the counter once, immediately before serialization.
-func (p *packetCreator) assignPacketNumber(h *packetHeader) uint64 {
-	p.packetNumber = p.nextSendingPacketNumber()
-	h.packetNumber = p.packetNumber
-	return p.packetNumber
-}
+func (p *packetCreator) hasRetryToken() bool { return len(p.retryToken) != 0 }

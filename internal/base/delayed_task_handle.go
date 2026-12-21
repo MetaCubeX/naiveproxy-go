@@ -13,7 +13,7 @@ type DelayedTaskHandle struct {
 }
 
 func (h *DelayedTaskHandle) IsValid() bool {
-	if h == nil {
+	if h == nil || h.outer == nil {
 		return false
 	}
 	h.outer.mu.Lock()
@@ -22,7 +22,7 @@ func (h *DelayedTaskHandle) IsValid() bool {
 }
 
 func (h *DelayedTaskHandle) CancelTask() {
-	if h == nil {
+	if h == nil || h.outer == nil {
 		return
 	}
 	q := h.outer

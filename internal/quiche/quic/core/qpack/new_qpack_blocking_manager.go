@@ -32,7 +32,8 @@ func (s IndexSet) RequiredInsertCount() uint64 {
 }
 
 type streamRecord struct {
-	next, prev   *streamRecord
+	blockedStreamLink
+	// absl::InlinedVector<IndexSet, 2> stores the first two blocks in the record.
 	headerBlocks []IndexSet
 	inline       [2]IndexSet
 }
@@ -46,39 +47,6 @@ func (record *streamRecord) maxRequiredInsertCount() uint64 {
 		}
 	}
 	return result
-}
-
-// blockedStreamList specializes quiche/common/quiche_intrusive_list.h for streamRecord.
-// Its sentinel points into the list, so the list must not be copied.
-type blockedStreamList struct {
-	sentinel streamRecord
-}
-
-func (l *blockedStreamList) clear() {
-	l.sentinel.next = &l.sentinel
-	l.sentinel.prev = &l.sentinel
-}
-
-func (l *blockedStreamList) pushBack(record *streamRecord) {
-	next := &l.sentinel
-	record.next = next
-	prev := next.prev
-	record.prev = prev
-	prev.next = record
-	next.prev = record
-}
-
-func (*blockedStreamList) erase(record *streamRecord) *streamRecord {
-	record.next.prev = record.prev
-	record.prev.next = record.next
-	next := record.next
-	record.next = nil
-	record.prev = nil
-	return next
-}
-
-func (*blockedStreamList) isLinked(record *streamRecord) bool {
-	return record.next != nil
 }
 
 // Keep the keys and counts of min_index_reference_counts_ in one ordered slice.

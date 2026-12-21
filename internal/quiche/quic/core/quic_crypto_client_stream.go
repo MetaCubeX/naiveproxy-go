@@ -17,5 +17,5 @@ func (stream *quicCryptoClientStream) construct(session *Session, config *qcrypt
 	handshaker := &stream.TLSClientHandshaker
 	stream.quicCryptoStream.initialize(handshaker)
 	handshaker.session = session
-	return handshaker.Initialize(config, handshaker)
+	return handshaker.Initialize(config, &handshaker.tlsConnection)
 }

@@ -34,34 +34,34 @@ func willStreamFrameLengthSumWrapAround(lhs, rhs uint64) bool {
 }
 
 type unackedPacketMap struct {
-	largestSent                uint64
-	largestSentRetransmittable [spaceCount]uint64
-	largestSentLargestAcked    uint64
-	largestAcked               uint64
-	ackedPerSpace              [spaceCount]uint64
-	packets                    common.QuicheCircularDeque[transmissionInfo]
-	least                      uint64
-	bytesInFlight              uint64
-	inFlightPerSpace           [spaceCount]uint64
-	packetsInFlight            uint64
-	lastInFlightPacketSentTime time.Time
-	lastInFlight               [spaceCount]time.Time
-	lastCryptoPacketSentTime   time.Time
-	aggregatedStreamFrame      frameRecord
-	aggregatedStreamLevel      encryptionLevel
-	sessionNotifier            sessionNotifier
+	largestSentPacket                 uint64
+	largestSentRetransmittable        [spaceCount]uint64
+	largestSentLargestAcked           uint64
+	largestAcked                      uint64
+	largestAckedPackets               [spaceCount]uint64
+	packets                           common.QuicheCircularDeque[transmissionInfo]
+	leastUnacked                      uint64
+	bytesInFlight                     uint64
+	bytesInFlightPerPacketNumberSpace [spaceCount]uint64
+	packetsInFlight                   uint64
+	lastInFlightPacketSentTime        time.Time
+	lastInFlightPacketsSentTime       [spaceCount]time.Time
+	lastCryptoPacketSentTime          time.Time
+	aggregatedStreamFrame             frameRecord
+	aggregatedStreamLevel             encryptionLevel
+	sessionNotifier                   sessionNotifier
 }
 
 func newUnackedPacketMap() unackedPacketMap {
 	u := unackedPacketMap{
-		largestSent:             noPacketNumber,
+		largestSentPacket:       noPacketNumber,
 		largestAcked:            noPacketNumber,
 		largestSentLargestAcked: noPacketNumber,
-		least:                   firstSendingPacketNumber,
+		leastUnacked:            firstSendingPacketNumber,
 		aggregatedStreamFrame:   frameRecord{typ: fStream, id: maxQuicStreamID},
 	}
-	for i := range u.ackedPerSpace {
-		u.ackedPerSpace[i] = noPacketNumber
+	for i := range u.largestAckedPackets {
+		u.largestAckedPackets[i] = noPacketNumber
 		u.largestSentRetransmittable[i] = noPacketNumber
 	}
 	return u
@@ -70,7 +70,7 @@ func newUnackedPacketMap() unackedPacketMap {
 func (u *unackedPacketMap) addSentPacket(packet *serializedPacket, sentTime time.Time, setInFlight, measureRTT bool) {
 	packetNumber := packet.packetNumber
 	bytesSent := uint16(len(packet.encryptedBuffer))
-	for u.least+uint64(u.packets.Size()) < packetNumber {
+	for u.leastUnacked+uint64(u.packets.Size()) < packetNumber {
 		u.packets.PushBack(newTransmissionInfo(initial, notRetransmission, time.Time{}, 0, false, false))
 		u.packets.Back().state = neverSent
 	}
@@ -82,31 +82,31 @@ func (u *unackedPacketMap) addSentPacket(packet *serializedPacket, sentTime time
 	if !measureRTT {
 		info.state = notContributingRTT
 	}
-	u.largestSent = packetNumber
+	u.largestSentPacket = packetNumber
 	if setInFlight {
-		packetNumberSpace := getPacketNumberSpace(info.level)
+		packetNumberSpace := getPacketNumberSpace(info.encryptionLevel)
 		u.bytesInFlight += uint64(bytesSent)
-		u.inFlightPerSpace[packetNumberSpace] += uint64(bytesSent)
+		u.bytesInFlightPerPacketNumberSpace[packetNumberSpace] += uint64(bytesSent)
 		u.packetsInFlight++
 		info.inFlight = true
 		u.largestSentRetransmittable[packetNumberSpace] = packetNumber
 		u.lastInFlightPacketSentTime = sentTime
-		u.lastInFlight[packetNumberSpace] = sentTime
+		u.lastInFlightPacketsSentTime[packetNumberSpace] = sentTime
 	}
 	u.packets.PushBack(info)
 	if hasCryptoHandshake {
 		u.lastCryptoPacketSentTime = sentTime
 	}
-	u.packets.Back().frames, packet.retransmittableFrames = packet.retransmittableFrames, nil
+	u.packets.Back().retransmittableFrames, packet.retransmittableFrames = packet.retransmittableFrames, nil
 }
 
 func (u *unackedPacketMap) removeObsoletePackets() {
 	for !u.packets.Empty() {
-		if !u.isPacketUseless(u.least, u.packets.Front()) {
+		if !u.isPacketUseless(u.leastUnacked, u.packets.Front()) {
 			break
 		}
 		u.packets.PopFront()
-		u.least++
+		u.leastUnacked++
 	}
 }
 
@@ -114,8 +114,8 @@ func (u *unackedPacketMap) hasRetransmittableFrames(info *transmissionInfo) bool
 	if !isAckable(info.state) {
 		return false
 	}
-	for _, frame := range info.frames {
-		if u.sessionNotifier.isFrameOutstanding(info.level, frame) {
+	for _, frame := range info.retransmittableFrames {
+		if u.sessionNotifier.isFrameOutstanding(info.encryptionLevel, frame) {
 			return true
 		}
 	}
@@ -123,7 +123,7 @@ func (u *unackedPacketMap) hasRetransmittableFrames(info *transmissionInfo) bool
 }
 
 func (u *unackedPacketMap) removeRetransmittability(info *transmissionInfo) {
-	info.frames = nil
+	info.retransmittableFrames = nil
 	info.firstSentAfterLoss = noPacketNumber
 }
 
@@ -132,7 +132,7 @@ func (u *unackedPacketMap) increaseLargestAcked(largestAcked uint64) {
 }
 
 func (u *unackedPacketMap) maybeUpdateLargestAckedOfPacketNumberSpace(space packetNumberSpace, packetNumber uint64) {
-	updateMaxPacketNumber(&u.ackedPerSpace[space], packetNumber)
+	updateMaxPacketNumber(&u.largestAckedPackets[space], packetNumber)
 }
 
 func (u *unackedPacketMap) isPacketUsefulForMeasuringRTT(packetNumber uint64, info *transmissionInfo) bool {
@@ -157,7 +157,7 @@ func (u *unackedPacketMap) isPacketUseless(packetNumber uint64, info *transmissi
 }
 
 func (u *unackedPacketMap) isUnacked(packetNumber uint64) bool {
-	if packetNumber < u.least || packetNumber >= u.least+uint64(u.packets.Size()) {
+	if packetNumber < u.leastUnacked || packetNumber >= u.leastUnacked+uint64(u.packets.Size()) {
 		return false
 	}
 	return !u.isPacketUseless(packetNumber, u.getTransmissionInfo(packetNumber))
@@ -165,16 +165,16 @@ func (u *unackedPacketMap) isUnacked(packetNumber uint64) bool {
 
 func (u *unackedPacketMap) removeFromInFlight(info *transmissionInfo) {
 	if info.inFlight {
-		u.bytesInFlight -= uint64(info.bytes)
+		u.bytesInFlight -= uint64(info.bytesSent)
 		u.packetsInFlight--
-		space := getPacketNumberSpace(info.level)
-		if u.inFlightPerSpace[space] < uint64(info.bytes) {
-			u.inFlightPerSpace[space] = 0
+		space := getPacketNumberSpace(info.encryptionLevel)
+		if u.bytesInFlightPerPacketNumberSpace[space] < uint64(info.bytesSent) {
+			u.bytesInFlightPerPacketNumberSpace[space] = 0
 		} else {
-			u.inFlightPerSpace[space] -= uint64(info.bytes)
+			u.bytesInFlightPerPacketNumberSpace[space] -= uint64(info.bytesSent)
 		}
-		if u.inFlightPerSpace[space] == 0 {
-			u.lastInFlight[space] = time.Time{}
+		if u.bytesInFlightPerPacketNumberSpace[space] == 0 {
+			u.lastInFlightPacketsSentTime[space] = time.Time{}
 		}
 		info.inFlight = false
 	}
@@ -183,10 +183,10 @@ func (u *unackedPacketMap) removeFromInFlight(info *transmissionInfo) {
 func (u *unackedPacketMap) neuterUnencryptedPackets() {
 	for i := 0; i < u.packets.Size(); i++ {
 		info := u.packets.At(i)
-		if len(info.frames) != 0 && info.level == initial {
+		if len(info.retransmittableFrames) != 0 && info.encryptionLevel == initial {
 			u.removeFromInFlight(info)
 			info.state = neutered
-			u.notifyFramesAcked(u.least+uint64(i), 0, time.Time{}, &info)
+			u.notifyFramesAcked(u.leastUnacked+uint64(i), 0, time.Time{}, &info)
 		}
 	}
 }
@@ -194,10 +194,10 @@ func (u *unackedPacketMap) neuterUnencryptedPackets() {
 func (u *unackedPacketMap) neuterHandshakePackets() {
 	for i := 0; i < u.packets.Size(); i++ {
 		info := u.packets.At(i)
-		if len(info.frames) != 0 && getPacketNumberSpace(info.level) == handshakeData {
+		if len(info.retransmittableFrames) != 0 && getPacketNumberSpace(info.encryptionLevel) == handshakeData {
 			u.removeFromInFlight(info)
 			info.state = neutered
-			u.notifyFramesAcked(u.least+uint64(i), 0, time.Time{}, &info)
+			u.notifyFramesAcked(u.leastUnacked+uint64(i), 0, time.Time{}, &info)
 		}
 	}
 }
@@ -207,7 +207,7 @@ func (u *unackedPacketMap) hasInFlightPackets() bool {
 }
 
 func (u *unackedPacketMap) getTransmissionInfo(packetNumber uint64) *transmissionInfo {
-	return u.packets.At(int(packetNumber - u.least))
+	return u.packets.At(int(packetNumber - u.leastUnacked))
 }
 
 func (u *unackedPacketMap) hasMultipleInFlightPackets() bool {
@@ -238,7 +238,7 @@ func (u *unackedPacketMap) notifyFramesAcked(packetNumber uint64, ackDelay time.
 	isRetransmission := (*info).transmissionType != notRetransmission
 	// Retain the immutable frame records independently of the deque. A
 	// callback can send a new packet and relocate the transmission entry.
-	frames, level := (*info).frames, (*info).level
+	frames, level := (*info).retransmittableFrames, (*info).encryptionLevel
 	for _, frame := range frames {
 		if u.sessionNotifier.onFrameAcked(level, frame, ackDelay, receiveTimestamp, isRetransmission) {
 			newDataAcked = true
@@ -249,20 +249,20 @@ func (u *unackedPacketMap) notifyFramesAcked(packetNumber uint64, ackDelay time.
 }
 
 func (u *unackedPacketMap) notifyFramesLost(info *transmissionInfo, _ transmissionType) {
-	for _, frame := range info.frames {
-		u.sessionNotifier.onFrameLost(info.level, frame)
+	for _, frame := range info.retransmittableFrames {
+		u.sessionNotifier.onFrameLost(info.encryptionLevel, frame)
 	}
 }
 
 func (u *unackedPacketMap) retransmitFrames(info *transmissionInfo, typ transmissionType, now time.Time) bool {
-	return u.sessionNotifier.retransmitFrames(info.level, info.frames, typ, now)
+	return u.sessionNotifier.retransmitFrames(info.encryptionLevel, info.retransmittableFrames, typ, now)
 }
 
 func (u *unackedPacketMap) maybeAggregateAckedStreamFrame(packetNumber uint64, ackDelay time.Duration, receiveTimestamp time.Time, info **transmissionInfo) {
 	if u.sessionNotifier == nil {
 		return
 	}
-	frames, level := (*info).frames, (*info).level
+	frames, level := (*info).retransmittableFrames, (*info).encryptionLevel
 	for _, frame := range frames {
 		aggregate := &u.aggregatedStreamFrame
 		canAggregate := frame.typ == fStream &&
@@ -300,21 +300,21 @@ func (u *unackedPacketMap) notifyAggregatedStreamFrameAcked(ackDelay time.Durati
 }
 
 func (u *unackedPacketMap) getPacketNumberSpace(packetNumber uint64) packetNumberSpace {
-	return getPacketNumberSpace(u.getTransmissionInfo(packetNumber).level)
+	return getPacketNumberSpace(u.getTransmissionInfo(packetNumber).encryptionLevel)
 }
 
 func (u *unackedPacketMap) getLargestAckedOfPacketNumberSpace(space packetNumberSpace) uint64 {
 	if space >= spaceCount {
 		return noPacketNumber
 	}
-	return u.ackedPerSpace[space]
+	return u.largestAckedPackets[space]
 }
 
 func (u *unackedPacketMap) getLastInFlightPacketSentTime(space packetNumberSpace) time.Time {
 	if space >= spaceCount {
 		return time.Time{}
 	}
-	return u.lastInFlight[space]
+	return u.lastInFlightPacketsSentTime[space]
 }
 
 func (u *unackedPacketMap) getLargestSentRetransmittableOfPacketNumberSpace(space packetNumberSpace) uint64 {
@@ -327,7 +327,7 @@ func (u *unackedPacketMap) getLargestSentRetransmittableOfPacketNumberSpace(spac
 func (u *unackedPacketMap) getFirstInFlightTransmissionInfoOfSpace(space packetNumberSpace) *transmissionInfo {
 	for i := 0; i < u.packets.Size(); i++ {
 		info := u.packets.At(i)
-		if info.inFlight && getPacketNumberSpace(info.level) == space {
+		if info.inFlight && getPacketNumberSpace(info.encryptionLevel) == space {
 			return info
 		}
 	}

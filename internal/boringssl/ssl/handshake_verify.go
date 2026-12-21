@@ -26,25 +26,29 @@ func peerCertificatesEqual(a, b *Session) bool {
 }
 
 func (h *handshake) verifyPeerCert() error {
-	if prev := h.ssl.established; prev != nil {
-		if !peerCertificatesEqual(h.newSession, prev) {
-			return h.ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_SERVER_CERT_CHANGED)
+	ssl := h.ssl
+	prevSession := ssl.established
+	if prevSession != nil {
+		if !peerCertificatesEqual(h.newSession, prevSession) {
+			return ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_SERVER_CERT_CHANGED)
 		}
-		h.newSession.ocsp = prev.ocsp
-		h.newSession.scts = prev.scts
-		h.newSession.verifyResult = prev.verifyResult
+		h.newSession.ocsp = prevSession.ocsp
+		h.newSession.scts = prevSession.scts
+		h.newSession.verifyResult = prevSession.verifyResult
 		return nil
 	}
-	err := h.verifyPeer(h.newSession)
-	if err == ErrWantCertificateVerify {
-		return err
-	}
-	if err != nil {
+
+	ret := h.verifyPeer(h.newSession)
+	switch ret {
+	case nil:
+		h.newSession.verifyResult = x509VOK
+	case ErrWantCertificateVerify:
+		// ssl_verify_retry leaves the session's verification result unset.
+	default:
 		h.newSession.verifyResult = x509VErrApplicationVerification
-		return h.ssl.sendFatal(SSL_AD_CERTIFICATE_UNKNOWN, errors.Join(err, SSL_R_CERTIFICATE_VERIFY_FAILED))
+		return ssl.sendFatal(SSL_AD_CERTIFICATE_UNKNOWN, errors.Join(ret, SSL_R_CERTIFICATE_VERIFY_FAILED))
 	}
-	h.newSession.verifyResult = x509VOK
-	return nil
+	return ret
 }
 
 func (h *handshake) reverifyPeerCert(sendAlert bool) error {

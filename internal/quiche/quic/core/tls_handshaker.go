@@ -13,38 +13,20 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 )
 
-// The numeric values of Handshake and ZeroRTT differ in QUICHE and
-// BoringSSL. Do not convert encryption levels with a cast.
-func quicLevel(l ssl.EncryptionLevel) encryptionLevel {
-	switch l {
-	case ssl.EncryptionInitial:
-		return initial
-	case ssl.EncryptionEarlyData:
-		return earlyData
-	case ssl.EncryptionHandshake:
-		return handshake
-	case ssl.EncryptionApplication:
-		return application
-	}
-	return initial
-}
-
-func boringLevel(l encryptionLevel) ssl.EncryptionLevel {
-	switch l {
-	case initial:
-		return ssl.EncryptionInitial
-	case earlyData:
-		return ssl.EncryptionEarlyData
-	case handshake:
-		return ssl.EncryptionHandshake
-	case application:
-		return ssl.EncryptionApplication
-	}
-	return ssl.EncryptionInitial
+type tlsHandshaker struct {
+	session                        *Session
+	proofVerifyCallback            *proofVerifierCallbackImpl
+	verifyResult                   error
+	expectedSSLError               error
+	parserError                    *ConnectionError
+	latestReadSecret               []byte
+	latestWriteSecret              []byte
+	oneRTTReadHeaderProtectionKey  []byte
+	oneRTTWriteHeaderProtectionKey []byte
+	lastTLSAlert                   *tlsAlert
 }
 
 // ProofVerifierCallbackImpl resumes TLS on the same sequence as VerifyCert.
-// The transport lock is released before a user connect callback runs.
 type proofVerifierCallbackImpl struct {
 	parent *TLSClientHandshaker
 	stop   func()
@@ -56,8 +38,6 @@ func (c *proofVerifierCallbackImpl) run(result error) {
 		return
 	}
 	s := h.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	h.verifyResult = result
 	h.expectedSSLError = ssl.ErrWantRead
 	h.proofVerifyCallback = nil
@@ -102,7 +82,7 @@ func (h *TLSClientHandshaker) verifyCert(ctx context.Context, chain [][]byte, oc
 	}
 }
 
-func (h *TLSClientHandshaker) setWriteSecret(level encryptionLevel, suite uint16, writeSecret []byte) error {
+func (h *tlsHandshaker) setWriteSecret(level encryptionLevel, suite uint16, writeSecret []byte) error {
 	encrypter, err := createFromCipherSuite(suite)
 	if err != nil {
 		return err
@@ -122,11 +102,10 @@ func (h *TLSClientHandshaker) setWriteSecret(level encryptionLevel, suite uint16
 	return h.session.onNewEncryptionKeyAvailable(level, encrypter)
 }
 
-func (h *TLSClientHandshaker) SetReadSecret(sslLevel ssl.EncryptionLevel, suite uint16, readSecret []byte) error {
+func (h *tlsHandshaker) setReadSecret(level encryptionLevel, suite uint16, readSecret []byte) error {
 	if h.session.err != nil {
 		return h.session.err
 	}
-	level := quicLevel(sslLevel)
 	decrypter, err := createFromCipherSuite(suite)
 	if err != nil {
 		return err
@@ -147,7 +126,7 @@ func (h *TLSClientHandshaker) SetReadSecret(sslLevel ssl.EncryptionLevel, suite 
 }
 
 // Header protection does not change during a 1-RTT key update.
-func (h *TLSClientHandshaker) advanceKeysAndCreateCurrentOneRTTDecrypter() *packetCrypter {
+func (h *tlsHandshaker) advanceKeysAndCreateCurrentOneRTTDecrypter() *packetCrypter {
 	if len(h.latestReadSecret) == 0 || len(h.latestWriteSecret) == 0 ||
 		len(h.oneRTTReadHeaderProtectionKey) == 0 || len(h.oneRTTWriteHeaderProtectionKey) == 0 {
 		h.session.fail(newConnectionCloseFrame(qInternalError, 0, "1-RTT secret(s) not set yet.", 0), false)
@@ -169,7 +148,7 @@ func (h *TLSClientHandshaker) advanceKeysAndCreateCurrentOneRTTDecrypter() *pack
 	return decrypter
 }
 
-func (h *TLSClientHandshaker) createCurrentOneRTTEncrypter() *packetCrypter {
+func (h *tlsHandshaker) createCurrentOneRTTEncrypter() *packetCrypter {
 	if len(h.latestWriteSecret) == 0 || len(h.oneRTTWriteHeaderProtectionKey) == 0 {
 		h.session.fail(newConnectionCloseFrame(qInternalError, 0, "1-RTT write secret not set yet.", 0), false)
 		return nil
@@ -188,35 +167,24 @@ func (h *TLSClientHandshaker) createCurrentOneRTTEncrypter() *packetCrypter {
 	return encrypter
 }
 
-func (h *TLSClientHandshaker) AddHandshakeData(level ssl.EncryptionLevel, data []byte) error {
-	l := quicLevel(level)
-	if l == handshake && h.state < handshakeProcessed {
-		h.state = handshakeProcessed
-	}
-	return h.session.cryptoStream.writeCryptoData(l, data)
+func (h *tlsHandshaker) writeMessage(level encryptionLevel, data []byte) error {
+	return h.session.cryptoStream.writeCryptoData(level, data)
 }
-
-// TlsHandshaker::FlushFlight is empty. TlsConnection::FlushFlightCallback
-// reports success to BoringSSL.
-func (h *TLSClientHandshaker) FlushFlight() error { return nil }
 
 type tlsAlert struct {
 	level encryptionLevel
 	desc  uint8
 }
 
-func (h *TLSClientHandshaker) SendAlert(level ssl.EncryptionLevel, alert uint8) error {
-	h.lastTLSAlert = &tlsAlert{level: quicLevel(level), desc: alert}
-	return nil
+func (h *tlsHandshaker) sendAlert(level encryptionLevel, desc uint8) {
+	h.lastTLSAlert = &tlsAlert{level: level, desc: desc}
 }
 
-// HandleData is TlsHandshaker::ProcessInput. The level is already converted
-// to BoringSSL's enum at the QUIC callback boundary.
-func (h *TLSClientHandshaker) HandleData(level ssl.EncryptionLevel, data []byte) error {
+func (h *TLSClientHandshaker) ProcessInput(input []byte, level encryptionLevel) error {
 	if h.parserError != nil {
 		return h.parserError
 	}
-	if err := h.ProvideQUICData(level, data); err != nil {
+	if err := h.ProvideQUICData(boringEncryptionLevel(level), input); err != nil {
 		h.parserError = newConnectionCloseFrame(qInvalidCryptoMessageType, 0, "TLS stack failed to receive data", 0)
 		h.parserError.cause = err
 		return h.parserError
@@ -256,19 +224,17 @@ func (h *TLSClientHandshaker) advanceHandshake() error {
 	if err == h.expectedSSLError {
 		return nil
 	}
-	// TlsClientHandshaker::ShouldCloseConnectionOnUnexpectedError resumes
-	// the handshake only after the transport has dealt with rejected data.
-	if err == ssl.ErrEarlyDataRejected {
-		return h.handleZeroRTTReject()
+	if closeConnection, rv := h.shouldCloseConnectionOnUnexpectedError(err); !closeConnection {
+		return rv
 	}
 	return h.tlsError(err)
 }
 
 // The Go BoringSSL port returns an error instead of a thread-local stack.
-func (h *TLSClientHandshaker) tlsError(err error) error {
+func (h *tlsHandshaker) tlsError(err error) error {
 	var e *ConnectionError
 	if alert := h.lastTLSAlert; alert != nil {
-		details := fmt.Sprintf("TLS handshake failure (%s) %d: %s. SSLErrorStack:%s", alert.level, alert.desc, ssl.AlertDescStringLong(alert.desc), err)
+		details := fmt.Sprintf("TLS handshake failure (%s) %d: %s. SSLErrorStack:%s", alert.level, alert.desc, ssl.AlertDescStringLong(int(alert.desc)), err)
 		e = newConnectionCloseFrame(tlsAlertToQuicErrorCode(alert.desc), 0x100+uint64(alert.desc), details, 0)
 	} else {
 		e = newConnectionCloseFrame(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), 0)
@@ -281,5 +247,5 @@ func (h *TLSClientHandshaker) bufferSizeLimitForLevel(level encryptionLevel) uin
 	if level != application && h.QUICConn != nil && !h.InInit() {
 		return 0
 	}
-	return uint64(ssl.QUICMaxHandshakeFlightLen(boringLevel(level)))
+	return uint64(ssl.QUICMaxHandshakeFlightLen(boringEncryptionLevel(level)))
 }

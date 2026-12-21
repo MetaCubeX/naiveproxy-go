@@ -11,9 +11,7 @@ func GetProductName() string { return productName }
 func GetVersionNumber() string { return productVersion }
 
 func GetMajorVersionNumberAsInt() int {
-	if !GetVersion().IsValid() {
-		panic("invalid product version")
-	}
+	base.Check(GetVersion().IsValid(), "invalid product version")
 	return int(GetVersion()[0])
 }
 

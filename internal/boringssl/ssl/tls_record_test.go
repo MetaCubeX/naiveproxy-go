@@ -46,7 +46,7 @@ func recordConn(t testing.TB, id uint16) *Conn {
 		c.writeSecret = bytes.Clone(c.readSecret)
 	}
 	c.SetConnectState()
-	c.handshakeComplete.Store(true)
+	c.initialHandshakeComplete = true
 	return &Conn{c}
 }
 
@@ -426,7 +426,7 @@ func TestSealScatterRejectsShortOutput(t *testing.T) {
 }
 
 func TestAlertDescStringLong(t *testing.T) {
-	for code, want := range map[byte]string{0: "close notify", 10: "unexpected_message", 21: "decryption failed", 48: "unknown CA", 90: "user canceled", 115: "unknown PSK identity", 121: "ECH required", 255: "unknown"} {
+	for code, want := range map[int]string{0: "close notify", 10: "unexpected_message", 21: "decryption failed", 48: "unknown CA", 90: "user canceled", 115: "unknown PSK identity", 121: "ECH required", 255: "unknown", 0x228: "handshake failure", -1: "unknown"} {
 		if got := AlertDescStringLong(code); got != want {
 			t.Fatalf("alert %d: got %q want %q", code, got, want)
 		}
@@ -555,25 +555,29 @@ func TestRecordAlertOutput(t *testing.T) {
 func TestRecordMethodAlerts(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		open  func(*connection, []byte) (int, openRecordResult, byte, error)
+		open  func(*connection, *byte, []byte) (int, openRecordResult, error)
 		input []byte
 		alert byte
 	}{
 		{"handshake", (*connection).sslOpenHandshake, []byte{recordApplicationData, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
 		{"CCS type", (*connection).sslOpenChangeCipherSpec, []byte{recordApplicationData, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
 		{"CCS body", (*connection).sslOpenChangeCipherSpec, []byte{recordChangeCipherSpec, 3, 3, 0, 1, 2}, SSL_AD_ILLEGAL_PARAMETER},
-		{"app data", func(c *connection, b []byte) (int, openRecordResult, byte, error) {
-			_, n, ret, alert, err := c.sslOpenAppData(b)
-			return n, ret, alert, err
+		{"app data", func(c *connection, alert *byte, b []byte) (int, openRecordResult, error) {
+			_, n, ret, err := c.sslOpenAppData(alert, b)
+			return n, ret, err
 		}, []byte{recordChangeCipherSpec, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
 	} {
 		var c connection
-		n, ret, alert, err := tc.open(&c, tc.input)
+		alert := SSL_AD_DECODE_ERROR
+		if n, ret, err := tc.open(&c, &alert, tc.input[:1]); n != recordHeaderLength || ret != openRecordPartial || alert != SSL_AD_DECODE_ERROR || err != nil {
+			t.Fatalf("%s: partial record needs %d, status %d, alert %d, err %v", tc.name, n, ret, alert, err)
+		}
+		n, ret, err := tc.open(&c, &alert, tc.input)
 		if n != len(tc.input) || ret != openRecordError || alert != tc.alert {
 			t.Fatalf("%s: consumed %d, status %d, alert %d, err %v", tc.name, n, ret, alert, err)
 		}
 		expectAlert(t, err, tc.alert)
-		if n, ret, alert, again := tc.open(&c, tc.input); n != 0 || ret != openRecordError || alert != 0 || again != err {
+		if n, ret, again := tc.open(&c, &alert, tc.input); n != 0 || ret != openRecordError || alert != 0 || again != err {
 			t.Fatalf("%s: retry consumed %d, status %d, alert %d, err %v", tc.name, n, ret, alert, again)
 		}
 	}

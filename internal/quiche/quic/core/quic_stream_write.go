@@ -14,9 +14,12 @@ import (
 // data threshold. The HTTP layer uses it for control streams and headers.
 // HTTP/3 writes bodies through WriteOrBufferBody.
 func (st *Stream) WriteOrBufferData(data []byte, fin bool) error {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := st.writeError(); err != nil {
+		if st.proxyWriteStopped() {
+			return nil
+		}
+		return err
+	}
 	return st.writeOrBufferDataAtLevel(data, fin)
 }
 
@@ -25,12 +28,6 @@ func (st *Stream) WriteOrBufferData(data []byte, fin bool) error {
 // WriteBufferedData, including writes resumed after 0-RTT rejection.
 func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool) error {
 	s := st.session
-	if err := st.writeError(); err != nil {
-		if st.proxyWriteStopped() {
-			return nil
-		}
-		return err
-	}
 	if len(data) == 0 && !fin {
 		return nil
 	}
@@ -50,7 +47,7 @@ func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool) error {
 	}
 
 	st.finBuffered = fin
-	hadBufferedData := st.hasBufferedData()
+	hadBufferedData := st.HasBufferedData()
 	if len(data) > 0 {
 		offset := st.sendBuffer.streamOffset
 		if maxStreamLength-offset < uint64(len(data)) {
@@ -61,30 +58,23 @@ func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool) error {
 		st.sendBuffer.saveStreamData(data)
 	}
 
-	if (!hadBufferedData || st.directWrite) && (st.hasBufferedData() || st.finBuffered) {
-		// Write the decoder instructions before returning to the outer
-		// ConsumeData, ConsumeRetransmittableControlFrame or ACK alarm.
-		if !hadBufferedData && st.isStatic && st.staticType == 3 {
-			if p := s.packetForBundledData(); p != nil && st.writeBufferedData(p, &streamWrite{stream: st, end: st.sendBuffer.streamOffset, fin: fin}) {
-				return nil
-			}
-		}
-		s.flusher.push(st)
+	if (!hadBufferedData || st.directWrite) && (st.HasBufferedData() || st.finBuffered) {
+		s.flusher.push(st, hadBufferedData)
 	}
 	return nil
 }
 
 // OnCanWrite is called for retransmission or after PopFront. The
 // return value only tells the packet loop when to yield to the socket.
-func (st *Stream) onCanWrite(p *packetBuilder) bool {
+func (st *Stream) onCanWrite() bool {
 	if st.hasPendingRetransmission() {
-		return st.writePendingRetransmission(p)
+		return st.writePendingRetransmission()
 	}
 	if st.writeSideClosed {
 		return true
 	}
-	if st.hasBufferedData() || st.finBuffered && !st.finSent {
-		return st.writeBufferedData(p, &st.session.flusher.active)
+	if st.HasBufferedData() || st.finBuffered && !st.finSent {
+		return st.writeBufferedData(&st.session.flusher.active)
 	}
 	return true
 }
@@ -125,7 +115,7 @@ func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool)
 	if st.session.err != nil {
 		return 0, false, st.session.err
 	}
-	hadBufferedData := st.hasBufferedData()
+	hadBufferedData := st.HasBufferedData()
 	if st.canWriteNewData() || len(span) == 0 || bufferUnconditionally {
 		finConsumed = fin
 		if len(span) != 0 {
@@ -137,10 +127,10 @@ func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool)
 				return consumed, finConsumed, err
 			}
 		}
-		st.finBuffered = finConsumed
-		if (!hadBufferedData || st.directWrite) && (st.hasBufferedData() || st.finBuffered) {
-			st.session.flusher.push(st)
-		}
+	}
+	st.finBuffered = finConsumed
+	if (!hadBufferedData || st.directWrite && (consumed != 0 || finConsumed)) && (st.HasBufferedData() || st.finBuffered) {
+		st.session.flusher.push(st, hadBufferedData)
 	}
 	return consumed, finConsumed, nil
 }
@@ -160,8 +150,7 @@ func (st *Stream) retransmitStreamData(flusher *scopedPacketFlusher, frame frame
 	if len(retransmission) == 0 && !retransmitFin {
 		return true
 	}
-	p := flusher.applicationPacket(typ)
-	if p == nil {
+	if flusher.applicationPacket() == nil {
 		return false
 	}
 	var fast bool
@@ -169,7 +158,7 @@ func (st *Stream) retransmitStreamData(flusher *scopedPacketFlusher, frame frame
 		retransmissionOffset := interval.lo
 		retransmissionLength := interval.length()
 		canBundleFin := retransmitFin && retransmissionOffset+retransmissionLength == st.sendBuffer.streamBytesWritten
-		bytesConsumed, finConsumed := st.session.writevData(p, st, retransmissionLength, retransmissionOffset, canBundleFin, typ, &fast)
+		bytesConsumed, finConsumed := st.session.writevData(st.id, retransmissionLength, retransmissionOffset, canBundleFin, typ, &fast)
 		st.onStreamFrameRetransmitted(retransmissionOffset, bytesConsumed, finConsumed)
 		if canBundleFin {
 			retransmitFin = !finConsumed
@@ -179,7 +168,7 @@ func (st *Stream) retransmitStreamData(flusher *scopedPacketFlusher, frame frame
 		}
 	}
 	if retransmitFin {
-		_, finConsumed := st.session.writevData(p, st, 0, st.sendBuffer.streamBytesWritten, true, typ, &fast)
+		_, finConsumed := st.session.writevData(st.id, 0, st.sendBuffer.streamBytesWritten, true, typ, &fast)
 		if !finConsumed {
 			return false
 		}
@@ -191,7 +180,7 @@ func (st *Stream) writeStreamData(offset, dataLength uint64, writer *dataWriter)
 	return st.sendBuffer.writeStreamData(offset, dataLength, writer)
 }
 
-func (st *Stream) writeBufferedData(p *packetBuilder, w *streamWrite) bool {
+func (st *Stream) writeBufferedData(w *streamWrite) bool {
 	s := st.session
 	if s.shouldYield(st) {
 		st.directWrite = false
@@ -212,7 +201,7 @@ func (st *Stream) writeBufferedData(p *packetBuilder, w *streamWrite) bool {
 		fin = false
 		writeLength = sendWindow
 	}
-	consumed, finConsumed := s.writevData(p, st, writeLength, st.sendBuffer.streamBytesWritten, fin, notRetransmission, &w.fast)
+	consumed, finConsumed := s.writevData(st.id, writeLength, st.sendBuffer.streamBytesWritten, fin, notRetransmission, &w.fast)
 	st.sendBuffer.onStreamDataConsumed(consumed)
 	st.addBytesSent(consumed)
 	if st.writeSideClosed {
@@ -260,7 +249,7 @@ func (st *Stream) canWriteNewDataAfterData(length uint64) bool {
 	return st.bufferedDataBytes()+length < bufferedDataThreshold
 }
 
-func (st *Stream) hasBufferedData() bool {
+func (st *Stream) HasBufferedData() bool {
 	return st.sendBuffer.streamOffset > st.sendBuffer.streamBytesWritten
 }
 
@@ -268,11 +257,11 @@ func (st *Stream) hasPendingRetransmission() bool {
 	return st.sendBuffer.hasPendingRetransmission() || st.finLost
 }
 
-func (st *Stream) writePendingRetransmission(p *packetBuilder) bool {
+func (st *Stream) writePendingRetransmission() bool {
 	s := st.session
 	for st.hasPendingRetransmission() {
 		if !st.sendBuffer.hasPendingRetransmission() {
-			_, finConsumed := s.writevData(p, st, 0, st.sendBuffer.streamBytesWritten, true, lossRetransmission, &s.flusher.lossFast)
+			_, finConsumed := s.writevData(st.id, 0, st.sendBuffer.streamBytesWritten, true, lossRetransmission, &s.flusher.lossFast)
 			st.finLost = !finConsumed
 			if st.finLost {
 				return false
@@ -280,7 +269,7 @@ func (st *Stream) writePendingRetransmission(p *packetBuilder) bool {
 		} else {
 			pending := st.sendBuffer.nextPendingRetransmission()
 			canBundleFin := st.finLost && pending.offset+pending.length == st.sendBuffer.streamBytesWritten
-			consumed, finConsumed := s.writevData(p, st, pending.length, pending.offset, canBundleFin, lossRetransmission, &s.flusher.lossFast)
+			consumed, finConsumed := s.writevData(st.id, pending.length, pending.offset, canBundleFin, lossRetransmission, &s.flusher.lossFast)
 			st.onStreamFrameRetransmitted(pending.offset, consumed, finConsumed)
 			if consumed < pending.length || (canBundleFin && !finConsumed) {
 				s.flusher.continuing = consumed != 0

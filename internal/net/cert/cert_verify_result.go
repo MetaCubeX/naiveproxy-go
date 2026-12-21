@@ -23,7 +23,9 @@ type CertVerifyResult struct {
 	CRSRootID           int32 // Zero is reserved and denotes an absent ID.
 }
 
-func newCertVerifyResult() CertVerifyResult {
+// NewCertVerifyResult starts with unknown OCSP revocation status and
+// unavailable CT policy details, as in CertVerifyResult::Reset.
+func NewCertVerifyResult() CertVerifyResult {
 	var r CertVerifyResult
 	r.reset()
 	return r

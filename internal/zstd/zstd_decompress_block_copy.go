@@ -78,171 +78,171 @@ func safeCopyDstBeforeSrc(buf []byte, op, ip, length int) {
 	}
 }
 
-// The prefix starts at offset zero. Negative match offsets refer to the
-// previous wrap, represented in Go by dctx.history. A literal slice ends
-// at litLimit and retains WILDCOPY_OVERLENGTH bytes in its capacity.
-func (o *sequenceOutput) execSequenceEnd(seq sequence) int {
-	op := o.pos
+// The current prefix starts at dst[0]. The previous wrap occupies the
+// virtual interval [-len(history), 0). Check offsets as uint64 before
+// indexing either slice. litPtr indexes litLimit, whose length is the
+// exclusive end and whose capacity permits WILDCOPY_OVERLENGTH overread.
+func execSequenceEnd(dst []byte, op int, seq sequence, litPtr *int, litLimit, history []byte) int {
 	oLitEnd := op + seq.litLength
 	sequenceLength := seq.litLength + seq.matchLength
-	oendW := len(o.buf) - wildCopyOverlength
+	iLitEnd := *litPtr + seq.litLength
 	match := oLitEnd - int(seq.offset)
+	oendW := len(dst) - wildCopyOverlength
 
-	if sequenceLength > len(o.buf)-op {
+	if sequenceLength > len(dst)-op {
 		return errDstSizeTooSmall
 	}
-	if seq.litLength > len(o.litPtr) {
+	if seq.litLength > len(litLimit)-*litPtr {
 		return errCorruption
 	}
-	safeCopy(o.buf, op, oendW, o.litPtr[:len(o.litPtr)+wildCopyOverlength], 0, seq.litLength, noOverlap)
+	safeCopy(dst, op, oendW, litLimit[:len(litLimit)+wildCopyOverlength], *litPtr, seq.litLength, noOverlap)
 	op = oLitEnd
-	o.litPtr = o.litPtr[seq.litLength:]
+	*litPtr = iLitEnd
 
 	if seq.offset > uint64(oLitEnd) {
-		dictEnd := len(o.dctx.history)
+		dictEnd := len(history)
 		if seq.offset > uint64(oLitEnd)+uint64(dictEnd) {
 			return errCorruption
 		}
 		match = dictEnd + match
 		if seq.matchLength <= dictEnd-match {
-			copy(o.buf[oLitEnd:oLitEnd+seq.matchLength], o.dctx.history[match:])
+			copy(dst[oLitEnd:oLitEnd+seq.matchLength], history[match:])
 			return sequenceLength
 		}
 		length1 := dictEnd - match
-		copy(o.buf[oLitEnd:oLitEnd+length1], o.dctx.history[match:])
+		copy(dst[oLitEnd:oLitEnd+length1], history[match:])
 		op = oLitEnd + length1
 		seq.matchLength -= length1
 		match = 0
 	}
-	safeCopy(o.buf, op, oendW, o.buf, match, seq.matchLength, overlapSrcBeforeDst)
+	safeCopy(dst, op, oendW, dst, match, seq.matchLength, overlapSrcBeforeDst)
 	return sequenceLength
 }
 
-func (o *sequenceOutput) execSequenceEndSplitLitBuffer(oendW int, seq sequence) int {
-	op := o.pos
+func execSequenceEndSplitLitBuffer(dst []byte, op, oendW int, seq sequence, litPtr *int, litLimit, history []byte) int {
 	oLitEnd := op + seq.litLength
 	sequenceLength := seq.litLength + seq.matchLength
-	litPtr := o.start + o.dctx.litBufferStart + len(o.dctx.litBuffer) - len(o.litPtr)
+	iLitEnd := *litPtr + seq.litLength
 	match := oLitEnd - int(seq.offset)
 
-	if sequenceLength > len(o.buf)-op {
+	if sequenceLength > len(dst)-op {
 		return errDstSizeTooSmall
 	}
-	if seq.litLength > len(o.litPtr) {
+	if seq.litLength > len(litLimit)-*litPtr {
 		return errCorruption
 	}
-	if op > litPtr && op < litPtr+seq.litLength {
+	if op > *litPtr && op < iLitEnd {
 		return errDstSizeTooSmall
 	}
-	safeCopyDstBeforeSrc(o.buf, op, litPtr, seq.litLength)
+	safeCopyDstBeforeSrc(dst, op, *litPtr, seq.litLength)
 	op = oLitEnd
-	o.litPtr = o.litPtr[seq.litLength:]
+	*litPtr = iLitEnd
 
 	if seq.offset > uint64(oLitEnd) {
-		dictEnd := len(o.dctx.history)
+		dictEnd := len(history)
 		if seq.offset > uint64(oLitEnd)+uint64(dictEnd) {
 			return errCorruption
 		}
 		match = dictEnd + match
 		if seq.matchLength <= dictEnd-match {
-			copy(o.buf[oLitEnd:oLitEnd+seq.matchLength], o.dctx.history[match:])
+			copy(dst[oLitEnd:oLitEnd+seq.matchLength], history[match:])
 			return sequenceLength
 		}
 		length1 := dictEnd - match
-		copy(o.buf[oLitEnd:oLitEnd+length1], o.dctx.history[match:])
+		copy(dst[oLitEnd:oLitEnd+length1], history[match:])
 		op = oLitEnd + length1
 		seq.matchLength -= length1
 		match = 0
 	}
-	safeCopy(o.buf, op, oendW, o.buf, match, seq.matchLength, overlapSrcBeforeDst)
+	safeCopy(dst, op, oendW, dst, match, seq.matchLength, overlapSrcBeforeDst)
 	return sequenceLength
 }
 
-func (o *sequenceOutput) execSequence(seq sequence) int {
-	op := o.pos
+func execSequence(dst []byte, op int, seq sequence, litPtr *int, litLimit, history []byte) int {
 	oLitEnd := op + seq.litLength
 	sequenceLength := seq.litLength + seq.matchLength
 	oMatchEnd := op + sequenceLength
-	oendW := len(o.buf) - wildCopyOverlength
+	oendW := len(dst) - wildCopyOverlength
+	iLitEnd := *litPtr + seq.litLength
 	match := oLitEnd - int(seq.offset)
 
-	if seq.litLength > len(o.litPtr) || oMatchEnd > oendW || oMatchEnd < op {
-		return o.execSequenceEnd(seq)
+	if seq.litLength > len(litLimit)-*litPtr || oMatchEnd > oendW || oMatchEnd < op {
+		return execSequenceEnd(dst, op, seq, litPtr, litLimit, history)
 	}
-	copy(o.buf[op:op+16], o.litPtr[:16])
+	copy(dst[op:op+16], litLimit[*litPtr:*litPtr+16])
 	if seq.litLength > 16 {
-		wildCopy(o.buf[op+16:], o.litPtr[16:len(o.litPtr)+wildCopyOverlength], seq.litLength-16, noOverlap, 0)
+		wildCopy(dst[op+16:], litLimit[*litPtr+16:len(litLimit)+wildCopyOverlength], seq.litLength-16, noOverlap, 0)
 	}
 	op = oLitEnd
-	o.litPtr = o.litPtr[seq.litLength:]
+	*litPtr = iLitEnd
 
 	if seq.offset > uint64(oLitEnd) {
-		dictEnd := len(o.dctx.history)
+		dictEnd := len(history)
 		if seq.offset > uint64(oLitEnd)+uint64(dictEnd) {
 			return errCorruption
 		}
 		match = dictEnd + match
 		if seq.matchLength <= dictEnd-match {
-			copy(o.buf[oLitEnd:oLitEnd+seq.matchLength], o.dctx.history[match:])
+			copy(dst[oLitEnd:oLitEnd+seq.matchLength], history[match:])
 			return sequenceLength
 		}
 		length1 := dictEnd - match
-		copy(o.buf[oLitEnd:oLitEnd+length1], o.dctx.history[match:])
+		copy(dst[oLitEnd:oLitEnd+length1], history[match:])
 		op = oLitEnd + length1
 		seq.matchLength -= length1
 		match = 0
 	}
 	if seq.offset >= wildCopyVecLen {
-		wildCopy(o.buf[op:], o.buf[match:], seq.matchLength, noOverlap, op-match)
+		wildCopy(dst[op:], dst[match:], seq.matchLength, noOverlap, op-match)
 		return sequenceLength
 	}
-	op, match = overlapCopy8(o.buf, op, match, int(seq.offset))
+	op, match = overlapCopy8(dst, op, match, int(seq.offset))
 	if seq.matchLength > 8 {
-		wildCopy(o.buf[op:], o.buf[match:], seq.matchLength-8, overlapSrcBeforeDst, op-match)
+		wildCopy(dst[op:], dst[match:], seq.matchLength-8, overlapSrcBeforeDst, op-match)
 	}
 	return sequenceLength
 }
 
-func (o *sequenceOutput) execSequenceSplitLitBuffer(oendW int, seq sequence) int {
-	op := o.pos
+func execSequenceSplitLitBuffer(dst []byte, op, oendW int, seq sequence, litPtr *int, litLimit, history []byte) int {
 	oLitEnd := op + seq.litLength
 	sequenceLength := seq.litLength + seq.matchLength
 	oMatchEnd := op + sequenceLength
+	iLitEnd := *litPtr + seq.litLength
 	match := oLitEnd - int(seq.offset)
 
-	if seq.litLength > len(o.litPtr) || oMatchEnd > oendW || oMatchEnd < op {
-		return o.execSequenceEndSplitLitBuffer(oendW, seq)
+	if seq.litLength > len(litLimit)-*litPtr || oMatchEnd > oendW || oMatchEnd < op {
+		return execSequenceEndSplitLitBuffer(dst, op, oendW, seq, litPtr, litLimit, history)
 	}
-	copy(o.buf[op:op+16], o.litPtr[:16])
+	copy(dst[op:op+16], litLimit[*litPtr:*litPtr+16])
 	if seq.litLength > 16 {
-		wildCopy(o.buf[op+16:], o.litPtr[16:len(o.litPtr)+wildCopyOverlength], seq.litLength-16, noOverlap, 0)
+		wildCopy(dst[op+16:], litLimit[*litPtr+16:len(litLimit)+wildCopyOverlength], seq.litLength-16, noOverlap, 0)
 	}
 	op = oLitEnd
-	o.litPtr = o.litPtr[seq.litLength:]
+	*litPtr = iLitEnd
 
 	if seq.offset > uint64(oLitEnd) {
-		dictEnd := len(o.dctx.history)
+		dictEnd := len(history)
 		if seq.offset > uint64(oLitEnd)+uint64(dictEnd) {
 			return errCorruption
 		}
 		match = dictEnd + match
 		if seq.matchLength <= dictEnd-match {
-			copy(o.buf[oLitEnd:oLitEnd+seq.matchLength], o.dctx.history[match:])
+			copy(dst[oLitEnd:oLitEnd+seq.matchLength], history[match:])
 			return sequenceLength
 		}
 		length1 := dictEnd - match
-		copy(o.buf[oLitEnd:oLitEnd+length1], o.dctx.history[match:])
+		copy(dst[oLitEnd:oLitEnd+length1], history[match:])
 		op = oLitEnd + length1
 		seq.matchLength -= length1
 		match = 0
 	}
 	if seq.offset >= wildCopyVecLen {
-		wildCopy(o.buf[op:], o.buf[match:], seq.matchLength, noOverlap, op-match)
+		wildCopy(dst[op:], dst[match:], seq.matchLength, noOverlap, op-match)
 		return sequenceLength
 	}
-	op, match = overlapCopy8(o.buf, op, match, int(seq.offset))
+	op, match = overlapCopy8(dst, op, match, int(seq.offset))
 	if seq.matchLength > 8 {
-		wildCopy(o.buf[op:], o.buf[match:], seq.matchLength-8, overlapSrcBeforeDst, op-match)
+		wildCopy(dst[op:], dst[match:], seq.matchLength-8, overlapSrcBeforeDst, op-match)
 	}
 	return sequenceLength
 }

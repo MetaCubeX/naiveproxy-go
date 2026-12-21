@@ -153,6 +153,37 @@ func checkMetadata(t *testing.T, metadata []byte, version, suite, group uint16, 
 	}
 }
 
+// TLS 1.2 False Start returns before the posted peek can finish the
+// handshake. Observe the session in one network task, as a consumer of
+// SSLClientSocket would, without waiting for application data.
+type referenceTLSState struct {
+	info        Info
+	hasInfo     bool
+	version     uint16
+	cipher      uint16
+	alpn        string
+	settings    []byte
+	resumed     bool
+	falseStart  bool
+	complete    bool
+	echAccepted bool
+}
+
+func (c *Conn) referenceState() (state referenceTLSState) {
+	c.context.Runner.Call(func() {
+		state.hasInfo = c.GetSSLInfo(&state.info)
+		state.version = c.tls.Version()
+		state.cipher = c.tls.CipherSuite()
+		state.alpn = c.NegotiatedProtocol()
+		state.settings = c.PeerApplicationSettings()
+		state.resumed = c.tls.DidResume()
+		state.falseStart = c.falseStart
+		state.complete = c.tls.HandshakeComplete()
+		state.echAccepted = c.tls.ECHAccepted()
+	})
+	return state
+}
+
 func TestTCPReference(t *testing.T) {
 	referenceDir(t)
 	ecdsa, rsa := generateCertificate(t, false), generateCertificate(t, true)
@@ -193,7 +224,8 @@ func TestTCPReference(t *testing.T) {
 				if err := conn.connectForTest(context.Background()); err != nil {
 					t.Fatalf("handshake %d: %v", i, err)
 				}
-				if conn.tls.ECHAccepted() != (s.echConfigList != nil) {
+				state := conn.referenceState()
+				if state.echAccepted != (s.echConfigList != nil) {
 					t.Fatalf("unexpected ECH status on connection %d", i)
 				}
 				alpn := tc.cfg.alpn
@@ -201,12 +233,11 @@ func TestTCPReference(t *testing.T) {
 					alpn = ""
 				}
 				resumed := i > 0
-				if conn.CipherSuite() != tc.suite || conn.NegotiatedProtocol() != alpn || conn.DidResume() != resumed ||
-					conn.falseStart != (!resumed && tc.falseStart) {
-					t.Fatalf("unexpected TLS state %04x ALPN %q resumed=%v complete=%v", conn.CipherSuite(), conn.NegotiatedProtocol(), conn.DidResume(), conn.HandshakeComplete())
+				if state.cipher != tc.suite || state.alpn != alpn || state.resumed != resumed ||
+					state.falseStart != (!resumed && tc.falseStart) {
+					t.Fatalf("unexpected TLS state %04x ALPN %q resumed=%v complete=%v", state.cipher, state.alpn, state.resumed, state.complete)
 				}
-				var info Info
-				ok := conn.GetSSLInfo(&info)
+				info, ok := state.info, state.hasInfo
 				wantStatus := 5<<20 | int(tc.suite)
 				if tc.cfg.version == 13 {
 					wantStatus = 6<<20 | int(tc.suite)
@@ -214,13 +245,22 @@ func TestTCPReference(t *testing.T) {
 				if !ok || info.ConnectionStatus != wantStatus {
 					t.Fatalf("GetSSLInfo got %#x, %v, want %#x", info.ConnectionStatus, ok, wantStatus)
 				}
+				wantType := HandshakeFull
+				if resumed {
+					wantType = HandshakeResume
+				}
+				if info.HandshakeType != wantType || info.EncryptedClientHello != (s.echConfigList != nil) ||
+					info.Cert == nil || info.UnverifiedCert == nil || cert.IsCertStatusError(info.CertStatus) ||
+					info.IsIssuedByKnownRoot || !bytes.Equal(info.Cert.CertBuffers[0], info.UnverifiedCert.CertBuffers[0]) {
+					t.Fatalf("incomplete verification or session status on handshake %d: %+v", i, info)
+				}
 				wantH2Security := tc.cfg.version == 13 || tc.suite == 0xc02b || tc.suite == 0xc02c || tc.suite == 0xc02f || tc.suite == 0xc030 || tc.suite == 0xcca8 || tc.suite == 0xcca9
 				if IsTLSCipherSuiteAllowedByHTTP2(ConnectionStatusToCipherSuite(info.ConnectionStatus)) != wantH2Security {
 					t.Fatalf("wrong HTTP/2 security check for %#04x", tc.suite)
 				}
 				alps := strings.Contains(tc.cfg.features, "alps")
-				if alps && !bytes.Equal(conn.PeerApplicationSettings(), serverSettings) {
-					t.Fatal("ALPS", conn.PeerApplicationSettings())
+				if alps && !bytes.Equal(state.settings, serverSettings) {
+					t.Fatal("ALPS", state.settings)
 				}
 				data := bytes.Repeat([]byte(fmt.Sprintf("proxy data %d\n", i)), 3300)
 				if conn.WasEverUsed() {
@@ -236,10 +276,11 @@ func TestTCPReference(t *testing.T) {
 				if _, err := io.ReadFull(conn, metadata[:]); err != nil {
 					t.Fatalf("server state: %v", err)
 				}
-				if !conn.HandshakeComplete() {
+				state = conn.referenceState()
+				if !state.complete {
 					t.Fatal("unfinished handshake")
 				}
-				checkMetadata(t, metadata[:], conn.Version(), tc.suite, tc.cfg.group, resumed, !resumed && strings.Contains(tc.cfg.features, "brotli"), alps, false)
+				checkMetadata(t, metadata[:], state.version, tc.suite, tc.cfg.group, resumed, !resumed && strings.Contains(tc.cfg.features, "brotli"), alps, false)
 				if n, err := conn.Write(data[21:]); err != nil || n != len(data)-21 {
 					t.Fatal(n, err)
 				}
@@ -275,15 +316,16 @@ func TestHTTP11RequiredReference(t *testing.T) {
 				if err != nil {
 					t.Fatalf("handshake %d: %v", i, err)
 				}
-				if conn.NegotiatedProtocol() != want || conn.DidResume() != (i != 0) {
-					t.Fatalf("handshake %d ALPN %q resumed %v", i, conn.NegotiatedProtocol(), conn.DidResume())
+				state := conn.referenceState()
+				if state.alpn != want || state.resumed != (i != 0) {
+					t.Fatalf("handshake %d ALPN %q resumed %v", i, state.alpn, state.resumed)
 				}
 				var settings []byte
 				if tc.version == 13 && want == "h2" {
 					settings = serverSettings
 				}
-				if !bytes.Equal(conn.PeerApplicationSettings(), settings) {
-					t.Fatalf("handshake %d ALPS %x", i, conn.PeerApplicationSettings())
+				if !bytes.Equal(state.settings, settings) {
+					t.Fatalf("handshake %d ALPS %x", i, state.settings)
 				}
 				readAndCloseServerState(t, conn)
 			}
@@ -379,7 +421,8 @@ func readAndCloseServerState(t *testing.T, c *Conn) {
 	if _, err := io.ReadFull(c, metadata[:]); err != nil {
 		t.Fatal(err)
 	}
-	if c.DidResume() != (metadata[6] != 0) || !c.HandshakeComplete() {
+	state := c.referenceState()
+	if state.resumed != (metadata[6] != 0) || !state.complete {
 		t.Fatalf("unexpected metadata %x", metadata)
 	}
 	if err := c.CloseWrite(); err != nil {
@@ -437,8 +480,8 @@ func TestTCPReferenceSessionIsolation(t *testing.T) {
 					conn.closeForTest()
 					t.Fatalf("handshake %d: %v", i, err)
 				}
-				if conn.DidResume() != it.resume {
-					t.Fatalf("handshake %d: resumed=%v", i, conn.DidResume())
+				if resumed := conn.referenceState().resumed; resumed != it.resume {
+					t.Fatalf("handshake %d: resumed=%v", i, resumed)
 				}
 				readAndCloseServerState(t, conn)
 			}
@@ -497,9 +540,15 @@ func TestTCPReverifyReference(t *testing.T) {
 			// original SNI and the certificate callback bound to this socket.
 			cfg.hostAndPort.Host = "different.example"
 			err := cfg.connectAndWait(context.Background())
+			state := cfg.referenceState()
+			info, ok := state.info, state.hasInfo
 			cfg.closeForTest()
 			if !errors.Is(err, base.ERR_CERT_COMMON_NAME_INVALID) {
 				t.Fatalf("resumed without re-verification: %v", err)
+			}
+			if !ok || info.HandshakeType != HandshakeResume || info.UnverifiedCert == nil ||
+				info.CertStatus&cert.CERT_STATUS_COMMON_NAME_INVALID == 0 {
+				t.Fatalf("lost resumed certificate failure: %+v", info)
 			}
 			if err = s.cmd.Wait(); err != nil {
 				t.Fatal(err)
@@ -537,9 +586,10 @@ func TestTCPStatusReference(t *testing.T) {
 				}
 				// A miss suspends and then resumes BoringSSL. The same chain,
 				// stapled response and SCT list on resumption should hit the cache.
+				resumed := conn.referenceState().resumed
 				if i == 0 && (len(verification) != 2 || verification[0] != bssl.ErrWantCertificateVerify || verification[1] != nil) ||
-					i > 0 && (len(verification) != 1 || verification[0] != nil) || conn.DidResume() != (i > 0) {
-					t.Fatalf("connection %d verification=%v resumed=%v", i, verification, conn.DidResume())
+					i > 0 && (len(verification) != 1 || verification[0] != nil) || resumed != (i > 0) {
+					t.Fatalf("connection %d verification=%v resumed=%v", i, verification, resumed)
 				}
 				readAndCloseServerState(t, conn)
 			}
@@ -549,7 +599,3 @@ func TestTCPStatusReference(t *testing.T) {
 		})
 	}
 }
-
-func (c *Conn) DidResume() bool { return c.tls.DidResume() }
-
-func (c *Conn) HandshakeComplete() bool { return c.tls.HandshakeComplete() }

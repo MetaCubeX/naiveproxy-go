@@ -18,16 +18,13 @@
 
 package common
 
-import (
-	"math"
-	"math/bits"
-)
+import "math"
 
 func multiplyBy10WithCarry(v *uint64, carry byte) byte {
-	high, low := bits.Mul64(10, *v)
-	low, c := bits.Add64(low, uint64(carry), 0)
-	*v = low
-	return byte(high + c)
+	tmp := multiply64(10, *v)
+	tmp.add64(uint64(carry))
+	*v = tmp.low
+	return byte(tmp.high)
 }
 
 func divideBy10WithCarry(v *uint64, carry byte) byte {

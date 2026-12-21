@@ -4,7 +4,11 @@
 
 package base
 
-import "container/list"
+import (
+	"container/list"
+
+	"github.com/metacubex/naiveproxy-go/internal/base"
+)
 
 // PriorityQueue orders values by priority and then FIFO, with one list
 // per priority. A pointer remains valid until its element is erased.
@@ -64,6 +68,7 @@ func (q *PriorityQueue[T]) FirstMax() PriorityQueuePointer[T] {
 func (q *PriorityQueue[T]) GetNextTowardsLastMin(pointer PriorityQueuePointer[T]) PriorityQueuePointer[T] {
 	it := pointer.iterator
 	priority := pointer.priority
+	base.Check(it != nil, "null priority queue iterator")
 	it = it.Next()
 	for it == nil {
 		if priority == 0 {

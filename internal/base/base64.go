@@ -12,20 +12,14 @@ import (
 )
 
 func base64EncodeAppendModpB64(input string, output []byte) []byte {
-	if len(input) > modp_b64.MaxInputLen {
-		panic("base64 input too large")
-	}
+	Check(len(input) <= modp_b64.MaxInputLen, "base64 input too large")
 	encodeDataLen := modp_b64.EncodeDataLen(len(input))
-	if encodeDataLen > math.MaxInt-len(output) {
-		panic("base64 output too large")
-	}
+	Check(encodeDataLen <= math.MaxInt-len(output), "base64 output too large")
 	afterSize := len(output) + encodeDataLen
 	output = append(output, make([]byte, encodeDataLen)...)
 	write := output[afterSize-encodeDataLen:]
 	writtenSize := modp_b64.EncodeData(write, input)
-	if writtenSize != len(write) {
-		panic("incorrect base64 length")
-	}
+	Check(writtenSize == len(write), "incorrect base64 length")
 	return output
 }
 

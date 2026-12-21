@@ -4,15 +4,18 @@
 
 package zlib
 
-// Stream holds z_stream's counters and embeds its inflate_state.
-// next_in and next_out are supplied by the caller for each Inflate.
+// Stream owns its inflate_state in the same allocation. Do not copy a
+// Stream. Its state and decode tables point back into the original.
+// The caller supplies next_in and next_out separately on each Inflate.
 type Stream struct {
 	totalIn, totalOut uint64
 	msg               string
-	inflateState
-	dataType int
-	adler    uint32
+	state             inflateState
+	dataType          int
+	adler             uint32
 }
+
+const deflated = 8
 
 // Chromium uses inflateInit for deflate, inflateInit2(-MAX_WBITS) after
 // parsing the HTTP gzip header itself, and Z_NO_FLUSH in both cases.

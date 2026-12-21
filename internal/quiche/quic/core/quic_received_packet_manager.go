@@ -16,15 +16,15 @@ const (
 // One manager per packet number space. The connected UDP socket supplies
 // no ECN metadata. The client does not negotiate ACK_FREQUENCY or IMMEDIATE_ACK.
 type receivedPacketManager struct {
-	peerLeastAwaiting                                 uint64
-	frame                                             ackFrame
-	updated                                           bool
+	peerLeastPacketAwaitingAck                        uint64
+	ackFrame                                          ackFrame
+	ackFrameUpdated                                   bool
 	maxAckRanges                                      int
 	timeLargestObserved                               time.Time
-	leastReceived                                     uint64
+	leastReceivedPacketNumber                         uint64
 	stats                                             *quicConnectionStats
 	numRetransmittablePacketsReceivedSinceLastAckSent uint64
-	frequency                                         uint
+	ackFrequency                                      uint
 	localMaxAckDelay                                  time.Duration
 	ackTimeout                                        time.Time
 	wasLastPacketMissing                              bool
@@ -33,80 +33,80 @@ type receivedPacketManager struct {
 
 func newReceivedPacketManager(stats *quicConnectionStats) receivedPacketManager {
 	return receivedPacketManager{
-		stats:                stats,
-		peerLeastAwaiting:    noPacketNumber,
-		frame:                ackFrame{largestAcked: noPacketNumber},
-		leastReceived:        noPacketNumber,
-		frequency:            defaultRetransmittablePacketsBeforeAck,
-		localMaxAckDelay:     defaultDelayedAckTime,
-		lastSentLargestAcked: noPacketNumber,
+		stats:                      stats,
+		peerLeastPacketAwaitingAck: noPacketNumber,
+		ackFrame:                   ackFrame{largestAcked: noPacketNumber},
+		leastReceivedPacketNumber:  noPacketNumber,
+		ackFrequency:               defaultRetransmittablePacketsBeforeAck,
+		localMaxAckDelay:           defaultDelayedAckTime,
+		lastSentLargestAcked:       noPacketNumber,
 	}
 }
 
 func (m *receivedPacketManager) recordPacketReceived(header *packetHeader, receiptTime time.Time) {
 	packetNumber := header.packetNumber
 	m.wasLastPacketMissing = m.isMissing(packetNumber)
-	m.updated = true
+	m.ackFrameUpdated = true
 
-	if largestAcked(&m.frame) != noPacketNumber && largestAcked(&m.frame) > packetNumber {
+	if largestAcked(&m.ackFrame) != noPacketNumber && largestAcked(&m.ackFrame) > packetNumber {
 		m.stats.packetsReordered++
-		m.stats.maxSequenceReordering = maxBytes(m.stats.maxSequenceReordering, largestAcked(&m.frame)-packetNumber)
+		m.stats.maxSequenceReordering = maxBytes(m.stats.maxSequenceReordering, largestAcked(&m.ackFrame)-packetNumber)
 		reorderingTimeUS := receiptTime.Sub(m.timeLargestObserved).Microseconds()
 		if reorderingTimeUS > m.stats.maxTimeReorderingUS {
 			m.stats.maxTimeReorderingUS = reorderingTimeUS
 		}
 	}
-	if largestAcked(&m.frame) == noPacketNumber || packetNumber > largestAcked(&m.frame) {
-		m.frame.largestAcked = packetNumber
+	if largestAcked(&m.ackFrame) == noPacketNumber || packetNumber > largestAcked(&m.ackFrame) {
+		m.ackFrame.largestAcked = packetNumber
 		m.timeLargestObserved = receiptTime
 	}
-	m.frame.packets.add(packetNumber)
+	m.ackFrame.packets.add(packetNumber)
 	m.maybeTrimAckRanges()
 
-	if m.leastReceived != noPacketNumber {
-		m.leastReceived = minBytes(m.leastReceived, packetNumber)
+	if m.leastReceivedPacketNumber != noPacketNumber {
+		m.leastReceivedPacketNumber = minBytes(m.leastReceivedPacketNumber, packetNumber)
 	} else {
-		m.leastReceived = packetNumber
+		m.leastReceivedPacketNumber = packetNumber
 	}
 }
 
 func (m *receivedPacketManager) maybeTrimAckRanges() {
-	for m.maxAckRanges > 0 && m.frame.packets.numIntervals() > m.maxAckRanges {
-		m.frame.packets.removeSmallestInterval()
+	for m.maxAckRanges > 0 && m.ackFrame.packets.numIntervals() > m.maxAckRanges {
+		m.ackFrame.packets.removeSmallestInterval()
 	}
 }
 
 func (m *receivedPacketManager) isMissing(packetNumber uint64) bool {
-	return largestAcked(&m.frame) != noPacketNumber && packetNumber < largestAcked(&m.frame) &&
-		!m.frame.packets.contains(packetNumber)
+	return largestAcked(&m.ackFrame) != noPacketNumber && packetNumber < largestAcked(&m.ackFrame) &&
+		!m.ackFrame.packets.contains(packetNumber)
 }
 
 func (m *receivedPacketManager) isAwaitingPacket(packetNumber uint64) bool {
-	return isAwaitingPacket(&m.frame, packetNumber, m.peerLeastAwaiting)
+	return isAwaitingPacket(&m.ackFrame, packetNumber, m.peerLeastPacketAwaitingAck)
 }
 
 func (m *receivedPacketManager) getUpdatedAckFrame(approximateNow time.Time) quicFrame {
 	if m.timeLargestObserved.IsZero() {
-		m.frame.ackDelayTime = infiniteDuration
+		m.ackFrame.ackDelayTime = infiniteDuration
 	} else if approximateNow.Before(m.timeLargestObserved) {
-		m.frame.ackDelayTime = 0
+		m.ackFrame.ackDelayTime = 0
 	} else {
-		m.frame.ackDelayTime = approximateNow.Sub(m.timeLargestObserved).Truncate(time.Microsecond)
+		m.ackFrame.ackDelayTime = approximateNow.Sub(m.timeLargestObserved).Truncate(time.Microsecond)
 	}
-	for m.maxAckRanges > 0 && m.frame.packets.numIntervals() > m.maxAckRanges {
-		m.frame.packets.removeSmallestInterval()
+	for m.maxAckRanges > 0 && m.ackFrame.packets.numIntervals() > m.maxAckRanges {
+		m.ackFrame.packets.removeSmallestInterval()
 	}
-	return quicFrame{typ: fAck, ack: &m.frame}
+	return quicFrame{typ: fAck, ack: &m.ackFrame}
 }
 
 func (m *receivedPacketManager) dontWaitForPacketsBefore(leastUnacked uint64) {
 	if leastUnacked == noPacketNumber {
 		return
 	}
-	if m.peerLeastAwaiting == noPacketNumber || leastUnacked > m.peerLeastAwaiting {
-		m.peerLeastAwaiting = leastUnacked
-		if packetsUpdated := m.frame.packets.removeUpTo(leastUnacked); packetsUpdated {
-			m.updated = true
+	if m.peerLeastPacketAwaitingAck == noPacketNumber || leastUnacked > m.peerLeastPacketAwaitingAck {
+		m.peerLeastPacketAwaitingAck = leastUnacked
+		if packetsUpdated := m.ackFrame.packets.removeUpTo(leastUnacked); packetsUpdated {
+			m.ackFrameUpdated = true
 		}
 	}
 }
@@ -115,7 +115,7 @@ func (m *receivedPacketManager) getMaxAckDelay(lastReceivedPacketNumber uint64, 
 	if lastReceivedPacketNumber < m.peerFirstSendingPacketNumber()+minReceivedBeforeAckDecimation {
 		return m.localMaxAckDelay
 	}
-	ackDelay := minDelta(m.localMaxAckDelay, scaleDelta(rttStats.minimum, ackDecimationDelay))
+	ackDelay := minDelta(m.localMaxAckDelay, scaleDelta(rttStats.minRTT, ackDecimationDelay))
 	return maxDelta(ackDelay, alarmGranularity)
 }
 
@@ -123,12 +123,12 @@ func (m *receivedPacketManager) maybeEnableAckDecimation(lastReceivedPacketNumbe
 	if lastReceivedPacketNumber < m.peerFirstSendingPacketNumber()+minReceivedBeforeAckDecimation {
 		return
 	}
-	m.frequency = maxRetransmittablePacketsBeforeAck
+	m.ackFrequency = maxRetransmittablePacketsBeforeAck
 }
 
 func (m *receivedPacketManager) maybeUpdateAckTimeout(shouldLastPacketInstigateAcks bool, lastReceivedPacketNumber uint64,
 	lastPacketReceiptTime, now time.Time, rttStats *rttStats) {
-	if !m.updated {
+	if !m.ackFrameUpdated {
 		return
 	}
 	if m.wasLastPacketMissing && m.lastSentLargestAcked != noPacketNumber &&
@@ -143,7 +143,7 @@ func (m *receivedPacketManager) maybeUpdateAckTimeout(shouldLastPacketInstigateA
 
 	m.numRetransmittablePacketsReceivedSinceLastAckSent++
 	m.maybeEnableAckDecimation(lastReceivedPacketNumber)
-	if m.numRetransmittablePacketsReceivedSinceLastAckSent >= uint64(m.frequency) {
+	if m.numRetransmittablePacketsReceivedSinceLastAckSent >= uint64(m.ackFrequency) {
 		m.ackTimeout = now
 		return
 	}
@@ -162,37 +162,37 @@ func (m *receivedPacketManager) maybeUpdateAckTimeout(shouldLastPacketInstigateA
 }
 
 func (m *receivedPacketManager) resetAckStates() {
-	m.updated = false
+	m.ackFrameUpdated = false
 	m.ackTimeout = time.Time{}
 	m.numRetransmittablePacketsReceivedSinceLastAckSent = 0
-	m.lastSentLargestAcked = largestAcked(&m.frame)
+	m.lastSentLargestAcked = largestAcked(&m.ackFrame)
 }
 
 func (m *receivedPacketManager) hasMissingPackets() bool {
-	if m.frame.packets.empty() {
+	if m.ackFrame.packets.empty() {
 		return false
 	}
-	if m.frame.packets.numIntervals() > 1 {
+	if m.ackFrame.packets.numIntervals() > 1 {
 		return true
 	}
-	return m.peerLeastAwaiting != noPacketNumber && m.frame.packets.min() > m.peerLeastAwaiting
+	return m.peerLeastPacketAwaitingAck != noPacketNumber && m.ackFrame.packets.min() > m.peerLeastPacketAwaitingAck
 }
 
 func (m *receivedPacketManager) hasNewMissingPackets() bool {
-	return m.hasMissingPackets() && m.frame.packets.lastIntervalLength() <= maxPacketsAfterNewMissing
+	return m.hasMissingPackets() && m.ackFrame.packets.lastIntervalLength() <= maxPacketsAfterNewMissing
 }
 
 func (m *receivedPacketManager) getLargestObserved() uint64 {
-	return largestAcked(&m.frame)
+	return largestAcked(&m.ackFrame)
 }
 
 func (m *receivedPacketManager) peerFirstSendingPacketNumber() uint64 {
-	if m.leastReceived == noPacketNumber {
+	if m.leastReceivedPacketNumber == noPacketNumber {
 		return firstSendingPacketNumber
 	}
-	return m.leastReceived
+	return m.leastReceivedPacketNumber
 }
 
 func (m *receivedPacketManager) isAckFrameEmpty() bool {
-	return m.frame.packets.empty()
+	return m.ackFrame.packets.empty()
 }

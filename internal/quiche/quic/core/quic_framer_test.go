@@ -255,7 +255,7 @@ func TestAckTruncation(t *testing.T) {
 			continue
 		}
 		w := newWriter(make([]byte, size))
-		if !q.appendIETFAckFrameAndTypeByte(&w, a) {
+		if !q.appendIETFAckFrameAndTypeByte(a, &w) {
 			t.Fatal(n, size)
 		}
 		r := newReader(w.Data())
@@ -362,7 +362,7 @@ func (q *quicFramer) collectIETFFrameData(r *dataReader, level encryptionLevel, 
 	framer := *q
 	framer.currentFrameType, framer.previousFrameType = 0, 0
 	framer.visitor = &quicConnection{lastReceivedPacketInfo: receivedPacketInfo{decrypted: true}}
-	h := (&packetCreator{}).fillPacketHeader(level, 2)
+	h := (&packetCreator{framer: &framer}).fillPacketHeader(level, 2)
 	return framer.processIETFFrameData(r, &h, level, &collectingFrameVisitor{visit: visit})
 }
 
@@ -370,7 +370,7 @@ func (q *quicFramer) collectIETFFrameData(r *dataReader, level encryptionLevel, 
 func (s *Session) onAckFrame(level encryptionLevel, packetNumber uint64, frame *ackFrame, receipt, now time.Time) error {
 	s.lastReceivedPacketInfo = receivedPacketInfo{decryptedLevel: level, packetNumber: packetNumber, receiptTime: receipt, now: now}
 	s.idleNetworkDetector.onPacketReceived(receipt)
-	m := &s.received.receivedPacketManagers[getPacketNumberSpace(level)]
+	m := &s.uberReceivedPacketManager.receivedPacketManagers[getPacketNumberSpace(level)]
 	if m.isAwaitingPacket(packetNumber) {
 		m.recordPacketReceived(&packetHeader{packetNumber: packetNumber}, receipt)
 	}
@@ -387,7 +387,7 @@ func (s *Session) onAckFrame(level encryptionLevel, packetNumber uint64, frame *
 
 func TestAckVisitorValidationBeforeBlockCount(t *testing.T) {
 	s := activeTestSession(t)
-	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.start, now: s.start}
+	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.stats.start, now: s.stats.start}
 	// The sender has not sent packet 8. No ACK blocks follow the delay.
 	r := newReader([]byte{byte(fAckECN), 8, 0})
 	err := s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application, &s.quicConnection)
@@ -399,9 +399,9 @@ func TestAckVisitorValidationBeforeBlockCount(t *testing.T) {
 
 func TestAckVisitorDoesNotCommitTruncatedRanges(t *testing.T) {
 	s := activeTestSession(t)
-	at := s.start
+	at := s.stats.start
 	for n := uint64(1); n <= 3; n++ {
-		s.sent.sendTestPacket(n, application, at, 1200, []quicFrame{{typ: fPing}}, false)
+		s.sentPacketManager.sendTestPacket(n, application, at, 1200, []quicFrame{{typ: fPing}}, false)
 	}
 	s.idleNetworkDetector.onPacketReceived(at.Add(20 * time.Millisecond))
 	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.idleNetworkDetector.timeOfLastReceivedPacket, now: s.idleNetworkDetector.timeOfLastReceivedPacket}
@@ -412,10 +412,10 @@ func TestAckVisitorDoesNotCommitTruncatedRanges(t *testing.T) {
 	if !ok || ce.internal != qInvalidAckData || ce.Reason != "Unable to read ack block value." {
 		t.Fatalf("unexpected truncated ACK error: %#v", err)
 	}
-	if s.sent.rtt.smoothed != 20*time.Millisecond || len(s.sent.acked) != 1 || s.sent.acked[0].number != 3 {
+	if s.sentPacketManager.rttStats.smoothedRTT != 20*time.Millisecond || len(s.sentPacketManager.packetsAcked) != 1 || s.sentPacketManager.packetsAcked[0].packetNumber != 3 {
 		t.Fatal("OnAckFrameStart or OnAckRange did not run in wire order")
 	}
-	if s.sent.unacked.bytesInFlight != 3600 || s.sent.oneRTTAcked || s.largestSeenPacketsWithAck[applicationData] != noPacketNumber {
+	if s.sentPacketManager.unackedPackets.bytesInFlight != 3600 || s.sentPacketManager.oneRTTPacketAcked || s.largestSeenPacketsWithAck[applicationData] != noPacketNumber {
 		t.Fatal("OnAckFrameEnd ran on an incomplete frame")
 	}
 }
@@ -441,7 +441,7 @@ func TestAckTruncationAtBlockCountBoundary(t *testing.T) {
 		}
 		full := q.getIETFAckFrameSize(a)
 		w := newWriter(make([]byte, full-2))
-		ok := q.appendIETFAckFrameAndTypeByte(&w, a)
+		ok := q.appendIETFAckFrameAndTypeByte(a, &w)
 		if blocks == 64 {
 			if ok || q.detailedError != "ACK frame truncation fails" {
 				t.Fatalf("rewrote a two-byte count as one byte, ok %v detail %q", ok, q.detailedError)
@@ -520,7 +520,7 @@ func TestMalformedOutgoingACK(t *testing.T) {
 		if n := q.getIETFAckFrameSize(&frame); n != 3 {
 			t.Fatalf("bad ACK measured %d", n)
 		}
-		if q.appendIETFAckFrameAndTypeByte(&w, &frame) || q.detailedError != "Malformed ack frame" || !bytes.Equal(w.Data(), []byte{byte(fAck), 10, 0}) {
+		if q.appendIETFAckFrameAndTypeByte(&frame, &w) || q.detailedError != "Malformed ack frame" || !bytes.Equal(w.Data(), []byte{byte(fAck), 10, 0}) {
 			t.Fatalf("ACK encoded %x, error %q", w.Data(), q.detailedError)
 		}
 	}
@@ -570,7 +570,7 @@ func TestTransportCloseRetainsStreamFlags(t *testing.T) {
 		s := activeTestSession(t)
 		st := s.createStream(0)
 		st.sequencer.closeOffset = 0
-		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.start, now: s.start}
+		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.stats.start, now: s.stats.start}
 		data := []byte{typ, 0}
 		if typ&4 != 0 {
 			data = append(data, 0)

@@ -16,9 +16,7 @@ import (
 const expectedRawHeaderSize = 4035
 
 func addUniqueSpdyHeader(name, value string, headers *common.HttpHeaderBlock) {
-	if !headers.Insert(name, value) {
-		panic("duplicate SPDY request header")
-	}
+	base.Check(headers.Insert(name, value), "duplicate SPDY request header")
 }
 
 func spdyHeadersToHttpResponseHeadersUsingFeatures(headers *common.HttpHeaderBlock) (*ResponseHeaders, error) {

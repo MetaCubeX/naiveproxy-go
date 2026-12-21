@@ -9,9 +9,11 @@ import (
 	"net"
 	"strings"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -33,9 +35,26 @@ const (
 	quicConnectComplete
 )
 
+// quicStreamHandle is the QuicChromiumClientStream::Handle used by
+// QuicProxyClientSocket. A successful WriteStreamData accepts the whole body.
+type quicStreamHandle interface {
+	SetPriority(core.HttpStreamPriority) error
+	IsOpen() bool
+	HasBytesToRead() bool
+	WriteHeaders(*common.HttpHeaderBlock, bool) error
+	ReadInitialHeaders(func(*common.HttpHeaderBlock, error)) (*common.HttpHeaderBlock, error)
+	ReadBody([]byte, func(int, error)) (int, error)
+	CancelReadBody()
+	WriteStreamData([]byte, bool, func(error)) error
+	CloseWrite() error
+	Close() error
+	LocalAddr() net.Addr
+	RemoteAddr() net.Addr
+}
+
 type quicProxyClientSocket struct {
 	nextState            quicProxySocketState
-	stream               spdy.QUICClientStream
+	stream               quicStreamHandle
 	request              requestInfo
 	response             responseInfo
 	authorizationHeaders RequestHeaders
@@ -57,7 +76,7 @@ type quicProxyClientSocket struct {
 	preambleIndex               int
 }
 
-func newQuicProxyClientSocket(stream spdy.QUICClientStream, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
+func newQuicProxyClientSocket(stream quicStreamHandle, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
 	s := &quicProxyClientSocket{
 		stream:          stream,
 		endpoint:        endpoint,
@@ -71,13 +90,10 @@ func newQuicProxyClientSocket(stream spdy.QUICClientStream, chain base.ProxyChai
 	s.request.url = url.NewGURL("https://" + endpoint.ToString())
 	if endpoint.Host == "preamble" {
 		s.preambleIndex = int(endpoint.Port)
-		if s.proxyChain.IsDirect() || s.proxyChainIndex != s.proxyChain.Length()-1 {
-			panic("preamble request requires the last proxy")
-		}
+		chromium.Check(!s.proxyChain.IsDirect(), "preamble request requires a proxy")
+		chromium.Check(s.proxyChainIndex == s.proxyChain.Length()-1, "preamble request requires the last proxy")
 		proxyServer := s.proxyChain.GetProxyServer(s.proxyChainIndex)
-		if !proxyServer.IsSecureHTTPLike() {
-			panic("preamble request requires a secure HTTP proxy")
-		}
+		chromium.Check(proxyServer.IsSecureHTTPLike(), "preamble request requires a secure HTTP proxy")
 		s.request.url = url.NewGURL("https://" + proxyServer.HostPortPair().ToString())
 	}
 	return s
@@ -305,8 +321,8 @@ func (s *quicProxyClientSocket) doCalculateHeadersComplete(result error) error {
 			} else if strings.HasSuffix(path, ".js") {
 				priority = spdy.Low
 			}
-			// The stream handle converts RequestPriority to HTTP/3 urgency.
-			if err := s.stream.SetPriority(priority); err != nil {
+			urgency := priority.QuicPriority()
+			if err := s.stream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: spdy.DefaultPriorityIncremental}); err != nil {
 				return err
 			}
 			s.request.url = s.request.url.Resolve(path)

@@ -10,12 +10,16 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
+	"time"
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 )
 
-// Conn is a client-side TLS connection on an already dialed transport.
+// Conn is a client SSL on the owning network sequence. The BIO returns
+// ErrWantRead or ErrWantWrite while its transport operation is pending.
+// Only the BIO's socket workers may block. They never enter the SSL.
 type Conn struct{ *connection }
 
 // SSL_get_error results which suspend the client handshake or record I/O.
@@ -49,42 +53,64 @@ func (c *connection) checkReadError() error {
 }
 
 func (c *connection) canWrite() bool {
-	return c.HandshakeComplete() || c.canEarlyWrite.Load()
+	return !c.InInit() || c.hs.canEarlyWrite
 }
 
 // Save record errors before the handshake adds operation-specific reasons.
 // On retry the record method must neither consume input nor emit an alert.
-func (c *connection) sslOpenHandshake(in []byte) (consumed int, ret openRecordResult, alert byte, err error) {
+func (c *connection) sslOpenHandshake(outAlert *byte, in []byte) (consumed int, ret openRecordResult, err error) {
 	if err := c.checkReadError(); err != nil {
-		return 0, openRecordError, 0, err
+		*outAlert = 0
+		return 0, openRecordError, err
 	}
-	consumed, ret, err = c.openHandshake(&alert, in)
+	consumed, ret, err = c.openHandshake(outAlert, in)
 	if ret == openRecordError {
 		c.setReadError(err)
 	}
-	return consumed, ret, alert, err
+	return consumed, ret, err
 }
 
-func (c *connection) sslOpenChangeCipherSpec(in []byte) (consumed int, ret openRecordResult, alert byte, err error) {
+func (c *connection) sslOpenChangeCipherSpec(outAlert *byte, in []byte) (consumed int, ret openRecordResult, err error) {
 	if err := c.checkReadError(); err != nil {
-		return 0, openRecordError, 0, err
+		*outAlert = 0
+		return 0, openRecordError, err
 	}
-	consumed, ret, err = c.openChangeCipherSpec(&alert, in)
+	consumed, ret, err = c.openChangeCipherSpec(outAlert, in)
 	if ret == openRecordError {
 		c.setReadError(err)
 	}
-	return consumed, ret, alert, err
+	return consumed, ret, err
 }
 
-func (c *connection) sslOpenAppData(in []byte) (body []byte, consumed int, ret openRecordResult, alert byte, err error) {
+func (c *connection) sslOpenAppData(outAlert *byte, in []byte) (body []byte, consumed int, ret openRecordResult, err error) {
 	if err := c.checkReadError(); err != nil {
-		return nil, 0, openRecordError, 0, err
+		*outAlert = 0
+		return nil, 0, openRecordError, err
 	}
-	body, consumed, ret, err = c.openAppData(&alert, in)
+	body, consumed, ret, err = c.openAppData(outAlert, in)
 	if ret == openRecordError {
 		c.setReadError(err)
 	}
-	return body, consumed, ret, alert, err
+	return body, consumed, ret, err
+}
+
+// ssl_ctx_get_current_time reads an optional timeval callback. The system
+// clock uses _ftime on Windows and gettimeofday elsewhere.
+func (ctx *Context) getCurrentTime() time.Time {
+	var clock time.Time
+	precision := time.Microsecond
+	if ctx.Now != nil {
+		clock = ctx.Now()
+	} else {
+		clock = time.Now()
+		if runtime.GOOS == "windows" {
+			precision = time.Millisecond
+		}
+	}
+	if clock.Unix() < 0 {
+		return time.Unix(0, 0)
+	}
+	return clock.Truncate(precision)
 }
 
 // RenegotiateMode keeps the two ssl_renegotiate_mode_t values used by the
@@ -132,50 +158,51 @@ func NewContext(noAESHardware bool) (*Context, error) {
 	return cfg, nil
 }
 
-// NewSSL snapshots the SSL_CTX defaults. The second result is the new
+// NewSSL initializes the connection from SSL_CTX. The second result is the
 // SSL_CONFIG for use by the caller's setters before the first handshake.
-// The TLS 1.2 list stays read-only until SSL_set_strict_cipher_list.
 func NewSSL(ctx *Context) (*Conn, *Config, error) {
-	return newSSL(ctx, nil)
+	ssl, config, err := newSSL(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &Conn{ssl}, config, nil
 }
 
-func newSSL(ctx *Context, quic QUICMethod) (*Conn, *Config, error) {
+// newSSL implements SSL_new before the caller wraps the SSL in Conn or QUICConn.
+func newSSL(ctx *Context, quic QUICMethod) (*connection, *Config, error) {
 	if ctx == nil {
 		return nil, nil, SSL_R_NULL_SSL_CTX
 	}
-	c := &connection{
+	ssl := &connection{
 		ctx:                 ctx,
 		LegacyServerConnect: ctx.LegacyServerConnect,
 		EnableFalseStart:    ctx.EnableFalseStart,
 		EnableEarlyData:     ctx.EnableEarlyData,
 	}
-	cfg := &Config{
-		UseNewALPSCodepoint: true,
-		MinVersion:          ctx.MinVersion,
-		MaxVersion:          ctx.MaxVersion,
-		VerifyPeer:          ctx.VerifyPeer,
-		PermuteExtensions:   ctx.PermuteExtensions,
-		cipherList:          ctx.cipherList,
-		NoAESHardware:       ctx.NoAESHardware,
-		ClientCertRequested: ctx.ClientCertRequested,
-	}
-	c.config = cfg
-	if !cfg.tls13CipherList.copyFrom(&ctx.tls13CipherList) {
+	config := &Config{UseNewALPSCodepoint: true}
+	ssl.config = config
+	config.MinVersion = ctx.MinVersion
+	config.MaxVersion = ctx.MaxVersion
+	config.ClientCertRequested = ctx.ClientCertRequested
+	config.VerifyPeer = ctx.VerifyPeer
+	config.PermuteExtensions = ctx.PermuteExtensions
+	config.NoAESHardware = ctx.NoAESHardware
+	if !config.tls13CipherList.copyFrom(&ctx.tls13CipherList) {
 		return nil, nil, ERR_R_INTERNAL_ERROR
 	}
-	cfg.Groups = append([]uint16(nil), ctx.Groups...)
-	cfg.alpnClientProtoList = bytes.Clone(ctx.alpnClientProtoList)
-	cfg.VerifySigAlgs = append([]uint16(nil), ctx.VerifySigAlgs...)
+	config.Groups = append([]uint16(nil), ctx.Groups...)
+	config.alpnClientProtoList = bytes.Clone(ctx.alpnClientProtoList)
+	config.VerifySigAlgs = append([]uint16(nil), ctx.VerifySigAlgs...)
 	if ctx.RequestedTrustAnchors != nil {
-		cfg.RequestedTrustAnchors = bytes.Clone(ctx.RequestedTrustAnchors)
+		config.RequestedTrustAnchors = bytes.Clone(ctx.RequestedTrustAnchors)
 	}
-	cfg.EnableSCT = ctx.EnableSCT
-	cfg.EnableOCSP = ctx.EnableOCSP
-	c.quic = quic
-	if err := tlsNew(c); err != nil {
+	config.EnableSCT = ctx.EnableSCT
+	config.EnableOCSP = ctx.EnableOCSP
+	ssl.quic = quic
+	if err := tlsNew(ssl); err != nil {
 		return nil, nil, err
 	}
-	return &Conn{c}, cfg, nil
+	return ssl, config, nil
 }
 
 // SetConnectState selects ssl_client_handshake on this client-only SSL.
@@ -196,6 +223,18 @@ func (c *connection) SetShedHandshakeConfig(enable bool) {
 	c.config.shedHandshakeConfig = enable
 }
 
+// SSL_get_ciphers consults SSL_CTX for TLS 1.2 until the caller installs
+// a connection-specific list. An explicitly empty list still overrides it.
+func (c *connection) getCiphers() *cipherPreferenceList {
+	if c == nil || c.config == nil {
+		return nil
+	}
+	if c.config.cipherList.ciphers != nil {
+		return &c.config.cipherList
+	}
+	return &c.ctx.cipherList
+}
+
 func (cfg *Config) SetStrictCipherList(rule string) bool {
 	if cfg == nil {
 		return false
@@ -210,7 +249,7 @@ func (c *connection) doHandshake() error {
 	if !c.InInit() {
 		return nil
 	}
-	earlyReturn, err := c.runHandshake()
+	earlyReturn, err := c.hs.runHandshake()
 	if err != nil {
 		return err
 	}
@@ -265,7 +304,8 @@ func (c *connection) readImpl() error {
 			c.nextMessage()
 			continue
 		}
-		body, consumed, ret, alert, err := c.sslOpenAppData(c.readBuffer.data)
+		alert := SSL_AD_DECODE_ERROR
+		body, consumed, ret, err := c.sslOpenAppData(&alert, c.readBuffer.data)
 		retry, err := c.handleOpenRecord(ret, consumed, alert, err)
 		if err != nil {
 			return err
@@ -320,9 +360,8 @@ func (c *Conn) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.writeErr != nil && c.writeShutdown.Load() == shutdownNone {
+
+	if c.writeErr != nil && c.writeShutdown == shutdownNone {
 		return 0, c.writeErr
 	}
 	n, err := c.writeAppData(p)
@@ -337,10 +376,10 @@ func (c *connection) shutdown() error {
 	if c.handshakeFunc == nil {
 		return SSL_R_UNINITIALIZED
 	}
-	if !c.HandshakeComplete() {
+	if c.InInit() {
 		return nil
 	}
-	if c.writeShutdown.Load() != shutdownCloseNotify {
+	if c.writeShutdown != shutdownCloseNotify {
 		return c.sendAlertImpl(alertWarning, SSL_AD_CLOSE_NOTIFY)
 	}
 	if c.alertDispatch {

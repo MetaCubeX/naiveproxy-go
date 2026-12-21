@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Go translation of the Base64 routines used by StructuredHeaderParser in
-// src/third_party/abseil-cpp/absl/strings/escaping.cc, NaiveProxy v154.0.8037.49-5.
-// Abseil revision 1c84143fb79e6041f3e0596df51c3ae7d7e46a8a.
+// Go translation of the Base64 routines in third_party/abseil-cpp/absl/strings/escaping.cc
+// and third_party/abseil-cpp/absl/strings/internal/escaping.cc in NaiveProxy v154.0.8037.49-5.
 
 package common
 

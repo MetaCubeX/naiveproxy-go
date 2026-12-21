@@ -14,29 +14,31 @@ import (
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 )
 
-func checkDuplicateExtensions(in bs.CBS) bool {
-	count := 0
-	for exts := in; exts.Len() > 0; {
+func checkDuplicateExtensions(cbs bs.CBS) bool {
+	numExtensions := 0
+	extensions := cbs
+	for extensions.Len() > 0 {
 		var typ uint16
-		var data bs.CBS
-		if !exts.GetU16(&typ) || !exts.GetU16LengthPrefixed(&data) {
+		var extension bs.CBS
+		if !extensions.GetU16(&typ) || !extensions.GetU16LengthPrefixed(&extension) {
 			return false
 		}
-		count++
+		numExtensions++
 	}
-	if count == 0 {
+	if numExtensions == 0 {
 		return true
 	}
-	types := make([]uint16, count)
-	for i := range types {
-		var data bs.CBS
-		if !in.GetU16(&types[i]) || !in.GetU16LengthPrefixed(&data) {
+	extensionTypes := make([]uint16, numExtensions)
+	extensions = cbs
+	for i := range extensionTypes {
+		var extension bs.CBS
+		if !extensions.GetU16(&extensionTypes[i]) || !extensions.GetU16LengthPrefixed(&extension) {
 			return false
 		}
 	}
-	sort.Slice(types, func(i, j int) bool { return types[i] < types[j] })
-	for i := 1; i < count; i++ {
-		if types[i-1] == types[i] {
+	sort.Slice(extensionTypes, func(i, j int) bool { return extensionTypes[i] < extensionTypes[j] })
+	for i := 1; i < numExtensions; i++ {
+		if extensionTypes[i-1] == extensionTypes[i] {
 			return false
 		}
 	}
@@ -75,7 +77,7 @@ func (h *handshake) parseRenegotiationInfo(outAlert *byte, contents *bs.CBS) err
 		}
 		return nil
 	}
-	if c.HandshakeComplete() && (contents != nil) != c.secureRenegotiation {
+	if c.initialHandshakeComplete && (contents != nil) != c.secureRenegotiation {
 		*outAlert = SSL_AD_HANDSHAKE_FAILURE
 		return fail(*outAlert, SSL_R_RENEGOTIATION_MISMATCH)
 	}

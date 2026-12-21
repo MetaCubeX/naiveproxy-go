@@ -36,30 +36,37 @@ func newChromiumPacketWriter(udp net.Conn, runner *chromium.SingleThreadTaskRunn
 	return w
 }
 
-// ConsumeData may produce more than one datagram synchronously. Only
-// borrow storage while it has another packet to serialize. Never wait
-// for new stream data to fill a batch.
-func (w *chromiumPacketWriter) submitPacket(packet []byte, continuing bool) bool {
+// Reserve one last slot for the packet still owned by ScopedPacketFlusher.
+func (w *chromiumPacketWriter) canBatchPacket() bool {
+	return w.batch == nil || w.batch.count+1 < maxPacketsPerBatch
+}
+
+func (w *chromiumPacketWriter) appendPacket(packet []byte) {
 	if w.batch == nil {
-		if len(packet) == 0 {
-			return false
-		}
-		if !continuing {
-			w.writePacket(packet)
-			return false
-		}
 		w.batch = writeBatches.Get().(*writeBatch)
 	}
 	b := w.batch
+	b.sizes[b.count] = len(packet)
+	copy(b.packet(b.count), packet)
+	b.count++
+}
+
+// STREAM and CRYPTO writes can produce several datagrams synchronously.
+// Never wait for new data to fill a batch.
+func (w *chromiumPacketWriter) submitPacket(packet []byte, continuing bool) bool {
 	if len(packet) != 0 {
-		b.sizes[b.count] = len(packet)
-		copy(b.packet(b.count), packet)
-		b.count++
-		if continuing && b.count < maxPacketsPerBatch {
+		if w.batch == nil && !continuing {
+			w.writePacket(packet)
+			return false
+		}
+		w.appendPacket(packet)
+		if continuing && w.batch.count < maxPacketsPerBatch {
 			return true
 		}
 	}
-	w.writePacket(b.packet(0))
+	if w.batch != nil {
+		w.writePacket(w.batch.packet(0))
+	}
 	return false
 }
 

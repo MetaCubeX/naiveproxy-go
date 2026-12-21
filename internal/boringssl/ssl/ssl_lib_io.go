@@ -21,20 +21,12 @@ func (c *Conn) SetBIO(ctx context.Context, transport io.ReadWriter) {
 	c.hs.ctx = ctx
 }
 
-// Handshake runs SSL_do_handshake on the read sequence. It can also be
-// entered from SSL_write before the first handshake has finished.
+// Handshake runs SSL_do_handshake with the lifetime of the connect job.
 func (c *Conn) Handshake() error {
-	// SSL_do_handshake is a no-op once the initial handshake is complete.
-	// A blocking SSL_read may already own the read sequence.
-	if c.HandshakeComplete() {
-		return nil
+	if !c.InInit() {
+		return c.doHandshake()
 	}
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
-	if c.hs == nil {
-		return nil
-	}
-	if c.writeShutdown.Load() != shutdownNone && c.hs.wait != hsError {
+	if c.writeShutdown != shutdownNone && c.hs.wait != hsError {
 		if err := c.checkReadError(); err != nil {
 			return err
 		}
@@ -62,8 +54,6 @@ func (c *Conn) Handshake() error {
 // Peek is SSLClientSocketImpl::DoPeek's one-byte SSL_peek. The record
 // remains available to the next SSL_read.
 func (c *Conn) Peek() error {
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
 	var buf [1]byte
 	_, err := c.peek(buf[:])
 	if err != nil {
@@ -76,8 +66,7 @@ func (c *Conn) Read(buf []byte) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
+
 	n, err := c.read(buf)
 	if err != nil {
 		c.handleReadError(err)
@@ -106,7 +95,7 @@ func (c *connection) handleWriteError(err error) (int, error) {
 	if WantsIO(err) || err == SSL_R_BIO_NOT_SET || err == ErrWantCertificateVerify || err == errBadWriteRetry || err == SSL_R_BAD_LENGTH {
 		return 0, err
 	}
-	if (err == SSL_R_PROTOCOL_IS_SHUTDOWN || err == net.ErrClosed) && c.writeShutdown.Load() != shutdownNone {
+	if (err == SSL_R_PROTOCOL_IS_SHUTDOWN || err == net.ErrClosed) && c.writeShutdown != shutdownNone {
 		if c.sendAlertBytes[0] != alertFatal { // Only CloseWrite and Abort are host shutdowns.
 			err = net.ErrClosed
 		}
@@ -138,12 +127,8 @@ func (c *connection) sendFatal(desc byte, reason error) error {
 
 // Abort drops the non-blocking BIO's pending record state on Disconnect.
 // It reports the plaintext prefix already accepted by the BIO. This is
-// called on the socket sequence, outside any concurrent TLS operation.
+// called on the socket sequence after detaching the callbacks.
 func (c *Conn) Abort() int {
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	c.setReadError(net.ErrClosed)
 	c.pendingAppData = nil
 	c.readBuffer.clear()
@@ -156,7 +141,7 @@ func (c *Conn) Abort() int {
 	c.ctx = nil
 	c.NewSession = nil
 	c.sendAlertBytes = [2]byte{}
-	c.writeShutdown.Store(shutdownError)
+	c.writeShutdown = shutdownError
 	return c.discardPendingWrite()
 }
 
@@ -170,10 +155,8 @@ func (c *connection) discardPendingWrite() int {
 }
 
 func (c *Conn) CloseWrite() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	// Retrying a pending close_notify must reuse its sealed record.
-	if len(c.pendingWrite) != 0 && c.writeShutdown.Load() != shutdownCloseNotify {
+	if len(c.pendingWrite) != 0 && c.writeShutdown != shutdownCloseNotify {
 		return errBadWriteRetry
 	}
 	return c.shutdown()

@@ -9,8 +9,8 @@ import (
 	"io"
 	"net"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qh "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/http"
@@ -26,7 +26,6 @@ type Stream struct {
 
 	initialHeadersArrived bool
 	headersDelivered      bool
-	writeClosed           bool
 	readEOF               bool
 	streamClosed          bool
 	initialHeaders        *common.HttpHeaderBlock
@@ -40,7 +39,7 @@ type Stream struct {
 type streamHandle struct {
 	stream              *Stream
 	transport           *core.Stream
-	readHeadersCallback spdy.HeadersCallback
+	readHeadersCallback func(*common.HttpHeaderBlock, error)
 	readBodyCallback    func(int, error)
 	readBodyBuffer      []byte
 	writeCallback       func(error)
@@ -48,8 +47,6 @@ type streamHandle struct {
 	cleanFin            bool
 	err                 error
 }
-
-var _ spdy.QUICClientStream = (*streamHandle)(nil)
 
 func (h *streamHandle) IsOpen() bool { return h.stream != nil }
 
@@ -88,10 +85,12 @@ func (h *streamHandle) onDataAvailable() {
 }
 
 func (h *streamHandle) onCanWrite() {
-	if callback := h.writeCallback; h.IsOpen() && callback != nil {
-		h.writeCallback = nil
-		callback(nil)
+	if h.writeCallback == nil {
+		return
 	}
+	callback := h.writeCallback
+	h.writeCallback = nil
+	callback(nil)
 }
 
 func (h *streamHandle) onClose() {
@@ -114,27 +113,28 @@ func (h *streamHandle) onError(err error) {
 	h.saveState()
 	h.stream = nil
 	// A packet flusher can close the stream on its caller's stack.
-	runner.PostTask(h.invokeCallbacksOnClose)
+	runner.PostTask(func() { h.invokeCallbacksOnClose(err) })
 }
 
-func (h *streamHandle) invokeCallbacksOnClose() {
+func (h *streamHandle) invokeCallbacksOnClose(err error) {
 	h.readBodyBuffer = nil
-	// Each callback may disconnect the socket and clear the remaining ones.
+	// Headers, body and write have different Go callback signatures.
+	// Disconnect clears the remaining callbacks, like invalidating a WeakPtr.
 	if callback := h.readHeadersCallback; callback != nil {
 		h.readHeadersCallback = nil
-		callback(nil, h.err)
+		callback(nil, err)
 	}
 	if callback := h.readBodyCallback; callback != nil {
 		h.readBodyCallback = nil
-		callback(0, h.err)
+		callback(0, err)
 	}
 	if callback := h.writeCallback; callback != nil {
 		h.writeCallback = nil
-		callback(h.err)
+		callback(err)
 	}
 }
 
-func (h *streamHandle) ReadInitialHeaders(callback spdy.HeadersCallback) (*common.HttpHeaderBlock, error) {
+func (h *streamHandle) ReadInitialHeaders(callback func(*common.HttpHeaderBlock, error)) (*common.HttpHeaderBlock, error) {
 	if h.stream == nil {
 		return nil, h.err
 	}
@@ -207,7 +207,7 @@ func (h *streamHandle) WriteStreamData(data []byte, fin bool, callback func(erro
 	if err := h.stream.session.err; err != nil {
 		return err
 	}
-	if h.stream.writeClosed {
+	if h.stream.raw.FinBuffered() {
 		return net.ErrClosed
 	}
 	if len(data) == 0 && !fin {
@@ -224,8 +224,9 @@ func (h *streamHandle) WriteStreamData(data []byte, fin bool, callback func(erro
 	return base.ERR_IO_PENDING
 }
 
-func (h *streamHandle) setPriority(priority core.HttpStreamPriority) error {
+func (h *streamHandle) SetPriority(priority core.HttpStreamPriority) error {
 	if h.stream != nil {
+		defer h.stream.session.finishCallbacks()
 		if err := h.stream.raw.SetPriority(priority, h.stream.h3.MaybeSendPriorityUpdateFrame); err != nil {
 			err = protocolError(err)
 			h.reset(err, qh.StreamCancelled)
@@ -318,14 +319,14 @@ func (st *Stream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, fram
 	st.initialHeadersArrived = true
 	st.initialHeaders = &headerBlock
 	if st.IsOpen() && st.h3.ResetCode == 0 {
-		st.session.runner.PostTask(st.notifyHandleOfInitialHeadersAvailable)
+		st.notifyHandleOfInitialHeadersAvailableLater()
 	}
 }
 
 func (st *Stream) OnTrailingHeadersComplete(trailers *common.HttpHeaderBlock, _ uint64) {
 	st.trailers = trailers
 	if st.IsOpen() && st.h3.ResetCode == 0 {
-		st.session.runner.PostTask(st.notifyHandleOfTrailingHeadersAvailable)
+		st.notifyHandleOfTrailingHeadersAvailableLater()
 	}
 }
 
@@ -337,7 +338,7 @@ func (st *Stream) OnBodyAvailable() {
 		return
 	}
 	if st.IsOpen() && st.h3.ResetCode == 0 {
-		st.session.runner.PostTask(st.notifyHandleOfDataAvailable)
+		st.notifyHandleOfDataAvailableLater()
 	}
 }
 
@@ -357,30 +358,31 @@ func (st *Stream) onClose() {
 	st.trailers = nil
 }
 
+// QuicStream::OnCanWrite has already flushed data and checked that the
+// stream buffer is empty before handing control back to this callback.
+func (st *Stream) onCanWrite() {
+	if st.IsOpen() {
+		st.streamHandle.onCanWrite()
+	}
+}
+
 func (st *Stream) writeHeaders(headers *common.HttpHeaderBlock, fin bool) error {
 	if !st.session.conn.OneRTTKeysAvailable() {
-		if !headers.Contains(":method") {
-			panic("missing :method in 0-RTT request")
-		}
+		chromium.Check(headers.Contains(":method"), "missing :method in 0-RTT request")
 	}
-	if _, err := st.h3.WriteHeaders(st.raw, headers, fin); err != nil {
-		return err
-	}
-	st.writeClosed = fin
-	return nil
+	_, err := st.h3.WriteHeaders(st.raw, headers, fin)
+	return err
 }
 
 func (st *Stream) writeStreamData(data []byte, fin bool) (bool, error) {
 	if _, err := st.h3.WriteOrBufferBody(st.raw, data, fin); err != nil {
 		return false, err
 	}
-	return st.raw.BufferedDataBytes() == 0, nil
+	return !st.raw.HasBufferedData(), nil
 }
 
 func (st *Stream) createHandle() *streamHandle {
-	if st.stream != nil {
-		panic("QUIC stream already has a handle")
-	}
+	chromium.Check(st.stream == nil, "QUIC stream already has a handle")
 	st.streamHandle = streamHandle{stream: st, transport: st.raw}
 	st.saveState()
 	if st.initialHeadersArrived {
@@ -412,6 +414,10 @@ func (st *Stream) read(buffer []byte) (int, error) {
 	return n, nil
 }
 
+func (st *Stream) notifyHandleOfInitialHeadersAvailableLater() {
+	st.session.runner.PostTask(st.notifyHandleOfInitialHeadersAvailable)
+}
+
 func (st *Stream) notifyHandleOfInitialHeadersAvailable() {
 	if !st.IsOpen() {
 		return
@@ -419,6 +425,10 @@ func (st *Stream) notifyHandleOfInitialHeadersAvailable() {
 	if !st.headersDelivered {
 		st.onInitialHeadersAvailable()
 	}
+}
+
+func (st *Stream) notifyHandleOfTrailingHeadersAvailableLater() {
+	st.session.runner.PostTask(st.notifyHandleOfTrailingHeadersAvailable)
 }
 
 func (st *Stream) notifyHandleOfTrailingHeadersAvailable() {
@@ -431,9 +441,13 @@ func (st *Stream) notifyHandleOfTrailingHeadersAvailable() {
 	if !st.headersDelivered {
 		return
 	}
-	st.session.runner.PostTask(st.notifyHandleOfDataAvailable)
+	st.notifyHandleOfDataAvailableLater()
 	// QuicProxyClientSocket never calls ReadTrailingHeaders. There is
 	// no header callback to run and the trailers remain unconsumed.
+}
+
+func (st *Stream) notifyHandleOfDataAvailableLater() {
+	st.session.runner.PostTask(st.notifyHandleOfDataAvailable)
 }
 
 func (st *Stream) notifyHandleOfDataAvailable() {
@@ -484,7 +498,7 @@ func (st *Stream) processRead() {
 func (st *Stream) onReadSideClosed() {
 	st.h3.CloseReadSide()
 	st.readEOF = true
-	if st.writeClosed || st.raw.WriteSideClosed() {
+	if st.raw.FinBuffered() || st.raw.WriteSideClosed() {
 		st.onClose()
 	}
 }

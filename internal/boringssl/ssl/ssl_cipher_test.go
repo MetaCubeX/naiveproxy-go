@@ -1,8 +1,11 @@
 package ssl
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
+
+	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 )
 
 func (list *cipherPreferenceList) ids() []uint16 {
@@ -132,4 +135,44 @@ func TestCipherRuleReasons(t *testing.T) {
 			t.Fatalf("rules %q: retained %x", tc.rules, list.ids())
 		}
 	}
+}
+
+func TestClientCipherListContextFallback(t *testing.T) {
+	const (
+		aes128 = "ECDHE-RSA-AES128-GCM-SHA256"
+		aes256 = "ECDHE-RSA-AES256-GCM-SHA384"
+	)
+	ctx, err := NewContext(false)
+	if err != nil || !ctx.SetStrictCipherList(aes128) {
+		t.Fatal("failed to set context ciphers", err)
+	}
+	c, cfg, err := NewSSL(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.hs.minVersion, c.hs.maxVersion = TLS12, TLS12
+	check := func(want []byte) {
+		t.Helper()
+		var out bs.CBB
+		if !out.Init(8) {
+			t.Fatal("CBB_init")
+		}
+		ok := c.hs.writeClientCipherList(&out, clientHelloUnencrypted)
+		if ok != (want != nil) || ok && !bytes.Equal(out.Data(), want) {
+			t.Fatalf("ClientHello ciphers = %x, ok=%t, want %x", out.Data(), ok, want)
+		}
+	}
+	check([]byte{0, 2, 0xc0, 0x2f})
+	if !ctx.SetStrictCipherList(aes256) {
+		t.Fatal("failed to update context")
+	}
+	check([]byte{0, 2, 0xc0, 0x30})
+	if !cfg.SetStrictCipherList(aes128) || !ctx.SetStrictCipherList("ECDHE-RSA-CHACHA20-POLY1305") {
+		t.Fatal("failed to set connection ciphers or update context")
+	}
+	check([]byte{0, 2, 0xc0, 0x2f})
+	if cfg.SetStrictCipherList("ALL:!ALL") {
+		t.Fatal("empty cipher list accepted")
+	}
+	check(nil)
 }

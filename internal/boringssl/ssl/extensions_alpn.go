@@ -16,7 +16,7 @@ func (h *handshake) extALPNAddClientHello(_, out *bs.CBB, _ clientHelloType) boo
 		h.handshakeErr = SSL_R_NO_APPLICATION_PROTOCOL
 		return false
 	}
-	if len(h.config.alpnClientProtoList) == 0 || h.ssl.HandshakeComplete() {
+	if len(h.config.alpnClientProtoList) == 0 || h.ssl.initialHandshakeComplete {
 		return true
 	}
 	var contents, protoList bs.CBB
@@ -103,7 +103,7 @@ func (h *handshake) extALPSAddClientHelloImpl(out *bs.CBB, useNewCodepoint bool)
 	if h.maxVersion < TLS13 ||
 		len(h.config.alpnClientProtoList) == 0 ||
 		len(h.config.alpsConfigs) == 0 ||
-		h.ssl.HandshakeComplete() {
+		h.ssl.initialHandshakeComplete {
 		return true
 	}
 	if useNewCodepoint != h.config.UseNewALPSCodepoint {

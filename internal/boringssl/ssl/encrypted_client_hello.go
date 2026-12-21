@@ -15,23 +15,28 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hpke"
 )
 
-func selectECHCipherSuite(cipherSuites []byte, noAESHardware bool) uint16 {
+func selectECHCipherSuite(outAEAD *uint16, cipherSuites []byte, noAESHardware bool) bool {
 	var aead uint16
 	var cbs bs.CBS
 	cbs.Init(cipherSuites)
 	for cbs.Len() != 0 {
 		var kdfID, aeadID uint16
 		if !cbs.GetU16(&kdfID) || !cbs.GetU16(&aeadID) {
-			return 0
+			return false
 		}
-		if kdfID != hpke.HKDFSHA256 || hpke.AEAD(aeadID) == nil {
+		candidate := hpke.AEAD(aeadID)
+		if kdfID != hpke.HKDFSHA256 || candidate == nil {
 			continue
 		}
 		if aead == 0 || (noAESHardware && aeadID == hpke.ChaCha20Poly1305) {
 			aead = aeadID
 		}
 	}
-	return aead
+	if aead == 0 {
+		return false
+	}
+	*outAEAD = aead
+	return true
 }
 
 func (h *handshake) selectECHConfig() ([]byte, error) {
@@ -53,25 +58,28 @@ func (h *handshake) selectECHConfig() ([]byte, error) {
 			if err := parseECHConfig(&child, &config, &supported, false); err != nil {
 				return nil, err
 			}
-			if !supported || config.kemID != hpke.DHKEMX25519HKDFSHA256 {
-				continue
+			var aead uint16
+			if supported && config.kemID == hpke.DHKEMX25519HKDFSHA256 &&
+				selectECHCipherSuite(&aead, config.cipherSuites, h.config.NoAESHardware) {
+				var info bs.CBB
+				const infoLabel = "tls ech\x00" // Includes the trailing NUL.
+				if !info.Init(len(infoLabel)+len(config.raw)) ||
+					!info.AddBytes([]byte(infoLabel)) || !info.AddBytes(config.raw) {
+					return nil, ERR_R_INTERNAL_ERROR
+				}
+
+				h.echHPKECtx = new(hpke.Context)
+				enc, err := h.echHPKECtx.SetupSender(aead, config.publicKey, info.Data())
+				if err != nil {
+					return nil, err
+				}
+				h.innerTranscript.init()
+				h.selectedECHConfig = &config
+				return enc, nil
 			}
-			aead := selectECHCipherSuite(config.cipherSuites, h.config.NoAESHardware)
-			if aead == 0 {
-				continue
-			}
-			info := append([]byte("tls ech\x00"), config.raw...)
-			h.echHPKECtx = new(hpke.Context)
-			enc, err := h.echHPKECtx.SetupSender(aead, config.publicKey, info)
-			if err != nil {
-				return nil, err
-			}
-			h.innerTranscript.init()
-			h.selectedECHConfig = &config
-			return enc, nil
 		}
 	}
-	if h.config.RejectUnusableECHConfig {
+	if h.config.RejectUnusableECHConfig && h.selectedECHConfig == nil {
 		return nil, SSL_R_UNUSABLE_ECH_CONFIG_LIST
 	}
 	return nil, nil

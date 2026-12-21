@@ -12,28 +12,28 @@ type pingManager struct {
 	delegate          *quicConnection
 	keepAliveTimeout  time.Duration
 	keepAliveDeadline time.Time
-	alarm             time.Time
+	alarm             alarmProxy
 }
 
 func (p *pingManager) setAlarm(now time.Time, shouldKeepAlive bool) {
 	p.updateDeadlines(now, shouldKeepAlive)
 	if p.keepAliveDeadline.IsZero() {
-		p.alarm = time.Time{}
+		p.alarm.cancel()
 		return
 	}
-	updateAlarm(&p.alarm, p.keepAliveDeadline, time.Second)
+	p.alarm.update(p.keepAliveDeadline, time.Second)
 }
 
-func (p *pingManager) onAlarm(writer *chromiumPacketWriter, dst []byte, now time.Time) error {
+func (p *pingManager) onAlarm(now time.Time) error {
 	if p.keepAliveDeadline.IsZero() {
 		return nil
 	}
 	p.keepAliveDeadline = time.Time{}
-	return p.delegate.onKeepAliveTimeout(writer, dst, now)
+	return p.delegate.onKeepAliveTimeout(now)
 }
 
 func (p *pingManager) stop() {
-	p.alarm = time.Time{}
+	p.alarm.cancel()
 	p.keepAliveDeadline = time.Time{}
 }
 

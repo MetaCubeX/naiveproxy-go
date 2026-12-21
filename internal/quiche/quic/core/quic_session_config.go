@@ -86,9 +86,9 @@ func (s *Session) onConfigNegotiated() error {
 	// writes here unless packet processing or an outstanding socket write
 	// owns the flusher. Those paths resume the session when they finish.
 	if !s.framer.isProcessingPacket && s.writer != nil && !s.writer.isWriteBlocked() && s.bufferedPackets.Empty() && s.willingAndAbleToWrite() {
-		flusher := s.scopedPacketFlusher(s.writer.buffer[:], time.Now())
+		flusher := s.scopedPacketFlusher(nil, time.Now())
 		s.onCanWrite(&flusher)
-		return flusher.submit(s.writer)
+		return flusher.submit()
 	}
 	return nil
 }
@@ -174,19 +174,19 @@ func (s *Session) onZeroRTTRejected() {
 	// QuicSpdySession reads QuicSession::was_zero_rtt_rejected() even
 	// when the peer sends no ALPS. Publish it to the separate Go object.
 	if app := s.application; app != nil {
-		s.mu.Unlock()
 		app.OnZeroRTTRejected()
-		s.mu.Lock()
 	}
-	s.sent.markZeroRTTPacketsForRetransmission()
+	s.sentPacketManager.markZeroRTTPacketsForRetransmission()
 	if s.encryptionLevel == application {
 		s.fail(newConnectionCloseFrame(qInternalError, 0, "1-RTT keys already available when 0-RTT is rejected.", 0), false)
 	}
 }
 
 func (s *Session) fillTransportParameters(params *transportParameters) {
-	id := s.creator.clientID
-	s.config().initialSourceConnectionIDToSend = &id
+	if s.version().isIETFQuic() {
+		id := s.packetCreator.clientConnectionID
+		s.config().initialSourceConnectionIDToSend = &id
+	}
 	s.config().fillTransportParameters(params)
 }
 

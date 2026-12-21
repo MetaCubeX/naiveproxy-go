@@ -29,6 +29,48 @@ func TestDefaultSequenceTables(t *testing.T) {
 	}
 }
 
+func TestSequenceHeaderTables(t *testing.T) {
+	d := CreateDCtxAdvanced()
+	d.decompressBegin()
+	var count int
+	// With no previous FSE tables, repeating ML fails after LL and OF
+	// have already switched to their default tables.
+	if n := d.decodeSeqHeaders(&count, []byte{1, 0x0c}); n != errCorruption ||
+		count != 1 || d.llTptr != &llDefaultDTable || d.ofTptr != &ofDefaultDTable || d.mlTptr != &d.entropy.mlTable {
+		t.Fatalf("incomplete tables count=%d result=%d", count, n)
+	}
+	// An extended count followed by one RLE symbol per table.
+	src := []byte{0xff, 1, 0, 0x54, 35, 31, 52}
+	if n := d.decodeSeqHeaders(&count, src); n != len(src) || count != longNbSeq+1 {
+		t.Fatalf("RLE tables count=%d result=%d", count, n)
+	}
+	if d.llTptr.cells[0].baseValue != llBase[35] || d.ofTptr.cells[0].baseValue != ofBase[31] || d.mlTptr.cells[0].baseValue != mlBase[52] {
+		t.Fatal("wrong RLE table")
+	}
+}
+
+func TestSequenceEndAcrossHistory(t *testing.T) {
+	// Two literals, then a match spanning "def" from the previous window
+	// and "xydef" from the current prefix. Both copies end exactly at oend.
+	history := []byte("abcdef")
+	seq := sequence{litLength: 2, matchLength: 8, offset: 5}
+	var dst [10]byte
+	literals := [2 + wildCopyOverlength]byte{'x', 'y'}
+	litPtr := 0
+	n := execSequence(dst[:], 0, seq, &litPtr, literals[:2], history)
+	if n != len(dst) || litPtr != 2 || string(dst[:]) != "xydefxydef" {
+		t.Fatalf("ordinary size=%d litPtr=%d output=%q", n, litPtr, dst)
+	}
+
+	dst = [10]byte{}
+	litPtr = 6
+	copy(dst[litPtr:], "xy")
+	n = execSequenceSplitLitBuffer(dst[:], 0, litPtr+2-wildCopyOverlength, seq, &litPtr, dst[:8], history)
+	if n != len(dst) || litPtr != 8 || string(dst[:]) != "xydefxydef" {
+		t.Fatalf("split size=%d litPtr=%d output=%q", n, litPtr, dst)
+	}
+}
+
 func TestLiteralWorkspaceReuse(t *testing.T) {
 	d := CreateDCtxAdvanced()
 	d.decompressBegin()

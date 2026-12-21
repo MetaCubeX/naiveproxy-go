@@ -106,7 +106,7 @@ func (h *handshake) addPreSharedKey(out, exts *bs.CBB, outPSKLen *int, typ clien
 		return ERR_R_INTERNAL_ERROR
 	}
 	for _, session := range h.preSharedKeys {
-		now := uint64(h.ssl.now().Unix())
+		now := uint64(h.ssl.ctx.getCurrentTime().Unix())
 		ticketAge := uint32(1000 * (now - session.created))
 		obfuscatedAge := ticketAge + session.ticketAgeAdd
 		if !identities.AddU16LengthPrefixed(&identity) ||

@@ -70,6 +70,30 @@ func TestPathForRequestPiece(t *testing.T) {
 	}
 }
 
+func TestEscapedCodeUnits(t *testing.T) {
+	for _, spec := range [][]uint16{{'%', 0x134, '1'}, {'%', '4', 0x141}, {'%', 'A'}, {'%', 'g', '0'}} {
+		i, decoded := 0, byte(0x55)
+		if decodeEscaped(spec, &i, &decoded) || i != 0 || decoded != 0x55 {
+			t.Fatalf("invalid escape %x changed the position or output", spec)
+		}
+	}
+	i, decoded := 1, byte(0)
+	if !decodeEscaped("x%Ff", &i, &decoded) || i != 3 || decoded != 0xff {
+		t.Fatal("failed to decode an unsigned byte")
+	}
+	var output CanonOutput
+	i = 0
+	if !appendUTF8EscapedChar([]uint16{0xd83d, 0xdd11}, &i, &output) || i != 1 || string(output) != "%F0%9F%94%91" {
+		t.Fatalf("escaped surrogate pair = %q, position = %d", output, i)
+	}
+	i = 0
+	output = output[:0]
+	if appendUTF8EscapedChar("\xff", &i, &output) || appendUTF8EscapedChar([]uint16{0xd800}, &i, &output) ||
+		string(output) != "%EF%BF%BD%EF%BF%BD" {
+		t.Fatalf("invalid input should report failure and emit replacement characters, got %q", output)
+	}
+}
+
 func TestComponentViews(t *testing.T) {
 	for _, tc := range []struct {
 		comp Component

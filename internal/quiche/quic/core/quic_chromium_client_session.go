@@ -56,8 +56,6 @@ func (s *Session) CryptoConnect(ctx context.Context, callback func(error)) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
 	}
@@ -75,8 +73,10 @@ func (s *Session) CryptoConnect(ctx context.Context, callback func(error)) error
 	events := &sessionIO{ctx: runCtx, runner: s.pool.Runner}
 	s.startIO(events)
 	if err := s.cryptoStream.cryptoConnect(runCtx); err != nil {
+		// Keep the detailed QUIC error on the connection. The session
+		// attempt observes the net error from CryptoConnect.
 		s.fail(err, false)
-		return err
+		return base.ERR_QUIC_HANDSHAKE_FAILED
 	}
 	if s.cryptoStream.oneRTTKeysAvailable() {
 		return nil
@@ -93,8 +93,6 @@ func (s *Session) CryptoConnect(ctx context.Context, callback func(error)) error
 // StartReading starts the datagram reader. It is safe to
 // close the session before transferring the reader to CryptoConnect.
 func (s *Session) StartReading() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err == nil {
 		s.reader.startReadLoop(s.signal)
 	}
@@ -146,19 +144,13 @@ func (s *Session) onCryptoHandshakeComplete() {
 	}
 }
 
-// GoingAway is read by AddHandle under the pool lock. Only the transport
-// lock may be acquired there, since GOAWAY also removes the pool alias.
 func (s *Session) GoingAway() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.goingAway || s.err != nil
 }
 
 // HandlesClosed reports CloseAllHandles. A GOAWAY by itself only prevents
 // acquiring new handles. Posted close tasks may run before socket cleanup.
 func (s *Session) HandlesClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.handlesClosed
 }
 
@@ -171,8 +163,6 @@ type StreamRequest interface {
 }
 
 func (s *Session) TryCreateStream(request StreamRequest) (*Stream, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -189,23 +179,15 @@ func (s *Session) TryCreateStream(request StreamRequest) (*Stream, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	s.streamRequests = append(s.streamRequests, request)
+	s.streamRequests.PushBack(request)
 	return nil, base.ERR_IO_PENDING
 }
 
-func (s *Session) CancelStreamRequest(request StreamRequest) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cancelRequest(request)
-}
-
-func (s *Session) cancelRequest(request StreamRequest) bool {
-	for i, pending := range s.streamRequests {
-		if pending == request {
-			copy(s.streamRequests[i:], s.streamRequests[i+1:])
-			last := len(s.streamRequests) - 1
-			s.streamRequests[last] = nil
-			s.streamRequests = s.streamRequests[:last]
+// CancelRequest removes an outstanding request for stream credit.
+func (s *Session) CancelRequest(request StreamRequest) bool {
+	for it := s.streamRequests.Front(); it != nil; it = it.Next() {
+		if it.Value == request {
+			s.streamRequests.Remove(it)
 			return true
 		}
 	}
@@ -213,13 +195,10 @@ func (s *Session) cancelRequest(request StreamRequest) bool {
 }
 
 func (s *Session) cancelAllRequests(err error) {
-	for len(s.streamRequests) != 0 {
-		request := s.streamRequests[0]
-		s.streamRequests[0] = nil
-		s.streamRequests = s.streamRequests[1:]
+	for s.streamRequests.Len() != 0 {
+		request := s.streamRequests.Remove(s.streamRequests.Front()).(StreamRequest)
 		request.OnRequestCompleteFailure(err)
 	}
-	s.streamRequests = nil
 }
 
 func (s *Session) shouldCreateIncomingStream(id uint32) (bool, error) {
@@ -264,22 +243,15 @@ func (s *Session) createOutgoingReliableStreamImpl() *Stream {
 // QuicChromiumClientSession rechecks the bidirectional queue on either
 // MAX_STREAMS update. Static HTTP/3 streams never enter this queue.
 func (s *Session) onCanCreateNewOutgoingStream(unidirectional bool) {
-	for s.canOpenNextOutgoingBidirectionalStream() && len(s.streamRequests) != 0 &&
+	for s.canOpenNextOutgoingBidirectionalStream() && s.streamRequests.Len() != 0 &&
 		s.cryptoStream.encryptionEstablished && !s.goingAway && s.err == nil {
-		request := s.streamRequests[0]
-		s.streamRequests[0] = nil
-		s.streamRequests = s.streamRequests[1:]
-		stream := s.createOutgoingReliableStreamImpl()
-		s.mu.Unlock()
-		request.OnRequestCompleteSuccess(stream)
-		s.mu.Lock()
+		request := s.streamRequests.Remove(s.streamRequests.Front()).(StreamRequest)
+		request.OnRequestCompleteSuccess(s.createOutgoingReliableStreamImpl())
 	}
 }
 
 func (s *Session) NumPendingStreamRequests() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.streamRequests)
+	return s.streamRequests.Len()
 }
 
 func (s *Session) onChromiumConfigNegotiated() error {
@@ -312,16 +284,15 @@ func (s *Session) onNewEncryptionKeyAvailable(level encryptionLevel, encrypter *
 // OnWriteComplete and the posted WriteToNewSocket both resume the
 // connection before dispatching the next read or alarm callback.
 func (s *Session) onWriteUnblocked(now time.Time) {
-	writer := s.writer
-	if err := s.writeIfNotBlocked(writer, writer.buffer[:], now); err != nil {
+	if err := s.writeIfNotBlocked(now); err != nil {
 		s.fail(err, s.silent)
 		return
 	}
 	if m := s.migration; m != nil && m.sendPacketAfterMigration {
 		m.sendPacketAfterMigration = false
-		if !writer.isWriteBlocked() && s.err == nil {
+		if !s.writer.isWriteBlocked() && s.err == nil {
 			level := s.framer.getEncryptionLevelToSendApplicationData()
-			s.fail(s.sendPingAtLevel(level, writer, writer.buffer[:], now), s.silent)
+			s.fail(s.sendPingAtLevel(level, now), s.silent)
 		}
 	}
 }

@@ -4,12 +4,13 @@
 
 package spdy
 
+import "github.com/metacubex/naiveproxy-go/internal/base"
+
 const maxSpdyFrameSize = 0x00ffffff
 
 func makeSpdySerializedFrame(data []byte) []byte {
-	if len(data) == 0 || len(data) > maxSpdyFrameSize {
-		panic("invalid SPDY buffer length")
-	}
+	base.Check(len(data) != 0, "invalid SPDY buffer length")
+	base.Check(len(data) <= maxSpdyFrameSize, "invalid SPDY buffer length")
 	frameData := make([]byte, len(data))
 	copy(frameData, data)
 	return frameData

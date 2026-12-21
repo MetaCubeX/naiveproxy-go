@@ -21,22 +21,23 @@ func refill(src []byte, in int, hold uint64, bits int) (int, uint64, int) {
 	return in, hold, bits
 }
 
-func (s *Stream) inflateFastChunk(b *buffers, start int) {
+func (strm *Stream) inflateFastChunk(b *buffers, start int) {
+	state := &strm.state
 	in := b.next
-	last := in + (b.have() - (fastMinInput - 1))
+	last := in + (b.have - (fastMinInput - 1))
 	out := b.put
-	beg := out - (start - b.left())
-	end := out + (b.left() - (fastMinOutput - 1))
-	limit := out + b.left()
-	wsize, whave, wnext := s.wsize, s.whave, s.wnext
+	beg := out - (start - b.left)
+	end := out + (b.left - (fastMinOutput - 1))
+	limit := out + b.left
+	wsize, whave, wnext := state.wsize, state.whave, state.wnext
 	if wnext == 0 && whave >= wsize {
 		wnext = wsize
 	}
-	window := s.window
-	hold, bits := s.hold, s.bits
-	lcode, dcode := s.lencode, s.distcode
-	lmask := (uint64(1) << s.lenbits) - 1
-	dmask := (uint64(1) << s.distbits) - 1
+	window := state.window
+	hold, bits := state.hold, state.bits
+	lcode, dcode := state.lencode, state.distcode
+	lmask := (uint64(1) << state.lenbits) - 1
+	dmask := (uint64(1) << state.distbits) - 1
 	for {
 		in, hold, bits = refill(b.src, in, hold, bits)
 		here := lcode[hold&lmask]
@@ -89,8 +90,8 @@ func (s *Stream) inflateFastChunk(b *buffers, start int) {
 				if dist > op {
 					op = dist - op
 					if op > whave {
-						s.msg = "invalid distance too far back"
-						s.mode = bad
+						strm.msg = "invalid distance too far back"
+						state.mode = bad
 						break
 					}
 					from := window
@@ -121,19 +122,19 @@ func (s *Stream) inflateFastChunk(b *buffers, start int) {
 				here = dcode[int(here.val)+(int(hold)&((1<<op)-1))]
 				goto dodist
 			} else {
-				s.msg = "invalid distance code"
-				s.mode = bad
+				strm.msg = "invalid distance code"
+				state.mode = bad
 				break
 			}
 		} else if op&64 == 0 {
 			here = lcode[int(here.val)+(int(hold)&((1<<op)-1))]
 			goto dolen
 		} else if op&32 != 0 {
-			s.mode = blockType
+			state.mode = blockType
 			break
 		} else {
-			s.msg = "invalid literal/length code"
-			s.mode = bad
+			strm.msg = "invalid literal/length code"
+			state.mode = bad
 			break
 		}
 		if in >= last || out >= end {
@@ -145,9 +146,9 @@ func (s *Stream) inflateFastChunk(b *buffers, start int) {
 	bits -= unused << 3
 	hold &= (1 << bits) - 1
 
-	// have() and left() are derived from the returned offsets.
+	// LOAD in inflate() recovers both available counts from in and out.
 	b.next = in
 	b.put = out
-	s.hold = hold
-	s.bits = bits
+	state.hold = hold
+	state.bits = bits
 }

@@ -63,7 +63,7 @@ func (c *Conn) cancelConnectCallback() {
 func (c *Conn) finishHandshake(rv error) error {
 	c.connectErr = rv
 	if alert, ok := rv.(*bssl.AlertError); ok && !alert.Remote && c.bio.writing {
-		if _, async := c.bio.Conn.(asyncWriteSocket); !async {
+		if _, async := c.streamSocket.(asyncWriteSocket); !async {
 			c.alertPending = true
 			c.alertTimer = c.context.Runner.PostCancelableDelayedTask(func() {
 				c.doConnectCallback(c.connectErr)
@@ -98,7 +98,7 @@ func (c *Conn) CloseWriteAsync(callback func(int, error)) error {
 	}
 	c.observeIdle = false
 	_, rv := c.flushCloseWrite()
-	if bssl.WantsIO(rv) {
+	if rv == base.ERR_IO_PENDING {
 		c.closeWrite = true
 		c.userWriteCallback = callback
 		return base.ERR_IO_PENDING
@@ -114,7 +114,7 @@ func (c *Conn) flushCloseWrite() (int, error) {
 		return 0, mapPayloadError(c.bio.writeErr)
 	}
 	if c.bio.writeUsed != 0 {
-		return 0, bssl.ErrWantWrite
+		return 0, base.ERR_IO_PENDING
 	}
 	return 0, nil
 }
@@ -139,11 +139,11 @@ func (c *Conn) detach() net.Conn {
 		return nil
 	}
 	c.disconnect()
-	return c.bio.Conn
+	return c.streamSocket
 }
 
-func (c *Conn) LocalAddr() net.Addr  { return c.bio.Conn.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr { return c.bio.Conn.RemoteAddr() }
+func (c *Conn) LocalAddr() net.Addr  { return c.streamSocket.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.streamSocket.RemoteAddr() }
 
 // ObserveIdleTransport arms a single-byte transport read for a parked
 // socket when the host cannot inspect its receive queue. A subsequent
@@ -152,7 +152,7 @@ func (c *Conn) ObserveIdleTransport() {
 	if !c.completedConnect || c.closed || c.userReadCallback != nil || c.userWriteCallback != nil {
 		return
 	}
-	if _, ok := c.bio.Conn.(interface{ IsConnectedAndIdle() bool }); ok {
+	if _, ok := c.streamSocket.(interface{ IsConnectedAndIdle() bool }); ok {
 		return
 	}
 	c.observeIdle = true
@@ -165,7 +165,8 @@ func (c *Conn) ObserveIdleTransport() {
 func (c *Conn) probeIdleTransport() {
 	a := c.bio
 	if c.observeIdle && c.peekComplete && !a.reading && !a.hasPendingReadData() && a.readErr == nil && a.writeErr == nil {
-		a.socketRead(1)
+		// A zero-length destination leaves the probe byte in the BIO.
+		_, _ = a.bioRead(nil, 1)
 	}
 }
 
@@ -180,18 +181,22 @@ func MapHandshakeError(err error) base.NetError {
 	return mapLastOpenSSLError(err)
 }
 
-// Keep the host's transport errors intact. A TLS failure on the application
-// path carries both the Chromium error code and the BoringSSL diagnostic.
+// DoPayloadRead and DoPayloadWrite report socket-level waits to their
+// callers. Keep host errors intact and retain the BoringSSL diagnostic
+// alongside the Chromium error code on TLS failures.
 func mapPayloadError(err error) error {
-	if err == nil || bssl.WantsIO(err) {
-		return err
+	if err == nil {
+		return nil
+	}
+	code := mapLastOpenSSLError(err)
+	if code == base.ERR_IO_PENDING {
+		return base.ERR_IO_PENDING
 	}
 	var alert *bssl.AlertError
 	var reason bssl.Reason
 	if !errors.As(err, &alert) && !errors.As(err, &reason) {
 		return err
 	}
-	code := mapLastOpenSSLError(err)
 	if errors.Is(err, code) {
 		return err
 	}

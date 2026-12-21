@@ -14,22 +14,22 @@ const (
 )
 
 type rttStats struct {
-	latest        time.Duration
-	minimum       time.Duration
-	smoothed      time.Duration
-	previous      time.Duration
-	meanDeviation time.Duration
-	initial       time.Duration
-	lastUpdate    time.Time
+	latestRTT      time.Duration
+	minRTT         time.Duration
+	smoothedRTT    time.Duration
+	previousSRTT   time.Duration
+	meanDeviation  time.Duration
+	initialRTT     time.Duration
+	lastUpdateTime time.Time
 }
 
 func newRTTStats() rttStats {
-	return rttStats{initial: initialRTT}
+	return rttStats{initialRTT: initialRTT}
 }
 
 func (r *rttStats) expireSmoothedMetrics() {
-	r.meanDeviation = maxDelta(r.meanDeviation, microseconds((r.smoothed - r.latest).Abs().Microseconds()))
-	r.smoothed = maxDelta(r.smoothed, r.latest)
+	r.meanDeviation = maxDelta(r.meanDeviation, microseconds((r.smoothedRTT - r.latestRTT).Abs().Microseconds()))
+	r.smoothedRTT = maxDelta(r.smoothedRTT, r.latestRTT)
 }
 
 func (r *rttStats) updateRTT(sendDelta, ackDelay time.Duration, now time.Time) bool {
@@ -37,25 +37,25 @@ func (r *rttStats) updateRTT(sendDelta, ackDelay time.Duration, now time.Time) b
 		return false
 	}
 
-	r.lastUpdate = now
+	r.lastUpdateTime = now
 	// QUICHE computes the minimum before subtracting the ACK delay.
 	sendDelta = sendDelta.Truncate(time.Microsecond)
 	ackDelay = ackDelay.Truncate(time.Microsecond)
-	if r.minimum == 0 || r.minimum > sendDelta {
-		r.minimum = sendDelta
+	if r.minRTT == 0 || r.minRTT > sendDelta {
+		r.minRTT = sendDelta
 	}
 
 	rttSample := sendDelta
-	r.previous = r.smoothed
+	r.previousSRTT = r.smoothedRTT
 	if rttSample > ackDelay {
-		if rttSample-r.minimum >= ackDelay {
+		if rttSample-r.minRTT >= ackDelay {
 			rttSample -= ackDelay
 		}
 	}
-	r.latest = rttSample
+	r.latestRTT = rttSample
 
-	if r.smoothed == 0 {
-		r.smoothed = rttSample
+	if r.smoothedRTT == 0 {
+		r.smoothedRTT = rttSample
 		r.meanDeviation = microseconds(rttSample.Microseconds() / 2)
 	} else {
 		// Round each float product before adding, as in UpdateRtt.
@@ -63,23 +63,23 @@ func (r *rttStats) updateRTT(sendDelta, ackDelay time.Duration, now time.Time) b
 		// QuicTime::Delta rounds each operand of the smoothed RTT sum.
 		r.meanDeviation = microseconds(int64(
 			float32(rttOneMinusBeta*float32(r.meanDeviation.Microseconds())) +
-				float32(rttBeta*float32((r.smoothed-rttSample).Abs().Microseconds()))))
-		r.smoothed = scaleDelta(r.smoothed, float64(rttOneMinusAlpha)) +
+				float32(rttBeta*float32((r.smoothedRTT-rttSample).Abs().Microseconds()))))
+		r.smoothedRTT = scaleDelta(r.smoothedRTT, float64(rttOneMinusAlpha)) +
 			scaleDelta(rttSample, float64(rttAlpha))
 	}
 	return true
 }
 
 func (r *rttStats) smoothedOrInitialRTT() time.Duration {
-	if r.smoothed == 0 {
-		return r.initial
+	if r.smoothedRTT == 0 {
+		return r.initialRTT
 	}
-	return r.smoothed
+	return r.smoothedRTT
 }
 
 func (r *rttStats) setInitialRTT(initialRTT time.Duration) {
 	if initialRTT.Microseconds() <= 0 {
 		return
 	}
-	r.initial = initialRTT.Truncate(time.Microsecond)
+	r.initialRTT = initialRTT.Truncate(time.Microsecond)
 }

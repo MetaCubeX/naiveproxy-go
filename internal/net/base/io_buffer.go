@@ -4,6 +4,8 @@
 
 package base
 
+import chromium "github.com/metacubex/naiveproxy-go/internal/base"
+
 // DrainableIOBuffer borrows a prefix of an IOBuffer for a sequence of
 // partial writes. The Go slice length is the constructor's size argument.
 // Keeping the original view lets SetOffset rewind the buffer as well.
@@ -31,13 +33,9 @@ func (b *DrainableIOBuffer) BytesRemaining() int { return len(b.Data()) }
 func (b *DrainableIOBuffer) BytesConsumed() int { return b.used }
 
 func (b *DrainableIOBuffer) SetOffset(bytes int) {
-	if bytes < 0 {
-		panic("negative DrainableIOBuffer offset")
-	}
+	chromium.Check(bytes >= 0, "negative DrainableIOBuffer offset")
 	length := b.BytesRemaining() + b.used
-	if bytes > length {
-		panic("DrainableIOBuffer offset exceeds length")
-	}
+	chromium.Check(bytes <= length, "DrainableIOBuffer offset exceeds length")
 	b.used = bytes
 	// Data forms the new subspan from base and used on access.
 }
@@ -53,9 +51,7 @@ func (b *GrowableIOBuffer) Capacity() int { return len(b.realData) }
 func (b *GrowableIOBuffer) Offset() int   { return b.offset }
 
 func (b *GrowableIOBuffer) SetCapacity(capacity int) {
-	if capacity < 0 {
-		panic("negative GrowableIOBuffer capacity")
-	}
+	chromium.Check(capacity >= 0, "negative GrowableIOBuffer capacity")
 	// Like vector::resize, preserve the prefix and zero any new bytes,
 	// including when a previous shrink left room in the allocation.
 	if capacity > len(b.realData) {
@@ -70,9 +66,8 @@ func (b *GrowableIOBuffer) SetCapacity(capacity int) {
 }
 
 func (b *GrowableIOBuffer) SetOffset(offset int) {
-	if offset < 0 || offset > b.Capacity() {
-		panic("invalid GrowableIOBuffer offset")
-	}
+	chromium.Check(offset >= 0, "invalid GrowableIOBuffer offset")
+	chromium.Check(offset <= b.Capacity(), "invalid GrowableIOBuffer offset")
 	b.offset = offset
 }
 

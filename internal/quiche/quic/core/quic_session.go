@@ -1,10 +1,11 @@
 // Copyright (c) 2012 The Chromium Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license in licenses/quiche.txt.
-// Go translation of quiche/quic/core/quic_session.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of quiche/quic/core/quic_session.{h,cc} in NaiveProxy v154.0.8037.49-5.
 
 package core
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"net"
@@ -18,8 +19,8 @@ import (
 
 // Session is a QUICHE client session bound to one connected datagram
 // transport. The host supplies any replacement path and resolves its peer.
-// Protocol state and TLS callbacks are serialized under mu. Network I/O
-// and waits for flow-control credit take place outside the lock.
+// The client network sequence owns the session, its streams and all TLS
+// callbacks. Only LocalAddr, RemoteAddr and Done can be queried off it.
 type Session struct {
 	numDrainingStreams int
 	quicConnection
@@ -33,7 +34,7 @@ type Session struct {
 	controlFrameManager               controlFrameManager
 	isConfigured                      bool
 	wasZeroRTTRejected                bool
-	livenessTesting                   bool
+	livenessTestingInProgress         bool
 	numOutgoingDrainingStreams        int
 	locallyClosedStreamsHighestOffset map[uint32]uint64
 	pendingStreamMap                  quicheLinkedHashMap[uint32, *pendingStream]
@@ -49,7 +50,7 @@ type Session struct {
 	sessionKey                  quic.SessionKey
 	reader                      *chromiumPacketReader
 	migration                   *clientMigration
-	streamRequests              []StreamRequest
+	streamRequests              list.List // StreamRequestQueue
 	numTotalStreams             uint
 	goingAway                   bool
 	handlesClosed               bool
@@ -59,13 +60,33 @@ type Session struct {
 	poolActive                  bool
 
 	// Go datagram transport and completion notifications.
-	mu            sync.Mutex
+	localAddrMu   sync.Mutex // LocalAddr may race with port migration.
 	local, remote net.Addr
 	cancel        context.CancelFunc
 	closeWatchdog *time.Timer
 	done          chan struct{}
 	onClosed      func()
 	events        atomic.Pointer[sessionIO]
+}
+
+// Standalone TLS exchanges have no transport session. They use the same
+// single version as a new proxy connection.
+func (s *Session) version() parsedQuicVersion {
+	if s == nil {
+		return supportedQuicVersionForProxying
+	}
+	return s.framer.version
+}
+
+func (s *Session) supportedVersions() []parsedQuicVersion {
+	if s == nil {
+		return []parsedQuicVersion{supportedQuicVersionForProxying}
+	}
+	return s.framer.supportedVersions[:]
+}
+
+func (s *Session) getALPNsToOffer() []string {
+	return []string{alpnForVersion(s.version())}
 }
 
 const expectedUnidirectionalStaticStreams = 3
@@ -91,11 +112,11 @@ func (s *Session) constructSession(config *quicConfig, numExpectedUnidirectional
 func (s *Session) Initialize(application ClientApplication) error {
 	s.application = application
 	s.visitor = s
-	s.alarms = newAlarmMultiplexer(s.alarmFactory, s.onAlarm)
-	s.sent.unacked.setSessionNotifier(s)
+	s.alarms = newAlarmMultiplexer(&s.quicConnection, s.alarmFactory, s.onAlarm)
+	s.sentPacketManager.unackedPackets.setSessionNotifier(s)
 	s.framer.dataProducer = s
 	// The quic_preallocate_unacked_packets flag defaults to zero.
-	s.sent.unacked.packets.Reserve(defaultUnackedPacketsInitialCapacity)
+	s.sentPacketManager.unackedPackets.packets.Reserve(defaultUnackedPacketsInitialCapacity)
 	if err := s.setFromConfig(s.config()); err != nil {
 		return err
 	}
@@ -105,7 +126,7 @@ func (s *Session) Initialize(application ClientApplication) error {
 
 // onConnectionClosed follows QuicSession::OnConnectionClosed after the
 // final packet has been serialized. A caller may keep any Stream handle
-// alive after Done, so release the transport queues while still under mu.
+// alive after Done, so release the transport queues before notifying the owner.
 func (s *Session) onConnectionClosed() {
 	s.performActionOnNonStaticStreams(func(st *Stream) bool {
 		st.onConnectionClosed()
@@ -160,7 +181,7 @@ func (s *Session) canOpenNextOutgoingBidirectionalStream() bool {
 	if s.err != nil {
 		return false
 	}
-	if s.livenessTesting {
+	if s.livenessTestingInProgress {
 		return false
 	}
 	if !s.ietfStreamIDManager.canOpenNextOutgoingBidirectionalStream() {
@@ -171,7 +192,7 @@ func (s *Session) canOpenNextOutgoingBidirectionalStream() bool {
 		return false
 	}
 	if s.maybeTestLiveness(time.Now()) {
-		s.livenessTesting = true
+		s.livenessTestingInProgress = true
 		return false
 	}
 	return s.err == nil
@@ -204,7 +225,7 @@ func (s *Session) maybeProcessPendingStream(pending *pendingStream) error {
 	}
 	if stream != nil {
 		if stream.pendingDuration != 0 {
-			s.numTotalPendingStreams++
+			s.stats.numTotalPendingStreams++
 		}
 		s.pendingStreamMap.erase(streamID)
 		return stream.onStreamCreatedFromPendingStream()
@@ -222,23 +243,18 @@ func (s *Session) onStreamFrame(frame quicFrame, now time.Time) error {
 	}
 	if s.shouldProcessFrameByPendingStream(fStream, streamID) {
 		pending, err := s.pendingStreamOnStreamFrame(frame, now)
-		if err != nil {
-			return err
-		}
 		if pending != nil && s.cryptoStream.encryptionEstablished {
-			return s.maybeProcessPendingStream(pending)
+			err = s.maybeProcessPendingStream(pending)
 		}
-		return nil
-	}
-	stream, err := s.getOrCreateStream(streamID, frame.typ)
-	if err != nil {
 		return err
 	}
+	stream, err := s.getOrCreateStream(streamID, frame.typ)
 	if stream == nil {
-		if frame.fin {
-			return s.onFinalByteOffsetReceived(streamID, frame.offset+uint64(len(frame.data)), now)
+		if frame.fin && err == nil {
+			finalByteOffset := frame.offset + uint64(len(frame.data))
+			err = s.onFinalByteOffsetReceived(streamID, finalByteOffset, now)
 		}
-		return nil
+		return err
 	}
 	return stream.onStreamFrame(frame)
 }
@@ -249,8 +265,8 @@ func (s *Session) onCryptoFrame(frame quicFrame) error {
 
 func (s *Session) onPacketDecrypted(_ encryptionLevel) {
 	// QuicCryptoClientStream::OnPacketDecrypted is a no-op.
-	if s.livenessTesting {
-		s.livenessTesting = false
+	if s.livenessTestingInProgress {
+		s.livenessTestingInProgress = false
 		s.probePending = false
 		s.onCanCreateNewOutgoingStream(false)
 	}
@@ -270,13 +286,13 @@ func (s *Session) onStopSendingFrame(frame quicFrame) error {
 	}
 	// quic_deliver_stop_sending_to_zombie_streams is enabled.
 	if stream := s.streamMap[streamID]; stream != nil {
-		return stream.onStopSending(frame.resetStreamError())
+		return stream.dispatchStopSending(frame.resetStreamError())
 	}
 	stream, err := s.getOrCreateStream(streamID, frame.typ)
 	if err != nil || stream == nil {
 		return err
 	}
-	return stream.onStopSending(frame.resetStreamError())
+	return stream.dispatchStopSending(frame.resetStreamError())
 }
 
 func (s *Session) pendingStreamOnRSTStream(frame quicFrame, now time.Time) error {
@@ -313,14 +329,12 @@ func (s *Session) onRSTStream(frame quicFrame, now time.Time) error {
 	if stream == nil {
 		return s.handleRSTOnValidNonexistentStream(frame, now)
 	}
-	return stream.onStreamReset(frame)
+	return stream.dispatchStreamReset(frame)
 }
 
 // OneRTTKeysAvailable reports the TLS state even when the handshake
 // callback opens a stream before returning to the session.
 func (s *Session) OneRTTKeysAvailable() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.cryptoStream.oneRTTKeysAvailable()
 }
 
@@ -403,15 +417,15 @@ func (s *Session) onCanWrite(flusher *scopedPacketFlusher) {
 		return
 	}
 	if s.controlFrameManager.willingToWrite() {
-		p := flusher.applicationPacket(notRetransmission)
-		if p == nil {
+		if flusher.applicationPacket() == nil {
 			return
 		}
 		bundled := s.flusher.beforeControl != 0 && s.flusher.depth == 0
-		if bundled && !s.flusher.flushDirectWrites(p) {
+		if bundled && !s.flushDirectWrites() {
 			return
 		}
-		if !s.controlFrameManager.onCanWrite(p) || bundled {
+		s.controlFrameManager.onCanWrite()
+		if s.err != nil || s.controlFrameManager.hasBufferedFrames() || bundled {
 			return
 		}
 	}
@@ -421,8 +435,7 @@ func (s *Session) onCanWrite(flusher *scopedPacketFlusher) {
 	if !hasStreamWrites {
 		return
 	}
-	p := flusher.applicationPacket(notRetransmission)
-	if p == nil || !s.resumeStreamWrites(p) {
+	if flusher.applicationPacket() == nil || !s.resumeStreamWrites() {
 		return
 	}
 	for i := 0; i < numWrites; i++ {
@@ -441,7 +454,7 @@ func (s *Session) onCanWrite(flusher *scopedPacketFlusher) {
 		}
 		if stream != nil && !stream.flowController.isBlocked() {
 			s.flusher.active = streamWrite{stream: stream, end: stream.sendBuffer.streamOffset, fin: stream.finBuffered}
-			if !s.resumeBlockedStream(p) {
+			if !s.resumeBlockedStream() {
 				return
 			}
 		}
@@ -483,14 +496,14 @@ func (s *Session) hasPendingHandshake() bool {
 	return s.cryptoStream.hasPendingCryptoRetransmission() || s.cryptoStream.hasBufferedCryptoFrames()
 }
 
-func (s *Session) writevData(p *packetBuilder, stream *Stream, writeLength, offset uint64, fin bool, typ transmissionType, fast *bool) (uint64, bool) {
+func (s *Session) writevData(id uint32, writeLength, offset uint64, fin bool, typ transmissionType, fast *bool) (uint64, bool) {
 	if !s.cryptoStream.encryptionEstablished {
 		return 0, false
 	}
-	p.setTransmissionType(typ)
-	bytesConsumed, finConsumed := s.sendStreamData(p, stream.id, writeLength, offset, fin, fast)
+	s.packetCreator.setTransmissionType(typ)
+	bytesConsumed, finConsumed := s.sendStreamData(id, writeLength, offset, fin, fast)
 	if typ == notRetransmission {
-		s.writeBlockedStreams.updateBytesForStream(stream.id, uint(bytesConsumed))
+		s.writeBlockedStreams.updateBytesForStream(id, uint(bytesConsumed))
 	}
 	return bytesConsumed, finConsumed
 }
@@ -503,48 +516,29 @@ func (s *Session) sendCryptoData(flusher *scopedPacketFlusher, level encryptionL
 	if flusher == nil {
 		return 0, 0
 	}
+	s.packetCreator.setTransmissionType(typ)
 	defer s.scopedEncryptionLevelContext(level).restore()
-	p := flusher.packetAtLevel(level)
-	if p == nil {
-		return 0, 0
-	}
-	p.setTransmissionType(typ)
 	return s.quicConnection.sendCryptoData(flusher, level, writeLength, offset)
 }
 
-func (s *Session) onControlFrameManagerError(code quicErrorCode, details string) {
-	s.fail(newConnectionCloseFrame(code, 0, details, s.framer.currentFrameType), false)
+func (s *Session) onControlFrameManagerError(errorCode quicErrorCode, errorDetails string) {
+	s.fail(newConnectionCloseFrame(errorCode, 0, errorDetails, s.framer.currentFrameType), false)
 }
 
-func (s *Session) writeControlFrame(p *packetBuilder, frame quicFrame, typ transmissionType) bool {
+func (s *Session) writeControlFrame(frame quicFrame, typ transmissionType) bool {
 	if s.err != nil || !s.cryptoStream.encryptionEstablished {
 		return false
 	}
-	if p == nil {
-		// Without a live packet, preserve the order of nested QPACK writes
-		// for OnCanWrite. A live builder visits the decoder itself in
-		// ConsumeRetransmittableControlFrame.
-		inScope := s.creator.flusherAttached || s.flusher.depth != 0
-		livePacket := s.creator.flusherAttached && s.creator.packet.framer != nil
-		if inScope && !livePacket && typ == notRetransmission && s.application != nil {
-			s.bundleControlFrame()
-			if s.err != nil {
-				return false
-			}
-		}
-		// Bundling may have started a packet. Otherwise OnCanWrite
-		// will retry when the writer is ready.
-		if !s.creator.flusherAttached || s.creator.packet.framer == nil {
-			s.signal()
-			return false
-		}
-		p = &s.creator.packet
-	}
-	if p.encryptionLevel != s.framer.getEncryptionLevelToSendApplicationData() {
+	if !s.prepareControlPacket(typ) {
 		return false
 	}
-	p.setTransmissionType(typ)
-	return s.sendControlFrame(p, frame)
+	p := &s.packetCreator.packet
+	level := s.framer.getEncryptionLevelToSendApplicationData()
+	if p.encryptionLevel != level {
+		return false
+	}
+	s.packetCreator.setTransmissionType(typ)
+	return s.sendControlFrame(frame)
 }
 
 func (s *Session) maybeSendRSTStreamFrame(id uint32, code resetStreamError, bytesWritten uint64) {
@@ -835,7 +829,7 @@ func (s *Session) onSessionNewEncryptionKeyAvailable(level encryptionLevel, encr
 func (s *Session) onTLSHandshakeComplete() {
 	// The proxy does not advertise FTOE. SetFromConfig updated the
 	// connection timeouts when it processed the transport parameters.
-	s.handshakeCompletionTime = time.Now()
+	s.stats.handshakeCompletionTime = time.Now()
 }
 
 // CONNECT never queues DATAGRAM frames for retransmission.
@@ -859,7 +853,7 @@ func (s *Session) onFrameAcked(level encryptionLevel, frame frameRecord, ackDela
 	if stream != nil {
 		var newlyAckedLength uint64
 		newStreamDataAcked = stream.onStreamFrameAcked(frame.offset, frame.length, frame.fin, ackDelayTime, receiveTimestamp, &newlyAckedLength, isRetransmission)
-		s.sent.stats.applicationDataAcked += newlyAckedLength
+		s.stats.applicationDataAcked += newlyAckedLength
 		if !stream.hasPendingRetransmission() {
 			s.removeFromPendingRetransmission(stream)
 		}
@@ -896,15 +890,12 @@ func (s *Session) removeFromPendingRetransmission(stream *Stream) {
 }
 
 func (s *Session) retransmitFrames(level encryptionLevel, frames []frameRecord, typ transmissionType, now time.Time) (ok bool) {
-	var dst []byte
-	if s.writer != nil {
-		dst = s.writer.buffer[:]
-	} else if !s.creator.flusherAttached {
+	if s.writer == nil && !s.packetCreator.flusherAttached {
 		return false
 	}
-	flusher := s.scopedPacketFlusher(dst, now)
+	flusher := s.scopedPacketFlusher(nil, now)
 	defer func() {
-		if err := flusher.submit(s.writer); err != nil {
+		if err := flusher.submit(); err != nil {
 			s.fail(err, false)
 			ok = false
 		}
@@ -917,7 +908,7 @@ func (s *Session) retransmitFrames(level encryptionLevel, frames []frameRecord, 
 			continue
 		}
 		if frame.typ != fStream {
-			if !s.controlFrameManager.retransmitControlFrame(&flusher, frame.controlID, typ) {
+			if !s.controlFrameManager.retransmitControlFrame(frame, typ) {
 				return false
 			}
 			continue
@@ -981,40 +972,34 @@ func (s *Session) retransmitLostData(flusher *scopedPacketFlusher) bool {
 			return false
 		}
 	}
-	if !s.controlFrameManager.hasPendingRetransmission() && s.streamsWithPendingRetransmission.empty() {
-		return true
-	}
-	p := flusher.applicationPacket(lossRetransmission)
-	if p == nil {
-		return false
-	}
-
 	if s.controlFrameManager.hasPendingRetransmission() {
-		s.controlFrameManager.onCanWrite(p)
-		if s.err != nil || s.controlFrameManager.hasPendingRetransmission() {
+		s.controlFrameManager.onCanWrite()
+		if s.controlFrameManager.hasPendingRetransmission() {
 			return false
 		}
 	}
 	for !s.streamsWithPendingRetransmission.empty() {
-		if !s.canWriteStreamData(flusher.now) {
+		if !s.canWriteStreamData(flusher.now) || flusher.applicationPacket() == nil {
 			break
 		}
 		id := s.streamsWithPendingRetransmission.begin().key
 		stream := s.streamMap[id]
 		if stream != nil {
-			if stream.hasPendingRetransmission() && !stream.onCanWrite(p) {
-				return false
-			}
+			// A PTO may already have retransmitted the lost range.
+			ready := !stream.hasPendingRetransmission() || stream.onCanWrite()
 			if stream.hasPendingRetransmission() {
 				break
+			} else if !s.streamsWithPendingRetransmission.empty() && s.streamsWithPendingRetransmission.begin().key == id {
+				s.flusher.lossFast = false
+				s.streamsWithPendingRetransmission.popFront()
 			}
-			if head := s.streamsWithPendingRetransmission.begin(); head == nil || head.key != id {
-				// OnCanWrite may have closed this stream and erased the entry.
-				continue
+			if !ready {
+				return false
 			}
+		} else {
+			s.flusher.lossFast = false
+			s.streamsWithPendingRetransmission.popFront()
 		}
-		s.flusher.lossFast = false
-		s.streamsWithPendingRetransmission.popFront()
 	}
 	return s.streamsWithPendingRetransmission.empty()
 }
@@ -1039,7 +1024,7 @@ func (s *Session) getStreamsInfoForLogging(now time.Time) string {
 		if st.isStatic {
 			continue
 		}
-		fmt.Fprintf(&sample, "{%d:%s;%d,%d,%d,%d;%d,%d}", st.id, deltaDebuggingValue(now.Sub(st.creationTime)), st.sendBuffer.streamBytesWritten, flag(st.finSent), flag(st.hasBufferedData()), flag(st.finBuffered), st.streamBytesRead, flag(st.finReceived))
+		fmt.Fprintf(&sample, "{%d:%s;%d,%d,%d,%d;%d,%d}", st.id, deltaDebuggingValue(now.Sub(st.creationTime)), st.sendBuffer.streamBytesWritten, flag(st.finSent), flag(st.HasBufferedData()), flag(st.finBuffered), st.streamBytesRead, flag(st.finReceived))
 		left--
 		if left == 0 {
 			break

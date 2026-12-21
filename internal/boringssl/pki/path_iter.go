@@ -243,17 +243,21 @@ func (it *certIssuersIter) sortRemainingIssuers() {
 	}
 	remaining := it.issuers[it.curIssuer:]
 	sort.SliceStable(remaining, func(i, j int) bool {
-		a, b := remaining[i], remaining[j]
-		if a.trustAndKeyIDMatchOrdering != b.trustAndKeyIDMatchOrdering {
-			return a.trustAndKeyIDMatchOrdering < b.trustAndKeyIDMatchOrdering
+		issuer1, issuer2 := &remaining[i], &remaining[j]
+		// Reversing the remaining std::tie terms gives preference to
+		// self-issued certificates and later notBefore and notAfter dates.
+		if issuer1.trustAndKeyIDMatchOrdering != issuer2.trustAndKeyIDMatchOrdering {
+			return issuer1.trustAndKeyIDMatchOrdering < issuer2.trustAndKeyIDMatchOrdering
 		}
-		if selfA, selfB := isSelfIssued(a.cert), isSelfIssued(b.cert); selfA != selfB {
-			return selfA
+		issuer1SelfIssued := isSelfIssued(issuer1.cert)
+		issuer2SelfIssued := isSelfIssued(issuer2.cert)
+		if issuer1SelfIssued != issuer2SelfIssued {
+			return issuer1SelfIssued
 		}
-		if x, y := a.cert.TBS.ValidityNotBefore, b.cert.TBS.ValidityNotBefore; x != y {
-			return y.Less(x)
+		if issuer1.cert.TBS.ValidityNotBefore != issuer2.cert.TBS.ValidityNotBefore {
+			return issuer2.cert.TBS.ValidityNotBefore.Less(issuer1.cert.TBS.ValidityNotBefore)
 		}
-		return b.cert.TBS.ValidityNotAfter.Less(a.cert.TBS.ValidityNotAfter)
+		return issuer2.cert.TBS.ValidityNotAfter.Less(issuer1.cert.TBS.ValidityNotAfter)
 	})
 	it.issuersNeedSort = false
 }

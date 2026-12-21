@@ -190,20 +190,48 @@ func TestStreams(t *testing.T) {
 	}
 }
 
+func TestBitReaderRestoreAndUnload(t *testing.T) {
+	// The first byte has three consumed bits. The 48-bit fill also reads
+	// ahead, so unloading after a rollback must rewind within the same input.
+	input := pattern(fastInputSlack+5, 255)
+	const start = 3
+	var br bitReader
+	br.setInput(input, start)
+	if !br.warmup() {
+		t.Fatal("warmup")
+	}
+	br.dropBits(3)
+	br.fillBitWindow(16)
+	saved := br.saveState()
+	br.takeBits(24)
+	br.fillBitWindow16()
+	br.restoreState(saved)
+	if br.nextIn != start+7 || br.guardIn != br.nextIn || br.getAvailableBits() != 53 {
+		t.Fatalf("rollback next=%d guard=%d bits=%d", br.nextIn, br.guardIn, br.getAvailableBits())
+	}
+	br.unload()
+	if br.nextIn != start+1 || br.getAvailableBits() != 5 || br.val != uint64(input[start]>>3) {
+		t.Fatalf("unload next=%d bits=%d value=%x", br.nextIn, br.getAvailableBits(), br.val)
+	}
+	if !br.pullByte() || br.takeBits(13) != int(input[start]>>3)|int(input[start+1])<<5 {
+		t.Fatal("failed to reread prefetched byte")
+	}
+}
+
 func TestHuffmanTreeGroupResume(t *testing.T) {
 	// Two simple one-symbol trees. Split the input between the
 	// second tree's four-bit header and its eight-bit symbol.
 	d := CreateInstance()
 	group := &d.literalHgroup
 	group.init(256, 256, 2)
-	d.br.setInput([]byte{0x11, 0x14})
+	d.br.setInput([]byte{0x11, 0x14}, 0)
 	if r := d.huffmanTreeGroupDecode(group); r != needInput {
 		t.Fatalf("partial group returned %d", r)
 	}
 	if d.header.htreeIndex != 1 || d.header.next != len(group.htrees[0]) || group.htrees[1] != nil {
 		t.Fatalf("tree=%d offset=%d", d.header.htreeIndex, d.header.next)
 	}
-	d.br.setInput([]byte{'B'})
+	d.br.setInput([]byte{'B'}, 0)
 	if r := d.huffmanTreeGroupDecode(group); r != success {
 		t.Fatalf("resumed group returned %d", r)
 	}

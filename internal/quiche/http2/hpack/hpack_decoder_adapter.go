@@ -4,7 +4,10 @@
 
 package hpack
 
-import "github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
+import (
+	"github.com/metacubex/naiveproxy-go/internal/base"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
+)
 
 const maxDecodeBufferSizeBytes = 32 * 1024
 
@@ -107,9 +110,7 @@ type listenerAdapter struct {
 func newListenerAdapter() listenerAdapter { return listenerAdapter{handler: noOpHeadersHandler{}} }
 
 func (l *listenerAdapter) setHandler(handler HeadersHandler) {
-	if handler == nil {
-		panic("nil HPACK headers handler")
-	}
+	base.Check(handler != nil, "nil HPACK headers handler")
 	l.handler = handler
 }
 

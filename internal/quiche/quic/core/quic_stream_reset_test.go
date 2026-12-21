@@ -52,7 +52,7 @@ func TestResetStreamErrorRepresentations(t *testing.T) {
 	st = s.createStream(0)
 	const unknown = uint64(1)<<57 | 7
 	peer := peerPacket(t, s, 1, quicFrame{typ: fStopSending, id: st.id, value: unknown})
-	if err := s.processUDPPacket(peer, s.start, s.start); err != nil {
+	if err := s.processUDPPacket(peer, s.stats.start, s.stats.start); err != nil {
 		t.Fatal(err)
 	}
 	if st.streamError.internal != rStreamUnknownApplicationErrorCode || st.streamError.ietfApplicationCode != unknown {
@@ -71,14 +71,14 @@ func TestResetFlushesPendingStreamPacket(t *testing.T) {
 		if err := st.WriteOrBufferData([]byte("pending"), false); err != nil {
 			t.Fatal(err)
 		}
-		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 		s.onCanWrite(&f)
-		if !s.creator.hasPendingStreamFramesOfStream(st.id) {
+		if !s.packetCreator.hasPendingStreamFramesOfStream(st.id) {
 			t.Fatal("missing pending stream packet")
 		}
 		st.CancelWrite(code)
 		noError := code == 0x100
-		if s.creator.hasPendingStreamFramesOfStream(st.id) != noError || st.isWaitingForAcks() != noError {
+		if s.packetCreator.hasPendingStreamFramesOfStream(st.id) != noError || st.isWaitingForAcks() != noError {
 			t.Fatal("reset flush policy", code, s.err, st.isWaitingForAcks())
 		}
 		wire, err := f.flush()
@@ -105,7 +105,7 @@ func TestResetFlushesPendingStreamPacket(t *testing.T) {
 		if !st.hasPendingRetransmission() {
 			t.Fatal("late loss ignored", code)
 		}
-		if !s.onFrameAcked(application, frame, 0, time.Time{}, false) || st.isWaitingForAcks() || st.hasPendingRetransmission() || s.sent.stats.applicationDataAcked != 7 {
+		if !s.onFrameAcked(application, frame, 0, time.Time{}, false) || st.isWaitingForAcks() || st.hasPendingRetransmission() || s.stats.applicationDataAcked != 7 {
 			t.Fatal("reset dropped late ACK", code, s.err)
 		}
 		st.CancelRead(code)
@@ -131,7 +131,7 @@ func TestClosedStreamCleanupAfterFinalAck(t *testing.T) {
 		t.Fatal("unacknowledged FIN on the closed stream list")
 	}
 	s.streamsWithPendingRetransmission.insert(0, true)
-	if !s.onFrameAcked(application, frameRecord{typ: fStream, id: 0, fin: true}, 0, s.start, false) {
+	if !s.onFrameAcked(application, frameRecord{typ: fStream, id: 0, fin: true}, 0, s.stats.start, false) {
 		t.Fatal("missing FIN acknowledgement")
 	}
 	if s.streamMap[0] != nil || !s.streamsWithPendingRetransmission.empty() || len(s.closedStreams) != 1 || s.numZombieStreams != 0 ||
@@ -178,7 +178,7 @@ func TestSessionCloseVisitsNonStaticAndZombieStreams(t *testing.T) {
 func TestPendingStreamPromotionPreservesReceiveState(t *testing.T) {
 	s := activeTestSession(t)
 	pending := newPendingStream(3, s)
-	pending.creationTime = s.start.Add(-time.Millisecond)
+	pending.creationTime = s.stats.start.Add(-time.Millisecond)
 	if err := pending.onStreamFrame(quicFrame{typ: fStream, id: 3, dataLength: 3, data: []byte("abc"), fin: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -202,11 +202,9 @@ func TestStreamResetDispatch(t *testing.T) {
 	st := s.createStream(0)
 	var resets, closed int
 	s.application = &bundleApplication{reset: func(stream *Stream) {
-		if !s.mu.TryLock() {
-			t.Error("decoder callback holds transport lock")
-			return
+		if stream.ReadState().Reset != (resets > 0) {
+			t.Error("wrong reset state during decoder callback")
 		}
-		defer s.mu.Unlock()
 		if stream != st || st.rstReceived != (resets > 0) || st.flowController.highestReceivedByteOffset != 0 {
 			t.Error("base stream ran before decoder")
 		}
@@ -227,9 +225,7 @@ func TestStreamResetDispatch(t *testing.T) {
 	st = s.createStream(4)
 	resets = 0
 	rst.id, rst.offset = st.id, st.flowController.receiveWindowOffset+1
-	s.mu.Lock()
-	err := s.onRSTStream(rst, s.start)
-	s.mu.Unlock()
+	err := s.onRSTStream(rst, s.stats.start)
 	if e, ok := err.(*ConnectionError); !ok || e.internal != qFlowControlReceivedTooMuchData || resets != 1 || st.readSideClosed {
 		t.Fatalf("invalid final offset: resets %d, err %v", resets, err)
 	}

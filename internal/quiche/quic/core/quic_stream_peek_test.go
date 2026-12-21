@@ -14,7 +14,9 @@ func peekTestMessage(t *testing.T, st *Stream, n int) []byte {
 	t.Helper()
 	var got []byte
 	for len(got) < n {
-		data, err := st.PeekRegion(uint64(len(got)))
+		var data []byte
+		var err error
+		st.session.onTestSequence(func() { data, err = st.PeekRegion(uint64(len(got))) })
 		if err != nil || len(data) == 0 {
 			t.Fatalf("peek at offset %d: %v", len(got), err)
 		}
@@ -158,9 +160,7 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 	v := &pendingStreamVisitor{}
 	s.application = v
 	onStreamFrame := func(offset uint64, data []byte) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.onStreamFrame(quicFrame{typ: fStream, id: 3, offset: offset, dataLength: uint16(len(data)), data: data}, s.start)
+		return s.onStreamFrame(quicFrame{typ: fStream, id: 3, offset: offset, dataLength: uint16(len(data)), data: data}, s.stats.start)
 	}
 
 	payload := make([]byte, blockSizeBytes+33)
@@ -248,10 +248,10 @@ func TestDetachHandleKeepsTransport(t *testing.T) {
 	if st.rstSent || st.stopSendingSent || s.controlFrameManager.controlFrames.Size() != 0 {
 		t.Fatal("GOAWAY reset transport")
 	}
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	defer f.clear()
 	s.onCanWrite(&f)
-	if len(f.current.frames) != 1 || writtenStreamData(t, s, f.current.frames[0]) != "before" || !st.isWaitingForAcks() {
+	if len(f.current.queuedFrames) != 1 || writtenStreamData(t, s, f.current.queuedFrames[0]) != "before" || !st.isWaitingForAcks() {
 		t.Fatal("buffered data discarded")
 	}
 	st.onStreamFrameAcked(0, 6, false, 0, time.Time{}, new(uint64), false)
@@ -279,12 +279,12 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			buf := make([]byte, maxOutgoingPacketSize)
-			if wire, err := s.quicConnection.onCanWrite(buf, s.start); err != nil || len(wire) == 0 || !st.finSent {
+			if wire, err := s.quicConnection.onCanWrite(buf, s.stats.start); err != nil || len(wire) == 0 || !st.finSent {
 				t.Fatal("missing local FIN", err)
 			}
 			ack := func() {
 				t.Helper()
-				if err := s.onAckFrame(application, 1, &ackFrame{largestAcked: 1, packets: packetNumberQueue{{1, 2}}}, s.start, s.start); err != nil {
+				if err := s.onAckFrame(application, 1, &ackFrame{largestAcked: 1, packets: packetNumberQueue{{1, 2}}}, s.stats.start, s.stats.start); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -329,7 +329,7 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 				t.Fatal("EOF generated RESET_STREAM")
 			}
 			if tt.peerReset {
-				if err := s.processFrame(application, quicFrame{typ: fRSTStream, id: st.id, offset: end, value: 0x10d}, s.start); err != nil {
+				if err := s.processFrame(application, quicFrame{typ: fRSTStream, id: st.id, offset: end, value: 0x10d}, s.stats.start); err != nil {
 					t.Fatal(err)
 				}
 				if !st.ReadState().Reset {
@@ -404,18 +404,14 @@ func TestProxyHandleResetThenStopSending(t *testing.T) {
 		closed = st.WriteSideClosed() && st.WriteErr() != nil
 		return nil
 	}, nil)
-	s.mu.Lock()
-	err := s.onRSTStream(quicFrame{typ: fRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.start)
-	s.mu.Unlock()
+	err := s.onRSTStream(quicFrame{typ: fRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.stats.start)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if callbacks != 1 || closed || st.writeSideClosed || !st.readSideClosed || st.rstSent || st.stopSendingSent {
 		t.Fatal("RESET_STREAM must only close the read side", callbacks, closed)
 	}
-	s.mu.Lock()
 	err = s.onStopSendingFrame(quicFrame{typ: fStopSending, id: st.id, resetCode: rStreamCancelled, value: 0x10c})
-	s.mu.Unlock()
 	if err != nil || callbacks != 2 || !closed || !st.writeSideClosed || !st.rstSent || st.stopSendingSent {
 		t.Fatal("STOP_SENDING must complete the close callback", err, callbacks, closed)
 	}

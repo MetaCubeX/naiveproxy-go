@@ -4,20 +4,16 @@
 
 package zstd
 
-// An offset may refer to the prefix in the current output buffer, the tail
-// from a previous wrap, or a match spanning the boundary between them.
-type sequenceOutput struct {
-	dctx       *DStream
-	buf        []byte
-	start, pos int
-	litPtr     []byte // Remainder up to litEnd or litBufferEnd for this pass.
-}
+// ZSTD_decompressSequences_bodySplitLitBuffer. While the literals are
+// split, litPtr is an offset in dst so that the two positions can be
+// compared directly. Crossing the split rebases it in litExtraBuffer.
+func (dctx *DStream) decompressSequencesSplitLitBuffer(dst []byte, ostart int, seqStart []byte, nbSeq int) int {
+	oend := len(dst)
+	op := ostart
+	litPtr := ostart + dctx.litBufferStart
+	litBufferEnd := dst[:litPtr+len(dctx.litPtr)]
+	history := dctx.history
 
-// ZSTD_decompressSequences_bodySplitLitBuffer
-func (o *sequenceOutput) decompressSequencesSplitLitBuffer(seqStart []byte, nbSeq int) int {
-	dctx := o.dctx
-	o.litPtr = dctx.litPtr
-	litBufferEnd := o.start + dctx.litBufferStart + len(dctx.litBuffer)
 	if nbSeq != 0 {
 		var seqState sequenceState
 		dctx.fseEntropy = true
@@ -34,44 +30,44 @@ func (o *sequenceOutput) decompressSequencesSplitLitBuffer(seqStart []byte, nbSe
 		var seq sequence
 		for ; nbSeq != 0; nbSeq-- {
 			seq = seqState.decodeSequence(nbSeq == 1)
-			if seq.litLength > len(o.litPtr) {
+			if seq.litLength > len(litBufferEnd)-litPtr {
 				break
 			}
-			litPtr := litBufferEnd - len(o.litPtr)
-			oneSeqSize := o.execSequenceSplitLitBuffer(litPtr+seq.litLength-wildCopyOverlength, seq)
+			oneSeqSize := execSequenceSplitLitBuffer(dst, op, litPtr+seq.litLength-wildCopyOverlength, seq, &litPtr, litBufferEnd, history)
 			if oneSeqSize < 0 {
 				return oneSeqSize
 			}
-			o.pos += oneSeqSize
+			op += oneSeqSize
 		}
 
 		if nbSeq > 0 {
-			leftoverLit := len(o.litPtr)
+			leftoverLit := len(litBufferEnd) - litPtr
 			if leftoverLit != 0 {
-				if leftoverLit > len(o.buf)-o.pos {
+				if leftoverLit > oend-op {
 					return errDstSizeTooSmall
 				}
-				safeCopyDstBeforeSrc(o.buf, o.pos, litBufferEnd-leftoverLit, leftoverLit)
+				safeCopyDstBeforeSrc(dst, op, litPtr, leftoverLit)
 				seq.litLength -= leftoverLit
-				o.pos += leftoverLit
+				op += leftoverLit
 			}
-			o.litPtr = dctx.litExtraBuffer[:litBufferExtraSize]
+			litPtr = 0
+			litBufferEnd = dctx.litExtraBuffer[:litBufferExtraSize]
 			dctx.litBufferLocation = notInDst
-			oneSeqSize := o.execSequence(seq)
+			oneSeqSize := execSequence(dst, op, seq, &litPtr, litBufferEnd, history)
 			if oneSeqSize < 0 {
 				return oneSeqSize
 			}
-			o.pos += oneSeqSize
+			op += oneSeqSize
 			nbSeq--
 
 			if nbSeq > 0 {
 				for ; nbSeq != 0; nbSeq-- {
 					seq := seqState.decodeSequence(nbSeq == 1)
-					oneSeqSize := o.execSequence(seq)
+					oneSeqSize := execSequence(dst, op, seq, &litPtr, litBufferEnd, history)
 					if oneSeqSize < 0 {
 						return oneSeqSize
 					}
-					o.pos += oneSeqSize
+					op += oneSeqSize
 				}
 			}
 		}
@@ -87,31 +83,36 @@ func (o *sequenceOutput) decompressSequencesSplitLitBuffer(seqStart []byte, nbSe
 	}
 
 	if dctx.litBufferLocation == split {
-		lastLLSize := len(o.litPtr)
-		if lastLLSize > len(o.buf)-o.pos {
+		lastLLSize := len(litBufferEnd) - litPtr
+		if lastLLSize > oend-op {
 			return errDstSizeTooSmall
 		}
-		copy(o.buf[o.pos:], o.litPtr)
-		o.pos += lastLLSize
-		o.litPtr = dctx.litExtraBuffer[:litBufferExtraSize]
+		copy(dst[op:oend], litBufferEnd[litPtr:])
+		op += lastLLSize
+		litPtr = 0
+		litBufferEnd = dctx.litExtraBuffer[:litBufferExtraSize]
 		dctx.litBufferLocation = notInDst
 	}
-	lastLLSize := len(o.litPtr)
-	if lastLLSize > len(o.buf)-o.pos {
+	lastLLSize := len(litBufferEnd) - litPtr
+	if lastLLSize > oend-op {
 		return errDstSizeTooSmall
 	}
-	copy(o.buf[o.pos:], o.litPtr)
-	o.pos += lastLLSize
-	return o.pos - o.start
+	copy(dst[op:oend], litBufferEnd[litPtr:])
+	op += lastLLSize
+	return op - ostart
 }
 
 // ZSTD_decompressSequences_body
-func (o *sequenceOutput) decompressSequences(seqStart []byte, nbSeq int) int {
-	dctx := o.dctx
+func (dctx *DStream) decompressSequences(dst []byte, ostart int, seqStart []byte, nbSeq int) int {
+	oend := len(dst)
 	if dctx.litBufferLocation != notInDst {
-		o.buf = o.buf[:o.start+dctx.litBufferStart]
+		oend = ostart + dctx.litBufferStart
 	}
-	o.litPtr = dctx.litPtr[:dctx.litSize]
+	op := ostart
+	litPtr := 0
+	litEnd := dctx.litPtr[:dctx.litSize]
+	history := dctx.history
+
 	if nbSeq != 0 {
 		var seqState sequenceState
 		dctx.fseEntropy = true
@@ -127,11 +128,11 @@ func (o *sequenceOutput) decompressSequences(seqStart []byte, nbSeq int) int {
 
 		for ; nbSeq != 0; nbSeq-- {
 			seq := seqState.decodeSequence(nbSeq == 1)
-			oneSeqSize := o.execSequence(seq)
+			oneSeqSize := execSequence(dst[:oend], op, seq, &litPtr, litEnd, history)
 			if oneSeqSize < 0 {
 				return oneSeqSize
 			}
-			o.pos += oneSeqSize
+			op += oneSeqSize
 		}
 		if !seqState.dStream.end() {
 			return errCorruption
@@ -140,24 +141,31 @@ func (o *sequenceOutput) decompressSequences(seqStart []byte, nbSeq int) int {
 			dctx.entropy.rep[i] = uint32(seqState.prevOffset[i])
 		}
 	}
-	lastLLSize := len(o.litPtr)
-	if lastLLSize > len(o.buf)-o.pos {
+	lastLLSize := len(litEnd) - litPtr
+	if lastLLSize > oend-op {
 		return errDstSizeTooSmall
 	}
-	copy(o.buf[o.pos:], o.litPtr)
-	o.pos += lastLLSize
-	return o.pos - o.start
+	copy(dst[op:oend], litEnd[litPtr:])
+	op += lastLLSize
+	return op - ostart
 }
 
 // ZSTD_decompressSequencesLong_body keeps eight decoded sequences ahead
 // of execution. The PREFETCH_L1 hints have no portable Go equivalent.
-func (o *sequenceOutput) decompressSequencesLong(seqStart []byte, nbSeq int) int {
-	dctx := o.dctx
+func (dctx *DStream) decompressSequencesLong(dst []byte, ostart int, seqStart []byte, nbSeq int) int {
+	oend := len(dst)
 	if dctx.litBufferLocation == inDst {
-		o.buf = o.buf[:o.start+dctx.litBufferStart]
+		oend = ostart + dctx.litBufferStart
 	}
-	o.litPtr = dctx.litPtr
-	litBufferEnd := o.start + dctx.litBufferStart + len(dctx.litBuffer)
+	op := ostart
+	litPtr := 0
+	litBufferEnd := dctx.litPtr
+	if dctx.litBufferLocation == split {
+		litPtr = ostart + dctx.litBufferStart
+		litBufferEnd = dst[:litPtr+len(dctx.litPtr)]
+	}
+	history := dctx.history
+
 	if nbSeq != 0 {
 		const storedSeqs = 8
 		const storedSeqsMask = storedSeqs - 1
@@ -182,38 +190,40 @@ func (o *sequenceOutput) decompressSequencesLong(seqStart []byte, nbSeq int) int
 		}
 		for ; seqNb < nbSeq; seqNb++ {
 			next := seqState.decodeSequence(seqNb == nbSeq-1)
-			seq := sequences[(seqNb-advancedSeqs)&storedSeqsMask]
-			if dctx.litBufferLocation == split && seq.litLength > len(o.litPtr) {
-				leftoverLit := len(o.litPtr)
+			// Consume the old slot before storing the next sequence. Crossing
+			// the split adjusts this slot's remaining literal count in place.
+			seq := &sequences[(seqNb-advancedSeqs)&storedSeqsMask]
+			if dctx.litBufferLocation == split && seq.litLength > len(litBufferEnd)-litPtr {
+				leftoverLit := len(litBufferEnd) - litPtr
 				if leftoverLit != 0 {
-					if leftoverLit > len(o.buf)-o.pos {
+					if leftoverLit > oend-op {
 						return errDstSizeTooSmall
 					}
-					safeCopyDstBeforeSrc(o.buf, o.pos, litBufferEnd-leftoverLit, leftoverLit)
+					safeCopyDstBeforeSrc(dst, op, litPtr, leftoverLit)
 					seq.litLength -= leftoverLit
-					o.pos += leftoverLit
+					op += leftoverLit
 				}
-				o.litPtr = dctx.litExtraBuffer[:litBufferExtraSize]
+				litPtr = 0
+				litBufferEnd = dctx.litExtraBuffer[:litBufferExtraSize]
 				dctx.litBufferLocation = notInDst
-				oneSeqSize := o.execSequence(seq)
+				oneSeqSize := execSequence(dst[:oend], op, *seq, &litPtr, litBufferEnd, history)
 				if oneSeqSize < 0 {
 					return oneSeqSize
 				}
 				sequences[seqNb&storedSeqsMask] = next
-				o.pos += oneSeqSize
+				op += oneSeqSize
 			} else {
 				var oneSeqSize int
 				if dctx.litBufferLocation == split {
-					litPtr := litBufferEnd - len(o.litPtr)
-					oneSeqSize = o.execSequenceSplitLitBuffer(litPtr+seq.litLength-wildCopyOverlength, seq)
+					oneSeqSize = execSequenceSplitLitBuffer(dst, op, litPtr+seq.litLength-wildCopyOverlength, *seq, &litPtr, litBufferEnd, history)
 				} else {
-					oneSeqSize = o.execSequence(seq)
+					oneSeqSize = execSequence(dst[:oend], op, *seq, &litPtr, litBufferEnd, history)
 				}
 				if oneSeqSize < 0 {
 					return oneSeqSize
 				}
 				sequences[seqNb&storedSeqsMask] = next
-				o.pos += oneSeqSize
+				op += oneSeqSize
 			}
 		}
 		if !seqState.dStream.end() {
@@ -221,36 +231,36 @@ func (o *sequenceOutput) decompressSequencesLong(seqStart []byte, nbSeq int) int
 		}
 		seqNb -= seqAdvance
 		for ; seqNb < nbSeq; seqNb++ {
-			seq := sequences[seqNb&storedSeqsMask]
-			if dctx.litBufferLocation == split && seq.litLength > len(o.litPtr) {
-				leftoverLit := len(o.litPtr)
+			seq := &sequences[seqNb&storedSeqsMask]
+			if dctx.litBufferLocation == split && seq.litLength > len(litBufferEnd)-litPtr {
+				leftoverLit := len(litBufferEnd) - litPtr
 				if leftoverLit != 0 {
-					if leftoverLit > len(o.buf)-o.pos {
+					if leftoverLit > oend-op {
 						return errDstSizeTooSmall
 					}
-					safeCopyDstBeforeSrc(o.buf, o.pos, litBufferEnd-leftoverLit, leftoverLit)
+					safeCopyDstBeforeSrc(dst, op, litPtr, leftoverLit)
 					seq.litLength -= leftoverLit
-					o.pos += leftoverLit
+					op += leftoverLit
 				}
-				o.litPtr = dctx.litExtraBuffer[:litBufferExtraSize]
+				litPtr = 0
+				litBufferEnd = dctx.litExtraBuffer[:litBufferExtraSize]
 				dctx.litBufferLocation = notInDst
-				oneSeqSize := o.execSequence(seq)
+				oneSeqSize := execSequence(dst[:oend], op, *seq, &litPtr, litBufferEnd, history)
 				if oneSeqSize < 0 {
 					return oneSeqSize
 				}
-				o.pos += oneSeqSize
+				op += oneSeqSize
 			} else {
 				var oneSeqSize int
 				if dctx.litBufferLocation == split {
-					litPtr := litBufferEnd - len(o.litPtr)
-					oneSeqSize = o.execSequenceSplitLitBuffer(litPtr+seq.litLength-wildCopyOverlength, seq)
+					oneSeqSize = execSequenceSplitLitBuffer(dst, op, litPtr+seq.litLength-wildCopyOverlength, *seq, &litPtr, litBufferEnd, history)
 				} else {
-					oneSeqSize = o.execSequence(seq)
+					oneSeqSize = execSequence(dst[:oend], op, *seq, &litPtr, litBufferEnd, history)
 				}
 				if oneSeqSize < 0 {
 					return oneSeqSize
 				}
-				o.pos += oneSeqSize
+				op += oneSeqSize
 			}
 		}
 		for i := range dctx.entropy.rep {
@@ -259,21 +269,22 @@ func (o *sequenceOutput) decompressSequencesLong(seqStart []byte, nbSeq int) int
 	}
 
 	if dctx.litBufferLocation == split {
-		lastLLSize := len(o.litPtr)
-		if lastLLSize > len(o.buf)-o.pos {
+		lastLLSize := len(litBufferEnd) - litPtr
+		if lastLLSize > oend-op {
 			return errDstSizeTooSmall
 		}
-		copy(o.buf[o.pos:], o.litPtr)
-		o.pos += lastLLSize
-		o.litPtr = dctx.litExtraBuffer[:litBufferExtraSize]
+		copy(dst[op:oend], litBufferEnd[litPtr:])
+		op += lastLLSize
+		litPtr = 0
+		litBufferEnd = dctx.litExtraBuffer[:litBufferExtraSize]
 	}
-	lastLLSize := len(o.litPtr)
-	if lastLLSize > len(o.buf)-o.pos {
+	lastLLSize := len(litBufferEnd) - litPtr
+	if lastLLSize > oend-op {
 		return errDstSizeTooSmall
 	}
-	copy(o.buf[o.pos:], o.litPtr)
-	o.pos += lastLLSize
-	return o.pos - o.start
+	copy(dst[op:oend], litBufferEnd[litPtr:])
+	op += lastLLSize
+	return op - ostart
 }
 
 type offsetInfo struct {
@@ -331,14 +342,13 @@ func (dctx *DStream) decompressBlockInternal(dst []byte, start int, src []byte, 
 		const minShare = 7
 		usePrefetchDecoder = info.longOffsetShare >= minShare
 	}
-	output := sequenceOutput{dctx: dctx, buf: dst, start: start, pos: start}
 	if usePrefetchDecoder {
-		return output.decompressSequencesLong(ip, nbSeq)
+		return dctx.decompressSequencesLong(dst, start, ip, nbSeq)
 	}
 	if dctx.litBufferLocation == split {
-		return output.decompressSequencesSplitLitBuffer(ip, nbSeq)
+		return dctx.decompressSequencesSplitLitBuffer(dst, start, ip, nbSeq)
 	}
-	return output.decompressSequences(ip, nbSeq)
+	return dctx.decompressSequences(dst, start, ip, nbSeq)
 }
 
 // The buffered decoder uses one output allocation per frame. The end of the

@@ -525,7 +525,7 @@ func TestPreambleIndexAndEndpointPort(t *testing.T) {
 	root := g.requests[0]
 	root.readBuffer = []byte("<img src='/last.png'><link href='/next.css'>")
 	var err error
-	g.session.Runner.Call(func() { err = g.doReadComplete(root, len(root.readBuffer), nil) })
+	g.session.Runner.Call(func() { err = g.doReadComplete(0, len(root.readBuffer), nil) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,6 +661,11 @@ func (o *testOrigin) writeAndWait(t *testing.T, c net.Conn, payload string) {
 	}
 	select {
 	case <-o.wrote:
+		// The host goroutine can report the write before Push records
+		// lastWriteTime. Finish that task before advancing the test clock.
+		if !o.runner.Call(func() {}) {
+			t.Fatal("network sequence stopped during write")
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("server did not receive data")
 	}
@@ -1036,19 +1041,16 @@ func TestCloseRemovesConnectionBeforeReleasingSlot(t *testing.T) {
 			defer remote.Close()
 			defer local.Close()
 			s := &releaseProbe{Conn: local, conn: c, released: make(chan bool, 1)}
-			ready := make(chan error, 1)
 			var rv error
 			id := targetGroup(t, key)
 			p.session.Runner.Call(func() {
-				rv = c.serverSocketHandle.Init(context.Background(), p.session.GetSocketPool(), id, spdy.MaximumPriority, false, func(_ context.Context, _ *socket.ConnectState, done socket.ConnectCallback) {
-					done(s, nil)
-				}, func(rv error) { ready <- rv })
+				rv = c.serverSocketHandle.Init(context.Background(), p.session.GetSocketPool(), id, spdy.MaximumPriority, false,
+					func(context.Context, *socket.ConnectState, socket.ConnectCallback) (socket.StreamSocket, error) {
+						return s, nil
+					}, func(error) { t.Error("unexpected asynchronous connection") })
 			})
-			if rv != base.ERR_IO_PENDING {
+			if rv != nil {
 				t.Fatal(rv)
-			}
-			if err := receive(t, ready); err != nil {
-				t.Fatal(err)
 			}
 			c.server = newPaddingSocket(base.HostStream{Conn: s, Runner: p.session.Runner}, paddingNone, serverSide)
 			c.fullDuplex = true
@@ -1086,29 +1088,25 @@ func (reservedSlot) Close() error             { return nil }
 func reserveSlot(t *testing.T, session *http.NetworkSession, wantStalled bool) *socket.ClientSocketHandle {
 	t.Helper()
 	handle := new(socket.ClientSocketHandle)
-	ready := make(chan error, 1)
-	stalled := true
 	var rv error
 	id := targetGroup(t, base.CreateTransient())
 	session.Runner.Call(func() {
-		rv = handle.Init(context.Background(), session.GetSocketPool(), id, spdy.Lowest, true, func(_ context.Context, _ *socket.ConnectState, done socket.ConnectCallback) {
-			stalled = false
-			done(reservedSlot{}, nil)
-		}, func(rv error) { ready <- rv })
+		rv = handle.Init(context.Background(), session.GetSocketPool(), id, spdy.Lowest, true,
+			func(context.Context, *socket.ConnectState, socket.ConnectCallback) (socket.StreamSocket, error) {
+				return reservedSlot{}, nil
+			}, func(error) { t.Error("unexpected asynchronous slot assignment") })
 	})
-	// An admitted slot starts its connect job on the next task.
-	session.Runner.Call(func() {})
-	if rv != base.ERR_IO_PENDING || stalled != wantStalled {
-		t.Fatalf("slot request returned %v, stalled=%v", rv, stalled)
-	}
-	if stalled {
+	if wantStalled {
+		if rv != base.ERR_IO_PENDING {
+			t.Fatalf("expected stalled slot, got %v", rv)
+		}
 		var canceled bool
 		session.Runner.Call(func() { canceled = handle.CancelRequest(true) })
 		if !canceled {
 			t.Fatal("slot handed out early")
 		}
-	} else if err := <-ready; err != nil {
-		t.Fatal(err)
+	} else if rv != nil {
+		t.Fatal(rv)
 	}
 	return handle
 }
@@ -1127,19 +1125,17 @@ func (s requestSlot) IsConnectedAndIdle() bool {
 
 func occupyRequestSlot(t *testing.T, g *preambleGetter, i, label int, order *[]int) {
 	t.Helper()
-	ready := make(chan error, 1)
 	s := requestSlot{label, order}
 	var rv error
 	id := targetGroup(t, base.CreateTransient())
 	g.session.Runner.Call(func() {
 		rv = g.requests[i].serverSocketHandle.Init(context.Background(), g.session.GetSocketPool(), id, spdy.Lowest, true,
-			func(_ context.Context, _ *socket.ConnectState, done socket.ConnectCallback) { done(s, nil) }, func(rv error) { ready <- rv })
+			func(context.Context, *socket.ConnectState, socket.ConnectCallback) (socket.StreamSocket, error) {
+				return s, nil
+			}, func(error) { t.Error("unexpected asynchronous request") })
 	})
-	if rv != base.ERR_IO_PENDING {
+	if rv != nil {
 		t.Fatal(rv)
-	}
-	if err := receive(t, ready); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -1166,22 +1162,24 @@ func TestPreambleRequestDestructionOrder(t *testing.T) {
 			var order []int
 			for i := 0; i < 6; i++ {
 				if i > 0 {
-					g.requests = append(g.requests, &preambleRequest{index: i})
+					g.requests = append(g.requests, &preambleRequest{})
 				}
 				occupyRequestSlot(t, g, i, i, &order)
 			}
 			// The first handle still owns an outstanding read. Its stale
 			// completion must be ignored once the vector has been destroyed.
-			req := g.requests[0]
-			ctx, cancel := context.WithCancel(g.ctx)
-			req.pending = &preambleJob{ctx: ctx, cancel: cancel}
+			req, err := g.beginJob(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := req.pending
 			if how == "rotate" {
 				g.retire()
 			} else {
 				g.close()
 			}
-			g.session.Runner.Call(func() { g.onIOComplete(ctx, req, 0, io.EOF) })
-			if ctx.Err() == nil {
+			g.session.Runner.Call(func() { job.onIOComplete(0, io.EOF) })
+			if job.ctx.Err() == nil {
 				t.Fatal("outstanding read was not cancelled")
 			}
 			if len(order) != 6 {
@@ -1599,7 +1597,7 @@ func (g *preambleGetter) submit(ctx context.Context, index int, wait bool) error
 				g.session.Runner.PostTask(func() { result <- rv })
 			}, index)
 		} else if index < 0 {
-			rv = g.startOne()
+			g.startOne()
 		} else {
 			rv = g.start(nil, index)
 		}

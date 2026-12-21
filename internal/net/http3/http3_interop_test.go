@@ -242,7 +242,9 @@ func TestHTTP3Connect(t *testing.T) {
 			_ = s.Close()
 			next := p.dial(t)
 			settings := qh.SettingsFrame{}
-			if !qh.DecodeSettings(next.conn.EarlyApplicationState(), settings) || settings[qh.SettingsQpackMaxTableCapacity] != maximum {
+			var state []byte
+			next.call(func() { state = next.conn.EarlyApplicationState() })
+			if !qh.DecodeSettings(state, settings) || settings[qh.SettingsQpackMaxTableCapacity] != maximum {
 				t.Fatalf("session ticket did not restore settings: %v", settings)
 			}
 			st, err := p.connect(next, 0)
@@ -252,8 +254,10 @@ func TestHTTP3Connect(t *testing.T) {
 			if err = echo(st, bytes.Repeat([]byte("resumed"), 18000)); err != nil {
 				t.Fatal(err)
 			}
-			if next.conn.EarlyDataAccepted() != (mode != "reject") {
-				t.Fatalf("unexpected 0-RTT result: %v", next.conn.EarlyDataAccepted())
+			var accepted bool
+			next.call(func() { accepted = next.conn.EarlyDataAccepted() })
+			if accepted != (mode != "reject") {
+				t.Fatalf("unexpected 0-RTT result: %v", accepted)
 			}
 		})
 	}
@@ -712,7 +716,7 @@ func TestHTTP3StaticStreamLimits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
+			defer pool.closeTestTransport(conn)
 			app := newClientSession(conn, nil, quic.SessionAliasKey{}, cryptoClientConfigHandle{})
 			app.runner = pool.Runner
 			if err := app.initialize(); err != nil {
@@ -763,9 +767,8 @@ func TestHTTP3HandleCloseWithAndWithoutFin(t *testing.T) {
 			if err := pending.(*testStream).startHeaders(); err != base.ERR_IO_PENDING {
 				t.Fatal("unexpected CONNECT response")
 			}
-			if err = s.conn.CloseWithQuicError(uint32(tc.code), "end of test"); err != nil {
-				t.Fatal(err)
-			}
+			s.call(func() { s.conn.RequestClose(uint32(tc.code), "end of test") })
+			<-s.conn.Done()
 			<-s.Done()
 			if s.IsConnected() {
 				t.Fatal("session handle still attached after connection close")
@@ -1113,7 +1116,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 			if r := <-middle; r.st != nil || !errors.Is(r.err, context.Canceled) {
 				t.Fatalf("cancellation %+v", r)
 			}
-			n := s.conn.NumPendingStreamRequests()
+			n := s.pendingStreamRequests()
 			if n != 2 || !s.CanOpenStream() {
 				t.Fatalf("pending %d, error %v", n, s.Err())
 			}
@@ -1134,7 +1137,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 				}
 				// No ID has been allocated, so neither request is rejected
 				// by the GOAWAY stream-ID check.
-				if n := s.conn.NumPendingStreamRequests(); n != 2 {
+				if n := s.pendingStreamRequests(); n != 2 {
 					t.Fatalf("pending after GOAWAY: %d, error %v", n, s.Err())
 				}
 				if _, err := s.RequestStream(ctx, nil); !errors.Is(err, base.ERR_CONNECTION_CLOSED) {
@@ -1234,7 +1237,7 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 			err := h.requestStreamAndWait(ctx, func() {
 				request = h.streamRequest
 				calls++
-				if !s.CanOpenStream() || s.conn.NumPendingStreamRequests() != 1 {
+				if !s.CanOpenStream() || s.pendingStreamRequests() != 1 {
 					t.Fatal("callback before queuing the request")
 				}
 				switch action {
@@ -1248,8 +1251,8 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 					cancel()
 				}
 			})
-			if calls != 1 || s.conn.NumPendingStreamRequests() != 0 {
-				t.Fatalf("callbacks %d, pending %d", calls, s.conn.NumPendingStreamRequests())
+			if pending := s.pendingStreamRequests(); calls != 1 || pending != 0 {
+				t.Fatalf("callbacks %d, pending %d", calls, pending)
 			}
 			if request.nextState != stateRequestStreamComplete {
 				t.Fatalf("queued completion re-entered DoLoop: %v", request.nextState)
@@ -1340,6 +1343,16 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 
 func (s *Session) Err() (err error) {
 	s.call(func() { err = s.unavailableError() })
+	return
+}
+
+func (p *SessionPool) closeTestTransport(conn *core.Session) {
+	p.Runner.Call(func() { conn.RequestClose(0, "Connection closed by application") })
+	<-conn.Done()
+}
+
+func (s *Session) pendingStreamRequests() (n int) {
+	s.call(func() { n = s.conn.NumPendingStreamRequests() })
 	return
 }
 

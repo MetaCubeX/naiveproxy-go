@@ -16,7 +16,7 @@ func TestProxyStopSendingAfterDrain(t *testing.T) {
 	// Neither the DATA header nor its body can enter the closed write side.
 	data := make([]byte, (64<<10)+1)
 	n, err := st.WriteOrBufferBody([]byte{0, 0x80, 1, 0, 1}, data, false)
-	if err != nil || n != len(data) || st.hasBufferedData() {
+	if err != nil || n != len(data) || st.HasBufferedData() {
 		t.Fatal("missing immediate completion", n, err)
 	}
 	if err := st.WriteOrBufferData(data[1:], false); err != nil {
@@ -59,7 +59,7 @@ func TestProxyWriteDuringStopSending(t *testing.T) {
 	if reset.typ != fRSTStream || reset.id != st.id || reset.offset != 4 || st.sendBuffer.streamBytesWritten != reset.offset {
 		t.Fatalf("sent %d bytes, reset %+v", st.sendBuffer.streamBytesWritten, reset)
 	}
-	if st.hasBufferedData() || st.readSideClosed {
+	if st.HasBufferedData() || st.readSideClosed {
 		t.Fatal("late proxy write must complete without queuing data or closing the response")
 	}
 }
@@ -77,15 +77,13 @@ func TestProxyStopSendingDuringWrite(t *testing.T) {
 			if err := st.onStopSending(resetErrorFromIETF(0x100)); err != nil {
 				t.Fatal(err)
 			}
-			if st.readSideClosed || !st.hasBufferedData() {
+			if st.readSideClosed || !st.HasBufferedData() {
 				t.Fatal("STOP_SENDING discarded pending data or closed the read side")
 			}
 			want := st.WriteErr()
 			switch end {
 			case "reset":
-				s.mu.Lock()
 				err := st.onStreamReset(quicFrame{typ: fRSTStream, id: st.id, value: 0x10c, resetCode: rStreamCancelled})
-				s.mu.Unlock()
 				if err != nil {
 					t.Fatal(err)
 				}

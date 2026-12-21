@@ -70,22 +70,22 @@ func (conn *quicConnection) onVersionNegotiationPacket(packet *versionNegotiatio
 }
 
 func (conn *quicConnection) onRetryPacket(newConnectionID connectionID, retryToken, retryIntegrityTag, retryWithoutTag []byte) error {
-	if !validateRetryIntegrityTag(conn.creator.serverID, retryWithoutTag, retryIntegrityTag) {
+	if !validateRetryIntegrityTag(conn.packetCreator.serverConnectionID, retryWithoutTag, retryIntegrityTag) {
 		return nil
 	}
 	conn.framer.dropIncomingRetryPackets = true
-	conn.sent.stats.retryPacketProcessed = true
+	conn.stats.retryPacketProcessed = true
 	if conn.originalDestinationConnectionID == nil {
-		id := conn.creator.serverID
+		id := conn.packetCreator.serverConnectionID
 		conn.originalDestinationConnectionID = &id
 	}
 	conn.retrySourceConnectionID = &newConnectionID
 	conn.replaceInitialServerConnectionID(newConnectionID)
-	conn.creator.setRetryToken(retryToken)
-	if err := conn.installInitialCrypters(conn.creator.serverID); err != nil {
+	conn.packetCreator.setRetryToken(retryToken)
+	if err := conn.installInitialCrypters(conn.packetCreator.serverConnectionID); err != nil {
 		return err
 	}
-	conn.sent.markInitialPacketsForRetransmission()
+	conn.sentPacketManager.markInitialPacketsForRetransmission()
 	return nil
 }
 
@@ -93,7 +93,7 @@ func (conn *quicConnection) getOriginalDestinationConnectionID() connectionID {
 	if conn.originalDestinationConnectionID != nil {
 		return *conn.originalDestinationConnectionID
 	}
-	return conn.creator.serverID
+	return conn.packetCreator.serverConnectionID
 }
 
 func (conn *quicConnection) validateServerConnectionID(header *packetHeader) bool {
@@ -101,7 +101,9 @@ func (conn *quicConnection) validateServerConnectionID(header *packetHeader) boo
 		return true
 	}
 	serverConnectionID := header.getServerConnectionIDAsRecipient()
-	if serverConnectionID == conn.creator.serverID || (conn.originalDestinationConnectionID != nil && serverConnectionID == *conn.originalDestinationConnectionID) {
+	if serverConnectionID == conn.packetCreator.serverConnectionID ||
+		(conn.originalDestinationConnectionID != nil &&
+			serverConnectionID == *conn.originalDestinationConnectionID) {
 		return true
 	}
 	if packetCanReplaceServerConnectionID(header) {
@@ -118,20 +120,20 @@ func (conn *quicConnection) onUnauthenticatedPublicHeader(header *packetHeader) 
 		conn.framer.dropIncomingRetryPackets = true
 	}
 	if !conn.validateServerConnectionID(header) {
-		conn.sent.stats.packetsDropped++
+		conn.stats.packetsDropped++
 		return false
 	}
 	clientConnectionID := header.getClientConnectionIDAsRecipient()
-	if clientConnectionID == conn.creator.clientID {
+	if clientConnectionID == conn.packetCreator.clientConnectionID {
 		return true
 	}
 	// This client does not issue additional connection IDs.
-	conn.sent.stats.packetsDropped++
+	conn.stats.packetsDropped++
 	return false
 }
 
 func (conn *quicConnection) onUnauthenticatedHeader() error {
-	if conn.creator.hasPendingFrames() {
+	if conn.packetCreator.hasPendingFrames() {
 		return newConnectionCloseFrame(qInternalError, 0, "Pending frames must be serialized before incoming packets are processed.", 0)
 	}
 	return nil
@@ -146,18 +148,18 @@ func (conn *quicConnection) onDecryptedPacket(level encryptionLevel) {
 }
 
 func (conn *quicConnection) onPacketHeader(header *packetHeader) bool {
-	conn.sent.stats.packetsDropped++
+	conn.stats.packetsDropped++
 	if !conn.processValidatedPacket(header) {
 		return false
 	}
 	info := &conn.lastReceivedPacketInfo
 	conn.hasPathChallengeInCurrentPacket = false
 	info.packetNumber = header.packetNumber
-	conn.sent.stats.packetsDropped--
-	if conn.sent.stats.firstDecryptedPacket == noPacketNumber {
-		conn.sent.stats.firstDecryptedPacket = info.packetNumber
+	conn.stats.packetsDropped--
+	if conn.stats.firstDecryptedPacket == noPacketNumber {
+		conn.stats.firstDecryptedPacket = info.packetNumber
 	}
-	conn.received.recordPacketReceived(info.decryptedLevel, header, info.receiptTime)
+	conn.uberReceivedPacketManager.recordPacketReceived(info.decryptedLevel, header, info.receiptTime)
 	return true
 }
 
@@ -173,7 +175,7 @@ func (conn *quicConnection) onStreamFrame(frame quicFrame) error {
 	}
 	conn.maybeUpdateAckTimeout()
 	err := conn.visitor.onStreamFrame(frame, conn.lastReceivedPacketInfo.now)
-	conn.sent.stats.streamBytesReceived += uint64(frame.dataLength)
+	conn.stats.streamBytesReceived += uint64(frame.dataLength)
 	if err != nil {
 		return err
 	}
@@ -202,11 +204,12 @@ func (conn *quicConnection) onAckFrameStart(largestAcked uint64, ackDelayTime ti
 	if largest := conn.getLargestReceivedPacketWithAck(); largest != noPacketNumber && info.packetNumber <= largest {
 		return nil
 	}
-	if conn.sent.unacked.largestSent == noPacketNumber || largestAcked > conn.sent.unacked.largestSent {
+	if conn.sentPacketManager.unackedPackets.largestSentPacket == noPacketNumber ||
+		largestAcked > conn.sentPacketManager.unackedPackets.largestSentPacket {
 		return newConnectionCloseFrame(qInvalidAckData, 0, "Largest observed too high.", conn.framer.currentFrameType)
 	}
 	conn.processingAckFrame = true
-	conn.sent.onAckFrameStart(largestAcked, ackDelayTime, conn.idleNetworkDetector.timeOfLastReceivedPacket)
+	conn.sentPacketManager.onAckFrameStart(largestAcked, ackDelayTime, conn.idleNetworkDetector.timeOfLastReceivedPacket)
 	return nil
 }
 
@@ -214,7 +217,7 @@ func (conn *quicConnection) onAckRange(start, end uint64) bool {
 	if largest := conn.getLargestReceivedPacketWithAck(); largest != noPacketNumber && conn.lastReceivedPacketInfo.packetNumber <= largest {
 		return true
 	}
-	conn.sent.onAckRange(start, end)
+	conn.sentPacketManager.onAckRange(start, end)
 	return true
 }
 
@@ -223,16 +226,16 @@ func (conn *quicConnection) onAckFrameEnd(_ uint64, counts *ecnCounts) error {
 	if largest := conn.getLargestReceivedPacketWithAck(); largest != noPacketNumber && info.packetNumber <= largest {
 		return nil
 	}
-	oneRTTPacketWasAcked := conn.sent.oneRTTAcked
-	result := conn.sent.onAckFrameEnd(conn.idleNetworkDetector.timeOfLastReceivedPacket, info.decryptedLevel, counts)
+	oneRTTPacketWasAcked := conn.sentPacketManager.oneRTTPacketAcked
+	result := conn.sentPacketManager.onAckFrameEnd(conn.idleNetworkDetector.timeOfLastReceivedPacket, info.decryptedLevel, counts)
 	if result != packetsNewlyAcked && result != noPacketsNewlyAcked {
 		return newConnectionCloseFrame(qInvalidAckData, 0, "Error occurs when visitor finishes processing the ACK frame.", conn.framer.currentFrameType)
 	}
-	if !oneRTTPacketWasAcked && conn.sent.oneRTTAcked {
+	if !oneRTTPacketWasAcked && conn.sentPacketManager.oneRTTPacketAcked {
 		conn.visitor.onOneRTTPacketAcknowledged(info.now)
 	}
-	if !conn.sendAlarm.IsZero() {
-		conn.sendAlarm = time.Time{}
+	if conn.sendAlarm().isSet() {
+		conn.sendAlarm().cancel()
 	}
 	conn.setLargestReceivedPacketWithAck(info.packetNumber)
 	err := conn.postProcessAfterAckFrame(result == packetsNewlyAcked)
@@ -292,14 +295,14 @@ func (conn *quicConnection) onPathChallengeFrame(frame quicFrame) error {
 	if !conn.sendPathResponse(frame.data) {
 		conn.deferPathResponseAfterMigration(frame.data)
 	}
-	conn.sent.stats.numConnectivityProbingReceived++
+	conn.stats.numConnectivityProbingReceived++
 	return conn.err
 }
 
 // v154 drops a reverse challenge when a preceding PATH_RESPONSE in
 // this packet has promoted the socket but not yet unblocked its writer.
 func (conn *quicConnection) deferPathResponseAfterMigration(data []byte) {
-	if conn.err != nil || !conn.creator.flusherAttached || conn.writer == nil ||
+	if conn.err != nil || !conn.packetCreator.flusherAttached || conn.writer == nil ||
 		!conn.writer.forceWriteBlocked || conn.writer.packet != nil {
 		return
 	}
@@ -315,7 +318,7 @@ func (conn *quicConnection) deferPathResponseAfterMigration(data []byte) {
 }
 
 func (conn *quicConnection) onPathResponseFrame(frame quicFrame) error {
-	conn.sent.stats.numPathResponseReceived++
+	conn.stats.numPathResponseReceived++
 	if !conn.updatePacketContent() {
 		return conn.err
 	}
@@ -365,7 +368,7 @@ func (conn *quicConnection) onWindowUpdateFrame(frame quicFrame) error {
 }
 
 func (conn *quicConnection) onNewConnectionIDFrameInner(frame newConnectionIDFrame) error {
-	if conn.peerIssuedCIDManager.limit == 0 {
+	if conn.peerIssuedCIDManager.activeConnectionIDLimit == 0 {
 		return newConnectionCloseFrame(qProtocolViolation, 0, "Receives NEW_CONNECTION_ID while peer uses zero length connection ID", fNewConnectionID)
 	}
 	duplicateNewConnectionID, err := conn.peerIssuedCIDManager.onNewConnectionIDFrame(frame)
@@ -448,7 +451,7 @@ func (conn *quicConnection) onBlockedFrame(frame quicFrame) error {
 		return conn.err
 	}
 	conn.maybeUpdateAckTimeout()
-	conn.sent.stats.blockedFramesReceived++
+	conn.stats.blockedFramesReceived++
 	return conn.err
 }
 
@@ -459,33 +462,31 @@ func (conn *quicConnection) onPacketComplete() error {
 	}
 	if !conn.shouldLastPacketInstigateAcks {
 		info := &conn.lastReceivedPacketInfo
-		conn.received.maybeUpdateAckTimeout(false, info.decryptedLevel, info.packetNumber, info.receiptTime, info.now, &conn.sent.rtt)
+		conn.uberReceivedPacketManager.maybeUpdateAckTimeout(false, info.decryptedLevel, info.packetNumber,
+			info.receiptTime, info.now, &conn.sentPacketManager.rttStats)
 	}
 	conn.clearLastFrames()
 	return conn.closeIfTooManyOutstandingSentPackets()
 }
 
 func (conn *quicConnection) isValidStatelessResetToken(token []byte) bool {
-	if s := conn.visitor; s != nil && s.migration != nil {
-		m := s.migration
-		if m.receiving != nil && m.receiving != s.reader {
-			return m.validator.path != nil && m.receiving == m.validator.path.reader && !m.alternative.connectionID.isEmpty() &&
-				subtle.ConstantTimeCompare(token, m.alternative.statelessResetToken[:]) == 1
-		}
+	if conn.isDefaultPath() {
+		return len(conn.peerResetToken) == 16 && subtle.ConstantTimeCompare(token, conn.peerResetToken) == 1
 	}
-	return len(conn.peerResetToken) == 16 && subtle.ConstantTimeCompare(token, conn.peerResetToken) == 1
+	if conn.isAlternativePath() {
+		alternative := &conn.visitor.migration.alternative
+		return !alternative.connectionID.isEmpty() && subtle.ConstantTimeCompare(token, alternative.statelessResetToken[:]) == 1
+	}
+	return false
 }
 
 func (conn *quicConnection) onAuthenticatedIETFStatelessResetPacket() error {
-	if s := conn.visitor; s != nil && s.migration != nil {
-		m := s.migration
-		if m.receiving != nil && m.receiving != s.reader {
-			if m.validator.path != nil && m.receiving == m.validator.path.reader {
-				m.validator.cancelPathValidation()
-				conn.sent.stats.numStatelessResetsOnAlternatePath++
-			}
-			return nil
+	if !conn.isDefaultPath() {
+		if conn.isAlternativePath() {
+			conn.visitor.migration.validator.cancelPathValidation()
+			conn.stats.numStatelessResetsOnAlternatePath++
 		}
+		return nil
 	}
 	e := newConnectionCloseFrame(qPublicReset, 0, "Received stateless reset.", 0)
 	e.Remote = true
@@ -497,10 +498,12 @@ func (conn *quicConnection) clearLastFrames() {
 }
 
 func (conn *quicConnection) closeIfTooManyOutstandingSentPackets() error {
-	unacked := &conn.sent.unacked
-	shouldClose := unacked.largestSent != noPacketNumber && unacked.largestSent > unacked.least+maxTrackedPackets
+	unacked := &conn.sentPacketManager.unackedPackets
+	shouldClose := unacked.largestSentPacket != noPacketNumber && unacked.largestSentPacket > unacked.leastUnacked+maxTrackedPackets
 	if shouldClose {
-		return newConnectionCloseFrame(qTooManyOutstandingSentPackets, 0, fmt.Sprintf("More than %d outstanding, least_unacked: %d, packets_processed: %d, last_decrypted_packet_level: %s", maxTrackedPackets, unacked.least, conn.sent.stats.packetsProcessed, conn.lastReceivedPacketInfo.decryptedLevel), 0)
+		errorDetails := fmt.Sprintf("More than %d outstanding, least_unacked: %d, packets_processed: %d, last_decrypted_packet_level: %s",
+			maxTrackedPackets, unacked.leastUnacked, conn.stats.packetsProcessed, conn.lastReceivedPacketInfo.decryptedLevel)
+		return newConnectionCloseFrame(qTooManyOutstandingSentPackets, 0, errorDetails, 0)
 	}
 	return nil
 }
@@ -511,17 +514,19 @@ func (conn *quicConnection) onCoalescedPacket(packet []byte) {
 
 func (conn *quicConnection) onUndecryptablePacket(packet []byte, decryptionLevel encryptionLevel, hasDecryptionKey bool) error {
 	if conn.encryptionLevel != application {
-		conn.sent.stats.undecryptablePacketsReceivedBeforeHandshakeComplete++
+		conn.stats.undecryptablePacketsReceivedBeforeHandshakeComplete++
 	}
 	shouldEnqueue := conn.shouldEnqueueUndecryptablePacket(decryptionLevel, hasDecryptionKey)
 	if shouldEnqueue {
 		conn.queueUndecryptablePacket(packet, decryptionLevel)
 	}
 	if hasDecryptionKey {
-		conn.sent.stats.numFailedAuthenticationPacketsReceived++
+		conn.stats.numFailedAuthenticationPacketsReceived++
 		integrityLimit := conn.framer.decrypter[decryptionLevel].integrityLimit()
-		if conn.sent.stats.numFailedAuthenticationPacketsReceived >= integrityLimit {
-			return newConnectionCloseFrame(qAEADLimitReached, 0, fmt.Sprintf("decrypter integrity limit reached: num_failed_authentication_packets_received=%d integrity_limit=%d", conn.sent.stats.numFailedAuthenticationPacketsReceived, integrityLimit), 0)
+		if conn.stats.numFailedAuthenticationPacketsReceived >= integrityLimit {
+			errorDetails := fmt.Sprintf("decrypter integrity limit reached: num_failed_authentication_packets_received=%d integrity_limit=%d",
+				conn.stats.numFailedAuthenticationPacketsReceived, integrityLimit)
+			return newConnectionCloseFrame(qAEADLimitReached, 0, errorDetails, 0)
 		}
 	}
 	return nil
@@ -560,11 +565,11 @@ func (conn *quicConnection) processUDPPacket(packet []byte, receipt, now time.Ti
 	if !conn.selfAddress.IsValid() {
 		conn.selfAddress = socketAddress(conn.visitor.local)
 	}
-	conn.sent.stats.bytesReceived += uint64(len(packet))
-	conn.sent.stats.packetsReceived++
-	if writer := conn.writer; writer != nil && conn.bufferedPackets.Empty() && !conn.probePending {
-		flusher := conn.scopedPacketFlusher(writer.buffer[:], now)
-		defer func() { err = flusher.finishReceive(writer, err) }()
+	conn.stats.bytesReceived += uint64(len(packet))
+	conn.stats.packetsReceived++
+	if conn.writer != nil && conn.bufferedPackets.Empty() && !conn.probePending {
+		flusher := conn.scopedPacketFlusher(nil, now)
+		defer func() { err = flusher.finishReceive(err) }()
 	}
 	processed, err := conn.framer.processPacket(packet)
 	if err != nil {
@@ -574,7 +579,7 @@ func (conn *quicConnection) processUDPPacket(packet []byte, receipt, now time.Ti
 		_, err := conn.maybeProcessCoalescedPackets(now)
 		return err
 	}
-	conn.sent.stats.packetsProcessed++
+	conn.stats.packetsProcessed++
 	processed, err = conn.maybeProcessCoalescedPackets(now)
 	if err != nil {
 		return err
@@ -603,29 +608,30 @@ func (conn *quicConnection) maybeSendInResponseToPacket(now time.Time) error {
 		return nil
 	}
 	// defer_send_in_response_to_packets_ is disabled for this client.
-	return conn.writeIfNotBlocked(conn.writer, conn.writer.buffer[:], now)
+	return conn.writeIfNotBlocked(now)
 }
 
 func (conn *quicConnection) replaceInitialServerConnectionID(newServerConnectionID connectionID) {
 	if newServerConnectionID.isEmpty() {
 		conn.peerIssuedCIDManager.retireConnectionIDAlarm.cancel()
 		conn.peerIssuedCIDManager = peerIssuedConnectionIDManager{}
-	} else if conn.peerIssuedCIDManager.limit != 0 {
-		conn.peerIssuedCIDManager.replaceConnectionID(conn.creator.serverID, newServerConnectionID)
+	} else if conn.peerIssuedCIDManager.activeConnectionIDLimit != 0 {
+		conn.peerIssuedCIDManager.replaceConnectionID(conn.packetCreator.serverConnectionID, newServerConnectionID)
 	} else {
-		conn.peerIssuedCIDManager.initialize(newServerConnectionID, minNumOfActiveConnectionIDs, conn.alarmFactory, conn.visitor.onRetireConnectionIDAlarm)
+		conn.peerIssuedCIDManager.initialize(newServerConnectionID, minNumOfActiveConnectionIDs,
+			conn.alarmFactory, conn.visitor.onRetireConnectionIDAlarm)
 	}
-	conn.creator.setServerConnectionID(newServerConnectionID)
+	conn.packetCreator.setServerConnectionID(newServerConnectionID)
 }
 
 func (conn *quicConnection) processValidatedPacket(header *packetHeader) bool {
-	if packetCanReplaceServerConnectionID(header) && header.sourceConnectionID != conn.creator.serverID {
+	if packetCanReplaceServerConnectionID(header) && header.sourceConnectionID != conn.packetCreator.serverConnectionID {
 		if conn.serverConnectionIDReplacedByInitial {
 			return false
 		}
 		conn.serverConnectionIDReplacedByInitial = true
 		if conn.originalDestinationConnectionID == nil {
-			id := conn.creator.serverID
+			id := conn.packetCreator.serverConnectionID
 			conn.originalDestinationConnectionID = &id
 		}
 		conn.replaceInitialServerConnectionID(header.sourceConnectionID)
@@ -643,7 +649,7 @@ func (conn *quicConnection) processValidatedPacket(header *packetHeader) bool {
 }
 
 func (conn *quicConnection) validateReceivedPacketNumber(packetNumber uint64) bool {
-	if !conn.received.isAwaitingPacket(conn.lastReceivedPacketInfo.decryptedLevel, packetNumber) {
+	if !conn.uberReceivedPacketManager.isAwaitingPacket(conn.lastReceivedPacketInfo.decryptedLevel, packetNumber) {
 		return false
 	}
 	return true
@@ -661,24 +667,24 @@ func (conn *quicConnection) queueUndecryptablePacket(packet []byte, decryptionLe
 	conn.setRetransmissionAlarm(conn.lastReceivedPacketInfo.now)
 }
 
-func (conn *quicConnection) onProcessUndecryptablePacketsAlarm(writer *chromiumPacketWriter, dst []byte, now time.Time) error {
-	if writer == nil || !conn.bufferedPackets.Empty() || conn.probePending {
+func (conn *quicConnection) onProcessUndecryptablePacketsAlarm(now time.Time) error {
+	if conn.writer == nil || !conn.bufferedPackets.Empty() || conn.probePending {
 		return conn.maybeProcessUndecryptablePackets(now)
 	}
-	flusher := conn.scopedPacketFlusher(dst, now)
+	flusher := conn.scopedPacketFlusher(nil, now)
 	err := conn.maybeProcessUndecryptablePackets(now)
-	return flusher.finishReceive(writer, err)
+	return flusher.finishReceive(err)
 }
 
 func (conn *quicConnection) maybeProcessUndecryptablePackets(now time.Time) error {
-	conn.processUndecryptablePacketsAlarm = time.Time{}
+	conn.processUndecryptablePacketsAlarm().cancel()
 	if len(conn.undecryptablePackets) == 0 || conn.encryptionLevel == initial {
 		return nil
 	}
 
 	for i := 0; conn.err == nil && i < len(conn.undecryptablePackets); {
 		// A queued ACK can change while the next packet is parsed.
-		if err := conn.creator.packet.flushCurrentPacket(conn, now); err != nil {
+		if err := conn.packetCreator.packet.flushCurrentPacket(conn, now); err != nil {
 			return err
 		}
 		if conn.err != nil {
@@ -693,7 +699,7 @@ func (conn *quicConnection) maybeProcessUndecryptablePackets(now time.Time) erro
 		}
 		if processed {
 			conn.eraseUndecryptablePacket(i)
-			conn.sent.stats.packetsProcessed++
+			conn.stats.packetsProcessed++
 			continue
 		}
 		hasDecryptionKey := conn.framer.decrypter[packet.encryptionLevel] != nil
@@ -719,14 +725,14 @@ func (conn *quicConnection) eraseUndecryptablePacket(i int) {
 
 func (conn *quicConnection) queueCoalescedPacket(packet []byte) {
 	conn.receivedCoalescedPackets.PushBack(bytes.Clone(packet))
-	conn.numCoalescedPacketsReceived++
+	conn.stats.numCoalescedPacketsReceived++
 }
 
 func (conn *quicConnection) maybeProcessCoalescedPackets(now time.Time) (bool, error) {
 	processed := false
 	for conn.err == nil && !conn.receivedCoalescedPackets.Empty() {
 		// A queued ACK can change while the next packet is parsed.
-		if err := conn.creator.packet.flushCurrentPacket(conn, now); err != nil {
+		if err := conn.packetCreator.packet.flushCurrentPacket(conn, now); err != nil {
 			return processed, err
 		}
 		if conn.err != nil {
@@ -740,7 +746,7 @@ func (conn *quicConnection) maybeProcessCoalescedPackets(now time.Time) (bool, e
 		}
 		if ok {
 			processed = true
-			conn.numCoalescedPacketsProcessed++
+			conn.stats.numCoalescedPacketsProcessed++
 		}
 	}
 	if processed {
@@ -756,22 +762,22 @@ func (conn *quicConnection) maybeProcessCoalescedPackets(now time.Time) (bool, e
 
 func (conn *quicConnection) postProcessAfterAckFrame(ackedNewPacket bool) error {
 	info := &conn.lastReceivedPacketInfo
-	if !conn.creator.packet.hasAck {
+	if !conn.packetCreator.packet.hasAck {
 		space := getPacketNumberSpace(info.decryptedLevel)
-		largestPacketPeerKnowsIsAcked := conn.sent.getLargestPacketPeerKnowsIsAcked(info.decryptedLevel)
+		largestPacketPeerKnowsIsAcked := conn.sentPacketManager.getLargestPacketPeerKnowsIsAcked(info.decryptedLevel)
 		if largestPacketPeerKnowsIsAcked != noPacketNumber {
 			largestPacketPeerKnowsIsAcked++
 		}
-		conn.received.dontWaitForPacketsBefore(info.decryptedLevel, largestPacketPeerKnowsIsAcked)
-		if conn.received.isAckFrameEmpty(space) {
-			conn.received.resetAckStates(info.decryptedLevel)
+		conn.uberReceivedPacketManager.dontWaitForPacketsBefore(info.decryptedLevel, largestPacketPeerKnowsIsAcked)
+		if conn.uberReceivedPacketManager.isAckFrameEmpty(space) {
+			conn.uberReceivedPacketManager.resetAckStates(info.decryptedLevel)
 			return newConnectionCloseFrame(qProtocolViolation, 0, "Opportunistic ACK received", conn.framer.currentFrameType)
 		}
 	}
 	conn.setRetransmissionAlarm(info.now)
 	if ackedNewPacket {
 		conn.onForwardProgressMade(info.now)
-	} else if !conn.sent.unacked.hasInFlightPackets() && conn.blackholeDetector.isDetectionInProgress() {
+	} else if !conn.sentPacketManager.unackedPackets.hasInFlightPackets() && conn.blackholeDetector.isDetectionInProgress() {
 		conn.blackholeDetector.stopDetection(false)
 	}
 	return nil
@@ -791,5 +797,6 @@ func (conn *quicConnection) maybeUpdateAckTimeout() {
 		return
 	}
 	conn.shouldLastPacketInstigateAcks = true
-	conn.received.maybeUpdateAckTimeout(true, info.decryptedLevel, info.packetNumber, info.receiptTime, info.now, &conn.sent.rtt)
+	conn.uberReceivedPacketManager.maybeUpdateAckTimeout(true, info.decryptedLevel, info.packetNumber,
+		info.receiptTime, info.now, &conn.sentPacketManager.rttStats)
 }

@@ -97,15 +97,15 @@ func (t CertificateTrust) HasUnspecifiedTrust() bool {
 }
 
 const (
-	unspecifiedStr         = "UNSPECIFIED"
-	distrustedStr          = "DISTRUSTED"
-	trustedAnchorStr       = "TRUSTED_ANCHOR"
-	trustedAnchorOrLeafStr = "TRUSTED_ANCHOR_OR_LEAF"
-	trustedLeafStr         = "TRUSTED_LEAF"
-	enforceExpiry          = "enforce_anchor_expiry"
-	enforceConstraints     = "enforce_anchor_constraints"
-	requireBasic           = "require_anchor_basic_constraints"
-	requireSelfSigned      = "require_leaf_selfsigned"
+	unspecifiedStr                = "UNSPECIFIED"
+	distrustedStr                 = "DISTRUSTED"
+	trustedAnchorStr              = "TRUSTED_ANCHOR"
+	trustedAnchorOrLeafStr        = "TRUSTED_ANCHOR_OR_LEAF"
+	trustedLeafStr                = "TRUSTED_LEAF"
+	enforceAnchorExpiry           = "enforce_anchor_expiry"
+	enforceAnchorConstraints      = "enforce_anchor_constraints"
+	requireAnchorBasicConstraints = "require_anchor_basic_constraints"
+	requireLeafSelfSigned         = "require_leaf_selfsigned"
 )
 
 func (t CertificateTrust) ToDebugString() string {
@@ -123,51 +123,49 @@ func (t CertificateTrust) ToDebugString() string {
 		result = trustedLeafStr
 	}
 	if t.EnforceAnchorExpiry {
-		result += "+" + enforceExpiry
+		result += "+" + enforceAnchorExpiry
 	}
 	if t.EnforceAnchorConstraints {
-		result += "+" + enforceConstraints
+		result += "+" + enforceAnchorConstraints
 	}
 	if t.RequireAnchorBasicConstraints {
-		result += "+" + requireBasic
+		result += "+" + requireAnchorBasicConstraints
 	}
 	if t.RequireLeafSelfSigned {
-		result += "+" + requireSelfSigned
+		result += "+" + requireLeafSelfSigned
 	}
 	return result
 }
 
-func CertificateTrustFromDebugString(s string) *CertificateTrust {
-	split := SplitString(s, '+')
+func CertificateTrustFromDebugString(trustString string) *CertificateTrust {
+	split := SplitString(trustString, '+')
 	if len(split) == 0 {
 		return nil
 	}
 	var trust CertificateTrust
-	switch {
-	case IsEqualNoCase(split[0], unspecifiedStr):
+	if IsEqualNoCase(split[0], unspecifiedStr) {
 		trust = ForUnspecified()
-	case IsEqualNoCase(split[0], distrustedStr):
+	} else if IsEqualNoCase(split[0], distrustedStr) {
 		trust = ForDistrusted()
-	case IsEqualNoCase(split[0], trustedAnchorStr):
+	} else if IsEqualNoCase(split[0], trustedAnchorStr) {
 		trust = ForTrustAnchor()
-	case IsEqualNoCase(split[0], trustedAnchorOrLeafStr):
+	} else if IsEqualNoCase(split[0], trustedAnchorOrLeafStr) {
 		trust = ForTrustAnchorOrLeaf()
-	case IsEqualNoCase(split[0], trustedLeafStr):
+	} else if IsEqualNoCase(split[0], trustedLeafStr) {
 		trust = ForTrustedLeaf()
-	default:
+	} else {
 		return nil
 	}
 	for _, option := range split[1:] {
-		switch {
-		case IsEqualNoCase(option, enforceExpiry):
+		if IsEqualNoCase(option, enforceAnchorExpiry) {
 			trust = trust.WithEnforceAnchorExpiry(true)
-		case IsEqualNoCase(option, enforceConstraints):
+		} else if IsEqualNoCase(option, enforceAnchorConstraints) {
 			trust = trust.WithEnforceAnchorConstraints(true)
-		case IsEqualNoCase(option, requireBasic):
+		} else if IsEqualNoCase(option, requireAnchorBasicConstraints) {
 			trust = trust.WithRequireAnchorBasicConstraints(true)
-		case IsEqualNoCase(option, requireSelfSigned):
+		} else if IsEqualNoCase(option, requireLeafSelfSigned) {
 			trust = trust.WithRequireLeafSelfSigned(true)
-		default:
+		} else {
 			return nil
 		}
 	}

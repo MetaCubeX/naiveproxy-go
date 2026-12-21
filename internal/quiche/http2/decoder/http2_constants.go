@@ -13,17 +13,17 @@ import (
 type FrameType uint8
 
 const (
-	Data FrameType = iota
-	Headers
-	Priority
-	RstStream
-	Settings
-	PushPromise
-	Ping
-	GoAway
-	WindowUpdate
-	Continuation
-	AltSvc
+	Data           FrameType = 0
+	Headers        FrameType = 1
+	Priority       FrameType = 2
+	RstStream      FrameType = 3
+	Settings       FrameType = 4
+	PushPromise    FrameType = 5
+	Ping           FrameType = 6
+	GoAway         FrameType = 7
+	WindowUpdate   FrameType = 8
+	Continuation   FrameType = 9
+	AltSvc         FrameType = 10
 	PriorityUpdate FrameType = 16
 )
 
@@ -40,20 +40,20 @@ const (
 type ErrorCode uint32
 
 const (
-	NoError ErrorCode = iota
-	ProtocolError
-	InternalError
-	FlowControlError
-	SettingsTimeout
-	StreamClosed
-	FrameSizeError
-	RefusedStream
-	Cancel
-	CompressionError
-	ConnectError
-	EnhanceYourCalm
-	InadequateSecurity
-	HTTP11Required
+	NoError            ErrorCode = 0x0
+	ProtocolError      ErrorCode = 0x1
+	InternalError      ErrorCode = 0x2
+	FlowControlError   ErrorCode = 0x3
+	SettingsTimeout    ErrorCode = 0x4
+	StreamClosed       ErrorCode = 0x5
+	FrameSizeError     ErrorCode = 0x6
+	RefusedStream      ErrorCode = 0x7
+	Cancel             ErrorCode = 0x8
+	CompressionError   ErrorCode = 0x9
+	ConnectError       ErrorCode = 0xa
+	EnhanceYourCalm    ErrorCode = 0xb
+	InadequateSecurity ErrorCode = 0xc
+	HTTP11Required     ErrorCode = 0xd
 )
 
 func (c ErrorCode) Supported() bool { return c <= HTTP11Required }
@@ -61,12 +61,12 @@ func (c ErrorCode) Supported() bool { return c <= HTTP11Required }
 type SettingsParameter uint16
 
 const (
-	HeaderTableSize SettingsParameter = iota + 1
-	EnablePush
-	MaxConcurrentStreams
-	InitialWindowSize
-	MaxFrameSize
-	MaxHeaderListSize
+	HeaderTableSize      SettingsParameter = 0x1
+	EnablePush           SettingsParameter = 0x2
+	MaxConcurrentStreams SettingsParameter = 0x3
+	InitialWindowSize    SettingsParameter = 0x4
+	MaxFrameSize         SettingsParameter = 0x5
+	MaxHeaderListSize    SettingsParameter = 0x6
 )
 
 const (

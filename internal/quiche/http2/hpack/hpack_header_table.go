@@ -4,7 +4,11 @@
 
 package hpack
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/metacubex/naiveproxy-go/internal/base"
+)
 
 const HpackEntryNotFound = 0
 
@@ -56,15 +60,11 @@ func (t *HpackHeaderTable) GetByNameAndValue(name, value string) uint64 {
 }
 
 func (t *HpackHeaderTable) SetMaxSize(maxSize uint64) {
-	if maxSize > t.settingsSizeBound {
-		panic("HPACK limit exceeds SETTINGS")
-	}
+	base.Check(maxSize <= t.settingsSizeBound, "HPACK limit exceeds SETTINGS")
 	t.maxSize = maxSize
 	if t.size > t.maxSize {
 		t.evict(t.evictionCountToReclaim(t.size - t.maxSize))
-		if t.size > t.maxSize {
-			panic("incomplete eviction")
-		}
+		base.Check(t.size <= t.maxSize, "incomplete eviction")
 	}
 }
 
@@ -107,6 +107,7 @@ func (t *HpackHeaderTable) evictionCountToReclaim(reclaimSize uint64) int {
 
 func (t *HpackHeaderTable) evict(count int) {
 	for i := 0; i < count; i++ {
+		base.Check(!t.dynamicEntries.empty(), "HPACK: eviction from empty dynamic table")
 		entry := t.dynamicEntries.front()
 		t.size -= entry.Size()
 		query := HpackLookupEntry{entry.Name(), entry.Value()}

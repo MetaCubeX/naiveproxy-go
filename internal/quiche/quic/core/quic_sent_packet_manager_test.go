@@ -9,7 +9,7 @@ import (
 
 func newTestSentPacketManager(notify sessionNotifier, stats *quicConnectionStats) *sentPacketManager {
 	m := newSentPacketManager(stats)
-	m.unacked.setSessionNotifier(notify)
+	m.unackedPackets.setSessionNotifier(notify)
 	return m
 }
 
@@ -70,7 +70,7 @@ func (m *sentPacketTestPeer) onAckFrame(space packetNumberSpace, packetNumber ui
 		return false, nil
 	}
 	largestAcked := largestAcked(frame)
-	if m.unacked.largestSent == noPacketNumber || largestAcked > m.unacked.largestSent {
+	if m.unackedPackets.largestSentPacket == noPacketNumber || largestAcked > m.unackedPackets.largestSentPacket {
 		return false, newConnectionCloseFrame(qInvalidAckData, 0, "Largest observed too high.", fAck)
 	}
 	m.onAckFrameStart(largestAcked, frame.ackDelayTime, ackReceiveTime)
@@ -123,7 +123,7 @@ func TestSentPacketManager(t *testing.T) {
 		if m.timeUntilSend(current) == infiniteDuration {
 			wait = -1
 		}
-		rc.check(fmt.Sprint("M ", now, " ", typ, " ", int(l), " ", n, " ", b, " ", delay), m.unacked.least, m.unacked.bytesInFlight, m.rtt.smoothed.Microseconds(), m.pacing.sender.window, timeout, wait, m.ptoDelay().Microseconds())
+		rc.check(fmt.Sprint("M ", now, " ", typ, " ", int(l), " ", n, " ", b, " ", delay), m.unackedPackets.leastUnacked, m.unackedPackets.bytesInFlight, m.rttStats.smoothedRTT.Microseconds(), m.pacingSender.sender.window, timeout, wait, m.ptoDelay().Microseconds())
 	}
 	event(1, initial, 1, 1350, 0)
 	event(1, initial, 2, 1350, 0)
@@ -241,10 +241,10 @@ func TestRepeatedAckRangesAndSpuriousLoss(t *testing.T) {
 	ranges := intervalSet{{2, 4}, {5, 7}, {8, 9}}
 	ack(1, ranges, true)
 	if notify.acked != 5 || notify.lost != 2 || len(m.lastAckFrame.packets) != 3 ||
-		m.unacked.bytesInFlight != 1200 || m.unacked.least != 1 || !m.loss.getLossTimeout().Equal(at.Add(25*time.Millisecond)) {
-		t.Fatalf("ACKs %d losses %d intervals %v flight %d least %d timeout %s", notify.acked, notify.lost, m.lastAckFrame.packets, m.unacked.bytesInFlight, m.unacked.least, m.loss.getLossTimeout().Sub(at))
+		m.unackedPackets.bytesInFlight != 1200 || m.unackedPackets.leastUnacked != 1 || !m.lossAlgorithm.getLossTimeout().Equal(at.Add(25*time.Millisecond)) {
+		t.Fatalf("ACKs %d losses %d intervals %v flight %d least %d timeout %s", notify.acked, notify.lost, m.lastAckFrame.packets, m.unackedPackets.bytesInFlight, m.unackedPackets.leastUnacked, m.lossAlgorithm.getLossTimeout().Sub(at))
 	}
-	if !m.loss.reorderHappened || m.stats.sentPacketsMaxSequenceReordering != 7 || m.stats.packetsLost != 2 ||
+	if !m.lossAlgorithm.reorderHappened || m.stats.sentPacketsMaxSequenceReordering != 7 || m.stats.packetsLost != 2 ||
 		m.stats.totalLossDetectionResponseTime != 2 || m.stats.slowstartPacketsSent != 8 ||
 		m.stats.slowstartPacketsLost != 2 || m.stats.slowstartBytesLost != 1200 || m.stats.tcpLossEvents != 1 {
 		t.Fatalf("loss and cutback statistics %+v", m.stats)
@@ -254,13 +254,13 @@ func TestRepeatedAckRangesAndSpuriousLoss(t *testing.T) {
 		t.Fatal("repeated ACK delivered notifications twice")
 	}
 	ack(3, intervalSet{{1, 9}}, true)
-	if notify.acked != 8 || notify.lost != 2 || m.unacked.least != 9 || len(m.lastAckFrame.packets) != 0 || !m.loss.getLossTimeout().IsZero() {
+	if notify.acked != 8 || notify.lost != 2 || m.unackedPackets.leastUnacked != 9 || len(m.lastAckFrame.packets) != 0 || !m.lossAlgorithm.getLossTimeout().IsZero() {
 		t.Fatal("ACK did not fill all remaining gaps")
 	}
 	if m.stats.packetSpuriouslyDetectedLost != 2 {
 		t.Fatalf("spurious loss count %d", m.stats.packetSpuriouslyDetectedLost)
 	}
-	if m.loss.generalLossAlgorithms[applicationData].reorderingThreshold != 8 || m.loss.generalLossAlgorithms[handshakeData].reorderingThreshold != 3 {
+	if m.lossAlgorithm.generalLossAlgorithms[applicationData].reorderingThreshold != 8 || m.lossAlgorithm.generalLossAlgorithms[handshakeData].reorderingThreshold != 3 {
 		t.Fatal("spurious loss threshold changed in wrong number space")
 	}
 	ack(4, intervalSet{{1, 9}}, false)
@@ -272,12 +272,12 @@ func TestAckRangeBoundedByLocalWindow(t *testing.T) {
 	m := newSentPacketTestPeer(&notify)
 	at := time.Unix(1000, 0)
 	const number = maxVarInt - 1
-	m.unacked.least = number
-	m.unacked.largestSent = number - 1
+	m.unackedPackets.leastUnacked = number
+	m.unackedPackets.largestSentPacket = number - 1
 	m.sendTestPacket(number, application, at, 1200, []quicFrame{{typ: fPing}}, false)
 	got, err := m.onAckFrame(applicationData, 1, &ackFrame{largestAcked: number, packets: packetNumberQueue{{1, number + 1}}}, at.Add(time.Millisecond))
-	if err != nil || !got || notify.acked != 1 || m.unacked.least != number+1 || cap(m.acked) > 8 {
-		t.Fatalf("ACK range extends before window, newly %v err %v ACKs %d least %d capacity %d", got, err, notify.acked, m.unacked.least, cap(m.acked))
+	if err != nil || !got || notify.acked != 1 || m.unackedPackets.leastUnacked != number+1 || cap(m.packetsAcked) > 8 {
+		t.Fatalf("ACK range extends before window, newly %v err %v ACKs %d least %d capacity %d", got, err, notify.acked, m.unackedPackets.leastUnacked, cap(m.packetsAcked))
 	}
 }
 
@@ -289,12 +289,12 @@ func TestInitialAndZeroRTTRetransmission(t *testing.T) {
 		m.sendTestPacket(uint64(i+1), level, at, 800, []quicFrame{{typ: fPing}}, false)
 	}
 	m.markInitialPacketsForRetransmission()
-	if m.unacked.getTransmissionInfo(1).state != unackable || m.unacked.getTransmissionInfo(2).state != outstanding || notify.lost != 1 {
+	if m.unackedPackets.getTransmissionInfo(1).state != unackable || m.unackedPackets.getTransmissionInfo(2).state != outstanding || notify.lost != 1 {
 		t.Fatal("Retry affected 0-RTT packets")
 	}
 	m.markZeroRTTPacketsForRetransmission()
-	if m.unacked.getTransmissionInfo(2).state != unackable || m.unacked.getTransmissionInfo(4).state != outstanding ||
-		m.unacked.inFlightPerSpace[applicationData] != 800 || m.unacked.packetsInFlight != 2 || notify.lost != 2 {
+	if m.unackedPackets.getTransmissionInfo(2).state != unackable || m.unackedPackets.getTransmissionInfo(4).state != outstanding ||
+		m.unackedPackets.bytesInFlightPerPacketNumberSpace[applicationData] != 800 || m.unackedPackets.packetsInFlight != 2 || notify.lost != 2 {
 		t.Fatal("0-RTT rejection affected 1-RTT packets")
 	}
 	m.onAckFrameStart(2, 35*time.Millisecond, at.Add(time.Millisecond))
@@ -318,18 +318,18 @@ func TestLossResetAndProbeSpace(t *testing.T) {
 	var notify packetTestNotifier
 	m := newTestSentPacketManager(&notify, &quicConnectionStats{})
 	at := time.Unix(1000, 0)
-	if m.loss.generalLossAlgorithms[initialData].leastInFlight != firstSendingPacketNumber || m.loss.generalLossAlgorithms[handshakeData].leastInFlight != firstSendingPacketNumber {
+	if m.lossAlgorithm.generalLossAlgorithms[initialData].leastInFlight != firstSendingPacketNumber || m.lossAlgorithm.generalLossAlgorithms[handshakeData].leastInFlight != firstSendingPacketNumber {
 		t.Fatal("new algorithm did not start at the first packet")
 	}
-	m.loss.generalLossAlgorithms[initialData].lossDetectionTimeout = at
-	m.loss.generalLossAlgorithms[handshakeData].lossDetectionTimeout = at.Add(time.Millisecond)
-	m.loss.generalLossAlgorithms[initialData].reorderingThreshold = 7
+	m.lossAlgorithm.generalLossAlgorithms[initialData].lossDetectionTimeout = at
+	m.lossAlgorithm.generalLossAlgorithms[handshakeData].lossDetectionTimeout = at.Add(time.Millisecond)
+	m.lossAlgorithm.generalLossAlgorithms[initialData].reorderingThreshold = 7
 	m.neuterUnencryptedPackets()
-	if m.loss.generalLossAlgorithms[initialData].leastInFlight != noPacketNumber || m.loss.generalLossAlgorithms[initialData].reorderingThreshold != 7 ||
-		m.loss.getLossTimeout() != at.Add(time.Millisecond) {
+	if m.lossAlgorithm.generalLossAlgorithms[initialData].leastInFlight != noPacketNumber || m.lossAlgorithm.generalLossAlgorithms[initialData].reorderingThreshold != 7 ||
+		m.lossAlgorithm.getLossTimeout() != at.Add(time.Millisecond) {
 		t.Fatal("discarding Initial keys reset the wrong loss state")
 	}
-	m.loss.resetLossDetection(handshakeData)
+	m.lossAlgorithm.resetLossDetection(handshakeData)
 	m.sendTestPacket(1, application, at, 1200, []quicFrame{{typ: fPing}}, false)
 	if space, sent := m.getEarliestPacketSentTimeForPTO(); space != spaceCount || !sent.IsZero() {
 		t.Fatal("armed application PTO before handshake confirmation")
@@ -342,7 +342,7 @@ func TestLossResetAndProbeSpace(t *testing.T) {
 		t.Fatal("expected PTO alarm")
 	}
 	m.maybeSendProbePacket(at.Add(300 * time.Millisecond))
-	if notify.probeSpace != applicationData || m.unacked.getTransmissionInfo(1).state != ptoRetransmitted {
+	if notify.probeSpace != applicationData || m.unackedPackets.getTransmissionInfo(1).state != ptoRetransmitted {
 		t.Fatal("wrong probe space")
 	}
 }
@@ -383,7 +383,7 @@ func TestSustainedBandwidthRecorder(t *testing.T) {
 
 func TestAckUpdatesPerSpaceAndMTU(t *testing.T) {
 	s := activeTestSession(t)
-	m := s.sent
+	m := s.sentPacketManager
 	s.config().maxUDPPayloadSize.setReceivedValue(1200)
 	if err := s.setFromConfig(s.config()); err != nil {
 		t.Fatal(err)
@@ -395,15 +395,15 @@ func TestAckUpdatesPerSpaceAndMTU(t *testing.T) {
 	}{{handshake, 21, 1230}, {application, 13, 1250}, {application, 7, 1200}} {
 		n := uint64(i + 1)
 		ack := &ackFrame{largestAcked: tc.known, packets: packetNumberQueue{{tc.known, tc.known + 1}}}
-		m.sendTestPacket(n, tc.level, s.start, tc.size, []quicFrame{{typ: fAck, ack: ack}, {typ: fPing}}, false)
-		received := s.start.Add(time.Millisecond)
+		m.sendTestPacket(n, tc.level, s.stats.start, tc.size, []quicFrame{{typ: fAck, ack: ack}, {typ: fPing}}, false)
+		received := s.stats.start.Add(time.Millisecond)
 		m.onAckFrameStart(n, 0, received)
 		m.onAckRange(n, n+1)
 		if got := m.onAckFrameEnd(received, tc.level, nil); got != packetsNewlyAcked {
 			t.Fatalf("ack %d result %d", n, got)
 		}
 	}
-	if !m.loss.minRTTAvailable || !m.sustainedBandwidthRecorder.isRecording || m.sustainedBandwidthRecorder.hasEstimate {
+	if !m.lossAlgorithm.minRTTAvailable || !m.sustainedBandwidthRecorder.isRecording || m.sustainedBandwidthRecorder.hasEstimate {
 		t.Fatal("missing min RTT or premature sustained estimate")
 	}
 	if m.largestPacketPeerKnowsIsAcked != 21 || m.getLargestPacketPeerKnowsIsAcked(handshake) != 21 || m.getLargestPacketPeerKnowsIsAcked(application) != 13 || m.getLargestPacketPeerKnowsIsAcked(initial) != noPacketNumber {

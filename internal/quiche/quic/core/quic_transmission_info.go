@@ -9,24 +9,24 @@ import "time"
 // Frames are immutable, owned descriptors. A connected client UDP
 // endpoint does not supply or send ECN marks.
 type transmissionInfo struct {
-	frames             []frameRecord
-	sent               time.Time
-	bytes              uint16
-	level              encryptionLevel
-	transmissionType   transmissionType
-	inFlight           bool
-	state              sentPacketState
-	hasCryptoHandshake bool
-	hasAckFrequency    bool
-	firstSentAfterLoss uint64
-	largestAcked       uint64
+	retransmittableFrames []frameRecord
+	sentTime              time.Time
+	bytesSent             uint16
+	encryptionLevel       encryptionLevel
+	transmissionType      transmissionType
+	inFlight              bool
+	state                 sentPacketState
+	hasCryptoHandshake    bool
+	hasAckFrequency       bool
+	firstSentAfterLoss    uint64
+	largestAcked          uint64
 }
 
 func newTransmissionInfo(level encryptionLevel, typ transmissionType, sentTime time.Time, bytesSent uint16, hasCryptoHandshake, hasAckFrequency bool) transmissionInfo {
 	return transmissionInfo{
-		sent:               sentTime,
-		bytes:              bytesSent,
-		level:              level,
+		sentTime:           sentTime,
+		bytesSent:          bytesSent,
+		encryptionLevel:    level,
 		transmissionType:   typ,
 		state:              outstanding,
 		hasCryptoHandshake: hasCryptoHandshake,

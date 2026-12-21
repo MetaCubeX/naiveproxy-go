@@ -113,7 +113,7 @@ func TestSpdyAckExcludesFrameHeaders(t *testing.T) {
 		t.Fatal("HTTP/3 frame header offsets", hdr)
 	}
 	for i := 0; i < 2; i++ {
-		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 		s.onCanWrite(&f)
 		if b, err := f.flush(); err != nil || len(b) == 0 {
 			t.Fatal("flush", i, err)
@@ -123,7 +123,7 @@ func TestSpdyAckExcludesFrameHeaders(t *testing.T) {
 		t.Fatal("buffered data not sent")
 	}
 	ack := func(offset, length uint64, fin bool) bool {
-		return s.onFrameAcked(application, frameRecord{typ: fStream, id: st.id, offset: offset, length: length, fin: fin}, 5*time.Millisecond, s.start, false)
+		return s.onFrameAcked(application, frameRecord{typ: fStream, id: st.id, offset: offset, length: length, fin: fin}, 5*time.Millisecond, s.stats.start, false)
 	}
 	if !ack(1, 5, false) || ack(1, 5, false) || len(r.acked) != 1 || r.acked[0] != 3 || r.delay != 5*time.Millisecond {
 		t.Fatal("partial and duplicate ACK", r, s.err)
@@ -132,7 +132,7 @@ func TestSpdyAckExcludesFrameHeaders(t *testing.T) {
 	if len(r.retransmitted) != 1 || r.retransmitted[0] != 4 {
 		t.Fatal("remaining frame header was counted", r)
 	}
-	if !ack(0, 11, true) || len(r.acked) != 2 || r.acked[1] != 4 || len(st.unackedFrameHeadersOffsets) != 0 || st.isWaitingForAcks() || s.sent.stats.applicationDataAcked != 11 {
+	if !ack(0, 11, true) || len(r.acked) != 2 || r.acked[1] != 4 || len(st.unackedFrameHeadersOffsets) != 0 || st.isWaitingForAcks() || s.stats.applicationDataAcked != 11 {
 		t.Fatal("overlapping final ACK", r, s.err)
 	}
 }
@@ -183,9 +183,7 @@ func TestDetachedProxyDecoder(t *testing.T) {
 	if st.WriteSideClosed() || len(s.controlFrameManager.testFrames()) != 0 {
 		t.Fatal("detached handle reset a live decoder")
 	}
-	s.mu.Lock()
 	err := st.onStreamFrame(quicFrame{typ: fStream, id: st.id, data: []byte("late"), dataLength: 4, fin: true})
-	s.mu.Unlock()
 	if err != nil || !called {
 		t.Fatal("late STREAM did not reach decoder", err)
 	}
@@ -236,9 +234,7 @@ func TestSpdyResetBundlesControlBeforeClose(t *testing.T) {
 			return newConnectionCloseFrame(qInvalidHeadersStreamData, 0, "Trailers are malformed", 0)
 		}, nil)
 		packet := peerPacket(t, s, 1, quicFrame{typ: fStream, id: 4, dataLength: 8, data: []byte("trailers")})
-		s.mu.Lock()
-		ok := s.onChromiumPacket(packet, s.start)
-		s.mu.Unlock()
+		ok := s.onChromiumPacket(packet, s.stats.start)
 		e, closeErr := s.err.(*ConnectionError)
 		if ok || !closeErr || e.internal != qInvalidHeadersStreamData || bundled != 1 || writer.isWriteBlocked() != (state == "inflight") || len(writer.pending) != 0 {
 			t.Fatal("packet callback", blocked, bundled, s.err)
@@ -247,7 +243,7 @@ func TestSpdyResetBundlesControlBeforeClose(t *testing.T) {
 		if state == "inflight" {
 			dst = make([]byte, maxOutgoingPacketSize)
 		}
-		wire := s.sendConnectionClosePacket(e, dst, s.start)
+		wire := s.sendConnectionClosePacket(e, dst, s.stats.start)
 		if state == "inflight" && string(writer.packet) != "pending" {
 			t.Fatal("overwrote outstanding datagram")
 		}
@@ -294,9 +290,7 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 		return nil
 	}, nil)
 	packet := peerPacket(t, s, 1, quicFrame{typ: fStream, id: 4, dataLength: 7, data: []byte("headers")})
-	s.mu.Lock()
-	ok := s.onChromiumPacket(packet, s.start)
-	s.mu.Unlock()
+	ok := s.onChromiumPacket(packet, s.stats.start)
 	if !ok || string(writer.packet) != "pending" || s.flusher.beforeControl != 2 || len(writer.pending) != 0 {
 		t.Fatal("overwrote busy writer or dropped nested write", s.err, s.flusher.beforeControl)
 	}
@@ -304,9 +298,7 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		s.mu.Lock()
-		wire, err := s.quicConnection.onCanWrite(writer.buffer[:], s.start)
-		s.mu.Unlock()
+		wire, err := s.quicConnection.onCanWrite(writer.buffer[:], s.stats.start)
 		if err != nil || len(wire) == 0 {
 			t.Fatal(i, err)
 		}
@@ -354,16 +346,14 @@ func TestProxyWriteCompletionOrder(t *testing.T) {
 				}
 				flush := func() {
 					t.Helper()
-					s.mu.Lock()
-					wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start)
-					s.mu.Unlock()
+					wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.stats.start)
 					if err != nil || len(wire) == 0 {
 						t.Fatal("missing write", err)
 					}
 				}
 				if order != "close-first" {
 					flush()
-					if st.hasBufferedData() != (order == "partial") {
+					if st.HasBufferedData() != (order == "partial") {
 						t.Fatal("unexpected buffered data", st.bufferedDataBytes())
 					}
 				}
@@ -425,12 +415,10 @@ func TestResetFromOnCanWriteWithAnotherStream(t *testing.T) {
 		var delivered []uint32
 		for i := 0; i < 4 && len(completed) < 2; i++ {
 			// The blocked list schedules the next write on the send alarm.
-			if err := s.fireAlarms(s.start, nil, nil); err != nil {
+			if err := s.alarms.fireAlarms(s.stats.start); err != nil {
 				t.Fatal(err)
 			}
-			s.mu.Lock()
-			wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start)
-			s.mu.Unlock()
+			wire, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.stats.start)
 			if err != nil || len(wire) == 0 {
 				t.Fatalf("blocked=%t: datagram %d: %d bytes, %v", blocked, i, len(wire), err)
 			}
@@ -473,9 +461,7 @@ func TestProxyWriteFromOnCanWrite(t *testing.T) {
 			s.pauseStreamWrites()
 		}
 		for i := 0; i < 3 && calls < 2; i++ {
-			s.mu.Lock()
-			_, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.start)
-			s.mu.Unlock()
+			_, err := s.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), s.stats.start)
 			if err != nil {
 				t.Fatal(err)
 			}

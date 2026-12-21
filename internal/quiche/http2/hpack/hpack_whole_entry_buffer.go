@@ -4,6 +4,8 @@
 
 package hpack
 
+import "github.com/metacubex/naiveproxy-go/internal/base"
+
 type HpackWholeEntryBuffer struct {
 	listener           HpackWholeEntryListener
 	name, value        HpackDecoderStringBuffer
@@ -20,9 +22,7 @@ func newHpackWholeEntryBuffer(listener HpackWholeEntryListener, maxStringSizeByt
 }
 
 func (b *HpackWholeEntryBuffer) setListener(listener HpackWholeEntryListener) {
-	if listener == nil {
-		panic("nil HPACK whole entry listener")
-	}
+	base.Check(listener != nil, "nil HPACK whole entry listener")
 	b.listener = listener
 }
 

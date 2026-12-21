@@ -7,6 +7,7 @@ package http3
 import (
 	"context"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
@@ -25,7 +26,8 @@ const (
 type directJob struct {
 	quicJob
 
-	callback       func(*SessionPool, *directJob, error)
+	ctx            context.Context
+	callback       func(error)
 	ioState        directJobState
 	endpoint       socket.ServiceEndpoint
 	sessionAttempt *sessionAttempt
@@ -35,38 +37,38 @@ func newDirectJob(pool *SessionPool, key quic.SessionAliasKey, handle cryptoClie
 	return &directJob{quicJob: newQuicJob(pool, key, handle), ioState: directResolveHost}
 }
 
-func (j *directJob) run(ctx context.Context, callback func(*SessionPool, *directJob, error)) error {
-	rv := j.doLoop(ctx, nil)
+func (j *directJob) run(ctx context.Context, callback func(error)) error {
+	j.ctx = ctx
+	rv := j.doLoop(nil)
 	if rv == base.ERR_IO_PENDING {
 		j.callback = callback
 	}
 	return rv
 }
 
-func (j *directJob) doLoop(ctx context.Context, rv error) error {
+func (j *directJob) doLoop(rv error) error {
 	for {
 		state := j.ioState
 		j.ioState = directNone
 		switch state {
 		case directResolveHost:
-			rv = j.doResolveHost(ctx)
+			rv = j.doResolveHost()
 		case directResolveHostComplete:
 			rv = j.doResolveHostComplete(rv)
 		case directAttemptSession:
-			rv = j.doAttemptSession(ctx)
+			rv = j.doAttemptSession()
 		default:
 			panic("invalid QUIC direct job state")
 		}
-		// A pending resolver owns ioState as soon as it starts.
-		if rv == base.ERR_IO_PENDING || j.ioState == directNone {
+		if j.ioState == directNone || rv == base.ERR_IO_PENDING {
 			return rv
 		}
 	}
 }
 
-func (j *directJob) doResolveHost(ctx context.Context) error {
+func (j *directJob) doResolveHost() error {
 	j.ioState = directResolveHostComplete
-	return j.startResolveHost(ctx)
+	return j.startResolveHost()
 }
 
 func (j *directJob) doResolveHostComplete(rv error) error {
@@ -81,28 +83,31 @@ func (j *directJob) doResolveHostComplete(rv error) error {
 	return nil
 }
 
-func (j *directJob) doAttemptSession(ctx context.Context) error {
+func (j *directJob) doAttemptSession() error {
 	// The only candidate is the resolved proxy with a known QUIC version.
 	if !j.endpoint.IsValid() {
 		return base.ERR_DNS_NO_MATCHING_SUPPORTED_ALPN
 	}
 	j.sessionAttempt = newSessionAttempt(j, j.endpoint)
-	return j.sessionAttempt.start(ctx, j.onJobComplete)
+	return j.sessionAttempt.start(j.ctx, j.onSessionAttemptComplete)
 }
 
-func (j *directJob) onResolveHostComplete(ctx context.Context, rv error) {
+func (j *directJob) onResolveHostComplete(rv error) {
 	j.ioState = directResolveHostComplete
-	if rv = j.doLoop(ctx, rv); rv != base.ERR_IO_PENDING {
-		j.onJobComplete(rv)
+	rv = j.doLoop(rv)
+
+	if rv != base.ERR_IO_PENDING && j.callback != nil {
+		callback := j.callback
+		j.callback = nil
+		callback(rv)
 	}
 }
 
-func (j *directJob) onJobComplete(rv error) {
-	defer close(j.done)
-	defer j.cancel()
+func (j *directJob) onSessionAttemptComplete(rv error) {
+	chromium.Check(rv != base.ERR_IO_PENDING, "QUIC session attempt completed with pending I/O")
 	if j.callback != nil {
 		callback := j.callback
 		j.callback = nil
-		callback(j.pool, j, rv)
+		callback(rv)
 	}
 }

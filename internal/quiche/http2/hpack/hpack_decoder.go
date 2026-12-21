@@ -8,7 +8,7 @@ package hpack
 type HpackDecoder struct {
 	decoderState HpackDecoderState
 	entryBuffer  HpackWholeEntryBuffer
-	blockDecoder HpackBlockDecoder
+	blockDecoder HpackBlockDecoder[*HpackWholeEntryBuffer]
 	err          HpackDecodingError
 }
 

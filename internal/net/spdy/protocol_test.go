@@ -77,6 +77,27 @@ func TestALPS(t *testing.T) {
 		t.Fatal("settings merge or ACCEPT_CH")
 	}
 }
+
+func TestALPSAcceptCHPayloadLifetime(t *testing.T) {
+	payload := []byte("\x00\x01a\x00\x01b\x00\x01c\x00\x03x")
+	remaining := payload
+	var piece []byte
+	if !readUint16PrefixedStringPiece(&remaining, &piece) || len(piece) != 1 ||
+		cap(piece) != 1 || &piece[0] != &payload[2] || len(remaining) != len(payload)-3 {
+		t.Fatal("expected a bounded view of the first origin")
+	}
+
+	var parser acceptCHParser
+	parser.OnFramePayload(payload)
+	for i := range payload {
+		payload[i] = 0
+	}
+	if parser.err != AlpsNoError || parser.errorBypass != AlpsAcceptCHMalformed ||
+		!reflect.DeepEqual(parser.getAcceptCH(), []AcceptCH{{"a", "b"}}) {
+		t.Fatal("only complete origin/value pairs should be retained after the frame is released")
+	}
+}
+
 func TestPriorityDependencies(t *testing.T) {
 	var p PriorityDependencies
 	for _, c := range []struct {

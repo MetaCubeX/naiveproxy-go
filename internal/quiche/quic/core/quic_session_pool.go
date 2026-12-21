@@ -7,7 +7,6 @@ package core
 import (
 	"errors"
 	"net"
-	"sync"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
@@ -29,11 +28,9 @@ func setInitialRTTEstimate(estimate time.Duration, config *quicConfig) {
 var quicSessionPoolConfig = initializeQuicConfig()
 
 // QuicSessionPool holds the network state shared by the keys of one
-// client. Session callbacks run under the session lock, then take mu.
-// The request/alias maps live in net/http3 and are never locked here.
+// client. The pool and its sessions run on the same network sequence.
 type QuicSessionPool struct {
 	Runner                          *chromium.SingleThreadTaskRunner
-	mu                              sync.Mutex
 	httpServerProperties            *serverproperties.ServerProperties
 	everWorked                      bool
 	pingTimeout, reducedPingTimeout time.Duration
@@ -43,11 +40,13 @@ func NewQuicSessionPool(properties *serverproperties.ServerProperties) *QuicSess
 	return &QuicSessionPool{httpServerProperties: properties, pingTimeout: pingTimeout, reducedPingTimeout: reducedPingTimeout}
 }
 
+func (p *QuicSessionPool) HasQuicEverWorkedOnCurrentNetwork() bool {
+	return p.everWorked
+}
+
 // SetHasQuicEverWorkedOnCurrentNetwork is called on handshake completion
 // and successful pool job completion, and reset on a network change.
 func (p *QuicSessionPool) SetHasQuicEverWorkedOnCurrentNetwork(worked bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.everWorked = worked
 }
 
@@ -57,8 +56,6 @@ func (p *QuicSessionPool) WasQuicRecentlyBroken(key quic.SessionKey) bool {
 	if p == nil {
 		return false
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	alternativeService := base.HostPortPair{Host: key.ServerID.Host, Port: key.ServerID.Port}
 	return p.httpServerProperties.WasAlternativeServiceRecentlyBroken(alternativeService, key.NetworkAnonymizationKey)
 }
@@ -116,8 +113,6 @@ func (p *QuicSessionPool) NewClientSession(udp net.Conn, key quic.SessionKey, re
 // supplies no cached address, network-change event or connection type.
 func (p *QuicSessionPool) configureSessionAttempt(key quic.SessionKey, conn *quicConnection, config *quicConfig, requireConfirmation bool) bool {
 	if p != nil {
-		p.mu.Lock()
-		defer p.mu.Unlock()
 		p.configureInitialRTTEstimate(key, config)
 	}
 	// net/base/features.cc kTryQuicByDefault and kQuicOptions.
@@ -156,8 +151,6 @@ func (p *QuicSessionPool) getServerNetworkStatsSmoothedRTT(key quic.SessionKey) 
 // Activate registers the active alias after a successful session attempt.
 // Only active aliases mark a service recently broken on early failure.
 func (s *Session) Activate() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != nil {
 		return s.err
 	}
@@ -169,8 +162,6 @@ func (s *Session) Activate() error {
 // sessions after a clock change. The old session can still serve its
 // existing streams and requests that are waiting for stream credit.
 func (s *Session) OnSessionGoingAway() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.poolActive {
 		s.onSessionGoingAway()
 	}
@@ -180,8 +171,6 @@ func (s *Session) OnSessionGoingAway() {
 // streams may still be draining. OnSessionClosed also processes the
 // session, including when there was no previous GOAWAY.
 func (s *Session) NotifySessionGoingAway() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err == nil {
 		// Only new requests are refused. A queued request is cancelled
 		// by its owner or by OnConnectionClosed, not by GOAWAY.
@@ -192,8 +181,6 @@ func (s *Session) NotifySessionGoingAway() {
 // QuicSessionPool::OnBlackholeAfterHandshakeConfirmed changes the
 // interval only for future sessions. Both QuicParams defaults are 15s.
 func (p *QuicSessionPool) onBlackholeAfterHandshakeConfirmed() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.pingTimeout > p.reducedPingTimeout {
 		p.pingTimeout = p.reducedPingTimeout
 	}
@@ -204,12 +191,10 @@ func (p *QuicSessionPool) onBlackholeAfterHandshakeConfirmed() {
 func (s *Session) onSessionGoingAway() {
 	p := s.pool
 	if p != nil {
-		p.mu.Lock()
 		if s.poolActive {
 			p.processGoingAwaySession(s, true)
 		}
 		p.processGoingAwaySession(s, false)
-		p.mu.Unlock()
 	}
 	s.poolActive = false
 }

@@ -7,6 +7,7 @@ package http3
 import (
 	"context"
 
+	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 )
 
@@ -37,8 +38,7 @@ func (j *quicJob) addRequest(request *SessionRequest) {
 
 func (j *quicJob) removeRequest(request *SessionRequest) {
 	request.removedFromJob()
-	if _, ok := j.requests[request]; !ok {
-		panic("unknown QUIC session request")
-	}
+	_, ok := j.requests[request]
+	base.Check(ok, "unknown QUIC session request")
 	delete(j.requests, request)
 }

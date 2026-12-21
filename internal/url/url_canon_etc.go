@@ -100,7 +100,7 @@ func doScheme(input *string, output *CanonOutput, outScheme *Component) bool {
 			output.pushBack('%')
 		} else {
 			success = false
-			*output = appendUTF8EscapedChar(*output, inputValue, &i)
+			appendUTF8EscapedChar(inputValue, &i, output)
 		}
 	}
 	outScheme.Len = len(*output) - outScheme.Begin
@@ -188,12 +188,12 @@ func doCanonicalizeRef(input *string, output *CanonOutput, outRef *Component) {
 		currentChar := inputValue[i]
 		if currentChar < 0x80 {
 			if shouldEscapeCharInFragment[currentChar] {
-				*output = AppendEscapedChar(*output, inputValue[i])
+				AppendEscapedChar(inputValue[i], output)
 			} else {
 				output.pushBack(inputValue[i])
 			}
 		} else {
-			*output = appendUTF8EscapedChar(*output, inputValue, &i)
+			appendUTF8EscapedChar(inputValue, &i, output)
 		}
 	}
 	outRef.Len = len(*output) - outRef.Begin

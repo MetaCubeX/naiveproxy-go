@@ -72,29 +72,29 @@ func TestTLSProcessInput(t *testing.T) {
 	}
 	t.Run("wrong_level", func(t *testing.T) {
 		h := start(t)
-		err := h.HandleData(bssl.EncryptionHandshake, []byte{1})
+		err := h.ProcessInput([]byte{1}, handshake)
 		e, ok := err.(*ConnectionError)
 		if !ok || e.internal != qInvalidCryptoMessageType || e.Reason != "TLS stack failed to receive data" || e.Unwrap() == nil || h.lastTLSAlert != nil {
 			t.Fatalf("wrong level: %v", err)
 		}
-		if got := h.HandleData(bssl.EncryptionInitial, nil); got != err {
+		if got := h.ProcessInput(nil, initial); got != err {
 			t.Fatalf("parser error lost: %v", got)
 		}
 	})
 	t.Run("wrong_message", func(t *testing.T) {
 		h := start(t)
-		if err := h.HandleData(bssl.EncryptionInitial, []byte{20, 0}); err != nil {
+		if err := h.ProcessInput([]byte{20, 0}, initial); err != nil {
 			t.Fatal(err)
 		}
 		if h.oneRTTKeysAvailable() || h.lastTLSAlert != nil || h.parserError != nil {
 			t.Fatal("partial message handled as complete")
 		}
-		checkUnexpectedHandshakeMessage(t, h.HandleData(bssl.EncryptionInitial, []byte{0, 0}))
+		checkUnexpectedHandshakeMessage(t, h.ProcessInput([]byte{0, 0}, initial))
 	})
 	t.Run("crypto_frame", func(t *testing.T) {
 		h := start(t)
 		s := h.session
-		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: initial, packetNumber: 1, receiptTime: s.start, now: s.start}
+		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: initial, packetNumber: 1, receiptTime: s.stats.start, now: s.stats.start}
 		// PING followed by a CRYPTO frame carrying a premature Finished.
 		r := newReader([]byte{byte(fPing), byte(fCrypto), 0, 4, 20, 0, 0, 0})
 		header := packetHeader{form: ietfLongHeaderPacket, longPacketType: initialPacket}
@@ -117,7 +117,7 @@ func checkUnexpectedHandshakeMessage(t *testing.T, err error) {
 func TestQUICInteropTicketLookupOrder(t *testing.T) {
 	p := echoServer(t, "accept")
 	first := p.dial(t, nil)
-	first.SetApplicationState([]byte("encoded settings"))
+	first.onTestSequence(func() { first.SetApplicationState([]byte("encoded settings")) })
 	p.echo(t, first, []byte("ticket"))
 	first.Close()
 
@@ -187,16 +187,18 @@ func TestQUICInteropTicketLookupOrder(t *testing.T) {
 func TestQUICInteropEarlyDataConsumesQueuedMessage(t *testing.T) {
 	p := echoServer(t, "accept")
 	first := p.dial(t, nil)
-	first.mu.Lock()
-	h1 := &first.cryptoStream.TLSClientHandshaker
-	params1 := h1.cryptoNegotiatedParams
-	zeroLimit := h1.bufferSizeLimitForLevel(handshake)
-	postLimit := h1.bufferSizeLimitForLevel(application)
-	first.mu.Unlock()
+	var params1 qcrypto.NegotiatedParameters
+	var zeroLimit, postLimit uint64
+	first.onTestSequence(func() {
+		h1 := &first.cryptoStream.TLSClientHandshaker
+		params1 = h1.cryptoNegotiatedParams
+		zeroLimit = h1.bufferSizeLimitForLevel(handshake)
+		postLimit = h1.bufferSizeLimitForLevel(application)
+	})
 	if params1.CipherSuite == 0 || params1.KeyExchangeGroup == 0 || params1.PeerSignatureAlgorithm == 0 || params1.EncryptedClientHello || zeroLimit != 0 || postLimit == 0 {
 		t.Fatalf("initial negotiation: %+v / %d, %d", params1, zeroLimit, postLimit)
 	}
-	first.SetApplicationState([]byte("encoded settings"))
+	first.onTestSequence(func() { first.SetApplicationState([]byte("encoded settings")) })
 	p.echo(t, first, []byte("ticket"))
 	first.Close()
 
@@ -289,8 +291,6 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 				}
 				var waiting bool
 				s.pool.Runner.Call(func() {
-					s.mu.Lock()
-					defer s.mu.Unlock()
 					h := &s.cryptoStream.TLSClientHandshaker
 					pending := h.proofVerifyCallback
 					// A second SSL_do_handshake must keep the outstanding request.

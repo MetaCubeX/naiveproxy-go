@@ -4,6 +4,8 @@
 
 package base
 
+import chromium "github.com/metacubex/naiveproxy-go/internal/base"
+
 // ProxyChain has value semantics. The outbound accepts only direct and
 // single-hop chains, so keep the optional list inline. Session keys can
 // compare the entire chain, including the ID of an empty prefix.
@@ -38,9 +40,7 @@ func (c ProxyChain) GetProxyServer(chainIndex int) ProxyServer {
 
 func (c ProxyChain) Prefix(length int) ProxyChain {
 	chain := newProxyChainWithID(c.proxyServerList[:c.length:c.length][:length], c.ipProtectionChainID)
-	if !chain.IsValid() {
-		panic("invalid proxy chain prefix")
-	}
+	chromium.Check(chain.IsValid(), "invalid proxy chain prefix")
 	return chain
 }
 

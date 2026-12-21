@@ -141,10 +141,12 @@ CGO_ENABLED=1 NAIVE_CADDY=/path/to/caddy \
 
 ## Diagnostics
 
-The [request comparison](diagnostics/compare.py) checks the original
-Linux ARM64 executable against a [pinned SHA-256 digest](diagnostics/original.py).
-It runs the executable through QEMU and compares headers, preamble order,
-padding and payloads on loopback. Add `--observe-peek` to inspect TLS
+Extract the static ARM64 executable from
+[naiveproxy-v154.0.8037.49-5-openwrt-aarch64_generic-static.tar.xz](https://github.com/klzgrad/naiveproxy/releases/download/v154.0.8037.49-5/naiveproxy-v154.0.8037.49-5-openwrt-aarch64_generic-static.tar.xz).
+The [request comparison](diagnostics/compare.py) checks its
+[pinned SHA-256 digest](diagnostics/original.py), runs it through QEMU
+and compares headers, preamble order, padding and payloads on loopback.
+Add `--observe-peek` to inspect TLS
 read-ahead timing for HTTP/1.1 over HTTPS.
 
 ```sh

@@ -92,7 +92,7 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 		return hsError, c.sendFatal(SSL_AD_PROTOCOL_VERSION, SSL_R_UNSUPPORTED_PROTOCOL)
 	}
 
-	if !c.HandshakeComplete() {
+	if !c.initialHandshakeComplete {
 		c.version = serverVersion
 		h.isEarlyVersion = false
 	} else if serverVersion != c.version {
@@ -100,7 +100,7 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 	}
 
 	if h.earlyDataOffered && c.version != h.earlySession.version {
-		c.canEarlyWrite.Store(false)
+		h.canEarlyWrite = false
 		return hsError, c.sendFatal(SSL_AD_PROTOCOL_VERSION, SSL_R_WRONG_VERSION_ON_EARLY_DATA)
 	}
 
@@ -118,7 +118,7 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 	}
 	copy(c.serverRandom[:], serverHello.random.Data())
 
-	if !c.HandshakeComplete() && h.maxVersion >= TLS13 {
+	if !c.initialHandshakeComplete && h.maxVersion >= TLS13 {
 		suffix := string(c.serverRandom[len(c.serverRandom)-len(tls13DowngradeRandom):])
 		if suffix == tls12DowngradeRandom || suffix == tls13DowngradeRandom ||
 			suffix == jdk11DowngradeRandom {
@@ -133,7 +133,7 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 		cipher.auth&maskA != 0 ||
 		cipher.minVersion() > c.version ||
 		cipher.maxVersion() < c.version ||
-		!h.config.cipherList.contains(serverHello.cipherSuite) {
+		!c.getCiphers().contains(serverHello.cipherSuite) {
 		return hsError, c.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_WRONG_CIPHER_RETURNED)
 	}
 	h.newCipher = cipher

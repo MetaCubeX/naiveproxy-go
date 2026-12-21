@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"strings"
 
+	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -36,10 +37,13 @@ func getRegistryInTrimmedHost(host string, includeUnknown, includePrivate bool) 
 		return registryResult{}
 	}
 	length := len(match.suffix)
+	base.Check(length <= len(host), "registry suffix longer than host")
 	if match.tags&ruleWildcard != 0 {
 		if length == len(host) {
 			return registryResult{"", true}
 		}
+		base.Check(length+2 <= len(host), "missing label before wildcard registry")
+		base.Check(host[len(host)-length-1] == '.', "missing wildcard label boundary")
 		precedingDot := strings.LastIndexByte(host[:len(host)-length-1], '.')
 		if precedingDot < 0 {
 			return registryResult{"", true}
@@ -47,7 +51,9 @@ func getRegistryInTrimmedHost(host string, includeUnknown, includePrivate bool) 
 		return registryResult{host[precedingDot+1:], false}
 	}
 	if match.tags&ruleException != 0 {
-		return registryResult{match.suffix[strings.IndexByte(match.suffix, '.')+1:], false}
+		firstDot := strings.IndexByte(match.suffix, '.')
+		base.Check(firstDot >= 0, "invalid registry exception rule")
+		return registryResult{match.suffix[firstDot+1:], false}
 	}
 	if length == len(host) {
 		return registryResult{"", true}
@@ -160,6 +166,10 @@ func HostHasRegistryControlledDomain(host string, includeUnknown, includePrivate
 }
 
 func hostIsRegistryIdentifier(canonHost string, includePrivate bool) bool {
+	base.Check(canonHost != "", "empty canonical host")
+	canonicalized, hostInfo := CanonicalizeHost(canonHost)
+	base.Check(canonicalized == canonHost, "registry lookup requires a canonical host")
+	base.Check(hostInfo.Family == url.Neutral, "registry lookup requires a hostname")
 	result, _ := getRegistryImpl(canonHost, false, includePrivate)
 	return result.isRegistryIdentifier
 }

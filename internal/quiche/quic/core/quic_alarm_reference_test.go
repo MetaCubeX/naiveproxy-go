@@ -29,12 +29,12 @@ func TestConnectionTimeouts(t *testing.T) {
 		count := r.Intn(9)
 		multiple := r.Intn(2)
 		m.setInitialRTT(microseconds(cached))
-		m.rtt.smoothed = microseconds(smoothed)
-		m.rtt.meanDeviation = microseconds(dev)
-		m.consecutivePTO = uint(count)
+		m.rttStats.smoothedRTT = microseconds(smoothed)
+		m.rttStats.meanDeviation = microseconds(dev)
+		m.consecutivePTOCount = uint(count)
 		m.peerMaxAckDelay = microseconds(delay)
-		m.unacked.bytesInFlight = 500 + uint64(multiple)*1500
-		rc.check(fmt.Sprintf("Y %d %d %d %d %d %d", cached, smoothed, dev, delay, count, multiple), m.rtt.initial.Microseconds(), m.probeTimeoutDelay(initialData).Microseconds(), m.ptoDelay().Microseconds(), m.getPathDegradingDelay().Microseconds(), m.getNetworkBlackholeDelay(5).Microseconds())
+		m.unackedPackets.bytesInFlight = 500 + uint64(multiple)*1500
+		rc.check(fmt.Sprintf("Y %d %d %d %d %d %d", cached, smoothed, dev, delay, count, multiple), m.rttStats.initialRTT.Microseconds(), m.probeTimeoutDelay(initialData).Microseconds(), m.ptoDelay().Microseconds(), m.getPathDegradingDelay().Microseconds(), m.getNetworkBlackholeDelay(5).Microseconds())
 	}
 	rc.run(t, "5f675d389c41109860b277d281abdec4e97727a1f6871a259f03430fcc298806")
 }
@@ -44,7 +44,8 @@ func TestConnectionIDManager(t *testing.T) {
 	r := rand.New(rand.NewSource(1937))
 	s := Session{}
 	s.visitor = &s
-	s.sent = newTestSentPacketManager(&s, &s.quicConnectionStats)
+	s.sentPacketManager = newTestSentPacketManager(&s, &s.stats)
+	s.initTestAlarms()
 	m := &s.peerIssuedCIDManager
 	var next, limit uint64
 	reset := true
@@ -55,7 +56,7 @@ func TestConnectionIDManager(t *testing.T) {
 			start = limit
 			*m = peerIssuedConnectionIDManager{}
 			m.initialize("0", uint(limit), testAlarmFactory(), s.onRetireConnectionIDAlarm)
-			s.creator.serverID = "0"
+			s.packetCreator.serverConnectionID = "0"
 			next = 1
 			reset = false
 		}
@@ -97,10 +98,10 @@ func TestConnectionIDManager(t *testing.T) {
 			}
 		}
 		active := ^uint64(0)
-		if len(m.active) != 0 {
-			active = m.active[0].sequenceNumber
+		if len(m.activeConnectionIDData) != 0 {
+			active = m.activeConnectionIDData[0].sequenceNumber
 		}
-		rc.check(fmt.Sprintf("J %d %d %d %d %d", start, seq, prior, value, bit(flush)), uint32(code), bit(duplicate), active, len(m.unused), len(m.retiring), len(m.recent), retired)
+		rc.check(fmt.Sprintf("J %d %d %d %d %d", start, seq, prior, value, bit(flush)), uint32(code), bit(duplicate), active, len(m.unusedConnectionIDData), len(m.toBeRetiredConnectionIDData), len(m.recentNewConnectionIDSequenceNumbers), retired)
 		next++
 	}
 	rc.run(t, "1626d90a87b4b7d25061295390443f539df944d5334d2f066403acc238a016da")

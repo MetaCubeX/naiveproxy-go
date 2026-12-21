@@ -52,12 +52,14 @@ func (id GroupID) less(other GroupID) bool {
 // Naive requests a tunnel through one fixed proxy. The ConnectFunc binds
 // its endpoint, network anonymization key, proxy parameters and delegate.
 func (p *Pool) createConnectJob(request *Request, delegate *group) *poolConnectJob {
-	return &poolConnectJob{
-		ConnectJob:  ConnectJob[StreamSocket]{Context: JobValues{request.ctx}},
+	job := &poolConnectJob{
+		ConnectJob:  ConnectJob[StreamSocket]{Runner: p.runner, Context: JobValues{request.ctx}},
 		priority:    request.priority,
 		connectFunc: request.connect,
-		delegate:    delegate,
+		pool:        p,
 	}
+	job.Delegate = func(result error) { delegate.onConnectJobComplete(result, job) }
+	return job
 }
 
 func (p *Pool) expandability() socketPoolExpandability { return p.poolExpandability }

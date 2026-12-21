@@ -86,7 +86,7 @@ func (c *flowController) maybeIncreaseMaxWindowSize(now time.Time) {
 		return
 	}
 
-	rtt := c.session.sent.rtt.smoothed
+	rtt := c.session.sentPacketManager.rttStats.smoothedRTT
 	if rtt == 0 {
 		return
 	}

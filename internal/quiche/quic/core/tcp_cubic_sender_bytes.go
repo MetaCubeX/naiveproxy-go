@@ -44,15 +44,15 @@ func newTCPCubicSenderBytes(rtt *rttStats, stats *quicConnectionStats) tcpCubicS
 
 func (s *tcpCubicSenderBytes) onCongestionEvent(rttUpdated bool, priorInFlight uint64, eventTime time.Time, ackedPackets []ackedPacket, lostPackets []lostPacket) {
 	if rttUpdated && s.inSlowStart() && s.hybridSlowStart.shouldExitSlowStart(
-		s.rttStats.latest, s.rttStats.minimum, s.getCongestionWindow()/defaultTCPMSS) {
+		s.rttStats.latestRTT, s.rttStats.minRTT, s.getCongestionWindow()/defaultTCPMSS) {
 		s.exitSlowStart()
 	}
 
 	for _, lostPacket := range lostPackets {
-		s.onPacketLost(lostPacket.number, uint64(lostPacket.bytes), priorInFlight)
+		s.onPacketLost(lostPacket.packetNumber, uint64(lostPacket.bytesLost), priorInFlight)
 	}
 	for _, ackedPacket := range ackedPackets {
-		s.onPacketAcked(ackedPacket.number, uint64(ackedPacket.bytes), priorInFlight, eventTime)
+		s.onPacketAcked(ackedPacket.packetNumber, uint64(ackedPacket.bytesAcked), priorInFlight, eventTime)
 	}
 }
 
@@ -104,7 +104,7 @@ func (s *tcpCubicSenderBytes) pacingRate(_ uint64) bandwidth {
 }
 
 func (s *tcpCubicSenderBytes) bandwidthEstimate() bandwidth {
-	srtt := s.rttStats.smoothed
+	srtt := s.rttStats.smoothedRTT
 	if srtt == 0 {
 		return 0
 	}
@@ -182,5 +182,5 @@ func (s *tcpCubicSenderBytes) maybeIncreaseCwnd(_ uint64, ackedBytes, priorInFli
 	}
 
 	s.window = minBytes(maxCongestionWindow,
-		s.cubic.congestionWindowAfterAck(ackedBytes, s.window, s.rttStats.minimum, eventTime))
+		s.cubic.congestionWindowAfterAck(ackedBytes, s.window, s.rttStats.minRTT, eventTime))
 }

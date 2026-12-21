@@ -9,38 +9,40 @@ const maxDepth = 128
 func isStringType(tag Tag) bool {
 	// As upstream, constructed BIT STRING is deliberately excluded.
 	switch tag &^ Constructed {
-	case OctetString, UTF8String, NumericString, PrintableString, T61String, VideotexString, IA5String, GraphicString, VisibleString, GeneralString, UniversalString, BMPString:
+	case OctetString, UTF8String, NumericString, PrintableString, T61String,
+		VideotexString, IA5String, GraphicString, VisibleString, GeneralString,
+		UniversalString, BMPString:
 		return true
 	default:
 		return false
 	}
 }
 
-func (c CBS) findBER(found *bool, depth uint32) bool {
+func (c CBS) findBER(berFound *bool, depth uint32) bool {
 	if depth > maxDepth {
 		return false
 	}
-	*found = false
+	*berFound = false
 	for c.Len() > 0 {
 		var contents CBS
 		var tag Tag
-		var n int
+		var headerLen int
 		var indefinite bool
-		if !c.GetAnyBERASN1Element(&contents, &tag, &n, found, &indefinite) {
+		if !c.GetAnyBERASN1Element(&contents, &tag, &headerLen, berFound, &indefinite) {
 			return false
 		}
-		if *found {
+		if *berFound {
 			return true
 		}
 		if tag&Constructed != 0 {
 			if isStringType(tag) {
-				*found = true
+				*berFound = true
 				return true
 			}
-			if !contents.Skip(n) || !contents.findBER(found, depth+1) {
+			if !contents.Skip(headerLen) || !contents.findBER(berFound, depth+1) {
 				return false
 			}
-			if *found {
+			if *berFound {
 				return true
 			}
 		}
@@ -66,11 +68,11 @@ func (c *CBS) convertBER(out *CBB, stringTag Tag, lookingForEOC bool, depth uint
 		var contents CBS
 		var tag Tag
 		childStringTag := stringTag
-		var n int
+		var headerLen int
 		var indefinite bool
-		var storage CBB
+		var outContentsStorage CBB
 		var outContents *CBB
-		if !c.GetAnyBERASN1Element(&contents, &tag, &n, nil, &indefinite) {
+		if !c.GetAnyBERASN1Element(&contents, &tag, &headerLen, nil, &indefinite) {
 			return false
 		}
 		if stringTag != 0 {
@@ -84,10 +86,10 @@ func (c *CBS) convertBER(out *CBB, stringTag Tag, lookingForEOC bool, depth uint
 				outTag &^= Constructed
 				childStringTag = outTag
 			}
-			if !out.AddASN1(&storage, outTag) {
+			if !out.AddASN1(&outContentsStorage, outTag) {
 				return false
 			}
-			outContents = &storage
+			outContents = &outContentsStorage
 		}
 		if indefinite {
 			if !c.convertBER(outContents, childStringTag, true, depth+1) || !out.Flush() {
@@ -95,7 +97,7 @@ func (c *CBS) convertBER(out *CBB, stringTag Tag, lookingForEOC bool, depth uint
 			}
 			continue
 		}
-		if !contents.Skip(n) {
+		if !contents.Skip(headerLen) {
 			return false
 		}
 		if tag&Constructed != 0 {

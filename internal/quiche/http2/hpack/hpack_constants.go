@@ -4,7 +4,11 @@
 
 package hpack
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/metacubex/naiveproxy-go/internal/base"
+)
 
 type HpackPrefix struct {
 	Bits    uint8
@@ -33,15 +37,15 @@ var (
 func HpackHuffmanCodeVector() []HpackHuffmanSymbol { return hpackHuffmanCode[:] }
 func HpackStaticTableVector() []HpackStaticEntry   { return hpackStaticTable[:] }
 
-var sharedStaticTable HpackStaticTable
+var sharedStaticTable *HpackStaticTable
 var initStaticTable sync.Once
 
 func ObtainHpackStaticTable() *HpackStaticTable {
 	initStaticTable.Do(func() {
-		sharedStaticTable.Initialize(HpackStaticTableVector())
-		if !sharedStaticTable.IsInitialized() {
-			panic("empty HPACK static table")
-		}
+		table := new(HpackStaticTable)
+		table.Initialize(HpackStaticTableVector())
+		base.Check(table.IsInitialized(), "empty HPACK static table")
+		sharedStaticTable = table
 	})
-	return &sharedStaticTable
+	return sharedStaticTable
 }

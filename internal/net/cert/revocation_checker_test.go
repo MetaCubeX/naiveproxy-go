@@ -3,6 +3,7 @@ package cert
 import (
 	"crypto/sha256"
 	"testing"
+	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 )
@@ -76,9 +77,35 @@ func TestOfflineCRLDistributionPoints(t *testing.T) {
 		cert.Extensions[oid] = pki.ParsedExtension{OID: []byte(oid), Value: []byte(tlv(0x30, tc.points))}
 		policy := revocationPolicy{checkRevocation: true, crlAllowed: tc.allowed}
 		var errs pki.CertErrors
-		if checkCertRevocation(pki.ParsedCertificateList{cert}, 0, policy, nil, nil, 0, &errs, nil) ||
+		if checkCertRevocation(pki.ParsedCertificateList{cert}, 0, policy, time.Time{}, nil, nil, time.Unix(0, 0), &errs, nil) ||
 			!errs.ContainsError(tc.want) {
 			t.Fatalf("points %x allowed %t, want %v", tc.points, tc.allowed, tc.want)
+		}
+	}
+}
+
+func TestRevocationChecksStapleBeforePolicyAndDeadline(t *testing.T) {
+	_, leaf := testCertificate(t, "proxy")
+	_, issuer := testCertificate(t, "second")
+	certs := pki.ParsedCertificateList{
+		parseCertificateFromBuffer(leaf, nil),
+		parseCertificateFromBuffer(issuer, nil),
+	}
+	deadline := time.Unix(1, 0)
+	now := time.Unix(2, 0)
+	certs[0].HasAuthorityInfoAccess = true
+	certs[0].OCSPURIs = []string{"https://proxy.example/ocsp", "http://proxy.example/ocsp"}
+	for _, checkRevocation := range []bool{false, true} {
+		var errs pki.CertPathErrors
+		var result pki.OCSPVerifyResult
+		policy := revocationPolicy{checkRevocation: checkRevocation}
+		checkValidatedChainRevocation(certs, policy, deadline, []byte{1}, now, &errs, &result)
+		if result.ResponseStatus != pki.OCSPParseResponseError || result.RevocationStatus != pki.OCSPUnknown {
+			t.Fatalf("staple suppressed by policy or deadline: %+v", result)
+		}
+		if errs.ContainsHighSeverityErrors() != checkRevocation ||
+			errs.GetErrorsForCert(0).ContainsError(pki.ErrUnableToCheckRevocation) != checkRevocation {
+			t.Fatalf("unexpected offline result for check_revocation=%t", checkRevocation)
 		}
 	}
 }

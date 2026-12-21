@@ -58,6 +58,19 @@ func (h *handshake) getVersionRange() error {
 	return nil
 }
 
+// SSL_version reports the predicted version until a 0-RTT rejection has
+// been acknowledged. Early data is enabled only on the QUIC sequence.
+func (c *connection) Version() uint16 {
+	if c.InEarlyData() {
+		return c.hs.earlySession.version
+	}
+	if c.version != 0 {
+		return c.version
+	}
+	// The historical API default differs from the initial record version.
+	return TLS12
+}
+
 func (h *handshake) supportsVersion(version uint16) bool {
 	return methodSupportsVersion(version) && h.minVersion <= version && version <= h.maxVersion
 }

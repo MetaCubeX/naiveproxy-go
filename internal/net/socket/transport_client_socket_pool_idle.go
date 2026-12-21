@@ -72,7 +72,7 @@ func (p *Pool) closeOneIdleSocketExceptInGroup(exceptionGroup *group) bool {
 }
 
 // list::erase returns the successor. The socket is closed outside the pool
-// lock so that transport callbacks cannot reenter a partly updated group.
+// operation so transport callbacks cannot reenter a partly updated group.
 func (p *Pool) closeIdleSocket(g *group, it *list.Element) *list.Element {
 	next := it.Next()
 	p.toClose = append(p.toClose, it.Value.(*idleSocket).socket)

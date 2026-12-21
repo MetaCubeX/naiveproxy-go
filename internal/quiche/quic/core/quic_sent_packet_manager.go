@@ -41,42 +41,42 @@ const (
 )
 
 type sentPacketManager struct {
-	unacked                                   unackedPacketMap
-	stats                                     *quicConnectionStats
-	networkChangeVisitor                      *quicConnection
-	rtt                                       rttStats
-	loss                                      *uberLossAlgorithm
-	pendingTimerTransmissionCount             uint
-	acked                                     []ackedPacket
-	lost                                      []lostPacket
-	largestNewlyAcked                         uint64
-	largestMTUAcked                           uint16
-	pacing                                    pacingSender
-	handshakeFinished                         bool
-	sustainedBandwidthRecorder                sustainedBandwidthRecorder
-	largestPacketPeerKnowsIsAcked             uint64
-	largestPacketsPeerKnowsIsAcked            [spaceCount]uint64
-	peerMaxAckDelay                           time.Duration
-	lastAckFrame                              ackFrame
-	rttUpdated                                bool
-	ackedPacketsIter                          int
-	consecutivePTO                            uint
-	handshakeAcked, zeroRTTAcked, oneRTTAcked bool
+	unackedPackets                                              unackedPacketMap
+	stats                                                       *quicConnectionStats
+	networkChangeVisitor                                        *quicConnection
+	rttStats                                                    rttStats
+	lossAlgorithm                                               *uberLossAlgorithm
+	pendingTimerTransmissionCount                               uint
+	packetsAcked                                                []ackedPacket
+	packetsLost                                                 []lostPacket
+	largestNewlyAcked                                           uint64
+	largestMTUAcked                                             uint16
+	pacingSender                                                pacingSender
+	handshakeFinished                                           bool
+	sustainedBandwidthRecorder                                  sustainedBandwidthRecorder
+	largestPacketPeerKnowsIsAcked                               uint64
+	largestPacketsPeerKnowsIsAcked                              [spaceCount]uint64
+	peerMaxAckDelay                                             time.Duration
+	lastAckFrame                                                ackFrame
+	rttUpdated                                                  bool
+	ackedPacketsIter                                            int
+	consecutivePTOCount                                         uint
+	handshakePacketAcked, zeroRTTPacketAcked, oneRTTPacketAcked bool
 }
 
 func newSentPacketManager(stats *quicConnectionStats) *sentPacketManager {
 	m := &sentPacketManager{
 		stats:                         stats,
-		unacked:                       newUnackedPacketMap(),
+		unackedPackets:                newUnackedPacketMap(),
 		largestPacketPeerKnowsIsAcked: noPacketNumber,
-		rtt:                           newRTTStats(),
-		loss:                          newUberLossAlgorithm(),
+		rttStats:                      newRTTStats(),
+		lossAlgorithm:                 newUberLossAlgorithm(),
 		peerMaxAckDelay:               defaultPeerDelayedAckTime,
 		lastAckFrame:                  ackFrame{largestAcked: noPacketNumber},
 		ackedPacketsIter:              -1,
 		largestNewlyAcked:             noPacketNumber,
 	}
-	m.pacing = newPacingSender(&m.rtt, m.stats)
+	m.pacingSender = newPacingSender(&m.rttStats, m.stats)
 	for i := initialData; i < spaceCount; i++ {
 		m.largestPacketsPeerKnowsIsAcked[i] = noPacketNumber
 	}
@@ -104,45 +104,46 @@ func (m *sentPacketManager) setHandshakeConfirmed() {
 }
 
 func (m *sentPacketManager) postProcessNewlyAckedPackets(ackReceiveTime time.Time, rttUpdated bool, priorBytesInFlight uint64) {
-	m.unacked.notifyAggregatedStreamFrameAcked(m.lastAckFrame.ackDelayTime)
+	m.unackedPackets.notifyAggregatedStreamFrameAcked(m.lastAckFrame.ackDelayTime)
 	m.invokeLossDetection(ackReceiveTime)
 	m.maybeInvokeCongestionEvent(rttUpdated, priorBytesInFlight, ackReceiveTime)
-	m.unacked.removeObsoletePackets()
+	m.unackedPackets.removeObsoletePackets()
 
-	sender := &m.pacing.sender
-	m.sustainedBandwidthRecorder.recordEstimate(sender.inRecovery(), sender.inSlowStart(), sender.bandwidthEstimate(), ackReceiveTime, time.Now(), m.rtt.smoothed)
+	sender := &m.pacingSender.sender
+	m.sustainedBandwidthRecorder.recordEstimate(sender.inRecovery(), sender.inSlowStart(),
+		sender.bandwidthEstimate(), ackReceiveTime, time.Now(), m.rttStats.smoothedRTT)
 
 	if rttUpdated {
-		if m.consecutivePTO > uint(m.stats.maxConsecutiveRTOWithForwardProgress) {
-			m.stats.maxConsecutiveRTOWithForwardProgress = uint32(m.consecutivePTO)
+		if m.consecutivePTOCount > uint(m.stats.maxConsecutiveRTOWithForwardProgress) {
+			m.stats.maxConsecutiveRTOWithForwardProgress = uint32(m.consecutivePTOCount)
 		}
-		m.consecutivePTO = 0
+		m.consecutivePTOCount = 0
 	}
-	m.lastAckFrame.packets.removeUpTo(m.unacked.least)
+	m.lastAckFrame.packets.removeUpTo(m.unackedPackets.leastUnacked)
 }
 
 func (m *sentPacketManager) maybeInvokeCongestionEvent(rttUpdated bool, priorInFlight uint64, eventTime time.Time) {
-	if !rttUpdated && len(m.acked) == 0 && len(m.lost) == 0 {
+	if !rttUpdated && len(m.packetsAcked) == 0 && len(m.packetsLost) == 0 {
 		return
 	}
-	m.pacing.onCongestionEvent(rttUpdated, priorInFlight, eventTime, m.acked, m.lost)
-	m.acked = m.acked[:0]
-	m.lost = m.lost[:0]
+	m.pacingSender.onCongestionEvent(rttUpdated, priorInFlight, eventTime, m.packetsAcked, m.packetsLost)
+	m.packetsAcked = m.packetsAcked[:0]
+	m.packetsLost = m.packetsLost[:0]
 }
 
 func (m *sentPacketManager) markInitialPacketsForRetransmission() {
-	if m.unacked.packets.Empty() {
+	if m.unackedPackets.packets.Empty() {
 		return
 	}
-	packetNumber := m.unacked.least
-	largestSentPacket := m.unacked.largestSent
+	packetNumber := m.unackedPackets.leastUnacked
+	largestSentPacket := m.unackedPackets.largestSentPacket
 	for ; packetNumber <= largestSentPacket; packetNumber++ {
-		info := m.unacked.getTransmissionInfo(packetNumber)
-		if info.level == initial {
+		info := m.unackedPackets.getTransmissionInfo(packetNumber)
+		if info.encryptionLevel == initial {
 			if info.inFlight {
-				m.unacked.removeFromInFlight(info)
+				m.unackedPackets.removeFromInFlight(info)
 			}
-			if m.unacked.hasRetransmittableFrames(info) {
+			if m.unackedPackets.hasRetransmittableFrames(info) {
 				m.markForRetransmission(packetNumber, allInitialRetransmission, time.Time{})
 			}
 		}
@@ -150,18 +151,18 @@ func (m *sentPacketManager) markInitialPacketsForRetransmission() {
 }
 
 func (m *sentPacketManager) markZeroRTTPacketsForRetransmission() {
-	if m.unacked.packets.Empty() {
+	if m.unackedPackets.packets.Empty() {
 		return
 	}
-	packetNumber := m.unacked.least
-	largestSentPacket := m.unacked.largestSent
+	packetNumber := m.unackedPackets.leastUnacked
+	largestSentPacket := m.unackedPackets.largestSentPacket
 	for ; packetNumber <= largestSentPacket; packetNumber++ {
-		info := m.unacked.getTransmissionInfo(packetNumber)
-		if info.level == earlyData {
+		info := m.unackedPackets.getTransmissionInfo(packetNumber)
+		if info.encryptionLevel == earlyData {
 			if info.inFlight {
-				m.unacked.removeFromInFlight(info)
+				m.unackedPackets.removeFromInFlight(info)
 			}
-			if m.unacked.hasRetransmittableFrames(info) {
+			if m.unackedPackets.hasRetransmittableFrames(info) {
 				m.markForRetransmission(packetNumber, allZeroRTTRetransmission, time.Time{})
 			}
 		}
@@ -169,15 +170,15 @@ func (m *sentPacketManager) markZeroRTTPacketsForRetransmission() {
 }
 
 func (m *sentPacketManager) neuterUnencryptedPackets() {
-	m.unacked.neuterUnencryptedPackets()
-	m.consecutivePTO = 0
-	m.loss.resetLossDetection(initialData)
+	m.unackedPackets.neuterUnencryptedPackets()
+	m.consecutivePTOCount = 0
+	m.lossAlgorithm.resetLossDetection(initialData)
 }
 
 func (m *sentPacketManager) neuterHandshakePackets() {
-	m.unacked.neuterHandshakePackets()
-	m.consecutivePTO = 0
-	m.loss.resetLossDetection(handshakeData)
+	m.unackedPackets.neuterHandshakePackets()
+	m.consecutivePTOCount = 0
+	m.lossAlgorithm.resetLossDetection(handshakeData)
 }
 
 func (m *sentPacketManager) shouldAddMaxAckDelay(space packetNumberSpace) bool {
@@ -188,7 +189,7 @@ func (m *sentPacketManager) getEarliestPacketSentTimeForPTO() (packetNumberSpace
 	space := spaceCount
 	var earliestSentTime time.Time
 	for i := initialData; i < spaceCount; i++ {
-		sentTime := m.unacked.getLastInFlightPacketSentTime(i)
+		sentTime := m.unackedPackets.getLastInFlightPacketSentTime(i)
 		if !m.handshakeFinished && i == applicationData {
 			continue
 		}
@@ -202,58 +203,58 @@ func (m *sentPacketManager) getEarliestPacketSentTimeForPTO() (packetNumberSpace
 }
 
 func (m *sentPacketManager) markForRetransmission(packetNumber uint64, typ transmissionType, now time.Time) {
-	info := m.unacked.getTransmissionInfo(packetNumber)
+	info := m.unackedPackets.getTransmissionInfo(packetNumber)
 	if shouldForceRetransmission(typ) {
 		// A longer header or a smaller payload limit may prevent a full
 		// retransmission. Leave the original packet outstanding in that case.
-		if !m.unacked.retransmitFrames(info, typ, now) {
+		if !m.unackedPackets.retransmitFrames(info, typ, now) {
 			return
 		}
 	} else {
-		m.unacked.notifyFramesLost(info, typ)
-		info = m.unacked.getTransmissionInfo(packetNumber)
-		if len(info.frames) != 0 {
+		m.unackedPackets.notifyFramesLost(info, typ)
+		info = m.unackedPackets.getTransmissionInfo(packetNumber)
+		if len(info.retransmittableFrames) != 0 {
 			if typ == lossRetransmission {
-				info.firstSentAfterLoss = m.unacked.largestSent + 1
+				info.firstSentAfterLoss = m.unackedPackets.largestSentPacket + 1
 			} else {
 				info.firstSentAfterLoss = noPacketNumber
 			}
 		}
 	}
-	info = m.unacked.getTransmissionInfo(packetNumber)
+	info = m.unackedPackets.getTransmissionInfo(packetNumber)
 	info.state = retransmissionTypeToPacketState(typ)
 }
 
 func (m *sentPacketManager) recordOneSpuriousRetransmission(info *transmissionInfo) {
-	m.stats.bytesSpuriouslyRetransmitted += uint64(info.bytes)
+	m.stats.bytesSpuriouslyRetransmitted += uint64(info.bytesSent)
 	m.stats.packetsSpuriouslyRetransmitted++
 }
 
 func (m *sentPacketManager) markPacketHandled(packetNumber uint64, ackReceiveTime time.Time, ackDelayTime time.Duration, receiveTimestamp time.Time, info *transmissionInfo) {
 	if info.transmissionType == notRetransmission {
-		m.unacked.maybeAggregateAckedStreamFrame(packetNumber, ackDelayTime, receiveTimestamp, &info)
+		m.unackedPackets.maybeAggregateAckedStreamFrame(packetNumber, ackDelayTime, receiveTimestamp, &info)
 	} else {
-		m.unacked.notifyAggregatedStreamFrameAcked(ackDelayTime)
-		info = m.unacked.getTransmissionInfo(packetNumber)
-		newDataAcked := m.unacked.notifyFramesAcked(packetNumber, ackDelayTime, receiveTimestamp, &info)
+		m.unackedPackets.notifyAggregatedStreamFrameAcked(ackDelayTime)
+		info = m.unackedPackets.getTransmissionInfo(packetNumber)
+		newDataAcked := m.unackedPackets.notifyFramesAcked(packetNumber, ackDelayTime, receiveTimestamp, &info)
 		if !newDataAcked && info.transmissionType != notRetransmission {
 			m.recordOneSpuriousRetransmission(info)
 		}
 	}
 
 	if info.state == packetLost {
-		space := getPacketNumberSpace(info.level)
-		previousLargestAcked := m.unacked.getLargestAckedOfPacketNumberSpace(space)
-		m.loss.spuriousLossDetected(&m.unacked, &m.rtt, ackReceiveTime, packetNumber, previousLargestAcked)
+		space := getPacketNumberSpace(info.encryptionLevel)
+		previousLargestAcked := m.unackedPackets.getLargestAckedOfPacketNumberSpace(space)
+		m.lossAlgorithm.spuriousLossDetected(&m.unackedPackets, &m.rttStats, ackReceiveTime, packetNumber, previousLargestAcked)
 		m.stats.packetSpuriouslyDetectedLost++
 	}
 
-	if m.networkChangeVisitor != nil && info.bytes > m.largestMTUAcked {
-		m.largestMTUAcked = info.bytes
+	if m.networkChangeVisitor != nil && info.bytesSent > m.largestMTUAcked {
+		m.largestMTUAcked = info.bytesSent
 		m.networkChangeVisitor.onPathMTUIncreased(m.largestMTUAcked)
 	}
-	m.unacked.removeFromInFlight(info)
-	m.unacked.removeRetransmittability(info)
+	m.unackedPackets.removeFromInFlight(info)
+	m.unackedPackets.removeRetransmittability(info)
 	info.state = packetAcked
 }
 
@@ -265,8 +266,9 @@ func (m *sentPacketManager) onPacketSent(packet *serializedPacket, sentTime time
 		m.pendingTimerTransmissionCount--
 	}
 	inFlight := hasRetransmittableData
-	m.pacing.onPacketSent(sentTime, m.unacked.bytesInFlight, packetNumber, uint64(len(packet.encryptedBuffer)), hasRetransmittableData)
-	m.unacked.addSentPacket(packet, sentTime, inFlight, measureRTT)
+	m.pacingSender.onPacketSent(sentTime, m.unackedPackets.bytesInFlight, packetNumber,
+		uint64(len(packet.encryptedBuffer)), hasRetransmittableData)
+	m.unackedPackets.addSentPacket(packet, sentTime, inFlight, measureRTT)
 	return inFlight
 }
 
@@ -274,7 +276,7 @@ func (m *sentPacketManager) onRetransmissionTimeout(now time.Time) retransmissio
 	switch m.getRetransmissionMode() {
 	case lossMode:
 		m.stats.lossTimeoutCount++
-		priorInFlight := m.unacked.bytesInFlight
+		priorInFlight := m.unackedPackets.bytesInFlight
 		m.invokeLossDetection(now)
 		m.maybeInvokeCongestionEvent(false, priorInFlight, now)
 		return lossMode
@@ -283,7 +285,7 @@ func (m *sentPacketManager) onRetransmissionTimeout(now time.Time) retransmissio
 		if !m.handshakeFinished {
 			m.stats.cryptoRetransmitCount++
 		}
-		m.consecutivePTO++
+		m.consecutivePTOCount++
 		m.pendingTimerTransmissionCount = 1
 		return ptoMode
 	}
@@ -302,12 +304,12 @@ func (m *sentPacketManager) maybeSendProbePacket(now time.Time) {
 	}
 	var first [1]uint64
 	probingPackets := first[:0]
-	if !m.unacked.packets.Empty() {
-		packetNumber := m.unacked.least
-		largestSentPacket := m.unacked.largestSent
+	if !m.unackedPackets.packets.Empty() {
+		packetNumber := m.unackedPackets.leastUnacked
+		largestSentPacket := m.unackedPackets.largestSentPacket
 		for ; packetNumber <= largestSentPacket; packetNumber++ {
-			info := m.unacked.getTransmissionInfo(packetNumber)
-			if info.state == outstanding && m.unacked.hasRetransmittableFrames(info) && getPacketNumberSpace(info.level) == space {
+			info := m.unackedPackets.getTransmissionInfo(packetNumber)
+			if info.state == outstanding && m.unackedPackets.hasRetransmittableFrames(info) && getPacketNumberSpace(info.encryptionLevel) == space {
 				probingPackets = append(probingPackets, packetNumber)
 				if uint(len(probingPackets)) == m.pendingTimerTransmissionCount {
 					break
@@ -321,17 +323,17 @@ func (m *sentPacketManager) maybeSendProbePacket(now time.Time) {
 }
 
 func (m *sentPacketManager) retransmitDataOfSpaceIfAny(space packetNumberSpace, now time.Time) {
-	if m.unacked.getLastInFlightPacketSentTime(space).IsZero() {
+	if m.unackedPackets.getLastInFlightPacketSentTime(space).IsZero() {
 		return
 	}
-	if m.unacked.packets.Empty() {
+	if m.unackedPackets.packets.Empty() {
 		return
 	}
-	packetNumber := m.unacked.least
-	largestSentPacket := m.unacked.largestSent
+	packetNumber := m.unackedPackets.leastUnacked
+	largestSentPacket := m.unackedPackets.largestSentPacket
 	for ; packetNumber <= largestSentPacket; packetNumber++ {
-		info := m.unacked.getTransmissionInfo(packetNumber)
-		if info.state == outstanding && m.unacked.hasRetransmittableFrames(info) && getPacketNumberSpace(info.level) == space {
+		info := m.unackedPackets.getTransmissionInfo(packetNumber)
+		if info.state == outstanding && m.unackedPackets.hasRetransmittableFrames(info) && getPacketNumberSpace(info.encryptionLevel) == space {
 			if m.pendingTimerTransmissionCount == 0 {
 				m.pendingTimerTransmissionCount = 1
 			}
@@ -342,47 +344,47 @@ func (m *sentPacketManager) retransmitDataOfSpaceIfAny(space packetNumberSpace, 
 }
 
 func (m *sentPacketManager) getRetransmissionMode() retransmissionTimeoutMode {
-	if !m.loss.getLossTimeout().IsZero() {
+	if !m.lossAlgorithm.getLossTimeout().IsZero() {
 		return lossMode
 	}
 	return ptoMode
 }
 
 func (m *sentPacketManager) invokeLossDetection(now time.Time) {
-	if len(m.acked) != 0 {
-		m.largestNewlyAcked = m.acked[len(m.acked)-1].number
+	if len(m.packetsAcked) != 0 {
+		m.largestNewlyAcked = m.packetsAcked[len(m.packetsAcked)-1].packetNumber
 	}
-	detectionStats := m.loss.detectLosses(&m.unacked, now, &m.rtt, m.largestNewlyAcked, m.acked, &m.lost)
+	detectionStats := m.lossAlgorithm.detectLosses(&m.unackedPackets, now, &m.rttStats, m.largestNewlyAcked, m.packetsAcked, &m.packetsLost)
 	if detectionStats.sentPacketsMaxSequenceReordering > m.stats.sentPacketsMaxSequenceReordering {
 		m.stats.sentPacketsMaxSequenceReordering = detectionStats.sentPacketsMaxSequenceReordering
 	}
 	m.stats.sentPacketsNumBorderlineTimeReorderings += detectionStats.sentPacketsNumBorderlineTimeReorderings
 	m.stats.totalLossDetectionResponseTime += detectionStats.totalLossDetectionResponseTime
 
-	for _, packet := range m.lost {
-		info := m.unacked.getTransmissionInfo(packet.number)
+	for _, packet := range m.packetsLost {
+		info := m.unackedPackets.getTransmissionInfo(packet.packetNumber)
 		m.stats.packetsLost++
-		m.unacked.removeFromInFlight(info)
-		m.markForRetransmission(packet.number, lossRetransmission, now)
+		m.unackedPackets.removeFromInFlight(info)
+		m.markForRetransmission(packet.packetNumber, lossRetransmission, now)
 	}
 }
 
 func (m *sentPacketManager) maybeUpdateRTT(largestAcked uint64, ackDelayTime time.Duration, ackReceiveTime time.Time) bool {
-	if !m.unacked.isUnacked(largestAcked) {
+	if !m.unackedPackets.isUnacked(largestAcked) {
 		return false
 	}
-	info := m.unacked.getTransmissionInfo(largestAcked)
-	if info.sent.IsZero() {
+	info := m.unackedPackets.getTransmissionInfo(largestAcked)
+	if info.sentTime.IsZero() {
 		return false
 	}
 	if info.state == notContributingRTT {
 		return false
 	}
-	sendDelta := ackReceiveTime.Sub(info.sent)
-	minRTTAvailable := m.rtt.minimum != 0
-	m.rtt.updateRTT(sendDelta, ackDelayTime, ackReceiveTime)
-	if !minRTTAvailable && m.rtt.minimum != 0 {
-		m.loss.onMinRTTAvailable()
+	sendDelta := ackReceiveTime.Sub(info.sentTime)
+	minRTTAvailable := m.rttStats.minRTT != 0
+	m.rttStats.updateRTT(sendDelta, ackDelayTime, ackReceiveTime)
+	if !minRTTAvailable && m.rttStats.minRTT != 0 {
+		m.lossAlgorithm.onMinRTTAvailable()
 	}
 	// The manager reports that an RTT sample was attempted even when
 	// RttStats rejected the delta (for example a coarse clock reading).
@@ -393,11 +395,11 @@ func (m *sentPacketManager) timeUntilSend(now time.Time) time.Duration {
 	if m.pendingTimerTransmissionCount > 0 {
 		return 0
 	}
-	return m.pacing.timeUntilSend(now, m.unacked.bytesInFlight)
+	return m.pacingSender.timeUntilSend(now, m.unackedPackets.bytesInFlight)
 }
 
 func (m *sentPacketManager) getRetransmissionTime(now time.Time) time.Time {
-	if !m.unacked.hasInFlightPackets() && m.peerCompletedAddressValidation() {
+	if !m.unackedPackets.hasInFlightPackets() && m.peerCompletedAddressValidation() {
 		return time.Time{}
 	}
 	if m.pendingTimerTransmissionCount > 0 {
@@ -405,18 +407,18 @@ func (m *sentPacketManager) getRetransmissionTime(now time.Time) time.Time {
 	}
 	switch m.getRetransmissionMode() {
 	case lossMode:
-		return m.loss.getLossTimeout()
+		return m.lossAlgorithm.getLossTimeout()
 	case ptoMode:
 		space, earliestRightEdge := m.getEarliestPacketSentTimeForPTO()
 		if earliestRightEdge.IsZero() {
 			earliestRightEdge = now
 		}
-		if space == applicationData && m.consecutivePTO == 0 {
-			firstApplicationInfo := m.unacked.getFirstInFlightTransmissionInfoOfSpace(applicationData)
+		if space == applicationData && m.consecutivePTOCount == 0 {
+			firstApplicationInfo := m.unackedPackets.getFirstInFlightTransmissionInfoOfSpace(applicationData)
 			if firstApplicationInfo != nil {
 				return later(now, later(
-					firstApplicationInfo.sent.Add(m.probeTimeoutDelay(space)),
-					earliestRightEdge.Add(scaleDelta(m.rtt.smoothedOrInitialRTT(), firstPTOSRTTMultiplier))))
+					firstApplicationInfo.sentTime.Add(m.probeTimeoutDelay(space)),
+					earliestRightEdge.Add(scaleDelta(m.rttStats.smoothedOrInitialRTT(), firstPTOSRTTMultiplier))))
 			}
 		}
 		return later(now, earliestRightEdge.Add(m.probeTimeoutDelay(space)))
@@ -437,10 +439,10 @@ func (m *sentPacketManager) getMTUReductionDelay(numRTOsForBlackholeDetection in
 }
 
 func (m *sentPacketManager) probeTimeoutDelay(space packetNumberSpace) time.Duration {
-	if m.rtt.smoothed == 0 {
-		return m.backOffPTO(maxDelta(ptoMultiplierWithoutRTTSamples*m.rtt.initial, minHandshakeTimeout))
+	if m.rttStats.smoothedRTT == 0 {
+		return m.backOffPTO(maxDelta(ptoMultiplierWithoutRTTSamples*m.rttStats.initialRTT, minHandshakeTimeout))
 	}
-	ptoDelay := m.rtt.smoothed + maxDelta(ptoRTTVarMultiplier*m.rtt.meanDeviation, alarmGranularity)
+	ptoDelay := m.rttStats.smoothedRTT + maxDelta(ptoRTTVarMultiplier*m.rttStats.meanDeviation, alarmGranularity)
 	if m.shouldAddMaxAckDelay(space) {
 		ptoDelay += m.peerMaxAckDelay
 	}
@@ -449,14 +451,14 @@ func (m *sentPacketManager) probeTimeoutDelay(space packetNumberSpace) time.Dura
 
 // time.Duration is in nanoseconds, so saturate before applying the backoff.
 func (m *sentPacketManager) backOffPTO(delay time.Duration) time.Duration {
-	if m.consecutivePTO >= 63 || delay > infiniteDuration>>m.consecutivePTO {
+	if m.consecutivePTOCount >= 63 || delay > infiniteDuration>>m.consecutivePTOCount {
 		return infiniteDuration
 	}
-	return delay << m.consecutivePTO
+	return delay << m.consecutivePTOCount
 }
 
 func (m *sentPacketManager) estimateMaxPacketsInFlight(maxPacketLength int) uint64 {
-	return m.pacing.sender.getCongestionWindow() / uint64(maxPacketLength)
+	return m.pacingSender.sender.getCongestionWindow() / uint64(maxPacketLength)
 }
 
 func (m *sentPacketManager) onAckFrameStart(largestAcked uint64, ackDelayTime time.Duration, ackReceiveTime time.Time) {
@@ -473,10 +475,10 @@ func (m *sentPacketManager) onAckFrameStart(largestAcked uint64, ackDelayTime ti
 func (m *sentPacketManager) onAckRange(start, end uint64) {
 	// The largest ACK survives trimming even if no ranges remain.
 	if m.lastAckFrame.largestAcked == noPacketNumber || end > m.lastAckFrame.largestAcked+1 {
-		m.unacked.increaseLargestAcked(end - 1)
+		m.unackedPackets.increaseLargestAcked(end - 1)
 		m.lastAckFrame.largestAcked = end - 1
 	}
-	leastUnacked := m.unacked.least
+	leastUnacked := m.unackedPackets.leastUnacked
 	if end <= leastUnacked {
 		return
 	}
@@ -489,7 +491,7 @@ func (m *sentPacketManager) onAckRange(start, end uint64) {
 			newlyAckedStart = maxBytes(start, m.lastAckFrame.packets[m.ackedPacketsIter].hi)
 		}
 		for acked := end - 1; acked >= newlyAckedStart; acked-- {
-			m.acked = append(m.acked, ackedPacket{number: acked})
+			m.packetsAcked = append(m.packetsAcked, ackedPacket{packetNumber: acked})
 			if acked == firstSendingPacketNumber {
 				break
 			}
@@ -506,14 +508,14 @@ func (m *sentPacketManager) onAckRange(start, end uint64) {
 }
 
 func (m *sentPacketManager) onAckFrameEnd(ackReceiveTime time.Time, ackDecryptedLevel encryptionLevel, ecnCounts *ecnCounts) ackResult {
-	priorBytesInFlight := m.unacked.bytesInFlight
+	priorBytesInFlight := m.unackedPackets.bytesInFlight
 	ackedPacketNumberSpace := getPacketNumberSpace(ackDecryptedLevel)
-	for i, j := 0, len(m.acked)-1; i < j; i, j = i+1, j-1 {
-		m.acked[i], m.acked[j] = m.acked[j], m.acked[i]
+	for i, j := 0, len(m.packetsAcked)-1; i < j; i, j = i+1, j-1 {
+		m.packetsAcked[i], m.packetsAcked[j] = m.packetsAcked[j], m.packetsAcked[i]
 	}
-	for i := range m.acked {
-		ackedPacket := &m.acked[i]
-		info := m.unacked.getTransmissionInfo(ackedPacket.number)
+	for i := range m.packetsAcked {
+		ackedPacket := &m.packetsAcked[i]
+		info := m.unackedPackets.getTransmissionInfo(ackedPacket.packetNumber)
 		if !isAckable(info.state) {
 			if info.state == packetAcked {
 				continue
@@ -523,29 +525,29 @@ func (m *sentPacketManager) onAckFrameEnd(ackReceiveTime time.Time, ackDecrypted
 			}
 			return unackablePacketsAcked
 		}
-		packetNumberSpace := getPacketNumberSpace(info.level)
+		packetNumberSpace := getPacketNumberSpace(info.encryptionLevel)
 		if ackedPacketNumberSpace != packetNumberSpace {
 			return packetsAckedInWrongPacketNumberSpace
 		}
-		m.lastAckFrame.packets.add(ackedPacket.number)
-		if info.level == handshake {
-			m.handshakeAcked = true
-		} else if info.level == earlyData {
-			m.zeroRTTAcked = true
-		} else if info.level == application {
-			m.oneRTTAcked = true
+		m.lastAckFrame.packets.add(ackedPacket.packetNumber)
+		if info.encryptionLevel == handshake {
+			m.handshakePacketAcked = true
+		} else if info.encryptionLevel == earlyData {
+			m.zeroRTTPacketAcked = true
+		} else if info.encryptionLevel == application {
+			m.oneRTTPacketAcked = true
 		}
 
 		updateMaxPacketNumber(&m.largestPacketPeerKnowsIsAcked, info.largestAcked)
 		updateMaxPacketNumber(&m.largestPacketsPeerKnowsIsAcked[packetNumberSpace], info.largestAcked)
 		if info.inFlight {
-			ackedPacket.bytes = info.bytes
+			ackedPacket.bytesAcked = info.bytesSent
 		} else {
 			ackedPacket.spuriousLoss = info.state == packetLost
-			m.largestNewlyAcked = ackedPacket.number
+			m.largestNewlyAcked = ackedPacket.packetNumber
 		}
-		m.unacked.maybeUpdateLargestAckedOfPacketNumberSpace(packetNumberSpace, ackedPacket.number)
-		m.markPacketHandled(ackedPacket.number, ackReceiveTime, m.lastAckFrame.ackDelayTime, ackedPacket.receiveTimestamp, info)
+		m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(packetNumberSpace, ackedPacket.packetNumber)
+		m.markPacketHandled(ackedPacket.packetNumber, ackReceiveTime, m.lastAckFrame.ackDelayTime, ackedPacket.receiveTimestamp, info)
 	}
 	// TcpCubicSenderBytes declines ECT0 and ECT1, so ECN feedback is
 	// retained in the ACK frame without feeding it to the sender.
@@ -554,7 +556,7 @@ func (m *sentPacketManager) onAckFrameEnd(ackReceiveTime time.Time, ackDecrypted
 		counts := *ecnCounts
 		m.lastAckFrame.ecnCounters = &counts
 	}
-	ackedNewPacket := len(m.acked) != 0
+	ackedNewPacket := len(m.packetsAcked) != 0
 	m.postProcessNewlyAckedPackets(ackReceiveTime, m.rttUpdated, priorBytesInFlight)
 	if ackedNewPacket {
 		return packetsNewlyAcked
@@ -568,11 +570,11 @@ func (m *sentPacketManager) setInitialRTT(rtt time.Duration) {
 		minUntrustedInitialRTT = 10 * time.Millisecond
 		maxInitialRTT          = time.Second
 	)
-	m.rtt.setInitialRTT(maxDelta(minUntrustedInitialRTT, minDelta(maxInitialRTT, rtt)))
+	m.rttStats.setInitialRTT(maxDelta(minUntrustedInitialRTT, minDelta(maxInitialRTT, rtt)))
 }
 
 func (m *sentPacketManager) getLargestAckedPacket(level encryptionLevel) uint64 {
-	return m.unacked.getLargestAckedOfPacketNumberSpace(getPacketNumberSpace(level))
+	return m.unackedPackets.getLargestAckedOfPacketNumberSpace(getPacketNumberSpace(level))
 }
 
 func (m *sentPacketManager) leastPacketAwaitedByPeer(level encryptionLevel) uint64 {
@@ -581,7 +583,7 @@ func (m *sentPacketManager) leastPacketAwaitedByPeer(level encryptionLevel) uint
 		return firstSendingPacketNumber
 	}
 	leastAwaited := largestAcked + 1
-	leastUnacked := m.unacked.least
+	leastUnacked := m.unackedPackets.leastUnacked
 	if leastUnacked != noPacketNumber && leastUnacked < leastAwaited {
 		leastAwaited = leastUnacked
 	}
@@ -592,17 +594,18 @@ func (m *sentPacketManager) getLargestPacketPeerKnowsIsAcked(level encryptionLev
 	return m.largestPacketsPeerKnowsIsAcked[getPacketNumberSpace(level)]
 }
 
+func (m *sentPacketManager) bandwidthEstimate() bandwidth {
+	return m.pacingSender.sender.bandwidthEstimate()
+}
+
 func (m *sentPacketManager) getNConsecutiveRetransmissionTimeoutDelay(numTimeouts int) time.Duration {
 	var totalDelay time.Duration
-	srtt := m.rtt.smoothedOrInitialRTT()
-	numTLPs := numTimeouts
-	if numTLPs > defaultMaxTailLossProbes {
-		numTLPs = defaultMaxTailLossProbes
-	}
+	srtt := m.rttStats.smoothedOrInitialRTT()
+	numTLPs := minInt(numTimeouts, defaultMaxTailLossProbes)
 	numTimeouts -= numTLPs
 	if numTLPs > 0 {
 		minProbe := minTailLossProbeTimeout
-		if !m.unacked.hasMultipleInFlightPackets() {
+		if !m.unackedPackets.hasMultipleInFlightPackets() {
 			minProbe = scaleDelta(srtt, 1.5) + minRetransmissionTime/2
 		}
 		tlpDelay := maxDelta(2*srtt, minProbe)
@@ -613,15 +616,15 @@ func (m *sentPacketManager) getNConsecutiveRetransmissionTimeoutDelay(numTimeout
 	}
 
 	retransmissionDelay := defaultRetransmissionTime
-	if m.rtt.smoothed != 0 {
-		retransmissionDelay = maxDelta(srtt+4*m.rtt.meanDeviation, minRetransmissionTime)
+	if m.rttStats.smoothedRTT != 0 {
+		retransmissionDelay = maxDelta(srtt+4*m.rttStats.meanDeviation, minRetransmissionTime)
 	}
 	totalDelay += ((1 << numTimeouts) - 1) * retransmissionDelay
 	return totalDelay
 }
 
 func (m *sentPacketManager) peerCompletedAddressValidation() bool {
-	return m.handshakeFinished || m.handshakeAcked
+	return m.handshakeFinished || m.handshakePacketAcked
 }
 
 func (m *sentPacketManager) isLessThanThreePTOs(timeout time.Duration) bool {
@@ -634,5 +637,5 @@ func (m *sentPacketManager) ptoDelay() time.Duration {
 
 func (m *sentPacketManager) onApplicationLimited() {
 	// TcpCubicSenderBytes::OnApplicationLimited is empty.
-	m.pacing.onApplicationLimited()
+	m.pacingSender.onApplicationLimited()
 }

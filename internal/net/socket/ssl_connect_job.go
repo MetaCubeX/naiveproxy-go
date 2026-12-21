@@ -139,7 +139,6 @@ func (j *sslConnectJob) doTransportConnectComplete(result error) error {
 	if result == nil {
 		j.nextState = sslConnect
 		j.nestedSocket = j.nestedConnectJob.PassSocket()
-		j.serviceEndpointResult = j.nestedConnectJob.endpoint
 	}
 	return result
 }
@@ -147,6 +146,8 @@ func (j *sslConnectJob) doTransportConnectComplete(result error) error {
 func (j *sslConnectJob) doSSLConnect() error {
 	j.nextState = sslConnectComplete
 	j.ResetTimer(sslHandshakeTimeout)
+	j.serviceEndpointResult = j.nestedConnectJob.passServiceEndpoint()
+
 	sslConfig := j.params.SSLConfig
 	sslConfig.NetworkAnonymizationKey = j.params.NetworkAnonymizationKey
 	if j.echRetryConfigs != nil {
@@ -173,12 +174,16 @@ func (j *sslConnectJob) doSSLConnectComplete(result error) error {
 	if j.disableLegacyCryptoWithFallback &&
 		(code == base.ERR_CONNECTION_CLOSED || code == base.ERR_CONNECTION_RESET ||
 			code == base.ERR_SSL_PROTOCOL_ERROR || code == base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH) {
+		rv := j.resetStateForRestart()
 		j.disableLegacyCryptoWithFallback = false
-		return j.resetStateForRestart()
+		j.nextState = j.getInitialState()
+		return rv
 	}
 	if j.echRetryConfigs == nil && code == base.ERR_ECH_NOT_NEGOTIATED && len(j.serviceEndpointResult.ECHConfigList) != 0 {
 		j.echRetryConfigs = j.sslSocket.GetECHRetryConfigs()
-		return j.resetStateForRestart()
+		rv := j.resetStateForRestart()
+		j.nextState = j.getInitialState()
+		return rv
 	}
 	if result == nil || base.IsCertificateError(code) {
 		j.SetSocket(j.sslSocket)
@@ -202,7 +207,6 @@ func (j *sslConnectJob) connectInternal() error {
 
 func (j *sslConnectJob) resetStateForRestart() error {
 	j.ResetTimer(0)
-	j.nextState = j.getInitialState()
 	j.nestedConnectJob = nil
 	if j.nestedSocket != nil {
 		socket := j.nestedSocket

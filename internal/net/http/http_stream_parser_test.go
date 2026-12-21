@@ -100,7 +100,7 @@ func TestPartialRequestHeaderWrite(t *testing.T) {
 	for _, limit := range []int{0, 1, 5, 1024} {
 		w := &partialHeaderWriter{limit: limit}
 		p := newTestStreamParser(w, 443)
-		err := p.sendRequest(line, h, new(responseInfo))
+		err := p.sendRequest(line, h, new(responseInfo), unexpectedCompletion)
 		if p.requestHeaders != nil || p.ioState != parserNone {
 			t.Fatal("send did not release request buffer")
 		}
@@ -113,6 +113,31 @@ func TestPartialRequestHeaderWrite(t *testing.T) {
 		if err != nil || w.String() != line+h.ToString() {
 			t.Fatalf("write limit %d: %q %v", limit, w.String(), err)
 		}
+	}
+}
+
+func TestStreamParserSendCallbackCanStartRead(t *testing.T) {
+	raw := &finalHeaderConn{response: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}
+	w := &pendingHeaderWrite{StreamSocket: &inlineSocket{raw}}
+	p := newTestStreamParser(raw, 443)
+	p.streamSocket = w
+	var response responseInfo
+	calls := 0
+	rv := p.sendRequest("CONNECT target.example:443 HTTP/1.1\r\n", nil, &response, func(err error) {
+		calls++
+		if err != nil || p.callback != nil || p.requestHeaders != nil {
+			t.Fatalf("send still pending on callback entry: %v", err)
+		}
+		if err := p.readResponseHeaders(unexpectedCompletion); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if rv != base.ERR_IO_PENDING || p.callback == nil || calls != 0 {
+		t.Fatalf("send: %v, callbacks %d", rv, calls)
+	}
+	w.done(p.requestHeaders.BytesRemaining(), nil)
+	if calls != 1 || p.callback != nil || response.headers == nil || response.headers.StatusCode != 200 {
+		t.Fatalf("response: %+v, callbacks %d", response, calls)
 	}
 }
 
@@ -143,17 +168,17 @@ func TestStreamParserResponseOwnership(t *testing.T) {
 	socket := &finalReadSocket{Writer: io.Discard, data: early + final}
 	p := newTestStreamParser(socket, 443)
 	var response responseInfo
-	if err := p.sendRequest("CONNECT target.example:443 HTTP/1.1\r\n", nil, &response); err != nil {
+	if err := p.sendRequest("CONNECT target.example:443 HTTP/1.1\r\n", nil, &response, unexpectedCompletion); err != nil {
 		t.Fatal(err)
 	}
 	if p.response != &response || response.headers != nil || response.connectionInfo != connectionUnknown {
 		t.Fatalf("SendRequest did not attach the caller's response: %+v", response)
 	}
-	if err := p.readResponseHeaders(); err != nil || p.response != &response || response.connectionInfo != connectionHTTP11 || response.headers.StatusCode != 103 {
+	if err := p.readResponseHeaders(unexpectedCompletion); err != nil || p.response != &response || response.connectionInfo != connectionHTTP11 || response.headers.StatusCode != 103 {
 		t.Fatalf("interim response: %+v, %v", response, err)
 	}
 	interim := response.headers
-	if err := p.readResponseHeaders(); err != nil || p.response != nil || response.connectionInfo != connectionHTTP10 || !p.responseIsKeepAlive || response.headers.StatusCode != 200 || response.wasFetchedViaSpdy || interim.StatusCode != 103 {
+	if err := p.readResponseHeaders(unexpectedCompletion); err != nil || p.response != nil || response.connectionInfo != connectionHTTP10 || !p.responseIsKeepAlive || response.headers.StatusCode != 200 || response.wasFetchedViaSpdy || interim.StatusCode != 103 {
 		t.Fatalf("final response: %+v, %v", response, err)
 	}
 	if socket.reads != 1 {
@@ -164,17 +189,17 @@ func TestStreamParserResponseOwnership(t *testing.T) {
 func TestStreamParserConnectionState(t *testing.T) {
 	p := newTestStreamParser(&finalReadSocket{}, 443)
 	p.connectionIsReused = true
-	if err := p.readResponseHeaders(); err != base.ERR_CONNECTION_CLOSED || p.response != nil {
+	if err := p.readResponseHeaders(unexpectedCompletion); err != base.ERR_CONNECTION_CLOSED || p.response != nil {
 		t.Fatalf("reused connection EOF: %v", err)
 	}
 	p = newTestStreamParser(&finalReadSocket{data: "abcdefgh"}, 443)
 	info := p.response
-	if err := p.readResponseHeaders(); err != nil || p.response != nil || info.connectionInfo != connectionHTTP09 || p.responseIsKeepAlive {
+	if err := p.readResponseHeaders(unexpectedCompletion); err != nil || p.response != nil || info.connectionInfo != connectionHTTP09 || p.responseIsKeepAlive {
 		t.Fatalf("HTTP/0.9 response: %+v, %v", info, err)
 	}
 	p = newTestStreamParser(&finalReadSocket{data: "HTTP/1.1 200 OK\r\nContent-Length: 54\r\nConnection: close\r\n\r\n"}, 443)
 	p.method = "HEAD"
-	if err := p.readResponseHeaders(); err != nil || p.responseBodyLength != 0 || p.responseIsKeepAlive || p.ioState != parserDone {
+	if err := p.readResponseHeaders(unexpectedCompletion); err != nil || p.responseBodyLength != 0 || p.responseIsKeepAlive || p.ioState != parserDone {
 		t.Fatalf("HEAD response: %v", err)
 	}
 }

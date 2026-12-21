@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -190,6 +191,29 @@ func TestECHRetryConfigList(t *testing.T) {
 	}
 }
 
+func TestECHCipherSuiteSelection(t *testing.T) {
+	// Ignore unsupported KDFs and AEADs, choose the first common pair, and
+	// only publish the result after parsing the entire vector.
+	suites := []byte{0, 2, 0, 1, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0, 3}
+	for _, tc := range []struct {
+		list  []byte
+		noAES bool
+		want  uint16
+	}{
+		{suites, false, 2},
+		{suites, true, 3},
+		{suites[:12], true, 2},
+		{suites[:8], true, 0},
+		{suites[:15], false, 0},
+	} {
+		aead := uint16(0xffff)
+		ok := selectECHCipherSuite(&aead, tc.list, tc.noAES)
+		if ok != (tc.want != 0) || ok && aead != tc.want || !ok && aead != 0xffff {
+			t.Fatalf("suites=%x noAES=%v: ok=%v aead=%d", tc.list, tc.noAES, ok, aead)
+		}
+	}
+}
+
 func TestECHClientHello(t *testing.T) {
 	const privateName, publicName = "private.example", "cover.example"
 	c := testClientConnection(&testOptions{ServerName: privateName, Now: earlyConfig().Now}, nil, nil)
@@ -341,13 +365,21 @@ func TestCompressedCertificateLimits(t *testing.T) {
 		return messageForTest(mtCompressedCertificate, joined(u16(id), []byte{byte(n >> 16), byte(n >> 8), byte(n)}, prefixed24([]byte{data}))...)
 	}
 	expectAlert(t, h.processCertificate(messageForTest(mtCompressedCertificate, 1, 2, 3)), SSL_AD_DECODE_ERROR)
-	expectAlert(t, h.processCertificate(compressed(2, MaxCertList+1, 1)), SSL_AD_ILLEGAL_PARAMETER)
-	expectAlert(t, h.processCertificate(compressed(99, 4, 1)), SSL_AD_ILLEGAL_PARAMETER)
+	check := func(msg message, alert byte, reason Reason, detail string) {
+		t.Helper()
+		err := h.processCertificate(msg)
+		expectAlert(t, err, alert)
+		if !errors.Is(err, reason) || !strings.Contains(err.Error(), detail) {
+			t.Fatalf("compression error %v, want %v with %q", err, reason, detail)
+		}
+	}
+	check(compressed(2, MaxCertList+1, 1), SSL_AD_ILLEGAL_PARAMETER, SSL_R_UNCOMPRESSED_CERT_TOO_LARGE, fmt.Sprintf("requested=%d", MaxCertList+1))
+	check(compressed(99, 4, 1), SSL_AD_ILLEGAL_PARAMETER, SSL_R_UNKNOWN_CERT_COMPRESSION_ALG, "alg=99")
 	if calls != 0 {
 		t.Fatal("tried to decompress malformed or oversized certificate")
 	}
-	expectAlert(t, h.processCertificate(compressed(2, MaxCertList, 1)), SSL_AD_DECODE_ERROR)
-	expectAlert(t, h.processCertificate(compressed(2, 4, 2)), SSL_AD_DECODE_ERROR)
+	check(compressed(2, MaxCertList, 1), SSL_AD_DECODE_ERROR, SSL_R_CERT_DECOMPRESSION_FAILED, fmt.Sprintf("alg=2 got=4 expected=%d", MaxCertList))
+	check(compressed(2, 4, 2), SSL_AD_DECODE_ERROR, SSL_R_CERT_DECOMPRESSION_FAILED, "alg=2")
 	expectAlert(t, h.processCertificate(compressed(2, 4, 1)), SSL_AD_CERTIFICATE_REQUIRED)
 	if calls != 3 {
 		t.Fatalf("decompress called %d times", calls)

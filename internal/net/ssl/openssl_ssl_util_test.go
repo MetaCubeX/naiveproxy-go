@@ -26,6 +26,10 @@ func TestMapHandshakeError(t *testing.T) {
 			if !errors.Is(mapped, want) || !errors.Is(mapped, err) {
 				t.Errorf("mapPayloadError(%v) = %v, want cause and %v", err, mapped, want)
 			}
+		} else if bssl.WantsIO(err) {
+			if mapped != base.ERR_IO_PENDING {
+				t.Errorf("mapPayloadError(%v) = %v, want ERR_IO_PENDING", err, mapped)
+			}
 		} else if mapped != err {
 			t.Errorf("mapPayloadError changed host error %v", err)
 		}

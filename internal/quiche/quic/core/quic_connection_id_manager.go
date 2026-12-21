@@ -12,134 +12,137 @@ type connectionIDData struct {
 	statelessResetToken [statelessResetTokenLength]byte
 }
 
-func findConnectionIDData(ids []connectionIDData, cid connectionID) *connectionIDData {
-	for i := range ids {
-		if ids[i].connectionID == cid {
-			return &ids[i]
+// A slice index serves as the iterator. A miss returns end().
+func findConnectionIDData(cidDataVector []connectionIDData, cid connectionID) int {
+	for i := range cidDataVector {
+		if cid == cidDataVector[i].connectionID {
+			return i
 		}
 	}
-	return nil
+	return len(cidDataVector)
 }
 
 type peerIssuedConnectionIDManager struct {
-	limit                    uint
-	retireConnectionIDAlarm  quicChromeAlarm
-	active, unused, retiring []connectionIDData
-	recent                   intervalSet
-	retirePrior              uint64
+	activeConnectionIDLimit              uint
+	retireConnectionIDAlarm              quicChromeAlarm
+	activeConnectionIDData               []connectionIDData
+	unusedConnectionIDData               []connectionIDData
+	toBeRetiredConnectionIDData          []connectionIDData
+	recentNewConnectionIDSequenceNumbers intervalSet
+	maxNewConnectionIDFrameRetirePriorTo uint64
 }
 
 func (m *peerIssuedConnectionIDManager) initialize(server connectionID, limit uint, factory quicChromiumAlarmFactory, onAlarm func()) {
+	m.activeConnectionIDLimit = limit
 	m.retireConnectionIDAlarm = factory.createAlarm(onAlarm)
-	m.limit = limit
-	m.active = append(m.active, connectionIDData{connectionID: server, sequenceNumber: 0})
-	m.recent.add(0, 1)
+	m.activeConnectionIDData = append(m.activeConnectionIDData, connectionIDData{connectionID: server, sequenceNumber: 0})
+	m.recentNewConnectionIDSequenceNumbers.add(0, 1)
 }
 
-func (m *peerIssuedConnectionIDManager) isConnectionIDNew(cid connectionID) bool {
-	if findConnectionIDData(m.active, cid) != nil {
+func (m *peerIssuedConnectionIDManager) isConnectionIDNew(frame *newConnectionIDFrame) bool {
+	if findConnectionIDData(m.activeConnectionIDData, frame.connectionID) != len(m.activeConnectionIDData) {
 		return false
 	}
-	if findConnectionIDData(m.unused, cid) != nil {
+	if findConnectionIDData(m.unusedConnectionIDData, frame.connectionID) != len(m.unusedConnectionIDData) {
 		return false
 	}
-	if findConnectionIDData(m.retiring, cid) != nil {
+	if findConnectionIDData(m.toBeRetiredConnectionIDData, frame.connectionID) != len(m.toBeRetiredConnectionIDData) {
 		return false
 	}
 	return true
 }
 
-func (m *peerIssuedConnectionIDManager) prepareToRetireConnectionIDPriorTo(retirePriorTo uint64, ids []connectionIDData) []connectionIDData {
-	keep := ids[:0]
-	for _, data := range ids {
-		if data.sequenceNumber >= retirePriorTo {
-			keep = append(keep, data)
+func (m *peerIssuedConnectionIDManager) prepareToRetireConnectionIDPriorTo(retirePriorTo uint64, cidDataVector []connectionIDData) []connectionIDData {
+	keep := cidDataVector[:0]
+	for _, cidData := range cidDataVector {
+		if cidData.sequenceNumber >= retirePriorTo {
+			keep = append(keep, cidData)
 		} else {
-			m.retiring = append(m.retiring, data)
+			m.toBeRetiredConnectionIDData = append(m.toBeRetiredConnectionIDData, cidData)
 			if !m.retireConnectionIDAlarm.isSet() {
 				m.retireConnectionIDAlarm.set(time.Now())
 			}
 		}
 	}
 	// vector::erase releases the discarded IDs.
-	for i := len(keep); i < len(ids); i++ {
-		ids[i] = connectionIDData{}
+	for i := len(keep); i < len(cidDataVector); i++ {
+		cidDataVector[i] = connectionIDData{}
 	}
 	return keep
 }
 
-func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(f newConnectionIDFrame) (duplicate bool, err error) {
-	if m.recent.contains(f.sequenceNumber) {
+func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(frame newConnectionIDFrame) (duplicate bool, err error) {
+	if m.recentNewConnectionIDSequenceNumbers.contains(frame.sequenceNumber) {
 		return true, nil
 	}
-	if !m.isConnectionIDNew(f.connectionID) {
+	if !m.isConnectionIDNew(&frame) {
 		return false, newConnectionCloseFrame(qProtocolViolation, 0, "Received a NEW_CONNECTION_ID frame that reuses a previously seen Id.", fNewConnectionID)
 	}
-	m.recent.addOptimizedForAppend(f.sequenceNumber, f.sequenceNumber+1)
-	if len(m.recent) > maxConnectionIDSequenceIntervals {
+	m.recentNewConnectionIDSequenceNumbers.addOptimizedForAppend(frame.sequenceNumber, frame.sequenceNumber+1)
+	if len(m.recentNewConnectionIDSequenceNumbers) > maxConnectionIDSequenceIntervals {
 		return false, newConnectionCloseFrame(qProtocolViolation, 0, "Too many disjoint connection Id sequence number intervals.", fNewConnectionID)
 	}
 
-	if f.sequenceNumber < m.retirePrior {
-		m.retiring = append(m.retiring, connectionIDData{f.connectionID, f.sequenceNumber, f.statelessResetToken})
+	if frame.sequenceNumber < m.maxNewConnectionIDFrameRetirePriorTo {
+		m.toBeRetiredConnectionIDData = append(m.toBeRetiredConnectionIDData,
+			connectionIDData{frame.connectionID, frame.sequenceNumber, frame.statelessResetToken})
 		if !m.retireConnectionIDAlarm.isSet() {
 			m.retireConnectionIDAlarm.set(time.Now())
 		}
 		return false, nil
 	}
-	if f.retirePriorTo > m.retirePrior {
-		m.retirePrior = f.retirePriorTo
-		m.active = m.prepareToRetireConnectionIDPriorTo(f.retirePriorTo, m.active)
-		m.unused = m.prepareToRetireConnectionIDPriorTo(f.retirePriorTo, m.unused)
+	if frame.retirePriorTo > m.maxNewConnectionIDFrameRetirePriorTo {
+		m.maxNewConnectionIDFrameRetirePriorTo = frame.retirePriorTo
+		m.activeConnectionIDData = m.prepareToRetireConnectionIDPriorTo(frame.retirePriorTo, m.activeConnectionIDData)
+		m.unusedConnectionIDData = m.prepareToRetireConnectionIDPriorTo(frame.retirePriorTo, m.unusedConnectionIDData)
 	}
 
-	if uint(len(m.active)+len(m.unused)) >= m.limit {
+	if uint(len(m.activeConnectionIDData)+len(m.unusedConnectionIDData)) >= m.activeConnectionIDLimit {
 		return false, newConnectionCloseFrame(qConnectionIDLimitError, 0, "Peer provides more connection IDs than the limit.", fNewConnectionID)
 	}
-	m.unused = append(m.unused, connectionIDData{f.connectionID, f.sequenceNumber, f.statelessResetToken})
+	m.unusedConnectionIDData = append(m.unusedConnectionIDData,
+		connectionIDData{frame.connectionID, frame.sequenceNumber, frame.statelessResetToken})
 	return false, nil
 }
 
 func (m *peerIssuedConnectionIDManager) consumeOneUnusedConnectionID() *connectionIDData {
-	if len(m.unused) == 0 {
+	if len(m.unusedConnectionIDData) == 0 {
 		return nil
 	}
-	last := len(m.unused) - 1
-	m.active = append(m.active, m.unused[last])
-	m.unused[last] = connectionIDData{}
-	m.unused = m.unused[:last]
-	return &m.active[len(m.active)-1]
+	last := len(m.unusedConnectionIDData) - 1
+	m.activeConnectionIDData = append(m.activeConnectionIDData, m.unusedConnectionIDData[last])
+	m.unusedConnectionIDData[last] = connectionIDData{}
+	m.unusedConnectionIDData = m.unusedConnectionIDData[:last]
+	return &m.activeConnectionIDData[len(m.activeConnectionIDData)-1]
 }
 
 func (m *peerIssuedConnectionIDManager) prepareToRetireActiveConnectionID(cid connectionID) {
-	for i := range m.active {
-		if m.active[i].connectionID != cid {
-			continue
-		}
-		m.retiring = append(m.retiring, m.active[i])
-		copy(m.active[i:], m.active[i+1:])
-		last := len(m.active) - 1
-		m.active[last] = connectionIDData{}
-		m.active = m.active[:last]
-		if !m.retireConnectionIDAlarm.isSet() {
-			m.retireConnectionIDAlarm.set(time.Now())
-		}
+	it := findConnectionIDData(m.activeConnectionIDData, cid)
+	if it == len(m.activeConnectionIDData) {
 		return
+	}
+	m.toBeRetiredConnectionIDData = append(m.toBeRetiredConnectionIDData, m.activeConnectionIDData[it])
+	copy(m.activeConnectionIDData[it:], m.activeConnectionIDData[it+1:])
+	last := len(m.activeConnectionIDData) - 1
+	m.activeConnectionIDData[last] = connectionIDData{}
+	m.activeConnectionIDData = m.activeConnectionIDData[:last]
+	if !m.retireConnectionIDAlarm.isSet() {
+		m.retireConnectionIDAlarm.set(time.Now())
 	}
 }
 
-func (m *peerIssuedConnectionIDManager) maybeRetireUnusedConnectionIDs(onPath []connectionID) {
+func (m *peerIssuedConnectionIDManager) maybeRetireUnusedConnectionIDs(activeConnectionIDsOnPath []connectionID) {
 	var cidsToRetire []connectionID
-	for _, data := range m.active {
+	for _, cidData := range m.activeConnectionIDData {
 		found := false
-		for _, cid := range onPath {
-			if cid == data.connectionID {
+		for _, cid := range activeConnectionIDsOnPath {
+			if cid == cidData.connectionID {
 				found = true
 				break
 			}
 		}
 		if !found {
-			cidsToRetire = append(cidsToRetire, data.connectionID)
+			cidsToRetire = append(cidsToRetire, cidData.connectionID)
 		}
 	}
 	for _, cid := range cidsToRetire {
@@ -148,25 +151,27 @@ func (m *peerIssuedConnectionIDManager) maybeRetireUnusedConnectionIDs(onPath []
 }
 
 func (m *peerIssuedConnectionIDManager) isConnectionIDActive(cid connectionID) bool {
-	return findConnectionIDData(m.active, cid) != nil
+	return findConnectionIDData(m.activeConnectionIDData, cid) != len(m.activeConnectionIDData)
 }
 
 func (m *peerIssuedConnectionIDManager) consumeToBeRetiredConnectionIDSequenceNumbers() []uint64 {
-	result := make([]uint64, 0, len(m.retiring))
-	for i, data := range m.retiring {
+	result := make([]uint64, 0, len(m.toBeRetiredConnectionIDData))
+	for i, data := range m.toBeRetiredConnectionIDData {
 		result = append(result, data.sequenceNumber)
-		m.retiring[i] = connectionIDData{}
+		m.toBeRetiredConnectionIDData[i] = connectionIDData{}
 	}
-	m.retiring = m.retiring[:0]
+	m.toBeRetiredConnectionIDData = m.toBeRetiredConnectionIDData[:0]
 	return result
 }
 
-func (m *peerIssuedConnectionIDManager) replaceConnectionID(oldID, newID connectionID) {
-	if prior := findConnectionIDData(m.active, oldID); prior != nil {
-		prior.connectionID = newID
+func (m *peerIssuedConnectionIDManager) replaceConnectionID(oldConnectionID, newConnectionID connectionID) {
+	it1 := findConnectionIDData(m.activeConnectionIDData, oldConnectionID)
+	if it1 != len(m.activeConnectionIDData) {
+		m.activeConnectionIDData[it1].connectionID = newConnectionID
 		return
 	}
-	if prior := findConnectionIDData(m.retiring, oldID); prior != nil {
-		prior.connectionID = newID
+	it2 := findConnectionIDData(m.toBeRetiredConnectionIDData, oldConnectionID)
+	if it2 != len(m.toBeRetiredConnectionIDData) {
+		m.toBeRetiredConnectionIDData[it2].connectionID = newConnectionID
 	}
 }

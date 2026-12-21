@@ -161,9 +161,9 @@ func (h *handshake) doFinishFlight() (hsWait, error) {
 		return hsError, ERR_R_INTERNAL_ERROR
 	}
 	h.state = stateReadSessionTicket
-	if h.ssl.EnableFalseStart && h.canFalseStart() && !h.ssl.HandshakeComplete() {
+	if h.ssl.EnableFalseStart && h.canFalseStart() && !h.ssl.initialHandshakeComplete {
 		h.inFalseStart = true
-		h.ssl.canEarlyWrite.Store(true)
+		h.canEarlyWrite = true
 		return hsEarlyReturn, nil
 	}
 	return hsOK, nil
@@ -208,7 +208,7 @@ func (h *handshake) doReadSessionTicket() (hsWait, error) {
 		h.newSession = c.session.duplicate(sessionIncludeNonAuth)
 	}
 
-	h.newSession.rebaseTime(uint64(c.now().Unix()))
+	h.newSession.rebaseTime(uint64(c.ctx.getCurrentTime().Unix()))
 	h.newSession.ticket = bytes.Clone(ticket.Data())
 	h.newSession.ticketLifetimeHint = ticketLifetimeHint
 

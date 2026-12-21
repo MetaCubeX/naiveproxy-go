@@ -165,12 +165,12 @@ func TestReceivedPreferredAddressAndDatagramSize(t *testing.T) {
 		if got := s.maxPacketLength(); got != tc.maxPacket {
 			t.Errorf("local %s: maximum packet length %d, want %d", s.local, got, tc.maxPacket)
 		}
-		if err := s.processUDPPacket([]byte{0}, s.start, s.start); err != nil {
+		if err := s.processUDPPacket([]byte{0}, s.stats.start, s.stats.start); err != nil {
 			t.Fatal(err)
 		}
 		p := newTransportParameters(true)
-		p.initialSourceConnectionID = &s.creator.serverID
-		p.originalDestinationConnectionID = &s.creator.serverID
+		p.initialSourceConnectionID = &s.packetCreator.serverConnectionID
+		p.originalDestinationConnectionID = &s.packetCreator.serverConnectionID
 		p.disableActiveMigration = true
 		p.maxDatagramFrameSize.value = tc.datagram
 		p.preferredAddress = &preferredAddress{
@@ -185,8 +185,8 @@ func TestReceivedPreferredAddressAndDatagramSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !s.activeMigrationDisabled || s.receivedServerPreferredAddress.String() != tc.preferred ||
-			s.creator.maxDatagramFrameSize != tc.limit || s.reader.socket != a {
-			t.Fatal("incorrect connection state", s.activeMigrationDisabled, s.receivedServerPreferredAddress, s.creator.maxDatagramFrameSize)
+			s.packetCreator.maxDatagramFrameSize != tc.limit || s.reader.socket != a {
+			t.Fatal("incorrect connection state", s.activeMigrationDisabled, s.receivedServerPreferredAddress, s.packetCreator.maxDatagramFrameSize)
 		}
 	}
 }
@@ -199,24 +199,24 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.peerIssuedCIDManager.active) != 1 || s.peerIssuedCIDManager.active[0].connectionID != s.creator.serverID || s.peerIssuedCIDManager.limit != minNumOfActiveConnectionIDs {
+	if len(s.peerIssuedCIDManager.activeConnectionIDData) != 1 || s.peerIssuedCIDManager.activeConnectionIDData[0].connectionID != s.packetCreator.serverConnectionID || s.peerIssuedCIDManager.activeConnectionIDLimit != minNumOfActiveConnectionIDs {
 		t.Fatal("initial server connection ID was not registered")
 	}
 	s.lowestPacketSentInCurrentKeyPhase = 1
 	s.lastReceivedPacketInfo.decryptedLevel = application
-	s.sent.unacked.ackedPerSpace[applicationData] = 1
+	s.sentPacketManager.unackedPackets.largestAckedPackets[applicationData] = 1
 	if s.isKeyUpdateAllowed() || s.framer.supportKeyUpdateForConnection {
 		t.Fatal("key updates before negotiation")
 	}
-	originalID := s.creator.serverID
+	originalID := s.packetCreator.serverConnectionID
 	s.originalDestinationConnectionID = &originalID
 	s.replaceInitialServerConnectionID("new")
-	initialID := &s.peerIssuedCIDManager.active[0]
+	initialID := &s.peerIssuedCIDManager.activeConnectionIDData[0]
 	if initialID.connectionID != "new" {
 		t.Fatal(initialID)
 	}
 	p := newTransportParameters(true)
-	p.initialSourceConnectionID = &s.creator.serverID
+	p.initialSourceConnectionID = &s.packetCreator.serverConnectionID
 	p.originalDestinationConnectionID = s.originalDestinationConnectionID
 	p.maxAckDelay.value = 42
 	p.ackDelayExponent.value = 5
@@ -227,15 +227,15 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	if err := s.setFromConfig(s.config()); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.peerIssuedCIDManager.active) != 1 || &s.peerIssuedCIDManager.active[0] != initialID || len(s.peerIssuedCIDManager.unused) != 1 || s.peerIssuedCIDManager.unused[0].sequenceNumber != 1 {
+	if len(s.peerIssuedCIDManager.activeConnectionIDData) != 1 || &s.peerIssuedCIDManager.activeConnectionIDData[0] != initialID || len(s.peerIssuedCIDManager.unusedConnectionIDData) != 1 || s.peerIssuedCIDManager.unusedConnectionIDData[0].sequenceNumber != 1 {
 		t.Fatal("negotiation reset the CID manager", s.peerIssuedCIDManager)
 	}
 	if !s.isKeyUpdateAllowed() || !s.framer.supportKeyUpdateForConnection ||
-		s.sent.peerMaxAckDelay != 42*time.Millisecond || s.framer.peerAckDelayExponent != 5 {
+		s.sentPacketManager.peerMaxAckDelay != 42*time.Millisecond || s.framer.peerAckDelayExponent != 5 {
 		t.Fatal("post-negotiation state")
 	}
 	s.replaceInitialServerConnectionID("")
-	s.config().receivedInitialSourceConnectionID = &s.creator.serverID
+	s.config().receivedInitialSourceConnectionID = &s.packetCreator.serverConnectionID
 	err = s.setFromConfig(s.config())
 	var close *ConnectionError
 	if !errors.As(err, &close) || close.internal != qProtocolViolation || close.Reason != "Receives NEW_CONNECTION_ID while peer uses zero length connection ID" {

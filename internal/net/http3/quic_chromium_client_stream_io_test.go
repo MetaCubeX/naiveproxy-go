@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 )
 
 // Header fixtures advance their own queue. Wire tests submit operations to
@@ -38,7 +39,10 @@ func (st *testStream) IsOpen() (open bool) {
 }
 
 func (st *testStream) SetPriority(priority spdy.Priority) (err error) {
-	st.session.call(func() { err = st.Stream.SetPriority(priority) })
+	urgency := priority.QuicPriority()
+	st.session.call(func() {
+		err = st.Stream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: spdy.DefaultPriorityIncremental})
+	})
 	return
 }
 

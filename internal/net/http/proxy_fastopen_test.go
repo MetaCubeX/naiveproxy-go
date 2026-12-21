@@ -59,7 +59,7 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	// An immediate reply leaves read_headers_pending_ disengaged.
 	s := setupSession()
 	client := testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
-	q := newQuicProxyClientSocket(s.st, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	q := newQuicProxyClientSocket(testQUICStream{s.st}, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	s.st.headers = reply
 	if err := q.connect(unexpectedCompletion); err != nil || q.readHeadersPending != optionalUnset || q.nextState != quicConnectComplete {
 		t.Fatalf("immediate QUIC reply: %v, pending %d, state %v", err, q.readHeadersPending, q.nextState)
@@ -67,7 +67,7 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	s.st.headers = nil
 	// The first asynchronous completion sets the contained bool to false.
 	// Another callback still sees the optional, even though its value is false.
-	q = newQuicProxyClientSocket(s.st, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	q = newQuicProxyClientSocket(testQUICStream{s.st}, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	if err := q.connect(unexpectedCompletion); err != nil || q.readHeadersPending != optionalTrue {
 		t.Fatalf("pending QUIC reply: %v, pending %d", err, q.readHeadersPending)
 	}

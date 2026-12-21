@@ -5,7 +5,6 @@
 package ssl
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -60,14 +59,23 @@ func (p *proofVerifierChromium) verifyCertChain(ctx context.Context, runner *chr
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	job := proofVerifierJob{proof: p, runner: runner}
-	if err := job.getX509Certificate(certs); err != nil {
-		return nil, err
+	rv := job.verifyCertChain(ctx, hostname, certs, ocsp, sct, callback)
+	// An asynchronous Request retains the job via OnIOComplete.
+	return job.certVerifierRequest, rv
+}
+
+func (j *proofVerifierJob) verifyCertChain(ctx context.Context, hostname string, certs [][]byte, ocsp, sct []byte, callback func(error)) error {
+	if j.nextState != proofNone {
+		return errors.New("Certificate is already set and VerifyCertChain has begun")
+	}
+	j.result = cert.NewCertVerifyResult()
+	if err := j.getX509Certificate(certs); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	rv := job.verifyCert(hostname, ocsp, sct, callback)
-	return job.certVerifierRequest, rv
+	return j.verifyCert(hostname, ocsp, sct, callback)
 }
 
 func (j *proofVerifierJob) getX509Certificate(certs [][]byte) error {
@@ -85,30 +93,37 @@ func (j *proofVerifierJob) getX509Certificate(certs [][]byte) error {
 
 func (j *proofVerifierJob) verifyCert(hostname string, ocsp, sct []byte, callback func(error)) error {
 	j.hostname = hostname
-	j.ocspResponse = bytes.Clone(ocsp)
-	j.certSCT = bytes.Clone(sct)
+	// DoVerifyCert runs inline. Its RequestParams owns the copies needed
+	// by an asynchronous verifier, including after the handshake is gone.
+	j.ocspResponse = ocsp
+	j.certSCT = sct
 	j.nextState = proofVerifyCert
-	rv := j.doLoop(nil)
-	if rv == base.ERR_IO_PENDING {
+	switch rv := j.doLoop(nil); rv {
+	case nil:
+		return nil
+	case base.ERR_IO_PENDING:
 		j.callback = callback
+		return base.ERR_IO_PENDING
+	default:
+		return rv
 	}
-	return rv
 }
 
-func (j *proofVerifierJob) doLoop(err error) error {
+func (j *proofVerifierJob) doLoop(lastResult error) error {
+	rv := lastResult
 	for {
 		state := j.nextState
 		j.nextState = proofNone
 		switch state {
 		case proofVerifyCert:
-			err = j.doVerifyCert()
+			rv = j.doVerifyCert(rv)
 		case proofVerifyCertComplete:
-			err = j.doVerifyCertComplete(err)
+			rv = j.doVerifyCertComplete(rv)
 		default:
-			return base.ERR_UNEXPECTED
+			rv = base.ERR_UNEXPECTED
 		}
-		if err == base.ERR_IO_PENDING || j.nextState == proofNone {
-			return err
+		if rv == base.ERR_IO_PENDING || j.nextState == proofNone {
+			return rv
 		}
 	}
 }
@@ -116,18 +131,19 @@ func (j *proofVerifierJob) doLoop(err error) error {
 func (j *proofVerifierJob) onIOComplete(result error) {
 	rv := j.doLoop(result)
 	if rv != base.ERR_IO_PENDING {
-		cb := j.callback
+		callback := j.callback
 		j.callback = nil
-		cb(rv)
+		callback(rv)
 	}
 }
 
-func (j *proofVerifierJob) doVerifyCert() error {
+func (j *proofVerifierJob) doVerifyCert(_ error) error {
 	j.nextState = proofVerifyCertComplete
 	if j.proof.verifier == nil {
 		return errors.New("naive: missing certificate verifier")
 	}
 	params := cert.NewRequestParams(j.certificate, j.hostname, j.ocspResponse, j.certSCT)
+	j.ocspResponse, j.certSCT = nil, nil
 	var err error
 	j.certVerifierRequest, err = j.proof.verifier.Verify(j.runner, params, &j.result, j.onIOComplete, j.proof.certificateTime)
 	return err

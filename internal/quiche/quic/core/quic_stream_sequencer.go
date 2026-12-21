@@ -6,8 +6,8 @@ package core
 
 import "fmt"
 
-// Stream and the CRYPTO reader dispatch notifications under the session
-// lock. Return consumed byte counts to the caller for AddBytesConsumed.
+// Stream and the CRYPTO reader return consumed byte counts to the caller
+// for AddBytesConsumed.
 type streamSequencer struct {
 	streamID                   uint32
 	bufferedFrames             streamSequencerBuffer

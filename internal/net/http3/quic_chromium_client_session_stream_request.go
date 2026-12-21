@@ -5,6 +5,7 @@
 package http3
 
 import (
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 )
@@ -28,6 +29,19 @@ type streamRequest struct {
 	callback  func(error)
 }
 
+// StreamRequest::~StreamRequest. Cancel a stream acquired but not yet
+// released, then remove any pending stream-credit request.
+func (r *streamRequest) cancel() {
+	r.callback = nil
+	if r.stream != nil {
+		_ = r.stream.Close()
+		r.stream = nil
+	}
+	if r.session != nil {
+		r.session.cancelRequest(r)
+	}
+}
+
 func (r *streamRequest) startRequest(callback func(error)) error {
 	if !r.session.IsConnected() {
 		return base.ERR_CONNECTION_CLOSED
@@ -41,16 +55,23 @@ func (r *streamRequest) startRequest(callback func(error)) error {
 }
 
 func (r *streamRequest) releaseStream() *streamHandle {
-	if r.stream == nil {
-		panic("missing QUIC stream handle")
-	}
+	chromium.Check(r.stream != nil, "missing QUIC stream handle")
 	stream := r.stream
 	r.stream = nil
 	return stream
 }
 
+// Bind the HTTP/3 handle to the stream allocated by the transport.
+// Synchronous admission stores the handle without invoking the callback.
+func (r *streamRequest) setStream(raw *core.Stream) {
+	session := r.session.session
+	stream := newStream(session, raw)
+	session.active[raw.ID()] = stream
+	r.stream = stream.createHandle()
+}
+
 func (r *streamRequest) OnRequestCompleteSuccess(raw *core.Stream) {
-	r.stream = r.session.session.createOutgoingReliableStreamImpl(raw).createHandle()
+	r.setStream(raw)
 	if r.callback != nil {
 		r.doCallback(nil)
 	}
@@ -77,16 +98,12 @@ func (r *streamRequest) doLoop(rv error) error {
 		r.nextState = stateNone
 		switch state {
 		case stateWaitForConfirmation:
-			if rv != nil {
-				panic("unexpected error before confirmation")
-			}
+			chromium.Check(rv == nil, "unexpected error before confirmation")
 			rv = r.doWaitForConfirmation()
 		case stateWaitForConfirmationComplete:
 			rv = r.doWaitForConfirmationComplete(rv)
 		case stateRequestStream:
-			if rv != nil {
-				panic("unexpected error before stream request")
-			}
+			chromium.Check(rv == nil, "unexpected error before stream request")
 			rv = r.doRequestStream()
 		case stateRequestStreamComplete:
 			rv = r.doRequestStreamComplete(rv)

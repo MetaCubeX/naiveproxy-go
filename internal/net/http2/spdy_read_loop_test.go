@@ -59,7 +59,7 @@ func TestDoReadLoopYieldLimits(t *testing.T) {
 				}
 				return start.Add(20 * time.Millisecond)
 			}
-			s.doReadLoop(0, nil)
+			s.doReadLoop(readStateDoRead, 0, nil)
 			if s.readState != readStateDoRead || s.readBuffer != nil || s.availabilityState == draining {
 				t.Fatalf("loop did not yield at a read boundary: %v", s.Err())
 			}
@@ -93,11 +93,6 @@ func TestPrefacePingClock(t *testing.T) {
 				!s.writeQueue.isEmpty() || !s.pingInFlight || s.nextPingID != 2 {
 				t.Fatal("expected a single outstanding PING with ID 1")
 			}
-			read := func(frame []byte) {
-				s.readBuffer = new([readBufferSize]byte)
-				s.doReadComplete(copy(s.readBuffer[:], frame))
-				s.readBuffer = nil
-			}
 			// Advance the delayed tasks explicitly, leaving their pending
 			// state in place until CheckPingStatus runs.
 			check := func() {
@@ -111,7 +106,7 @@ func TestPrefacePingClock(t *testing.T) {
 			}
 			switch mode {
 			case "ack":
-				read(framer.SerializePing(&wire.PingIR{ID: 1, IsAck: true}))
+				s.readTestFrames(framer.SerializePing(&wire.PingIR{ID: 1, IsAck: true}))
 				now = now.Add(10*time.Second + time.Nanosecond)
 				s.maybeSendPrefacePing()
 				if s.pingInFlight || !s.writeQueue.isEmpty() {
@@ -128,7 +123,7 @@ func TestPrefacePingClock(t *testing.T) {
 				return
 			case "read-then-idle":
 				now = now.Add(6 * time.Second)
-				read(framer.SerializeUnknown(wire.NewUnknownIR(0, 0xff, 0, nil)))
+				s.readTestFrames(framer.SerializeUnknown(wire.NewUnknownIR(0, 0xff, 0, nil)))
 				now = now.Add(4 * time.Second)
 				check()
 				if s.availabilityState != available || !s.pingInFlight {
@@ -138,7 +133,7 @@ func TestPrefacePingClock(t *testing.T) {
 				// false, but no data has arrived since the previous check.
 				now = s.lastReadTime.Add(10 * time.Second)
 			case "timeout":
-				read(framer.SerializeUnknown(wire.NewUnknownIR(0, 0xff, 0, nil)))
+				s.readTestFrames(framer.SerializeUnknown(wire.NewUnknownIR(0, 0xff, 0, nil)))
 				now = now.Add(10*time.Second + time.Nanosecond)
 			}
 			check()
@@ -200,7 +195,7 @@ func (s *eofReadySocket) ReadIfReady([]byte, func(error)) (int, error) {
 func TestSynchronousReadIfReadyEOF(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{}, 100)
 	s.conn = &eofReadySocket{testutil.SSLClientSocket{Conn: s.conn.(*synchronousFrameSocket).Conn}}
-	s.doReadLoop(0, nil)
+	s.doReadLoop(readStateDoRead, 0, nil)
 	if s.Err() != base.ERR_CONNECTION_CLOSED || s.readBuffer != nil {
 		t.Fatalf("a zero result must drain the session without waiting for a callback, got %v", s.Err())
 	}
@@ -266,7 +261,8 @@ func TestDoReadCompleteWithFinalFrames(t *testing.T) {
 		s := writeTestSession(t, &shortFrameConn{}, 100)
 		s.readBuffer = new([readBufferSize]byte)
 		n := copy(s.readBuffer[:], f.SerializePing(wire.NewPingIR(42)))
-		s.completeSocketRead(n, err)
+		s.readState = readStateDoReadComplete
+		s.pumpReadLoop(readStateDoReadComplete, n, err)
 		want := err
 		if err == io.EOF {
 			want = base.ERR_CONNECTION_CLOSED
@@ -306,8 +302,7 @@ func TestEndStreamAndWriteTaskOrder(t *testing.T) {
 		if endFirst {
 			input, want = [][]byte{end, update}, [][]byte{end, data}
 		}
-		s.readBuffer = new([readBufferSize]byte)
-		s.doReadComplete(copy(s.readBuffer[:], bytes.Join(input, nil)))
+		s.readTestFrames(input...)
 		s.runPostedTasks()
 		if !bytes.Equal(conn.sent.Bytes(), bytes.Join(want, nil)) {
 			t.Fatalf("END_STREAM first %t, sent %x, want %x", endFirst, conn.sent.Bytes(), want)
@@ -321,7 +316,9 @@ func TestPostedDrainKeepsReadTaskOrder(t *testing.T) {
 	s.writeState = writeStateDoWriteComplete // A blocked write cannot dispatch tasks.
 	var before, after availabilityState
 	s.runner.PostTask(func() { before = s.availabilityState })
-	s.OnPing(42, false) // The ACK exceeds the cap and posts DoDrainSession.
+	// The ACK exceeds the cap and posts DoDrainSession.
+	var framer wire.Framer
+	s.readTestFrames(framer.SerializePing(wire.NewPingIR(42)))
 	s.runner.PostTask(func() { after = s.availabilityState })
 
 	s.runPostedTasks()
@@ -334,7 +331,6 @@ func TestPostedAdmissionRechecksConcurrentLimit(t *testing.T) {
 	conn := &shortFrameConn{failAt: -1}
 	s := writeTestSession(t, conn, 100)
 	s.createdStreams = make(map[*Stream]struct{})
-	s.readBuffer = new([readBufferSize]byte)
 	request := new(streamRequest)
 	if err := request.startRequest(s, spdy.DefaultPriority); err != base.ERR_IO_PENDING {
 		t.Fatal(err)
@@ -344,14 +340,12 @@ func TestPostedAdmissionRechecksConcurrentLimit(t *testing.T) {
 	hold := f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.MaxConcurrentStreams: 0}})
 	// The first SETTINGS posts CompleteStreamRequest. Before it can run the
 	// decoder sees another SETTINGS taking the slot back.
-	n := copy(s.readBuffer[:], allow)
-	n += copy(s.readBuffer[n:], hold)
-	s.doReadComplete(n)
+	s.readTestFrames(allow, hold)
 	s.runPostedTasks()
 	if len(s.createdStreams) != 0 || s.pendingCreateStreamQueues[spdy.DefaultPriority].Size() != 1 {
 		t.Fatal("stream admitted despite the second SETTINGS")
 	}
-	s.doReadComplete(copy(s.readBuffer[:], allow))
+	s.readTestFrames(allow)
 	s.runPostedTasks()
 	stream := request.ReleaseStream().(*Stream)
 	if _, created := s.createdStreams[stream]; !created || s.getNextPendingStreamRequest() != nil {
@@ -376,14 +370,13 @@ func TestCancelPostedStreamRequest(t *testing.T) {
 	conn := &shortFrameConn{failAt: -1}
 	s := writeTestSession(t, conn, 100)
 	s.createdStreams = make(map[*Stream]struct{})
-	s.readBuffer = new([readBufferSize]byte)
 	request := new(streamRequest)
 	if err := request.startRequest(s, spdy.DefaultPriority); err != base.ERR_IO_PENDING {
 		t.Fatal(err)
 	}
 	var f wire.Framer
 	settings := f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.MaxConcurrentStreams: 1}})
-	s.doReadComplete(copy(s.readBuffer[:], settings))
+	s.readTestFrames(settings)
 	if len(s.manual().tasks) != 2 || request.session != s || !s.pendingCreateStreamQueues[spdy.DefaultPriority].Empty() {
 		t.Fatal("missing posted request")
 	}
@@ -502,7 +495,8 @@ func TestDiscardAfterFramerDetached(t *testing.T) {
 	st := newStream(s, spdy.DefaultPriority, 100, 100)
 	st.streamID, st.ioState, st.responseState = 1, stateOpen, readyForDataOrTrailers
 	s.activeStreams[st.streamID] = st
-	s.OnStreamFrameData(st.streamID, []byte("late"))
+	var framer wire.Framer
+	s.readTestFrames(framer.SerializeData(wire.NewDataIR(st.streamID, []byte("late"))))
 	s.doDrainSession(base.ERR_CONNECTION_CLOSED, "")
 	s.bufferedSpdyFramer = nil
 	st.readBufferQueue.Clear()

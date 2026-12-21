@@ -23,7 +23,9 @@ func Reserve(buf *[]byte, capacity int) bool {
 		return false
 	}
 	newBuf := make([]byte, len(*buf), allocSize)
-	copy(newBuf, *buf)
+	// OPENSSL_realloc copies the whole previous allocation, including
+	// reserved bytes which the caller has not committed to length yet.
+	copy(newBuf[:cap(*buf)], (*buf)[:cap(*buf)])
 	*buf = newBuf
 	return true
 }

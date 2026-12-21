@@ -244,11 +244,11 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, c := pathTestSession(t, true)
 			s.createStream(0)
-			s.finishStartProbing(c, s.start)
+			s.finishStartProbing(c, s.stats.start)
 			m := s.migration
 			path := m.validator.path
 			path.reader.completed <- datagramRead{n: 7}
-			r, packet, ready := m.readIfReady(s.start, s.reader)
+			r, packet, ready := m.readIfReady(s.stats.start, s.reader)
 			if !ready || r != path.reader || packet.n != 7 {
 				t.Fatal("a pending write held the reply behind newer packets")
 			}
@@ -270,7 +270,7 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 				challenge()
 			}
 			m.receiving = nil
-			s.onProbeEvents(s.start)
+			s.onProbeEvents(s.stats.start)
 			if !path.validated || !m.validator.retryTimer.isSet() || s.reader == path.reader || string(path.pendingResponse) != "12345678" {
 				t.Fatal("lost reverse challenge, write deadline, or original path")
 			}
@@ -284,11 +284,11 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 				return
 			}
 			finishProbeWrite(t, path)
-			s.onProbeEvents(s.start)
+			s.onProbeEvents(s.stats.start)
 			if s.reader != path.reader || path.pendingResponse != nil || !path.writer.isWriteBlocked() || m.validator.path != nil {
 				t.Fatal("probe completion did not hand off response and socket")
 			}
-			s.framer.expectedClientConnectionIDLength = uint8(len(s.creator.serverID))
+			s.framer.expectedClientConnectionIDLength = uint8(len(s.packetCreator.serverConnectionID))
 			_, frames := readApplicationFrames(t, s, path.writer.packet)
 			if len(frames) != 2 || frames[0].typ != fPathResponse || string(frames[0].data) != "12345678" || frames[1].typ != fPadding {
 				t.Fatal("missing padded response on the candidate socket", frames)

@@ -27,27 +27,6 @@ func (st *Stream) RemoteAddr() net.Addr { return st.session.RemoteAddr() }
 // A final offset is not EOF until the application has drained the body.
 func (st *Stream) PeekRegion(offset uint64) ([]byte, error) {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return st.peekRegion(offset)
-}
-
-// GetReadableRegion borrows one span for the synchronous control and
-// QPACK decoders. They return its processed prefix through MarkConsumed.
-func (st *Stream) GetReadableRegion() []byte {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.err != nil || st.readSideClosed || st.sequencer.ignoreReadData {
-		return nil
-	}
-	iov := st.sequencer.getReadableRegion()
-	st.pendingConsumed = maxBytes(st.pendingConsumed, uint64(len(iov)))
-	return iov
-}
-
-func (st *Stream) peekRegion(offset uint64) ([]byte, error) {
-	s := st.session
 	// A detached handle can no longer read, but the HTTP/3 decoder
 	// still consumes STREAM frames until the transport stream closes.
 	if st.onDataAvailable == nil && st.handleErr != nil {
@@ -76,10 +55,20 @@ func (st *Stream) peekRegion(offset uint64) ([]byte, error) {
 	return nil, nil
 }
 
+// GetReadableRegion borrows one span for the synchronous control and
+// QPACK decoders. They return its processed prefix through MarkConsumed.
+func (st *Stream) GetReadableRegion() []byte {
+	s := st.session
+	if s.err != nil || st.readSideClosed || st.sequencer.ignoreReadData {
+		return nil
+	}
+	iov := st.sequencer.getReadableRegion()
+	st.pendingConsumed = maxBytes(st.pendingConsumed, uint64(len(iov)))
+	return iov
+}
+
 func (st *Stream) MarkConsumed(n uint64) {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if st.readSideClosed || n == 0 {
 		return
 	}
@@ -112,7 +101,7 @@ func (st *Stream) transportReadError() error {
 }
 
 // StreamReadState keeps the arrival of FIN and consumption of its final
-// offset distinct. The decoder observes both under one transport lock.
+// offset distinct.
 type StreamReadState struct {
 	SequencerClosed bool
 	FinReceived     bool
@@ -120,9 +109,6 @@ type StreamReadState struct {
 }
 
 func (st *Stream) ReadState() StreamReadState {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	_, reset := st.readErr.(*StreamError)
 	return StreamReadState{
 		Reset:           reset,
@@ -134,16 +120,10 @@ func (st *Stream) ReadState() StreamReadState {
 // WriteSideClosed observes the stream itself after a GOAWAY has
 // detached its handle. Handle errors alone do not close this direction.
 func (st *Stream) WriteSideClosed() bool {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return st.writeSideClosed
 }
 
 func (st *Stream) BufferedDataBytes() uint64 {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	// OnClose detaches the caller even while the session still owns the
 	// stream for a final ACK or the next closed-stream cleanup.
 	if st.readSideClosed && st.writeSideClosed {
@@ -161,8 +141,6 @@ func (st *Stream) writeError() error {
 
 func (st *Stream) CloseWrite() error {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if st.proxyWriteStopped() {
 		return nil
 	}
@@ -183,9 +161,6 @@ func (st *Stream) CloseWrite() error {
 // half tests for a previous FIN. Only a reset already sent on that
 // half, or a unidirectional stream, suppresses the corresponding frame.
 func (st *Stream) Reset(code uint64) {
-	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	// Handle::OnClose clears stream_ even when the session retains
 	// a zombie stream for acknowledgements.
 	if st.handleErr != nil || st.proxyHandle && st.isZombie() {
@@ -198,22 +173,16 @@ func (st *Stream) Reset(code uint64) {
 // the request handle. Only a live transport stream can send a reset.
 func (st *Stream) ResetWithError(code uint64) {
 	s := st.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.streamMap[st.id] != st || st.isZombie() {
 		return
 	}
 	st.resetWithError(resetErrorFromIETF(code))
 }
 
-// The protocol loop visits application streams in packet order. Release
-// the transport lock while the HTTP/3 decoder reads and consumes regions.
+// The HTTP/3 decoder can close the session while consuming this region.
 func (st *Stream) notifyDataAvailable() error {
 	s := st.session
-	callback := st.onDataAvailable
-	s.mu.Unlock()
-	err := callback()
-	s.mu.Lock()
+	err := st.onDataAvailable()
 	if s.err != nil {
 		return s.err
 	}

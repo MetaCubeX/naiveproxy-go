@@ -7,24 +7,11 @@ package http3
 import (
 	"net"
 
-	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qh "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/http"
 )
 
 func (h *streamHandle) LocalAddr() net.Addr  { return h.transport.LocalAddr() }
 func (h *streamHandle) RemoteAddr() net.Addr { return h.transport.RemoteAddr() }
-
-func (h *streamHandle) SetPriority(priority spdy.Priority) error {
-	if !priority.Valid() {
-		return base.ERR_INVALID_ARGUMENT
-	}
-	if h.stream != nil {
-		defer h.stream.session.finishCallbacks()
-	}
-	return h.setPriority(core.HttpStreamPriority{Urgency: int32(priority.QuicPriority()), Incremental: spdy.DefaultPriorityIncremental})
-}
 
 // A refused Fast Open read returns its borrowed buffer to the relay.
 // The owner can disconnect from the read callback, leaving writes intact
@@ -50,13 +37,12 @@ func (h *streamHandle) CloseWrite() error {
 	if st == nil {
 		return h.err
 	}
-	if st.writeClosed {
+	if st.raw.FinBuffered() {
 		return nil
 	}
 	if err := st.raw.CloseWrite(); err != nil {
 		return protocolError(err)
 	}
-	st.writeClosed = true
 	if st.readEOF && st.raw.ReadState().Reset {
 		st.onClose()
 	}

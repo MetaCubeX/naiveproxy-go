@@ -89,10 +89,16 @@ func TestInflateResetAndState(t *testing.T) {
 	if n != len(src) || w != 0 || status != NeedDict || stream.adler != 0x01020304 || stream.totalIn != 0 {
 		t.Fatalf("dictionary used=%d written=%d status=%d adler=%x in=%d", n, w, status, stream.adler, stream.totalIn)
 	}
-	if stream.Reset() != OK || stream.adler != 1 || stream.mode != head || stream.bits != 0 {
+	if stream.Reset() != OK || stream.adler != 1 || stream.state.mode != head || stream.state.bits != 0 {
 		t.Fatal("reset after dictionary")
 	}
-	for _, invalid := range []*Stream{nil, {}} {
+	// A shallow copy still points at the original stream and code tables.
+	// inflateStateCheck rejects it before consuming input or resetting either.
+	copied := *stream
+	for _, invalid := range []*Stream{nil, {}, &copied} {
+		if n, w, status := invalid.Inflate(src, make([]byte, 1)); n != 0 || w != 0 || status != StreamError {
+			t.Fatal("inflate accepted invalid state", n, w, status)
+		}
 		if invalid.reset2(15) != StreamError || invalid.resetKeep() != StreamError || invalid.Reset() != StreamError {
 			t.Fatal("reset accepted invalid state")
 		}
@@ -131,13 +137,13 @@ func TestInflateOutputAndTrailerBoundaries(t *testing.T) {
 		n, w, r := s.Inflate(input, output)
 		pos += n
 		sent += w
-		if n != step.used || w != step.written || r != step.status || s.mode != step.mode || s.dataType != step.dataType ||
+		if n != step.used || w != step.written || r != step.status || s.state.mode != step.mode || s.dataType != step.dataType ||
 			s.totalIn != uint64(pos) || s.totalOut != uint64(sent) {
-			t.Fatalf("step %d: used=%d written=%d status=%d mode=%d data_type=%d totals=%d/%d", i, n, w, r, s.mode, s.dataType, s.totalIn, s.totalOut)
+			t.Fatalf("step %d: used=%d written=%d status=%d mode=%d data_type=%d totals=%d/%d", i, n, w, r, s.state.mode, s.dataType, s.totalIn, s.totalOut)
 		}
 	}
-	if dst[0] != 'A' || s.adler != 0x00420042 || s.whave != 1 {
-		t.Fatal("literal, checksum or window", dst, s.adler, s.whave)
+	if dst[0] != 'A' || s.adler != 0x00420042 || s.state.whave != 1 {
+		t.Fatal("literal, checksum or window", dst, s.adler, s.state.whave)
 	}
 }
 
@@ -161,8 +167,8 @@ func TestInflateFastChunkErrors(t *testing.T) {
 			trials = append(trials, codec.Trial{Src: src, Win: -15, Chunk: size.chunk, Space: size.space})
 			s := NewStream(-15)
 			n, w, r := s.Inflate(src[:size.chunk], make([]byte, size.space))
-			if n != 2 || w != 0 || r != DataError || s.mode != bad || s.msg != tc.msg || s.bits != tc.bits || s.hold != 0 || s.back != size.back {
-				t.Fatalf("%x %v: used=%d written=%d status=%d mode=%d msg=%q bits=%d hold=%x back=%d", tc.prefix, size, n, w, r, s.mode, s.msg, s.bits, s.hold, s.back)
+			if n != 2 || w != 0 || r != DataError || s.state.mode != bad || s.msg != tc.msg || s.state.bits != tc.bits || s.state.hold != 0 || s.state.back != size.back {
+				t.Fatalf("%x %v: used=%d written=%d status=%d mode=%d msg=%q bits=%d hold=%x back=%d", tc.prefix, size, n, w, r, s.state.mode, s.msg, s.state.bits, s.state.hold, s.state.back)
 			}
 		}
 	}

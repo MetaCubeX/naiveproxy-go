@@ -22,6 +22,13 @@ const (
 	noMoreDataToSend
 )
 
+type shouldRequeueStream uint8
+
+const (
+	requeue shouldRequeueStream = iota
+	doNotRequeue
+)
+
 type streamState uint8
 
 const (
@@ -99,16 +106,16 @@ func newStream(session *Session, priority spdy.Priority, initialSendWindowSize, 
 }
 
 func (st *Stream) setDelegate(delegate *spdyProxyClientSocket) {
-	if st.delegate != nil || delegate == nil {
-		panic("invalid SpdyStream delegate")
-	}
+	base.Check(st.delegate == nil, "invalid SpdyStream delegate")
+	base.Check(delegate != nil, "invalid SpdyStream delegate")
 	st.delegate = delegate
-	if st.ioState != stateIdle && st.ioState != stateReservedRemote {
-		panic("cannot attach a delegate to an active SpdyStream")
-	}
+	base.Check(st.ioState == stateIdle || st.ioState == stateReservedRemote, "cannot attach a delegate to an active SpdyStream")
 }
 
 func (st *Stream) produceHeadersFrame() []byte {
+	base.Check(st.ioState == stateIdle, "SpdyStream HEADERS produced outside activation")
+	base.Check(st.requestHeaders != nil, "SpdyStream HEADERS produced outside activation")
+	base.Check(st.streamID > 0, "SpdyStream HEADERS produced outside activation")
 	var flags byte
 	if st.pendingSendStatus == noMoreDataToSend {
 		flags = decoder.FlagEndStream
@@ -365,6 +372,10 @@ func (st *Stream) cancel(err error) {
 }
 
 func (st *Stream) sendRequestHeaders(requestHeaders *common.HttpHeaderBlock, sendStatus spdySendStatus) error {
+	base.Check(st.pendingSendStatus == moreDataToSend, "duplicate SpdyStream request headers")
+	base.Check(st.requestHeaders == nil, "duplicate SpdyStream request headers")
+	base.Check(st.pendingSendData == nil, "duplicate SpdyStream request headers")
+	base.Check(st.ioState == stateIdle, "duplicate SpdyStream request headers")
 	st.requestHeaders = requestHeaders
 	st.pendingSendStatus = sendStatus
 	st.session.enqueueStreamWrite(st, decoder.Headers, &headersBufferProducer{stream: st})
@@ -372,24 +383,27 @@ func (st *Stream) sendRequestHeaders(requestHeaders *common.HttpHeaderBlock, sen
 }
 
 func (st *Stream) sendData(data []byte, sendStatus spdySendStatus) {
+	base.Check(st.pendingSendStatus == moreDataToSend, "SpdyStream is not writable")
+	base.Check(st.ioState == stateOpen || st.ioState == stateHalfClosedRemote, "SpdyStream is not writable")
+	base.Check(st.pendingSendData == nil, "overlapping SpdyStream DATA writes")
 	pending := netbase.NewDrainableIOBuffer(data)
 	st.pendingSendData = &pending
 	st.pendingSendStatus = sendStatus
 	st.queueNextDataFrame()
 }
 
-// PossiblyResumeIfSendStalled returns true for Requeue. A stream-level
-// WINDOW_UPDATE may resume this write before the session revisits its ID.
-func (st *Stream) possiblyResumeIfSendStalled() bool {
+// A stream-level WINDOW_UPDATE may resume this write before the session
+// revisits its ID. Only streams still waiting for credit need requeueing.
+func (st *Stream) possiblyResumeIfSendStalled() shouldRequeueStream {
 	if st.isLocallyClosed() || !st.sendStalledByFlowControl {
-		return false
+		return doNotRequeue
 	}
 	if st.session.isSendStalled() || st.sendWindowSize <= 0 {
-		return true
+		return requeue
 	}
 	st.sendStalledByFlowControl = false
 	st.queueNextDataFrame()
-	return false
+	return doNotRequeue
 }
 
 func (st *Stream) isClosed() bool { return st.ioState == stateClosed }
@@ -402,12 +416,21 @@ func (st *Stream) isRemoteClosed() bool { return st.ioState == stateHalfClosedRe
 func (st *Stream) isOpen() bool         { return st.ioState == stateOpen }
 
 func (st *Stream) queueNextDataFrame() {
+	base.Check(st.ioState == stateOpen || st.ioState == stateHalfClosedRemote, "no active SpdyStream DATA write")
+	base.Check(st.streamID > 0, "no active SpdyStream DATA write")
+	base.Check(st.pendingSendData != nil, "no active SpdyStream DATA write")
+	// BytesRemaining is a slice length. Only the final frame may be empty.
+	if st.pendingSendStatus != noMoreDataToSend {
+		base.Check(st.pendingSendData.BytesRemaining() > 0, "empty SpdyStream DATA without FIN")
+	}
+
 	var flags byte
 	if st.pendingSendStatus == noMoreDataToSend {
 		flags = decoder.FlagEndStream
 	}
 	dataBuffer := st.session.createDataBuffer(st.streamID, st.pendingSendData.Data(), flags)
 	if dataBuffer == nil {
+		// PossiblyResumeIfSendStalled retries when window credit arrives.
 		return
 	}
 	payloadSize := dataBuffer.GetRemainingSize() - wire.DataFrameMinimumSize

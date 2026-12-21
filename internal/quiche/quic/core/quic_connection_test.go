@@ -16,17 +16,17 @@ func TestEarlyUndecryptablePacketPTO(t *testing.T) {
 	for _, reordered := range []bool{true, false} {
 		s := activeTestSession(t)
 		s.cryptoStream.state = handshakeStart
-		s.sent.handshakeFinished = false
+		s.sentPacketManager.handshakeFinished = false
 		s.framer.discard(application)
 		s.encryptionLevel = initial
 		s.cryptoStream.encryptionEstablished = false
 		if err := s.installInitialCrypters("abcdefgh"); err != nil {
 			t.Fatal(err)
 		}
-		now := s.start
-		s.sent.sendTestPacket(1, initial, now, 1234, []quicFrame{{typ: fCrypto, dataLength: 2, data: []byte{1, 2}}}, false)
+		now := s.stats.start
+		s.sentPacketManager.sendTestPacket(1, initial, now, 1234, []quicFrame{{typ: fCrypto, dataLength: 2, data: []byte{1, 2}}}, false)
 		s.setRetransmissionAlarm(now)
-		normal := s.retransmissionAlarm
+		normal := s.alarms.deadlines[retransmissionSlot]
 		if normal.Sub(now) != 3*initialRTT {
 			t.Fatal("unexpected initial timer", normal.Sub(now))
 		}
@@ -42,7 +42,7 @@ func TestEarlyUndecryptablePacketPTO(t *testing.T) {
 			if err := s.onNewEncryptionKeyAvailable(handshake, s.framer.encrypter[initial]); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.cryptoStream.SetReadSecret(boringLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
+			if err := s.cryptoStream.SetReadSecret(boringEncryptionLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -54,18 +54,18 @@ func TestEarlyUndecryptablePacketPTO(t *testing.T) {
 			}
 			continue
 		}
-		if err := s.fireAlarms(due, nil, nil); err != nil {
+		if err := s.alarms.fireAlarms(due); err != nil {
 			t.Fatal(err)
 		}
-		if s.sent.stats.ptoCount != 1 || s.sent.pendingTimerTransmissionCount == 0 {
+		if s.stats.ptoCount != 1 || s.sentPacketManager.pendingTimerTransmissionCount == 0 {
 			t.Fatal("no first probe")
 		}
 		// A new send consumes the probe credit. The second undecryptable
 		// datagram must not advance the timer again.
-		s.sent.sendTestPacket(3, initial, due, 1234, []quicFrame{{typ: fPing}}, false)
-		s.sent.consecutivePTO = 0
+		s.sentPacketManager.sendTestPacket(3, initial, due, 1234, []quicFrame{{typ: fPing}}, false)
+		s.sentPacketManager.consecutivePTOCount = 0
 		s.setRetransmissionAlarm(due)
-		normal = s.retransmissionAlarm
+		normal = s.alarms.deadlines[retransmissionSlot]
 		if normal.IsZero() || !normal.After(due.Add(alarmGranularity)) {
 			t.Fatal("probe timer", normal)
 		}
@@ -91,9 +91,9 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 			if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 				t.Fatal("request did not enter stream queue", err)
 			}
-			s.pingManager.alarm = s.start.Add(time.Second)
+			s.alarms.deadlines[pingSlot] = s.stats.start.Add(time.Second)
 			s.peerIssuedCIDManager.retireConnectionIDAlarm = s.alarmFactory.createAlarm(s.onRetireConnectionIDAlarm)
-			s.peerIssuedCIDManager.retireConnectionIDAlarm.set(s.start.Add(time.Second))
+			s.peerIssuedCIDManager.retireConnectionIDAlarm.set(s.stats.start.Add(time.Second))
 			frame := newConnectionCloseFrame(qInternalError, 0, "first error", 0)
 			frame.Remote = mode == "remote"
 			s.fail(frame, mode == "silent")
@@ -103,11 +103,11 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 				t.Fatal("stream request was canceled inside the failing callback")
 			default:
 			}
-			packets := s.closeConnection(s.writer.buffer[:], s.start)
+			packets := s.closeConnection(s.writer.buffer[:], s.stats.start)
 			if (len(packets) == 1) != (mode == "send") || len(packets) > 1 {
 				t.Fatal("unexpected number of close datagrams", len(packets))
 			}
-			if s.writer != nil || !s.pingManager.alarm.IsZero() || s.peerIssuedCIDManager.retireConnectionIDAlarm.isSet() {
+			if s.writer != nil || !s.pingManager.alarm.deadline().IsZero() || s.peerIssuedCIDManager.retireConnectionIDAlarm.isSet() {
 				t.Fatal("connection retained writer or alarms")
 			}
 			select {
@@ -125,15 +125,15 @@ func TestConnectionCloseDispatchOrder(t *testing.T) {
 func TestConnectionReceiveStats(t *testing.T) {
 	s := activeTestSession(t)
 	stats := s.getStats()
-	if stats.firstDecryptedPacket != noPacketNumber || stats.minRTTUS != s.sent.rtt.initial.Microseconds() ||
-		stats.srttUS != s.sent.rtt.initial.Microseconds() || stats.egressMTU != uint64(s.maxPacketLength()) {
+	if stats.firstDecryptedPacket != noPacketNumber || stats.minRTTUS != s.sentPacketManager.rttStats.initialRTT.Microseconds() ||
+		stats.srttUS != s.sentPacketManager.rttStats.initialRTT.Microseconds() || stats.egressMTU != uint64(s.maxPacketLength()) {
 		t.Fatalf("before first packet: %+v", stats)
 	}
 	packet := peerPacket(t, s, 5,
 		quicFrame{typ: fDataBlocked, offset: 1},
 		quicFrame{typ: fPathResponse, data: []byte("12345678")})
 	for i := 0; i < 2; i++ {
-		if err := s.processUDPPacket(packet, s.start, s.start); err != nil {
+		if err := s.processUDPPacket(packet, s.stats.start, s.stats.start); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -152,11 +152,11 @@ func TestConnectionReceiveStats(t *testing.T) {
 func TestAckPostProcessingWithQueuedAck(t *testing.T) {
 	s := activeTestSession(t)
 	s.lastReceivedPacketInfo.decryptedLevel = application
-	s.creator.packet.hasAck = true
+	s.packetCreator.packet.hasAck = true
 	if err := s.postProcessAfterAckFrame(false); err != nil {
 		t.Fatal("packet builder still owns its ACK", err)
 	}
-	s.creator.packet.hasAck = false
+	s.packetCreator.packet.hasAck = false
 	if e, ok := s.postProcessAfterAckFrame(false).(*ConnectionError); !ok || e.internal != qProtocolViolation {
 		t.Fatal("missing opportunistic ACK check", e)
 	}
@@ -170,7 +170,7 @@ func TestRetryUndecryptablePacket(t *testing.T) {
 		decrypter := s.framer.decrypter[application]
 		s.framer.decrypter[application] = nil
 		s.encryptionLevel = initial
-		receipt := s.start
+		receipt := s.stats.start
 		if err := s.processUDPPacket(wire, receipt, receipt); err != nil || len(s.undecryptablePackets) != 1 {
 			t.Fatal("missing packet before key installation", err)
 		}
@@ -182,14 +182,14 @@ func TestRetryUndecryptablePacket(t *testing.T) {
 		}
 		wire[0] ^= 0xff
 		s.installDecrypter(application, decrypter)
-		now := s.processUndecryptablePacketsAlarm
+		now := s.alarms.deadlines[processUndecryptablePacketsSlot]
 		if now.IsZero() {
 			t.Fatal("missing decrypter alarm")
 		}
 		if arrival {
 			// An initial-level connection cannot retry yet. The next successfully
 			// processed datagram must drain the queue even without another alarm.
-			if err := s.fireAlarms(now, nil, nil); err != nil || len(s.undecryptablePackets) != 1 || !s.processUndecryptablePacketsAlarm.IsZero() {
+			if err := s.alarms.fireAlarms(now); err != nil || len(s.undecryptablePackets) != 1 || !s.alarms.deadlines[processUndecryptablePacketsSlot].IsZero() {
 				t.Fatal("early alarm consumed pending packet", err)
 			}
 			s.encryptionLevel = application
@@ -199,13 +199,13 @@ func TestRetryUndecryptablePacket(t *testing.T) {
 			}
 		} else {
 			s.encryptionLevel = application
-			if err := s.fireAlarms(now, nil, nil); err != nil {
+			if err := s.alarms.fireAlarms(now); err != nil {
 				t.Fatal(err)
 			}
 		}
-		m := &s.received.receivedPacketManagers[applicationData]
-		if !s.processUndecryptablePacketsAlarm.IsZero() || len(s.undecryptablePackets) != 0 || m.frame.largestAcked != 8 || m.timeLargestObserved != receipt || arrival && m.isAwaitingPacket(7) {
-			t.Fatal("bad replay state", arrival, m.frame.largestAcked, m.timeLargestObserved)
+		m := &s.uberReceivedPacketManager.receivedPacketManagers[applicationData]
+		if !s.alarms.deadlines[processUndecryptablePacketsSlot].IsZero() || len(s.undecryptablePackets) != 0 || m.ackFrame.largestAcked != 8 || m.timeLargestObserved != receipt || arrival && m.isAwaitingPacket(7) {
+			t.Fatal("bad replay state", arrival, m.ackFrame.largestAcked, m.timeLargestObserved)
 		}
 		stats = s.getStats()
 		if stats.packetsProcessed != stats.packetsReceived || stats.ingressMTU != uint64(len(wire)) {
@@ -304,9 +304,7 @@ func (v *pendingStreamVisitor) ProcessReadUnidirectionalPendingStream(typ uint64
 func (s *Session) receiveTestFrames(t *testing.T, number uint64, frames ...quicFrame) error {
 	t.Helper()
 	packet := peerPacket(t, s, number, frames...)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.processUDPPacket(packet, s.start, s.start)
+	return s.processUDPPacket(packet, s.stats.start, s.stats.start)
 }
 
 type datagramApplication struct {
@@ -316,10 +314,9 @@ type datagramApplication struct {
 }
 
 func (a *datagramApplication) OnDatagramReceived(data []byte) error {
-	if !a.session.mu.TryLock() {
-		return errors.New("application callback holds the transport lock")
+	if err := a.session.Err(); err != nil {
+		return err
 	}
-	defer a.session.mu.Unlock()
 	if !a.session.shouldLastPacketInstigateAcks {
 		return errors.New("datagram delivered before ACK scheduling")
 	}
@@ -359,14 +356,14 @@ func TestPendingStreamActivity(t *testing.T) {
 	if err := s.receiveTestFrames(t, 1, quicFrame{typ: fStream, id: 3, dataLength: 1, data: []byte{0x40}}); err != nil {
 		t.Fatal(err)
 	}
-	now := s.start
-	if s.pingManager.alarm != now.Add(pingTimeout) {
+	now := s.stats.start
+	if s.pingManager.alarm.deadline() != now.Add(pingTimeout) {
 		t.Fatal("no ping for pending stream")
 	}
 	if err := s.receiveTestFrames(t, 2, quicFrame{typ: fStream, id: 3, offset: 1, dataLength: 1, data: []byte{0}}); err != nil {
 		t.Fatal(err)
 	}
-	if !s.pingManager.alarm.IsZero() {
+	if !s.pingManager.alarm.deadline().IsZero() {
 		t.Fatal("ping for static stream")
 	}
 	stream := s.createStream(0)
@@ -397,9 +394,9 @@ func TestClosePacketWithAck(t *testing.T) {
 			s.framer.decrypter[l] = s.framer.decrypter[application]
 			s.framer.discard(application)
 		}
-		s.received.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: 8}, time.Now())
+		s.uberReceivedPacketManager.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: 8}, time.Now())
 		s.fail(&ConnectionError{Code: 0x103, Application: true, Reason: "test close", internal: qIETFGQUICErrorMissing}, false)
-		packets := s.sendConnectionClosePacket(s.err.(*ConnectionError), make([]byte, maxOutgoingPacketSize), s.start)
+		packets := s.sendConnectionClosePacket(s.err.(*ConnectionError), make([]byte, maxOutgoingPacketSize), s.stats.start)
 		if len(packets) != 1 {
 			t.Fatal("close datagrams", len(packets))
 		}
@@ -430,21 +427,21 @@ func TestClosePacketWithAck(t *testing.T) {
 
 func TestOpportunisticAckAfterFullPacket(t *testing.T) {
 	s := activeTestSession(t)
-	m := &s.received.receivedPacketManagers[applicationData]
-	m.recordPacketReceived(&packetHeader{packetNumber: 23}, s.start)
-	m.ackTimeout = s.start.Add(time.Millisecond)
+	m := &s.uberReceivedPacketManager.receivedPacketManagers[applicationData]
+	m.recordPacketReceived(&packetHeader{packetNumber: 23}, s.stats.start)
+	m.ackTimeout = s.stats.start.Add(time.Millisecond)
 	writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 	s.writer = writer
-	f := s.scopedPacketFlusher(writer.buffer[:], s.start)
+	f := s.scopedPacketFlusher(writer.buffer[:], s.stats.start)
 	p := f.packetAtLevel(application)
 	if p == nil || !p.addFrame(quicFrame{typ: fPadding, value: ^uint64(0)}, notRetransmission) || p.bytesFree() != 0 {
 		t.Fatal("expected full packet before opportunistic ACK")
 	}
-	s.quicConnection.maybeBundleOpportunistically(p, notRetransmission, s.start)
-	if !p.hasAck || !m.ackTimeout.IsZero() || m.updated || m.lastSentLargestAcked != 23 {
+	s.quicConnection.maybeBundleOpportunistically(notRetransmission, s.stats.start)
+	if !p.hasAck || !m.ackTimeout.IsZero() || m.ackFrameUpdated || m.lastSentLargestAcked != 23 {
 		t.Fatal("full packet did not flush before the ACK retry")
 	}
-	if err := f.submit(writer); err != nil || len(writer.pending) != 1 || s.bufferedPackets.Size() != 1 {
+	if err := f.submit(); err != nil || len(writer.pending) != 1 || s.bufferedPackets.Size() != 1 {
 		t.Fatal("full packet", err)
 	}
 	wire := <-writer.pending
@@ -454,11 +451,11 @@ func TestOpportunisticAckAfterFullPacket(t *testing.T) {
 	if err := writer.onWriteComplete(datagramWrite{n: len(wire)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.writeIfNotBlocked(writer, writer.buffer[:], s.start); err != nil || len(writer.pending) != 1 {
+	if err := s.writeIfNotBlocked(s.stats.start); err != nil || len(writer.pending) != 1 {
 		t.Fatal("second packet", err)
 	}
 	_, frames := readApplicationFrames(t, s, <-writer.pending)
-	if len(frames) != 1 || frames[0].typ != fAck || largestAcked(frames[0].ack) != 23 || !m.ackTimeout.IsZero() || m.updated {
+	if len(frames) != 1 || frames[0].typ != fAck || largestAcked(frames[0].ack) != 23 || !m.ackTimeout.IsZero() || m.ackFrameUpdated {
 		t.Fatal("missing deferred ACK", frames)
 	}
 }
@@ -467,31 +464,31 @@ func TestOpportunisticAckDeferredAtProbeLimit(t *testing.T) {
 	s := activeTestSession(t)
 	writer := &chromiumPacketWriter{packet: []byte("pending"), pending: make(chan []byte, 1)}
 	s.writer = writer
-	s.sent.pendingTimerTransmissionCount = 1
-	m := &s.received.receivedPacketManagers[applicationData]
-	m.recordPacketReceived(&packetHeader{packetNumber: 23}, s.start)
-	deadline := s.start.Add(time.Millisecond)
-	m.ackTimeout, s.ackAlarm = deadline, deadline
+	s.sentPacketManager.pendingTimerTransmissionCount = 1
+	m := &s.uberReceivedPacketManager.receivedPacketManagers[applicationData]
+	m.recordPacketReceived(&packetHeader{packetNumber: 23}, s.stats.start)
+	deadline := s.stats.start.Add(time.Millisecond)
+	m.ackTimeout, s.alarms.deadlines[ackSlot] = deadline, deadline
 
 	// The probe can bypass a blocked writer once. Flushing the full
 	// packet spends that allowance before the ACK can start a new one.
-	f := s.scopedPacketFlusher(writer.buffer[:], s.start)
+	f := s.scopedPacketFlusher(writer.buffer[:], s.stats.start)
 	p := f.packetAtLevel(application)
 	if p == nil || !p.addFrame(quicFrame{typ: fPadding, value: ^uint64(0)}, notRetransmission) {
 		t.Fatal("missing full packet")
 	}
-	s.quicConnection.maybeBundleOpportunistically(p, notRetransmission, s.start)
-	if err := f.submit(writer); err != nil {
+	s.quicConnection.maybeBundleOpportunistically(notRetransmission, s.stats.start)
+	if err := f.submit(); err != nil {
 		t.Fatal(err)
 	}
-	if !m.updated || m.ackTimeout != deadline || m.lastSentLargestAcked != noPacketNumber || s.ackAlarm != deadline ||
-		s.sent.pendingTimerTransmissionCount != 0 || len(writer.pending) != 0 || s.bufferedPackets.Size() != 1 || string(writer.packet) != "pending" {
-		t.Fatal("ACK or blocked packet lost", m.updated, m.ackTimeout, m.lastSentLargestAcked, s.ackAlarm, s.bufferedPackets.Size())
+	if !m.ackFrameUpdated || m.ackTimeout != deadline || m.lastSentLargestAcked != noPacketNumber || s.alarms.deadlines[ackSlot] != deadline ||
+		s.sentPacketManager.pendingTimerTransmissionCount != 0 || len(writer.pending) != 0 || s.bufferedPackets.Size() != 1 || string(writer.packet) != "pending" {
+		t.Fatal("ACK or blocked packet lost", m.ackFrameUpdated, m.ackTimeout, m.lastSentLargestAcked, s.alarms.deadlines[ackSlot], s.bufferedPackets.Size())
 	}
 	if err := writer.onWriteComplete(datagramWrite{n: len(writer.packet)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.writeIfNotBlocked(writer, writer.buffer[:], s.start); err != nil || len(writer.pending) != 1 {
+	if err := s.writeIfNotBlocked(s.stats.start); err != nil || len(writer.pending) != 1 {
 		t.Fatal("expected queued probe", err)
 	}
 	wire := <-writer.pending
@@ -501,11 +498,11 @@ func TestOpportunisticAckDeferredAtProbeLimit(t *testing.T) {
 	if err := writer.onWriteComplete(datagramWrite{n: len(wire)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.fireAlarms(deadline, writer, writer.buffer[:]); err != nil || len(writer.pending) != 1 {
+	if err := s.alarms.fireAlarms(deadline); err != nil || len(writer.pending) != 1 {
 		t.Fatal("expected deferred ACK", err)
 	}
 	_, frames := readApplicationFrames(t, s, <-writer.pending)
-	if len(frames) != 1 || frames[0].typ != fAck || largestAcked(frames[0].ack) != 23 || m.updated || !s.ackAlarm.IsZero() {
+	if len(frames) != 1 || frames[0].typ != fAck || largestAcked(frames[0].ack) != 23 || m.ackFrameUpdated || !s.alarms.deadlines[ackSlot].IsZero() {
 		t.Fatal("missing deferred ACK", frames)
 	}
 }
@@ -513,8 +510,8 @@ func TestOpportunisticAckDeferredAtProbeLimit(t *testing.T) {
 func TestCloseAckAfterFullPacket(t *testing.T) {
 	s := activeTestSession(t)
 	s.writer = &chromiumPacketWriter{}
-	s.received.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: 17}, s.start)
-	f := s.scopedPacketFlusher(s.writer.buffer[:], s.start)
+	s.uberReceivedPacketManager.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: 17}, s.stats.start)
+	f := s.scopedPacketFlusher(s.writer.buffer[:], s.stats.start)
 	p := f.packetAtLevel(application)
 	if p == nil || !p.addFrame(quicFrame{typ: fPadding, value: ^uint64(0)}, notRetransmission) || p.bytesFree() != 0 {
 		t.Fatal("expected a full packet before close")
@@ -522,7 +519,7 @@ func TestCloseAckAfterFullPacket(t *testing.T) {
 	f.prepareForConnectionClose()
 	e := newConnectionCloseFrame(qInternalError, 0, "closing", 0)
 	s.fail(e, false)
-	packets := s.sendConnectionClosePacket(e, s.writer.buffer[:], s.start)
+	packets := s.sendConnectionClosePacket(e, s.writer.buffer[:], s.stats.start)
 	if len(packets) != 2 {
 		t.Fatal("close datagrams", len(packets))
 	}
@@ -537,7 +534,7 @@ func TestClosingFlightAcrossEncryptionLevels(t *testing.T) {
 	for _, applicationError := range []bool{false, true} {
 		s := activeTestSession(t)
 		s.cryptoStream.state = handshakeComplete
-		s.sent.handshakeFinished = false
+		s.sentPacketManager.handshakeFinished = false
 		for level := initial; level < application; level++ {
 			s.framer.encrypter[level] = s.framer.encrypter[application]
 			s.framer.decrypter[level] = s.framer.decrypter[application]
@@ -546,7 +543,7 @@ func TestClosingFlightAcrossEncryptionLevels(t *testing.T) {
 			// Reserve a whole packet for the largest application-space ACK.
 			ranges := [spaceCount]uint64{32, 96, maxAckRanges}
 			for i := maxAckRanges - ranges[space] + 1; i <= maxAckRanges; i++ {
-				s.received.receivedPacketManagers[space].recordPacketReceived(&packetHeader{packetNumber: i << 20}, s.start)
+				s.uberReceivedPacketManager.receivedPacketManagers[space].recordPacketReceived(&packetHeader{packetNumber: i << 20}, s.stats.start)
 			}
 		}
 		e := newConnectionCloseFrame(qInternalError, 0, string(bytes.Repeat([]byte("x"), maxErrorStringLength)), 0)
@@ -555,8 +552,8 @@ func TestClosingFlightAcrossEncryptionLevels(t *testing.T) {
 		}
 		s.fail(e, false)
 		s.bufferedPackets.PushBack([]byte("obsolete"))
-		datagrams := s.sendConnectionClosePacket(e, make([]byte, maxOutgoingPacketSize), s.start)
-		if len(datagrams) < 2 || !s.bufferedPackets.Empty() || s.coalescedPacket.length != 0 || s.creator.hasPendingFrames() {
+		datagrams := s.sendConnectionClosePacket(e, make([]byte, maxOutgoingPacketSize), s.stats.start)
+		if len(datagrams) < 2 || !s.bufferedPackets.Empty() || s.coalescedPacket.length != 0 || s.packetCreator.hasPendingFrames() {
 			t.Fatal("incomplete close flight", len(datagrams))
 		}
 		k := testPeerFramer(s.framer)
@@ -609,16 +606,16 @@ func TestClosingFlightAcrossEncryptionLevels(t *testing.T) {
 func TestCloseAfterFullAck(t *testing.T) {
 	s := activeTestSession(t)
 	for i := uint64(1); i <= maxAckRanges; i++ {
-		s.received.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: i << 20}, s.start)
+		s.uberReceivedPacketManager.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: i << 20}, s.stats.start)
 	}
 	e := newConnectionCloseFrame(qInternalError, 0, string(make([]byte, maxErrorStringLength)), 0)
 	s.fail(e, false)
-	packets := s.sendConnectionClosePacket(e, make([]byte, maxOutgoingPacketSize), s.start)
+	packets := s.sendConnectionClosePacket(e, make([]byte, maxOutgoingPacketSize), s.stats.start)
 	if len(packets) != 2 {
 		t.Fatal("close datagrams", len(packets))
 	}
-	if s.packetsSent != 2 || s.bytesSent != uint64(len(packets[0])+len(packets[1])) {
-		t.Fatal("missing terminal packet accounting", s.packetsSent, s.bytesSent)
+	if s.stats.packetsSent != 2 || s.stats.bytesSent != uint64(len(packets[0])+len(packets[1])) {
+		t.Fatal("missing terminal packet accounting", s.stats.packetsSent, s.stats.bytesSent)
 	}
 	peer := testPeerFramer(s.framer)
 	for i, typ := range []uint64{fAck, fConnectionClose} {
@@ -650,22 +647,22 @@ func TestCoalescedPacketQueue(t *testing.T) {
 		t.Fatal("missing key", ok, err)
 	}
 	q := &s.receivedCoalescedPackets
-	if q.Size() != 1 || s.numCoalescedPacketsReceived != 1 || s.numCoalescedPacketsProcessed != 0 || !bytes.Equal(*q.Front(), full[len(first):]) {
+	if q.Size() != 1 || s.stats.numCoalescedPacketsReceived != 1 || s.stats.numCoalescedPacketsProcessed != 0 || !bytes.Equal(*q.Front(), full[len(first):]) {
 		t.Fatal("tail was not queued during header processing")
 	}
 	for i := range full {
 		full[i] = 0
 	}
-	if ok, err := s.maybeProcessCoalescedPackets(s.start); !ok || err != nil {
+	if ok, err := s.maybeProcessCoalescedPackets(s.stats.start); !ok || err != nil {
 		t.Fatal("coalesced packet processing", ok, err)
 	}
-	if !q.Empty() || s.numCoalescedPacketsReceived != 2 || s.numCoalescedPacketsProcessed != 1 ||
+	if !q.Empty() || s.stats.numCoalescedPacketsReceived != 2 || s.stats.numCoalescedPacketsProcessed != 1 ||
 		s.lastReceivedPacketInfo.packetNumber != 19 || s.lastReceivedPacketInfo.length != uint64(len(full)) {
-		t.Fatal("unexpected queue or metadata", q.Size(), s.numCoalescedPacketsReceived, s.numCoalescedPacketsProcessed, s.lastReceivedPacketInfo)
+		t.Fatal("unexpected queue or metadata", q.Size(), s.stats.numCoalescedPacketsReceived, s.stats.numCoalescedPacketsProcessed, s.lastReceivedPacketInfo)
 	}
 	// A malformed or differently addressed tail is ignored.
 	for _, tail := range [][]byte{{0}, unhex(t, "e00000000101ff000100")} {
-		if ok, err := s.framer.processPacket(append(bytes.Clone(first), tail...)); ok || err != nil || !q.Empty() || s.numCoalescedPacketsReceived != 2 {
+		if ok, err := s.framer.processPacket(append(bytes.Clone(first), tail...)); ok || err != nil || !q.Empty() || s.stats.numCoalescedPacketsReceived != 2 {
 			t.Fatal("invalid coalesced header was queued", ok, err)
 		}
 	}
@@ -675,7 +672,7 @@ func TestFlushBeforeQueuedReceive(t *testing.T) {
 	for _, mode := range []string{"coalesced", "undecryptable"} {
 		t.Run(mode, func(t *testing.T) {
 			s := activeTestSession(t)
-			now := s.start
+			now := s.stats.start
 			packet := peerPacket(t, s, 2, quicFrame{typ: fPing}, quicFrame{typ: fPadding, value: 2})
 			f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), now)
 			defer f.clear()
@@ -687,17 +684,17 @@ func TestFlushBeforeQueuedReceive(t *testing.T) {
 				s.onCoalescedPacket(packet)
 				packet[0] = 0 // the UDP reader is free to reuse the original datagram
 				processed, err := s.maybeProcessCoalescedPackets(now)
-				if err != nil || !processed || s.numCoalescedPacketsReceived != 1 || s.numCoalescedPacketsProcessed != 1 || !s.receivedCoalescedPackets.Empty() {
+				if err != nil || !processed || s.stats.numCoalescedPacketsReceived != 1 || s.stats.numCoalescedPacketsProcessed != 1 || !s.receivedCoalescedPackets.Empty() {
 					t.Fatal("coalesced packet", processed, err)
 				}
 			} else {
 				s.queueUndecryptablePacket(packet, application)
-				if err := s.maybeProcessUndecryptablePackets(now); err != nil || len(s.undecryptablePackets) != 0 || s.packetsProcessed != 1 {
+				if err := s.maybeProcessUndecryptablePackets(now); err != nil || len(s.undecryptablePackets) != 0 || s.stats.packetsProcessed != 1 {
 					t.Fatal("previously undecryptable packet", err)
 				}
 			}
-			if s.creator.hasPendingFrames() || s.packetsSent != 1 {
-				t.Fatal("did not serialize the previous packet before the next receive", s.packetsSent)
+			if s.packetCreator.hasPendingFrames() || s.stats.packetsSent != 1 {
+				t.Fatal("did not serialize the previous packet before the next receive", s.stats.packetsSent)
 			}
 		})
 	}
@@ -705,11 +702,11 @@ func TestFlushBeforeQueuedReceive(t *testing.T) {
 
 func TestACKCancelsPTOWhileWriterBusy(t *testing.T) {
 	s := activeTestSession(t)
-	now := s.start
-	s.sent.sendTestPacket(1, application, now, 100, []quicFrame{{typ: fPing}}, false)
-	s.creator.packetNumber = 1
+	now := s.stats.start
+	s.sentPacketManager.sendTestPacket(1, application, now, 100, []quicFrame{{typ: fPing}}, false)
+	s.packetCreator.packetNumber = 1
 	s.setRetransmissionAlarm(now)
-	if s.retransmissionAlarm.IsZero() {
+	if s.alarms.deadlines[retransmissionSlot].IsZero() {
 		t.Fatal("PTO not armed")
 	}
 	writer := &chromiumPacketWriter{packet: []byte("pending")}
@@ -720,8 +717,8 @@ func TestACKCancelsPTOWhileWriterBusy(t *testing.T) {
 	if err := s.processUDPPacket(pkt, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if s.pendingRetransmissionAlarm || !s.retransmissionAlarm.IsZero() || s.sent.unacked.hasInFlightPackets() || string(writer.packet) != "pending" {
-		t.Fatal("stale alarm after final ACK", s.pendingRetransmissionAlarm, s.retransmissionAlarm)
+	if s.pendingRetransmissionAlarm || !s.alarms.deadlines[retransmissionSlot].IsZero() || s.sentPacketManager.unackedPackets.hasInFlightPackets() || string(writer.packet) != "pending" {
+		t.Fatal("stale alarm after final ACK", s.pendingRetransmissionAlarm, s.alarms.deadlines[retransmissionSlot])
 	}
 }
 
@@ -729,13 +726,13 @@ func TestPathResponsePrecedesDueACK(t *testing.T) {
 	s := activeTestSession(t)
 	writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 	s.writer = writer
-	now := s.start
+	now := s.stats.start
 	first := peerPacket(t, s, 1, quicFrame{typ: fPing}, quicFrame{typ: fPadding, value: 2})
 	if err := s.processUDPPacket(first, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if !s.ackAlarm.After(now) || s.ackAlarm != s.received.getEarliestAckTimeout() || writer.isWriteBlocked() {
-		t.Fatal("missing delayed ACK", s.ackAlarm, s.received.getEarliestAckTimeout())
+	if !s.alarms.deadlines[ackSlot].After(now) || s.alarms.deadlines[ackSlot] != s.uberReceivedPacketManager.getEarliestAckTimeout() || writer.isWriteBlocked() {
+		t.Fatal("missing delayed ACK", s.alarms.deadlines[ackSlot], s.uberReceivedPacketManager.getEarliestAckTimeout())
 	}
 	// OnPathChallengeFrame adds the first response while processing
 	// the packet. The flusher appends the now-due ACK to that response.
@@ -744,7 +741,7 @@ func TestPathResponsePrecedesDueACK(t *testing.T) {
 	if err := s.processUDPPacket(second, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if !s.ackAlarm.IsZero() || !s.received.getEarliestAckTimeout().IsZero() || len(writer.pending) != 1 || !s.bufferedPackets.Empty() {
+	if !s.alarms.deadlines[ackSlot].IsZero() || !s.uberReceivedPacketManager.getEarliestAckTimeout().IsZero() || len(writer.pending) != 1 || !s.bufferedPackets.Empty() {
 		t.Fatal("expected one response with a bundled ACK")
 	}
 	_, frames := readApplicationFrames(t, s, <-writer.pending)
@@ -758,14 +755,14 @@ func TestResponseWriterOwnsPendingDatagram(t *testing.T) {
 	s := activeTestSession(t)
 	writer := &chromiumPacketWriter{pending: make(chan []byte, 2)}
 	s.writer = writer
-	now := s.start
+	now := s.stats.start
 	deliver := func(pn uint64, data string) {
 		t.Helper()
 		pkt := peerPacket(t, s, pn, quicFrame{typ: fPathChallenge, data: []byte(data)})
 		if err := s.processUDPPacket(pkt, now, now); err != nil {
 			t.Fatal(err)
 		}
-		if s.creator.flusherAttached || s.pendingRetransmissionAlarm {
+		if s.packetCreator.flusherAttached || s.pendingRetransmissionAlarm {
 			t.Fatal("response flusher not released")
 		}
 	}
@@ -782,7 +779,7 @@ func TestResponseWriterOwnsPendingDatagram(t *testing.T) {
 	if err := writer.onWriteComplete(datagramWrite{n: len(sent)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.writeIfNotBlocked(writer, writer.buffer[:], now); err != nil {
+	if err := s.writeIfNotBlocked(now); err != nil {
 		t.Fatal(err)
 	}
 	if len(writer.pending) != 1 || !s.bufferedPackets.Empty() {
@@ -798,22 +795,22 @@ func TestResponseWriterOwnsPendingDatagram(t *testing.T) {
 
 func TestCanWriteAndOrder(t *testing.T) {
 	s := activeTestSession(t)
-	s.sendAlarm = s.start.Add(time.Second)
-	if s.canWrite(hasRetransmittableData, s.start) || !s.canWrite(noRetransmittableData, s.start) {
+	s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
+	if s.canWrite(hasRetransmittableData, s.stats.start) || !s.canWrite(noRetransmittableData, s.stats.start) {
 		t.Fatal("pacing should not block an ACK-only packet")
 	}
-	s.sent.pendingTimerTransmissionCount++
-	if !s.canWrite(hasRetransmittableData, s.start) {
+	s.sentPacketManager.pendingTimerTransmissionCount++
+	if !s.canWrite(hasRetransmittableData, s.stats.start) {
 		t.Fatal("paced PTO")
 	}
 	s.framer.isProcessingPacket = true
 	s.framer.encrypter[initial] = s.framer.encrypter[application]
-	if s.canWrite(noRetransmittableData, s.start) {
+	if s.canWrite(noRetransmittableData, s.stats.start) {
 		t.Fatal("wrote while processing Initial")
 	}
-	s.sent.unacked.largestSent = 9
+	s.sentPacketManager.unackedPackets.largestSentPacket = 9
 	old := packetBuilder{serializedPacket: serializedPacket{packetNumber: 8}}
-	if e, ok := s.writePacket(&old, s.start).(*ConnectionError); !ok || e.internal != qInternalError || e.Reason != "Packet written out of order." {
+	if e, ok := s.writePacket(&old, s.stats.start).(*ConnectionError); !ok || e.internal != qInternalError || e.Reason != "Packet written out of order." {
 		t.Fatal("out-of-order write", e)
 	}
 }
@@ -833,7 +830,7 @@ func TestSerializedPacketFate(t *testing.T) {
 	if s.getSerializedPacketFate(application) != coalescePacket {
 		t.Fatal("handshake not confirmed")
 	}
-	s.sent.handshakeFinished = false
+	s.sentPacketManager.handshakeFinished = false
 	s.cryptoStream.state = handshakeConfirmed
 	if !s.shouldDetectPathDegrading() || !s.shouldDetectBlackhole() {
 		t.Fatal("confirmation did not reach the path detectors")
@@ -859,12 +856,12 @@ func TestSerializedPacketFate(t *testing.T) {
 
 func TestSendControlFrameImmediatelyFlushesPing(t *testing.T) {
 	s := activeTestSession(t)
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	p := f.packetAtLevel(application)
-	if p == nil || !s.sendControlFrame(p, quicFrame{typ: fPing}) {
+	if p == nil || !s.sendControlFrame(quicFrame{typ: fPing}) {
 		t.Fatal("PING rejected")
 	}
-	if s.creator.hasPendingFrames() || s.sent.stats.pingFramesSent != 1 || f.coalesced.direct == nil {
+	if s.packetCreator.hasPendingFrames() || s.stats.pingFramesSent != 1 || f.coalesced.direct == nil {
 		t.Fatal("PING was not serialized in SendControlFrame")
 	}
 	wire, err := f.flush()
@@ -893,14 +890,14 @@ func TestProbeRetransmission(t *testing.T) {
 		control,
 		{typ: fPing}, // no control frame ID
 	}
-	now := s.start
-	s.sent.sendTestPacket(1, application, now, 100, frames, false)
-	s.creator.packetNumber = 1
+	now := s.stats.start
+	s.sentPacketManager.sendTestPacket(1, application, now, 100, frames, false)
+	s.packetCreator.packetNumber = 1
 	s.setRetransmissionAlarm(now)
-	now = s.retransmissionAlarm
+	now = s.alarms.deadlines[retransmissionSlot]
 	writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 	s.writer = writer
-	if err := s.fireAlarm(retransmissionSlot, now, writer, writer.buffer[:]); err != nil {
+	if err := s.alarms.fire(retransmissionSlot, now); err != nil {
 		t.Fatal(err)
 	}
 	if !s.coalescingDone || len(writer.pending) != 1 || s.inProbeTimeOut {
@@ -910,8 +907,8 @@ func TestProbeRetransmission(t *testing.T) {
 	if h.packetNumber != 3 || len(frames) != 3 {
 		t.Fatalf("probe %#v", frames)
 	}
-	info := s.sent.unacked.getTransmissionInfo(h.packetNumber)
-	if info == nil || info.transmissionType != ptoRetransmission || len(info.frames) != 3 || info.frames[2].controlID != control.controlID {
+	info := s.sentPacketManager.unackedPackets.getTransmissionInfo(h.packetNumber)
+	if info == nil || info.transmissionType != ptoRetransmission || len(info.retransmittableFrames) != 3 || info.retransmittableFrames[2].controlID != control.controlID {
 		t.Fatal("missing control frame ID", info)
 	}
 	a, b, f := frames[0], frames[1], frames[2]
@@ -919,7 +916,7 @@ func TestProbeRetransmission(t *testing.T) {
 	if a.typ != fStream || a.offset != 0 || a.fin || string(a.data) != "abc" || b.typ != fStream || b.offset != 6 || !b.fin || string(b.data) != "ghi" || f.typ != fMaxData || f.offset != control.offset {
 		t.Fatalf("frames %#v", frames)
 	}
-	if s.controlFrameManager.willingToWrite() || !s.streamsWithPendingRetransmission.empty() || s.sent.unacked.packets.At(0).state != ptoRetransmitted {
+	if s.controlFrameManager.willingToWrite() || !s.streamsWithPendingRetransmission.empty() || s.sentPacketManager.unackedPackets.packets.At(0).state != ptoRetransmitted {
 		t.Fatal("PTO altered loss queues")
 	}
 	st.sendBuffer.onStreamDataAcked(0, 9)
@@ -929,13 +926,13 @@ func TestProbeRetransmission(t *testing.T) {
 	onlyFin := flusher.current
 	// The first probe used its transmission token. A second write must
 	// wait for its completion even when only the FIN is outstanding.
-	if st.retransmitStreamData(&flusher, frameRecord{typ: fStream, length: 9, fin: true}, ptoRetransmission) || len(onlyFin.frames) != 0 || !st.finLost {
+	if st.retransmitStreamData(&flusher, frameRecord{typ: fStream, length: 9, fin: true}, ptoRetransmission) || len(onlyFin.queuedFrames) != 0 || !st.finLost {
 		t.Fatal("second probe passed a blocked writer")
 	}
 	if err := writer.onWriteComplete(datagramWrite{n: len(writer.packet)}); err != nil {
 		t.Fatal(err)
 	}
-	if !st.retransmitStreamData(&flusher, frameRecord{typ: fStream, length: 9, fin: true}, ptoRetransmission) || len(onlyFin.frames) != 1 || !onlyFin.frames[0].fin || onlyFin.frames[0].offset != 9 || onlyFin.frames[0].dataLength != 0 {
+	if !st.retransmitStreamData(&flusher, frameRecord{typ: fStream, length: 9, fin: true}, ptoRetransmission) || len(onlyFin.queuedFrames) != 1 || !onlyFin.queuedFrames[0].fin || onlyFin.queuedFrames[0].offset != 9 || onlyFin.queuedFrames[0].dataLength != 0 {
 		t.Fatal("FIN-only probe", onlyFin)
 	}
 	if !st.finLost {
@@ -945,34 +942,34 @@ func TestProbeRetransmission(t *testing.T) {
 
 func TestCoalescedHandshakeProbe(t *testing.T) {
 	s := activeTestSession(t)
-	s.sent.handshakeFinished = false
+	s.sentPacketManager.handshakeFinished = false
 	s.cryptoStream.state = handshakeComplete
-	now := s.start
+	now := s.stats.start
 	for _, l := range []encryptionLevel{initial, handshake} {
 		s.framer.encrypter[l] = s.framer.encrypter[application]
 		b := &s.cryptoStream.substreams[getPacketNumberSpace(l)].sendBuffer
 		body := []byte("handshake bytes")
 		b.saveStreamData(body)
 		b.onStreamDataConsumed(uint64(len(body)))
-		s.sent.sendTestPacket(s.creator.nextSendingPacketNumber(), l, now, 1200, []quicFrame{{typ: fCrypto, dataLength: uint16(len(body)), data: body}}, false)
-		s.creator.packetNumber = s.creator.nextSendingPacketNumber()
+		s.sentPacketManager.sendTestPacket(s.packetCreator.nextSendingPacketNumber(), l, now, 1200, []quicFrame{{typ: fCrypto, dataLength: uint16(len(body)), data: body}}, false)
+		s.packetCreator.packetNumber = s.packetCreator.nextSendingPacketNumber()
 		now = now.Add(time.Millisecond)
 	}
 	st := s.createStream(0)
 	body := make([]byte, 1024)
 	st.sendBuffer.saveStreamData(body)
 	st.sendBuffer.onStreamDataConsumed(uint64(len(body)))
-	s.sent.sendTestPacket(s.creator.nextSendingPacketNumber(), application, now, 1100, []quicFrame{{typ: fStream, id: 0, dataLength: uint16(len(body)), data: body}}, false)
-	s.creator.packetNumber = s.creator.nextSendingPacketNumber()
+	s.sentPacketManager.sendTestPacket(s.packetCreator.nextSendingPacketNumber(), application, now, 1100, []quicFrame{{typ: fStream, id: 0, dataLength: uint16(len(body)), data: body}}, false)
+	s.packetCreator.packetNumber = s.packetCreator.nextSendingPacketNumber()
 	s.setRetransmissionAlarm(now)
-	now = s.retransmissionAlarm
+	now = s.alarms.deadlines[retransmissionSlot]
 	// The flight above includes a Handshake packet. The first-send
 	// notification has already been delivered for this synthetic peer.
 	s.handshakePacketSent = true
-	s.creator.setMaxPacketLength(450)
+	s.packetCreator.setMaxPacketLength(450)
 	writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 	s.writer = writer
-	if err := s.fireAlarm(retransmissionSlot, now, writer, writer.buffer[:]); err != nil {
+	if err := s.alarms.fire(retransmissionSlot, now); err != nil {
 		t.Fatal(err)
 	}
 	if len(writer.pending) != 1 || s.inProbeTimeOut {
@@ -994,7 +991,7 @@ func TestCoalescedHandshakeProbe(t *testing.T) {
 			}
 			return nil
 		})
-		info := s.sent.unacked.getTransmissionInfo(h.packetNumber)
+		info := s.sentPacketManager.unackedPackets.getTransmissionInfo(h.packetNumber)
 		if err != nil || info == nil || info.transmissionType != ptoRetransmission || h.getEncryptionLevel() != l || len(frames) != 1 || len(frames[0].data) == 0 {
 			t.Fatal("missing retransmission", l, frames, err)
 		}
@@ -1004,7 +1001,7 @@ func TestCoalescedHandshakeProbe(t *testing.T) {
 	if len(wire) != 0 {
 		t.Fatal("unexpected trailing packet", len(wire))
 	}
-	if s.sent.unacked.packets.At(0).state != ptoRetransmitted || s.sent.unacked.packets.At(1).state != ptoRetransmitted || s.sent.unacked.packets.At(2).state != outstanding {
+	if s.sentPacketManager.unackedPackets.packets.At(0).state != ptoRetransmitted || s.sentPacketManager.unackedPackets.packets.At(1).state != ptoRetransmitted || s.sentPacketManager.unackedPackets.packets.At(2).state != outstanding {
 		t.Fatal("partially retransmitted packet is no longer outstanding")
 	}
 }
@@ -1115,8 +1112,8 @@ func TestStaticStreamFINInTypeFrame(t *testing.T) {
 			if st == nil || !st.isStatic || v.calls != 1 || !st.finReceived || !s.pendingStreamMap.empty() || st.sequencer.numBytesConsumed() != 1 {
 				t.Fatal("pending FIN was lost or replayed", typ, v.calls)
 			}
-			if st.pendingDuration%time.Microsecond != 0 || (s.numTotalPendingStreams != 0) != (st.pendingDuration != 0) {
-				t.Fatal("pending stream clock", st.pendingDuration, s.numTotalPendingStreams)
+			if st.pendingDuration%time.Microsecond != 0 || (s.stats.numTotalPendingStreams != 0) != (st.pendingDuration != 0) {
+				t.Fatal("pending stream clock", st.pendingDuration, s.stats.numTotalPendingStreams)
 			}
 			if got := st.GetReadableRegion(); !bytes.Equal(got, payload) {
 				t.Fatal("payload", typ, got)
@@ -1149,12 +1146,12 @@ func TestSplitStreamType(t *testing.T) {
 	if pending == nil || v.stream != nil || pending.sequencer.numBytesConsumed() != 0 || pending.flowController.bytesConsumed != 0 {
 		t.Fatal("consumed partial type")
 	}
-	pending.creationTime = s.start.Add(-time.Millisecond)
+	pending.creationTime = s.stats.start.Add(-time.Millisecond)
 	if err := s.receiveTestFrames(t, 2, quicFrame{typ: fStream, id: 3, offset: 1, dataLength: 3, data: []byte{2, 3, 4}}); err != nil {
 		t.Fatal(err)
 	}
 	st := v.stream
-	if st != &pending.Stream || v.streamType != 2 || v.calls != 1 || s.numTotalPendingStreams != 1 || !s.pendingStreamMap.empty() || s.streamMap[3] != st ||
+	if st != &pending.Stream || v.streamType != 2 || v.calls != 1 || s.stats.numTotalPendingStreams != 1 || !s.pendingStreamMap.empty() || s.streamMap[3] != st ||
 		st.sequencer.numBytesConsumed() != 2 || st.flowController.bytesConsumed != 2 || s.flowController.bytesConsumed != 2 {
 		t.Fatal("type", v.streamType, v.calls)
 	}
@@ -1175,7 +1172,7 @@ func TestUnknownStreamBundlesBeforeNextFrame(t *testing.T) {
 			s.application = &pendingStreamVisitor{}
 			s.writer = &chromiumPacketWriter{pending: make(chan []byte, 1)}
 			if paced {
-				s.sendAlarm = s.start.Add(time.Second)
+				s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 			}
 			stream := quicFrame{typ: fStream, id: 3, dataLength: 1, data: []byte{0x21}}
 			challenge := quicFrame{typ: fPathChallenge, data: []byte("12345678")}
@@ -1193,7 +1190,7 @@ func TestUnknownStreamBundlesBeforeNextFrame(t *testing.T) {
 				frames[ack].typ != fAck || largestAcked(frames[ack].ack) != 1 ||
 				frames[stop].typ != fStopSending || frames[stop].id != 3 || frames[stop].value != 0x103 ||
 				frames[response].typ != fPathResponse || !bytes.Equal(frames[response].data, challenge.data) ||
-				s.controlFrameManager.hasBufferedFrames() || paced == s.sendAlarm.IsZero() {
+				s.controlFrameManager.hasBufferedFrames() || paced == s.alarms.deadlines[sendSlot].IsZero() {
 				t.Fatalf("paced=%t stream first=%t frames=%+v", paced, first, frames)
 			}
 		}
@@ -1205,7 +1202,7 @@ func TestStopSendingBundlesBeforeNextFrame(t *testing.T) {
 		for _, first := range []bool{false, true} {
 			s, decoder, st := decoderWriteSession(t)
 			if paced {
-				s.sendAlarm = s.start.Add(time.Second)
+				s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 			}
 			stop := quicFrame{typ: fStopSending, id: st.id, value: 0x10c}
 			challenge := quicFrame{typ: fPathChallenge, data: []byte("12345678")}
@@ -1235,7 +1232,7 @@ func TestStopSendingBundlesBeforeNextFrame(t *testing.T) {
 			// A paced decoder write stays buffered. The reset can still be
 			// appended to a packet carrying an ACK.
 			if paced {
-				if len(frames) != 2 || decoder.bufferedDataBytes() != 2 || s.sendAlarm.IsZero() {
+				if len(frames) != 2 || decoder.bufferedDataBytes() != 2 || s.alarms.deadlines[sendSlot].IsZero() {
 					t.Fatal("lost paced decoder write", frames)
 				}
 			} else if len(frames) != 3 || frames[1].typ != fStream || frames[1].id != decoder.id || string(frames[1].data) != "\x03\x80" {
@@ -1258,7 +1255,7 @@ func TestResetStreamBundlesWindowUpdateBeforeNextFrame(t *testing.T) {
 		st.finSent = true
 		st.closeWriteSide()
 		if paced {
-			s.sendAlarm = s.start.Add(time.Second)
+			s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 		}
 		// Keep exactly half the receive window available. A reset with
 		// one more byte triggers MAX_DATA, an empty reset does not.
@@ -1372,37 +1369,37 @@ func TestNetworkTimeouts(t *testing.T) {
 	check := func(now time.Time, code quicErrorCode, silent bool, detail string) {
 		t.Helper()
 		s.idleNetworkDetector.setAlarm()
-		err := s.fireAlarms(now, nil, nil)
+		err := s.alarms.fireAlarms(now)
 		var e *ConnectionError
 		if !errors.As(err, &e) || !e.Timeout() || e.Temporary() || s.silent != silent || e.internal != code || e.Reason != detail {
 			t.Fatalf("timeout %v silent %v", err, s.silent)
 		}
 	}
-	check(s.start.Add(10*time.Second), qNetworkIdleTimeout, false, "No recent network activity after 10s. Timeout:4s num_undecryptable_packets: 1 {[ENCRYPTION_HANDSHAKE, 2]}")
-	s.idleNetworkDetector.onPacketReceived(s.start.Add(7 * time.Second))
-	check(s.start.Add(10*time.Second+time.Microsecond), qHandshakeTimeout, false, "Handshake timeout expired after 10000001us. Timeout:10s num_undecryptable_packets: 1 {[ENCRYPTION_HANDSHAKE, 2]}")
+	check(s.stats.start.Add(10*time.Second), qNetworkIdleTimeout, false, "No recent network activity after 10s. Timeout:4s num_undecryptable_packets: 1 {[ENCRYPTION_HANDSHAKE, 2]}")
+	s.idleNetworkDetector.onPacketReceived(s.stats.start.Add(7 * time.Second))
+	check(s.stats.start.Add(10*time.Second+time.Microsecond), qHandshakeTimeout, false, "Handshake timeout expired after 10000001us. Timeout:10s num_undecryptable_packets: 1 {[ENCRYPTION_HANDSHAKE, 2]}")
 	s.cryptoStream.state = handshakeComplete
 	s.setNetworkTimeouts(infiniteDuration, s.config().idleNetworkTimeout())
 	s.silentIdleTimeout = true
 	now := s.idleNetworkDetector.timeOfLastReceivedPacket.Add(29 * time.Second)
 	detail := "No recent network activity after 29s. Timeout:29s"
 	check(now, qNetworkIdleTimeout, true, detail)
-	s.sent.consecutivePTO = 1
+	s.sentPacketManager.consecutivePTOCount = 1
 	check(now, qNetworkIdleTimeout, false, detail)
-	s.sent.consecutivePTO = 0
+	s.sentPacketManager.consecutivePTOCount = 0
 	st := s.createStream(0)
 	st.creationTime = now.Add(-50 * time.Millisecond)
 	check(now, qNetworkIdleTimeout, false, detail+", num_active_streams: 1, num_pending_streams: 0, num_outgoing_draining_streams: 0 {0:50ms;0,0,0,0;0,0}")
 	s.setPingAlarm(s.idleNetworkDetector.timeOfLastReceivedPacket)
 	w := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 	s.writer = w
-	s.retransmissionAlarm = s.pingManager.alarm.Add(time.Second)
-	if err := s.fireAlarms(s.pingManager.alarm, w, w.buffer[:]); err != nil || len(w.pending) != 0 {
+	s.alarms.deadlines[retransmissionSlot] = s.pingManager.alarm.deadline().Add(time.Second)
+	if err := s.alarms.fireAlarms(s.pingManager.alarm.deadline()); err != nil || len(w.pending) != 0 {
 		t.Fatal("keep-alive while retransmitting", err)
 	}
-	s.retransmissionAlarm = time.Time{}
+	s.alarms.deadlines[retransmissionSlot] = time.Time{}
 	s.setPingAlarm(s.idleNetworkDetector.timeOfLastReceivedPacket)
-	if err := s.fireAlarms(s.pingManager.alarm, w, w.buffer[:]); err != nil || len(w.pending) != 1 || s.sent.stats.pingFramesSent != 1 {
+	if err := s.alarms.fireAlarms(s.pingManager.alarm.deadline()); err != nil || len(w.pending) != 1 || s.stats.pingFramesSent != 1 {
 		t.Fatal("missing keep-alive", err)
 	}
 }
@@ -1418,10 +1415,10 @@ func TestCoalescedWriteRetryStatus(t *testing.T) {
 	b.encryptedBuffer = make([]byte, size)
 	b.hasAckECN = true
 	b.transmissionType, b.bytesNotRetransmitted = lossRetransmission, uint64(size+1)
-	if err := s.writePacket(&b, s.start); err != nil {
+	if err := s.writePacket(&b, s.stats.start); err != nil {
 		t.Fatal(err)
 	}
-	stats := s.sent.stats
+	stats := s.stats
 	if s.coalescedPacket.length != 0 || !s.bufferedPackets.Empty() || s.writeErrorOccurred ||
 		stats.packetsSent != 1 || stats.bytesSent != uint64(size) || stats.numAckFramesSentWithECN != 1 ||
 		stats.packetsRetransmitted != 1 || stats.bytesRetransmitted != 0 {
@@ -1440,12 +1437,12 @@ func TestCoalescedWriteFlushError(t *testing.T) {
 	}
 	// A second packet at this level needs a flush. The pending frame
 	// makes SerializeCoalescedPacket fail before a retry is possible.
-	s.creator.packet.frames = []quicFrame{{typ: fPing}}
+	s.packetCreator.packet.queuedFrames = []quicFrame{{typ: fPing}}
 	var close *ConnectionError
-	if err := s.writePacket(&b, s.start); !errors.As(err, &close) || close.internal != qFailedToSerializePacket || !s.silent {
+	if err := s.writePacket(&b, s.stats.start); !errors.As(err, &close) || close.internal != qFailedToSerializePacket || !s.silent {
 		t.Fatal("missing serialization error", err)
 	}
-	if s.sent.stats.packetsSent != 0 || s.sent.stats.bytesSent != 0 || !s.bufferedPackets.Empty() {
+	if s.stats.packetsSent != 0 || s.stats.bytesSent != 0 || !s.bufferedPackets.Empty() {
 		t.Fatal("accounted a failed write")
 	}
 }
@@ -1456,13 +1453,13 @@ func TestBufferedWriteOwnsCiphertext(t *testing.T) {
 	b.packetNumber, b.packetNumberLength = 1, 1
 	b.encryptionLevel, b.fate = application, sendToWriter
 	b.encryptedBuffer = []byte("first")
-	if err := s.writePacket(&b, s.start); err != nil {
+	if err := s.writePacket(&b, s.stats.start); err != nil {
 		t.Fatal(err)
 	}
 	first := b.encryptedBuffer
 	b.packetNumber, b.fate = 2, bufferPacket
 	b.encryptedBuffer = []byte("second")
-	if err := s.writePacket(&b, s.start); err != nil {
+	if err := s.writePacket(&b, s.stats.start); err != nil {
 		t.Fatal(err)
 	}
 	first[0], b.encryptedBuffer[0] = 'X', 'Y'

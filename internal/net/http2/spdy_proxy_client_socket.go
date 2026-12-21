@@ -222,6 +222,8 @@ func (c *spdyProxyClientSocket) onDataSent() {
 		}
 		return
 	}
+	// A host write can return the last payload byte together with an
+	// error. Keep the byte count for OnClose until the task runs.
 	rv := c.writeBufferLen
 	// Unwind SpdyStream's write callback chain before resuming the relay.
 	c.session.runner.PostTask(func() { c.runWriteCallback(rv) })

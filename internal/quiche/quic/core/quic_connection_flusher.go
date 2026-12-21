@@ -9,7 +9,9 @@ import "time"
 // The current builder is QuicPacketCreator's pending packet. A change of
 // encryption level flushes it before another builder can observe its number.
 type scopedPacketFlusher struct {
-	conn                *quicConnection
+	conn *quicConnection
+	// A PATH_RESPONSE may promote a different writer during packet parsing.
+	writer              *chromiumPacketWriter
 	active              bool
 	handshakePacketSent bool
 	sendingPing         bool
@@ -21,15 +23,24 @@ type scopedPacketFlusher struct {
 }
 
 func (conn *quicConnection) scopedPacketFlusher(dst []byte, now time.Time) scopedPacketFlusher {
-	f := scopedPacketFlusher{conn: conn, now: now, current: &conn.creator.packet, coalesced: &conn.coalescedPacket, handshakePacketSent: conn.handshakePacketSent}
-	if !conn.creator.flusherAttached {
+	f := scopedPacketFlusher{
+		conn: conn, writer: conn.writer, now: now,
+		current:             &conn.packetCreator.packet,
+		coalesced:           &conn.coalescedPacket,
+		handshakePacketSent: conn.handshakePacketSent,
+	}
+	if !conn.packetCreator.flusherAttached {
 		f.active = true
-		conn.creator.flusherAttached = true
+		conn.packetCreator.flusherAttached = true
+		conn.alarms.deferUnderlyingAlarmScheduling()
 		conn.coalescedPacket.limit = uint16(conn.maxPacketLength())
 		// A concurrent Write owns its buffer until completion. A timeout
 		// can still create a probe for buffered_packets_ during that write.
-		if conn.writer == nil || !conn.writer.isWriteBlocked() {
-			conn.coalescedPacket.buffer = dst
+		if f.writer == nil || !f.writer.isWriteBlocked() {
+			if dst == nil && f.writer != nil {
+				dst = f.writer.buffer[:]
+			}
+			f.coalesced.buffer = dst
 		}
 	}
 	return f
@@ -37,8 +48,8 @@ func (conn *quicConnection) scopedPacketFlusher(dst []byte, now time.Time) scope
 
 func (conn *quicConnection) startPacket(level encryptionLevel, limit int) (packetBuilder, bool) {
 	maxPacketLength := conn.maxPacketLength()
-	n := conn.creator.packetNumberLength
-	p := conn.creator.startPacket(level, n, maxPacketLength)
+	n := conn.packetCreator.packetNumberLength
+	p := conn.packetCreator.startPacket(level, n, maxPacketLength)
 	if limit < p.limit && !p.setSoftMaxPacketLength(limit) {
 		return packetBuilder{}, false
 	}
@@ -53,7 +64,7 @@ func (f *scopedPacketFlusher) packetAtLevel(level encryptionLevel) *packetBuilde
 	if f.err != nil || f.current.err != nil || conn.err != nil || !encryptionLevelIsValid(level) || conn.framer.encrypter[level] == nil {
 		return nil
 	}
-	if f.current.framer != nil {
+	if f.current.creator != nil {
 		if f.current.encryptionLevel == level {
 			return f.current
 		}
@@ -70,7 +81,7 @@ func (f *scopedPacketFlusher) packetAtLevel(level encryptionLevel) *packetBuilde
 	if f.coalesced.containsPacketOfEncryptionLevel(level) {
 		return nil
 	}
-	limit, ok := f.coalesced.packetLengthLimit(&conn.creator, level)
+	limit, ok := f.coalesced.packetLengthLimit(&conn.packetCreator, level)
 	if !ok {
 		return nil
 	}
@@ -83,23 +94,11 @@ func (f *scopedPacketFlusher) packetAtLevel(level encryptionLevel) *packetBuilde
 	return f.current
 }
 
-func (f *scopedPacketFlusher) packetForData(level encryptionLevel, typ transmissionType) *packetBuilder {
-	p := f.packetAtLevel(level)
-	if p != nil {
-		p.setTransmissionType(typ)
-		p.maybeBundleOpportunistically()
-		if p.err != nil || p.framer == nil {
-			return nil
-		}
-	}
-	return p
-}
-
-func (f *scopedPacketFlusher) applicationPacket(typ transmissionType) *packetBuilder {
+func (f *scopedPacketFlusher) applicationPacket() *packetBuilder {
 	if !f.conn.visitor.cryptoStream.encryptionEstablished {
 		return nil
 	}
-	return f.packetForData(f.conn.framer.getEncryptionLevelToSendApplicationData(), typ)
+	return f.packetAtLevel(f.conn.framer.getEncryptionLevelToSendApplicationData())
 }
 
 func (f *scopedPacketFlusher) flushCurrentPacket() bool {
@@ -123,9 +122,11 @@ func (f *scopedPacketFlusher) detach() {
 	if !f.active {
 		return
 	}
-	f.conn.creator.flusherAttached = false
+	f.conn.packetCreator.flusherAttached = false
+	f.conn.flusher.batchWriter = nil
 	f.conn.pendingRetransmissionAlarm = false
 	f.coalesced.clear()
+	f.conn.alarms.resumeUnderlyingAlarmScheduling()
 }
 
 // Chromium calls SendConnectionClosePacket inside frame processing. Go
@@ -133,7 +134,7 @@ func (f *scopedPacketFlusher) detach() {
 // including a nested bundle delayed by a previous asynchronous socket write.
 func (f *scopedPacketFlusher) prepareForConnectionClose() {
 	s := f.conn.visitor
-	if s.flusher.beforeControl != 0 && !s.creator.hasPendingFrames() {
+	if s.flusher.beforeControl != 0 && !s.packetCreator.hasPendingFrames() {
 		if p := f.packetAtLevel(application); p != nil {
 			// The final datagram owns separate storage. writeClosingPackets
 			// drains a previous submission before handing this one to UDP.
@@ -141,14 +142,14 @@ func (f *scopedPacketFlusher) prepareForConnectionClose() {
 			if s.writer != nil && s.writer.isWriteBlocked() && !s.writer.retryTimer.IsRunning() {
 				p.delegate = nil
 			}
-			bundled := s.flusher.flushDirectWrites(p)
+			bundled := s.flushDirectWrites()
 			p.delegate = f.conn
 			if bundled {
-				s.controlFrameManager.writeBufferedFrames(p)
+				s.controlFrameManager.writeBufferedFrames()
 			}
 		}
 	}
-	if f.conn.creator.hasPendingFrames() {
+	if f.conn.packetCreator.hasPendingFrames() {
 		f.detach()
 	} else {
 		f.clear()
@@ -157,7 +158,7 @@ func (f *scopedPacketFlusher) prepareForConnectionClose() {
 
 // Release the packet scope after a UDP read or a deferred decryption pass.
 // The Go socket can still be busy with the previous datagram.
-func (f *scopedPacketFlusher) finishReceive(writer *chromiumPacketWriter, err error) error {
+func (f *scopedPacketFlusher) finishReceive(err error) error {
 	if closeFrame, ok := err.(*ConnectionError); ok && !closeFrame.Remote && !f.conn.silent && f.current.err == nil {
 		f.prepareForConnectionClose()
 		return err
@@ -166,16 +167,22 @@ func (f *scopedPacketFlusher) finishReceive(writer *chromiumPacketWriter, err er
 		f.clear()
 		return err
 	}
-	return f.submit(writer)
+	return f.submit()
 }
 
-func (f *scopedPacketFlusher) submit(writer *chromiumPacketWriter) error {
+func (f *scopedPacketFlusher) submit() error {
+	if !f.active {
+		return f.err
+	}
+	// A nested OnCanWrite may already have filled the batch even when
+	// pacing prevents a final packet. Flush detaches the scope.
+	batched := f.conn.flusher.batchWriter != nil
 	wire, err := f.flush()
 	if err != nil {
 		return err
 	}
-	if len(wire) > 0 {
-		writer.writePacket(wire)
+	if len(wire) > 0 || batched {
+		f.writer.submitPacket(wire, false)
 	}
 	return nil
 }
@@ -189,16 +196,16 @@ func (f *scopedPacketFlusher) flush() ([]byte, error) {
 	if conn.err != nil {
 		return nil, conn.err
 	}
-	if at := conn.received.getEarliestAckTimeout(); !at.IsZero() {
+	if at := conn.uberReceivedPacketManager.getEarliestAckTimeout(); !at.IsZero() {
 		if expired(at, f.now) && !conn.canWrite(noRetransmittableData, f.now) {
-			conn.ackAlarm = time.Time{}
-		} else if conn.ackAlarm.IsZero() || conn.ackAlarm.After(at) {
-			updateAlarm(&conn.ackAlarm, at, 0)
+			conn.ackAlarm().cancel()
+		} else if !conn.ackAlarm().isSet() || conn.ackAlarm().deadline().After(at) {
+			conn.ackAlarm().update(at, 0)
 		}
 	}
-	if expired(conn.ackAlarm, f.now) {
-		if expired(conn.sendAlarm, f.now) {
-			conn.ackAlarm = time.Time{}
+	if expired(conn.ackAlarm().deadline(), f.now) {
+		if expired(conn.sendAlarm().deadline(), f.now) {
+			conn.ackAlarm().cancel()
 		} else {
 			conn.sendAllPendingAcks(f)
 		}
@@ -212,7 +219,7 @@ func (f *scopedPacketFlusher) flush() ([]byte, error) {
 	if !f.flushCurrentPacket() {
 		return nil, f.err
 	}
-	conn.creator.flusherAttached = false
+	conn.packetCreator.flusherAttached = false
 	wire, err := conn.flushCoalescedPacket()
 	if err != nil {
 		return nil, err
@@ -223,6 +230,7 @@ func (f *scopedPacketFlusher) flush() ([]byte, error) {
 	if !f.handshakePacketSent && conn.handshakePacketSent {
 		conn.visitor.cryptoStream.onHandshakePacketSent(f.now)
 	}
+	conn.packetCreator.setTransmissionType(notRetransmission)
 	if !conn.flusher.continuing {
 		conn.checkIfApplicationLimited()
 	}

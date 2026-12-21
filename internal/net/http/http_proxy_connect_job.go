@@ -20,10 +20,13 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
 const mobile = runtime.GOOS == "android" || runtime.GOOS == "ios"
+
+const h2QUICTunnelPriority = spdy.DefaultPriority
 
 // kHttpProxyConnectJobTunnelTimeout starts after the TCP/TLS connection
 // or before requesting the QUIC session. It is unrelated to NaiveConfig's
@@ -186,9 +189,6 @@ func (j *httpProxyConnectJob) doLoop(result error) error {
 }
 
 func (j *httpProxyConnectJob) doBeginConnect() error {
-	if err := j.Context.Err(); err != nil {
-		return err
-	}
 	j.ResetTimer(alternateNestedConnectionTimeout())
 	switch j.getProxyServerScheme() {
 	case base.SchemeQUIC:
@@ -208,14 +208,23 @@ func (j *httpProxyConnectJob) doTransportConnect() error {
 	if s.closed {
 		return net.ErrClosed
 	}
-	if scheme == base.SchemeHTTPS && s.SpdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
+	if scheme == base.SchemeHTTP {
+		j.nextState = jobTransportConnectComplete
+		conn, rv := s.ClientSocketFactory.ConnectTCP(j.Context, j.state, s.Runner, j.onTCPConnectComplete)
+		j.setTransportSocket(conn)
+		return rv
+	}
+
+	if s.SpdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
 		j.state.EstablishingProxyTunnel()
 		j.nextState = jobSpdyProxyCreateStream
 		return nil
 	}
 
 	j.nextState = jobTransportConnectComplete
-	return j.startTransportConnect(s.ClientSocketFactory, scheme)
+	var rv error
+	j.nestedSocket, rv = s.ClientSocketFactory.ConnectSSL(j.Context, j.state, s.sslClientContext, j.params.sslParams, j.onSSLConnectComplete)
+	return rv
 }
 
 // Only the first proxy hop is used. Retain the underlying error for
@@ -226,13 +235,11 @@ func (j *httpProxyConnectJob) doTransportConnectComplete(result error) error {
 			return result
 		}
 		var reason base.NetError
-		if errors.As(result, &reason) {
-			if base.IsCertificateError(reason) {
-				return fmt.Errorf("%w: %w", base.ERR_PROXY_CERTIFICATE_INVALID, result)
-			}
-			if reason == base.ERR_SSL_CLIENT_AUTH_CERT_NEEDED {
-				return result
-			}
+		if errors.As(result, &reason) && base.IsCertificateError(reason) {
+			return fmt.Errorf("%w: %w", base.ERR_PROXY_CERTIFICATE_INVALID, result)
+		}
+		if reason == base.ERR_SSL_CLIENT_AUTH_CERT_NEEDED {
+			return result
 		}
 		return fmt.Errorf("%w: %w", base.ERR_PROXY_CONNECTION_FAILED, result)
 	}
@@ -248,18 +255,18 @@ func (j *httpProxyConnectJob) doTransportConnectComplete(result error) error {
 	if nextProto == "h2" {
 		j.nextState = jobSpdyProxyCreateStream
 	} else {
-		if j.session.closed {
-			return net.ErrClosed
-		}
-		if err := j.Context.Err(); err != nil {
-			return err
-		}
 		j.nextState = jobHTTPProxyConnect
 	}
-	return nil
+	return result
 }
 
 func (j *httpProxyConnectJob) doHTTPProxyConnect() error {
+	if j.session.closed {
+		return net.ErrClosed
+	}
+	if err := j.Context.Err(); err != nil {
+		return err
+	}
 	j.nextState = jobHTTPProxyConnectComplete
 	j.resetTunnelTimer()
 	socket := newHTTPProxyClientSocket(j.nestedSocket, j.params.endpoint, j.params.proxyChain, j.params.proxyChainIndex, j.httpAuthController, j.session.ProxyDelegate)
@@ -270,7 +277,11 @@ func (j *httpProxyConnectJob) doHTTPProxyConnect() error {
 
 func (j *httpProxyConnectJob) doHTTPProxyConnectComplete(result error) error {
 	if errors.Is(result, base.ERR_PROXY_AUTH_REQUESTED) {
-		return j.onAuthChallenge()
+		// Auth challenges are always delivered after this stack unwinds.
+		if !j.Runner.PostTask(j.onAuthChallenge) {
+			return net.ErrClosed
+		}
+		return base.ERR_IO_PENDING
 	}
 	if errors.Is(result, base.ERR_HTTP_1_1_REQUIRED) {
 		return base.ERR_PROXY_HTTP_1_1_REQUIRED
@@ -317,7 +328,7 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
 	}
 	j.nextState = jobSpdyProxyCreateStreamComplete
 	j.spdyStreamRequest = spdySession.NewStreamRequest()
-	return j.spdyStreamRequest.StartRequest(j.Context, spdy.DefaultPriority, j.onIOComplete)
+	return j.spdyStreamRequest.StartRequest(j.Context, h2QUICTunnelPriority, j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doSpdyProxyCreateStreamComplete(result error) error {
@@ -368,7 +379,8 @@ func (j *httpProxyConnectJob) doQUICProxyCreateStreamComplete(result error) erro
 	}
 	j.nextState = jobHTTPProxyConnectComplete
 	quicStream := j.quicSession.ReleaseStream()
-	if err := quicStream.SetPriority(spdy.DefaultPriority); err != nil {
+	urgency := h2QUICTunnelPriority.QuicPriority()
+	if err := quicStream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: spdy.DefaultPriorityIncremental}); err != nil {
 		_ = quicStream.Close()
 		return err
 	}
@@ -380,9 +392,13 @@ func (j *httpProxyConnectJob) doQUICProxyCreateStreamComplete(result error) erro
 
 // TransportClientSocketPool::OnNeedsProxyAuth cannot bind a request
 // without a ProxyAuthCallback. A fixed proxy completes with this error.
-func (j *httpProxyConnectJob) onAuthChallenge() error {
+func (j *httpProxyConnectJob) onAuthChallenge() {
+	if j.Delegate == nil {
+		// Timeout or cancellation invalidated the posted challenge.
+		return
+	}
 	j.ResetTimer(0)
-	return base.ERR_PROXY_AUTH_REQUESTED
+	j.NotifyDelegateOfCompletion(base.ERR_PROXY_AUTH_REQUESTED)
 }
 
 func (j *httpProxyConnectJob) createSpdySessionKey() http2.SessionKey {

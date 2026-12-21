@@ -145,31 +145,30 @@ func isDot(s string) int {
 	return 0
 }
 
-func AppendEscapedChar[C byte | uint16](output []C, ch byte) []C {
-	output = append(output, '%')
+func AppendEscapedChar[S ~[]C, C byte | uint16](ch byte, output *S) {
+	*output = append(*output, '%')
 	var buf [2]byte
 	hex := base.AppendHexEncodedByte(ch, buf[:0], true)
-	return append(output, C(hex[0]), C(hex[1]))
+	*output = append(*output, C(hex[0]), C(hex[1]))
 }
 
 // DoAppendUtf8 instantiated with AppendEscapedChar.
-func appendUTF8EscapedValue(output []byte, charValue rune) []byte {
+func appendUTF8EscapedValue(charValue rune, output *CanonOutput) {
 	if charValue <= 0x7f {
-		output = AppendEscapedChar(output, byte(charValue))
+		AppendEscapedChar(byte(charValue), output)
 	} else if charValue <= 0x7ff {
-		output = AppendEscapedChar(output, 0xc0|byte(charValue>>6))
-		output = AppendEscapedChar(output, 0x80|byte(charValue&0x3f))
+		AppendEscapedChar(0xc0|byte(charValue>>6), output)
+		AppendEscapedChar(0x80|byte(charValue&0x3f), output)
 	} else if charValue <= 0xffff {
-		output = AppendEscapedChar(output, 0xe0|byte(charValue>>12))
-		output = AppendEscapedChar(output, 0x80|byte((charValue>>6)&0x3f))
-		output = AppendEscapedChar(output, 0x80|byte(charValue&0x3f))
+		AppendEscapedChar(0xe0|byte(charValue>>12), output)
+		AppendEscapedChar(0x80|byte((charValue>>6)&0x3f), output)
+		AppendEscapedChar(0x80|byte(charValue&0x3f), output)
 	} else {
-		output = AppendEscapedChar(output, 0xf0|byte(charValue>>18))
-		output = AppendEscapedChar(output, 0x80|byte((charValue>>12)&0x3f))
-		output = AppendEscapedChar(output, 0x80|byte((charValue>>6)&0x3f))
-		output = AppendEscapedChar(output, 0x80|byte(charValue&0x3f))
+		AppendEscapedChar(0xf0|byte(charValue>>18), output)
+		AppendEscapedChar(0x80|byte((charValue>>12)&0x3f), output)
+		AppendEscapedChar(0x80|byte((charValue>>6)&0x3f), output)
+		AppendEscapedChar(0x80|byte(charValue&0x3f), output)
 	}
-	return output
 }
 
 const unicodeReplacementCharacter = 0xfffd
@@ -183,22 +182,25 @@ func appendUTF16Value(codePoint rune, output *[]uint16) {
 	}
 }
 
-func appendUTF8EscapedChar[S string | []uint16](output []byte, str S, begin *int) []byte {
-	var ch rune
-	switch s := any(str).(type) {
-	case string:
-		ch, _ = readUTFCharLossy(s, begin)
-	case []uint16:
-		ch, _ = readUTFCharLossyW(s, begin)
-	}
-	return appendUTF8EscapedValue(output, ch)
+func appendUTF8EscapedChar[S string | []uint16](str S, begin *int, output *CanonOutput) bool {
+	var charValue rune
+	success := readUTFCharLossy(str, begin, &charValue)
+	appendUTF8EscapedValue(charValue, output)
+	return success
 }
 
 func isInC0ControlPercentEncodeSet(ch byte) bool {
 	return ch < 0x20 || ch > 0x7e
 }
 
-// Go cannot index the union of an 8-bit string and a UTF-16 slice.
+// Go cannot index string | []uint16 directly. Select the string_view
+// specialization once before scanning. Keep UTF-16 wide through Is8BitChar.
+func codeUnits[S string | []uint16](s S) (string, []uint16) {
+	narrow, _ := any(s).(string)
+	wide, _ := any(s).([]uint16)
+	return narrow, wide
+}
+
 func codeUnitAt(narrow string, wide []uint16, i int) uint16 {
 	if wide != nil {
 		return wide[i]
@@ -206,24 +208,24 @@ func codeUnitAt(narrow string, wide []uint16, i int) uint16 {
 	return uint16(narrow[i])
 }
 
-func decodeEscaped[S string | []uint16](spec S, begin *int) (byte, bool) {
+func decodeEscaped[S string | []uint16](spec S, begin *int, unescapedValue *byte) bool {
 	if *begin+3 > len(spec) {
-		return 0, false
+		return false
 	}
-	narrow, _ := any(spec).(string)
-	wide, _ := any(spec).([]uint16)
-	a, b := codeUnitAt(narrow, wide, *begin+1), codeUnitAt(narrow, wide, *begin+2)
+	narrow, wide := codeUnits(spec)
+	a := codeUnitAt(narrow, wide, *begin+1)
+	b := codeUnitAt(narrow, wide, *begin+2)
 	if a > 255 || b > 255 {
-		return 0, false
+		return false
 	}
 	first := byte(a)
 	second := byte(b)
 	if !isHexChar(first) || !isHexChar(second) {
-		return 0, false
+		return false
 	}
-	unescapedValue := (hexCharToValue(first) << 4) + hexCharToValue(second)
+	*unescapedValue = (hexCharToValue(first) << 4) + hexCharToValue(second)
 	*begin += 2
-	return unescapedValue, true
+	return true
 }
 
 func stringToUint64WithBase(str string, base int) uint64 {
@@ -270,12 +272,13 @@ func doAppendStringOfType(source string, kind sharedCharTypes, output *CanonOutp
 	}
 	for ; i < length; i++ {
 		if source[i] >= 0x80 {
-			codePoint, _ := readUTFCharLossy(source, &i)
-			*output = appendUTF8EscapedValue(*output, codePoint)
+			var codePoint rune
+			readUTFCharLossy(source, &i, &codePoint)
+			appendUTF8EscapedValue(codePoint, output)
 		} else {
 			uch := source[i]
 			if !isCharOfType(uch, kind) {
-				*output = AppendEscapedChar(*output, uch)
+				AppendEscapedChar(uch, output)
 			} else {
 				output.pushBack(uch)
 			}
@@ -285,14 +288,13 @@ func doAppendStringOfType(source string, kind sharedCharTypes, output *CanonOutp
 
 func doAppendInvalidNarrowString[S string | []uint16](input S, output *CanonOutput) {
 	end := len(input)
-	narrow, _ := any(input).(string)
-	wide, _ := any(input).([]uint16)
+	narrow, wide := codeUnits(input)
 	for i := 0; i < end; i++ {
 		uch := codeUnitAt(narrow, wide, i)
 		if uch >= 0x80 {
-			*output = appendUTF8EscapedChar(*output, input, &i)
+			appendUTF8EscapedChar(input, &i, output)
 		} else if uch <= ' ' || uch == 0x7f {
-			*output = AppendEscapedChar(*output, byte(uch))
+			AppendEscapedChar(byte(uch), output)
 		} else {
 			output.pushBack(byte(uch))
 		}
@@ -304,6 +306,40 @@ func doOverrideComponent(overrideSource *string, overrideComponent Component, de
 		*dest = overrideSource
 		*destComponent = overrideComponent
 	}
+}
+
+func readUTFCharLossy[S string | []uint16](str S, begin *int, codePointOut *rune) bool {
+	var ok bool
+	switch s := any(str).(type) {
+	case string:
+		*codePointOut, ok = base.ReadUnicodeCharacter(s, begin)
+	case []uint16:
+		*codePointOut, ok = base.ReadUnicodeCharacterW(s, begin)
+	}
+	if !ok {
+		*codePointOut = unicodeReplacementCharacter
+		return false
+	}
+	return true
+}
+
+func appendInvalidNarrowString(input string, output *CanonOutput) {
+	doAppendInvalidNarrowString(input, output)
+}
+
+func appendInvalidNarrowStringW(input []uint16, output *CanonOutput) {
+	doAppendInvalidNarrowString(input, output)
+}
+
+func convertUTF8ToUTF16(input string, output *[]uint16) bool {
+	success := true
+	for i := 0; i < len(input); i++ {
+		var codePoint rune
+		valid := readUTFCharLossy(input, &i, &codePoint)
+		success = success && valid
+		appendUTF16Value(codePoint, output)
+	}
+	return success
 }
 
 func setupOverrideComponents(repl, overridden *Replacements) {
@@ -319,38 +355,4 @@ func setupOverrideComponents(repl, overridden *Replacements) {
 	doOverrideComponent(replSource.path, replParsed.path, &source.path, &parsed.path)
 	doOverrideComponent(replSource.query, replParsed.query, &source.query, &parsed.query)
 	doOverrideComponent(replSource.ref, replParsed.ref, &source.ref, &parsed.ref)
-}
-
-func readUTFCharLossy(str string, begin *int) (rune, bool) {
-	codePoint, ok := base.ReadUnicodeCharacter(str, begin)
-	if !ok {
-		return unicodeReplacementCharacter, false
-	}
-	return codePoint, true
-}
-
-func readUTFCharLossyW(str []uint16, begin *int) (rune, bool) {
-	codePoint, ok := base.ReadUnicodeCharacterW(str, begin)
-	if !ok {
-		return unicodeReplacementCharacter, false
-	}
-	return codePoint, true
-}
-
-func appendInvalidNarrowString(input string, output *CanonOutput) {
-	doAppendInvalidNarrowString(input, output)
-}
-
-func appendInvalidNarrowStringW(input []uint16, output *CanonOutput) {
-	doAppendInvalidNarrowString(input, output)
-}
-
-func convertUTF8ToUTF16(input string, output *[]uint16) bool {
-	success := true
-	for i := 0; i < len(input); i++ {
-		codePoint, valid := readUTFCharLossy(input, &i)
-		success = success && valid
-		appendUTF16Value(codePoint, output)
-	}
-	return success
 }

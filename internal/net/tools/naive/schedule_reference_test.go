@@ -48,7 +48,7 @@ func resourceTrace(s string) []string {
 		}
 		g.session.Runner.Call(func() {
 			req.readBuffer = []byte(s[:n])
-			if err := g.doReadComplete(req, n, nil); err != nil {
+			if err := g.doReadComplete(0, n, nil); err != nil {
 				panic(err)
 			}
 		})

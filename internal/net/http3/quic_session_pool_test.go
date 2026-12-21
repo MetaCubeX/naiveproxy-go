@@ -43,7 +43,11 @@ func registerSession(t *testing.T, p *SessionPool, key quic.SessionAliasKey) *Se
 	t.Helper()
 	client, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
-	s, err := p.createSessionHelper(key, false, client, nil)
+	// A previous request can have notified its caller while its job still
+	// owns a crypto handle. Construct the replacement on the same sequence.
+	var s *Session
+	var err error
+	p.Runner.Call(func() { s, err = p.createSessionHelper(key, false, socket.ServiceEndpoint{}, client) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +57,9 @@ func registerSession(t *testing.T, p *SessionPool, key quic.SessionAliasKey) *Se
 func activateTestSession(t *testing.T, p *SessionPool, key quic.SessionAliasKey) *Session {
 	t.Helper()
 	s := registerSession(t, p, key)
-	if err := p.activateSession(key, s); err != nil {
+	var err error
+	p.Runner.Call(func() { err = p.activateSession(key, s) })
+	if err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -66,7 +72,8 @@ func acquire(ctx context.Context, p *SessionPool, key quic.SessionAliasKey, onQu
 	if err != nil {
 		return nil, err
 	}
-	handle := request.ReleaseSessionHandle()
+	var handle *SessionHandle
+	p.Runner.Call(func() { handle = request.ReleaseSessionHandle() })
 	if handle == nil {
 		return nil, base.ERR_CONNECTION_CLOSED
 	}
@@ -97,31 +104,38 @@ func TestQUICSessionKeyIncludesProxyAndChain(t *testing.T) {
 	key := testSessionAliasKey(8443)
 	session := activateTestSession(t, pool, key)
 	k := key.SessionKey
-	if pool.findExistingSession(k) != session {
-		t.Fatal("missing QUIC session")
-	}
-	if pool.hasActiveSession(quic.NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: 8443}, base.DirectProxyChain(), k.NetworkAnonymizationKey)) {
-		t.Fatal("QUIC session reused across proxy chains")
-	}
-	if pool.hasActiveSession(quic.NewSessionKey(base.HostPortPair{Host: "other.test", Port: 8443}, k.ProxyChain, k.NetworkAnonymizationKey)) {
-		t.Fatal("QUIC session reused across hosts")
-	}
+	pool.Runner.Call(func() {
+		if pool.findExistingSession(k) != session {
+			t.Error("missing QUIC session")
+		}
+		if pool.hasActiveSession(quic.NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: 8443}, base.DirectProxyChain(), k.NetworkAnonymizationKey)) {
+			t.Error("QUIC session reused across proxy chains")
+		}
+		if pool.hasActiveSession(quic.NewSessionKey(base.HostPortPair{Host: "other.test", Port: 8443}, k.ProxyChain, k.NetworkAnonymizationKey)) {
+			t.Error("QUIC session reused across hosts")
+		}
+	})
+
 }
 
 func TestSessionConstructionFailure(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
-	if _, err := pool.createSessionHelper(key, false, nil, nil); err == nil {
-		t.Fatal("accepted a missing datagram socket")
-	}
-	if len(pool.allSessions) != 0 || len(pool.activeSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
-		t.Fatal("failed constructor retained a session or configuration handle")
-	}
+	pool.Runner.Call(func() {
+		if _, err := pool.createSessionHelper(key, false, socket.ServiceEndpoint{}, nil); err == nil {
+			t.Error("accepted a missing datagram socket")
+		}
+		if len(pool.allSessions) != 0 || len(pool.activeSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
+			t.Error("failed constructor retained a session or configuration handle")
+		}
+	})
 	// The failed attempt must leave a new construction for the same key usable.
 	s := registerSession(t, pool, key)
-	if s.h3.SendControlStream == nil || s.h3.QpackEncoderSendStream == nil || s.h3.QpackDecoderSendStream == nil || s.h3.MaxInboundHeaderListSize != quicMaxHeaderListSize {
-		t.Fatal("session returned before initializing HTTP/3")
-	}
+	pool.Runner.Call(func() {
+		if s.h3.SendControlStream == nil || s.h3.QpackEncoderSendStream == nil || s.h3.QpackDecoderSendStream == nil || s.h3.MaxInboundHeaderListSize != quicMaxHeaderListSize {
+			t.Error("session returned before initializing HTTP/3")
+		}
+	})
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -134,13 +148,15 @@ func TestQUICClosedBeforeActivation(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(8443)
 	session := registerSession(t, pool, key)
-	if pool.hasActiveSession(key.SessionKey) || len(pool.allSessions) != 1 {
-		t.Fatal("unconfirmed session must be registered without an alias")
-	}
-	session.call(func() { session.h3.OnHttp3GoAway(0) })
-	if err := pool.activateSession(key, session); err != base.ERR_CONNECTION_CLOSED {
-		t.Fatal(err)
-	}
+	pool.Runner.Call(func() {
+		if pool.hasActiveSession(key.SessionKey) || len(pool.allSessions) != 1 {
+			t.Error("unconfirmed session must be registered without an alias")
+		}
+		session.h3.OnHttp3GoAway(0)
+		if err := pool.activateSession(key, session); err != base.ERR_CONNECTION_CLOSED {
+			t.Error(err)
+		}
+	})
 	_ = session.Close()
 	if len(pool.activeSessions) != 0 || len(pool.allSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
 		t.Fatal("failed handoff retained a session or configuration")
@@ -154,7 +170,7 @@ func TestCloseAllSessionsKeepsPool(t *testing.T) {
 	retired.call(func() { retired.h3.OnHttp3GoAway(4) })
 	active := activateTestSession(t, pool, key)
 	owner := active.cryptoConfigHandle.owner
-	pool.closeAllSessions(base.ERR_CONNECTION_CLOSED, core.QUICConnectionCancelled)
+	pool.closeAllSessionsAndWait(base.ERR_CONNECTION_CLOSED, core.QUICConnectionCancelled)
 	if active.err != base.ERR_CONNECTION_CLOSED || retired.err != base.ERR_CONNECTION_CLOSED {
 		t.Fatalf("active %v, retired %v", active.err, retired.err)
 	}
@@ -197,20 +213,18 @@ func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	var current *Session
 	posted := make(chan struct{})
-	old.conn.SetOnClosed(func() { close(posted) })
-	func() {
-		if err := old.conn.CloseWithQuicError(core.QUICConnectionCancelled, "close transport"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := acquire(ctx, pool, key, nil); err != base.ERR_NAME_NOT_RESOLVED {
-			t.Fatalf("request did not start a new job after transport close: %v", err)
-		}
-		current = activateTestSession(t, pool, key)
-		<-posted
-		pool.Runner.PostTask(old.onConnectionClosed)
-	}()
+	old.call(func() {
+		old.conn.SetOnClosed(func() { close(posted) })
+		old.conn.RequestClose(core.QUICConnectionCancelled, "close transport")
+	})
+	<-old.conn.Done()
+	if _, err := acquire(ctx, pool, key, nil); err != base.ERR_NAME_NOT_RESOLVED {
+		t.Fatalf("request did not start a new job after transport close: %v", err)
+	}
+	current := activateTestSession(t, pool, key)
+	<-posted
+	pool.Runner.PostTask(old.onConnectionClosed)
 	select {
 	case <-old.done:
 	case <-ctx.Done():
@@ -226,12 +240,15 @@ func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 func onStreamClose(t *testing.T, s *Session, done func()) {
 	t.Helper()
 	st := newTestClientStream(t, s)
-	s.active[st.ID()] = st
-	_, err := st.ReadInitialHeaders(func(_ *common.HttpHeaderBlock, err error) {
-		if err != net.ErrClosed {
-			t.Errorf("read headers on close: %v", err)
-		}
-		done()
+	var err error
+	s.call(func() {
+		s.active[st.ID()] = st
+		_, err = st.ReadInitialHeaders(func(_ *common.HttpHeaderBlock, err error) {
+			if err != net.ErrClosed {
+				t.Errorf("read headers on close: %v", err)
+			}
+			done()
+		})
 	})
 	if err != base.ERR_IO_PENDING {
 		t.Fatal(err)
@@ -263,14 +280,17 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 		pool := testSessionPool(t)
 		key := testSessionAliasKey(443)
 		old := activateTestSession(t, pool, key)
-		attached := old.createHandle()
-		old.call(func() { old.h3.OnHttp3GoAway(4) })
-		if pool.hasActiveSession(key.SessionKey) || !attached.IsConnected() {
-			t.Fatal("GOAWAY must only unmap the alias")
-		}
-		if late := old.createHandle(); late.IsConnected() || late.session != nil {
-			t.Fatal("GOAWAY accepted a new session handle")
-		}
+		var attached *SessionHandle
+		old.call(func() {
+			attached = old.createHandle()
+			old.h3.OnHttp3GoAway(4)
+			if pool.hasActiveSession(key.SessionKey) || !attached.IsConnected() {
+				t.Error("GOAWAY must only unmap the alias")
+			}
+			if late := old.createHandle(); late.IsConnected() || late.session != nil {
+				t.Error("GOAWAY accepted a new session handle")
+			}
+		})
 		if err := attached.requestStreamAndWait(context.Background(), nil); err != base.ERR_CONNECTION_CLOSED {
 			t.Fatalf("attached handle started a new request after GOAWAY: %v", err)
 		}
@@ -298,31 +318,42 @@ func TestNetworkSessionKeysAndClockSkew(t *testing.T) {
 	if handleA.getConfig() == handleB.getConfig() {
 		t.Fatal("configurations crossed network keys")
 	}
-	pending := SessionRequest{session: oldA.createHandle()}
-	pool.clockSkewDetector.lastWallTime = pool.clockSkewDetector.lastWallTime.Add(-2 * time.Second)
-	pool.network.Resolve = func(context.Context) (socket.ServiceEndpoint, error) {
-		return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
-	}
+	var pending SessionRequest
+	pool.Runner.Call(func() {
+		pending.session = oldA.createHandle()
+		pool.clockSkewDetector.lastWallTime = pool.clockSkewDetector.lastWallTime.Add(-2 * time.Second)
+		pool.network.Resolve = func(context.Context) (socket.ServiceEndpoint, error) {
+			return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+		}
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := acquire(ctx, pool, a, nil); err != base.ERR_NAME_NOT_RESOLVED {
 		t.Fatalf("no new attempt after clock skew: %v", err)
 	}
-	if pending.ReleaseSessionHandle().session != oldA || !oldA.IsConnected() || !oldB.IsConnected() || len(pool.activeSessions) != 0 || len(pool.allSessions) != 2 {
-		t.Fatal("clock skew detached a live handle or left an active alias")
-	}
+	pool.Runner.Call(func() {
+		if pending.ReleaseSessionHandle().session != oldA || oldA.conn.HandlesClosed() || oldB.conn.HandlesClosed() || len(pool.activeSessions) != 0 || len(pool.allSessions) != 2 {
+			t.Error("clock skew detached a live handle or left an active alias")
+		}
+	})
 	current := activateTestSession(t, pool, a)
-	if current.cryptoConfigHandle.getConfig() != handleA.getConfig() || handleA.owner.numRefs != 2 || handleB.owner.numRefs != 1 || len(pool.activeCryptoConfigMap) != 2 || !pool.recentCryptoConfigMap.Empty() {
-		t.Fatal("incorrect configuration lifetime after clock skew")
-	}
+	pool.Runner.Call(func() {
+		if current.cryptoConfigHandle.getConfig() != handleA.getConfig() || handleA.owner.numRefs != 2 || handleB.owner.numRefs != 1 || len(pool.activeCryptoConfigMap) != 2 || !pool.recentCryptoConfigMap.Empty() {
+			t.Error("incorrect configuration lifetime after clock skew")
+		}
+	})
 	_ = oldB.Close()
-	if len(pool.activeCryptoConfigMap) != 1 || pool.recentCryptoConfigMap.Size() != 1 || handleB.owner.numRefs != 0 {
-		t.Fatal("connection did not release its configuration on close")
-	}
+	pool.Runner.Call(func() {
+		if len(pool.activeCryptoConfigMap) != 1 || pool.recentCryptoConfigMap.Size() != 1 || handleB.owner.numRefs != 0 {
+			t.Error("connection did not release its configuration on close")
+		}
+	})
 	_ = oldA.Close()
-	if handleA.owner.numRefs != 1 || pool.findExistingSession(a.SessionKey) != current {
-		t.Fatal("old session released its replacement")
-	}
+	pool.Runner.Call(func() {
+		if handleA.owner.numRefs != 1 || pool.findExistingSession(a.SessionKey) != current {
+			t.Error("old session released its replacement")
+		}
+	})
 	pool.Close()
 	if current.IsConnected() || len(pool.allSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 || !pool.recentCryptoConfigMap.Empty() {
 		t.Fatal("shutdown left sessions or crypto configurations")
@@ -335,29 +366,38 @@ func TestNetworkSessionKeysAndClockSkew(t *testing.T) {
 func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(8443)
-	job := newDirectJob(pool, key, pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey)))
+	var job *directJob
 	requests := []*SessionRequest{NewSessionRequest(pool), NewSessionRequest(pool), NewSessionRequest(pool)}
 	first, second, removed := requests[0], requests[1], requests[2]
-	pool.activeJobs[key.SessionKey] = job
-	defer delete(pool.activeJobs, key.SessionKey)
 	results := make([]chan error, len(requests))
-	for i, r := range requests {
-		r.sessionKey = key.SessionKey
-		result := make(chan error, 1)
-		results[i] = result
-		r.callback = func(err error) { result <- err }
-		job.addRequest(r)
-	}
+	pool.Runner.Call(func() {
+		job = newDirectJob(pool, key, pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey)))
+		pool.activeJobs[key.SessionKey] = job
+		for i, r := range requests {
+			r.sessionKey = key.SessionKey
+			result := make(chan error, 1)
+			results[i] = result
+			r.callback = func(err error) {
+				if pool.activeJobs[key.SessionKey] != nil || job.cryptoConfigHandle.owner.numRefs != 2 {
+					t.Error("completion must remove the active job but retain its configuration during callbacks")
+				}
+				result <- err
+			}
+			job.addRequest(r)
+		}
+		removed.reset()
+	})
 	firstResult, removedResult := results[0], results[2]
-	removed.reset()
 	session := registerSession(t, pool, key)
-	if job.cryptoConfigHandle.owner.numRefs != 2 || pool.hasActiveSession(key.SessionKey) {
-		t.Fatal("job and unconfirmed session must own independent handles")
-	}
-	if err := pool.activateSession(key, session); err != nil {
-		t.Fatal(err)
-	}
-	pool.Runner.Call(func() { pool.onJobComplete(job, nil) })
+	pool.Runner.Call(func() {
+		if job.cryptoConfigHandle.owner.numRefs != 2 || pool.hasActiveSession(key.SessionKey) {
+			t.Error("job and unconfirmed session must own independent handles")
+		}
+		if err := pool.activateSession(key, session); err != nil {
+			t.Error(err)
+		}
+		pool.onJobComplete(job, nil)
+	})
 	if err := <-results[1]; err != nil {
 		t.Fatal(err)
 	}
@@ -376,21 +416,29 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	if first.callback != nil || second.callback != nil {
 		t.Fatal("retained completed callback")
 	}
-	session.call(func() { session.h3.OnHttp3GoAway(4) })
-	if session.CanOpenStream() || pool.hasActiveSession(key.SessionKey) {
+	var handle *SessionHandle
+	session.call(func() {
+		session.h3.OnHttp3GoAway(4)
+		if pool.hasActiveSession(key.SessionKey) {
+			t.Error("GOAWAY did not remove session aliases")
+		}
+		handle = first.ReleaseSessionHandle()
+	})
+	if session.CanOpenStream() {
 		t.Fatal("GOAWAY did not remove stream eligibility")
 	}
-	handle := first.ReleaseSessionHandle()
 	if handle == nil || handle.session != session || first.session != nil {
 		t.Fatal("live handle not transferred")
 	}
 	if err := handle.requestStreamAndWait(context.Background(), nil); err != base.ERR_CONNECTION_CLOSED {
 		t.Fatal("GOAWAY allowed a new stream", err)
 	}
-	second.reset()
-	if second.session != nil || !session.IsConnected() || len(pool.allSessions) != 1 {
-		t.Fatal("releasing handles disposed a going-away session")
-	}
+	session.call(func() {
+		second.reset()
+		if second.session != nil || session.conn.HandlesClosed() || len(pool.allSessions) != 1 {
+			t.Error("releasing handles disposed a going-away session")
+		}
+	})
 	_ = session.Close()
 	if len(pool.allSessions) != 0 || job.cryptoConfigHandle.owner.numRefs != 0 || pool.recentCryptoConfigMap.Size() != 1 {
 		t.Fatal("closed session retained its configuration")
@@ -400,8 +448,12 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 func TestSessionHandlesClosedBeforePostedCallbacks(t *testing.T) {
 	pool := testSessionPool(t)
 	session := activateTestSession(t, pool, testSessionAliasKey(443))
-	handle := session.createHandle()
-	pending := SessionRequest{session: session.createHandle()}
+	var handle *SessionHandle
+	var pending SessionRequest
+	session.call(func() {
+		handle = session.createHandle()
+		pending.session = session.createHandle()
+	})
 	called := false
 	onStreamClose(t, session, func() {
 		called = true
@@ -418,7 +470,8 @@ func TestSessionHandlesClosedBeforePostedCallbacks(t *testing.T) {
 func TestQUICDetachedHandle(t *testing.T) {
 	pool := testSessionPool(t)
 	session := registerSession(t, pool, testSessionAliasKey(443))
-	r := &SessionRequest{session: session.createHandle()}
+	r := &SessionRequest{}
+	session.call(func() { r.session = session.createHandle() })
 	_ = session.Close()
 	if r.ReleaseSessionHandle() != nil || r.session == nil {
 		t.Fatal("released detached handle")
@@ -689,9 +742,11 @@ func TestQUICJobCompletion(t *testing.T) {
 					t.Fatalf("first request: %+v", a)
 				}
 			}
-			if len(pool.allSessions) != 1 || active.cryptoConfigHandle.owner.numRefs != 1 {
-				t.Fatal("session must retain the only remaining crypto handle")
-			}
+			pool.Runner.Call(func() {
+				if len(pool.allSessions) != 1 || active.cryptoConfigHandle.owner.numRefs != 1 {
+					t.Error("session must retain the only remaining crypto handle")
+				}
+			})
 			pool.Close()
 			if active.IsConnected() {
 				t.Fatal("lost QUIC connection")

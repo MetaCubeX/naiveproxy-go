@@ -47,45 +47,28 @@ func (s *Session) yieldIO(io *sessionIO) {
 	}
 }
 
-// Slot changes within one synchronous packet burst are deferred until
-// the flusher yields. Socket writers and connection IDs own their timers.
-func (conn *quicConnection) alarmDeadlinesForWriter(writeBlocked bool) [alarmSlotCount]time.Time {
-	deadlines := conn.alarmDeadlines()
-	if writeBlocked {
-		// OnCanWrite handles overdue ACKs once the socket unblocks.
-		deadlines[sendSlot], deadlines[ackSlot] = time.Time{}, time.Time{}
-	}
-	return deadlines
-}
-
 // An alarm fires on its own selected turn, even when a socket completion
 // has already queued the next packet pump.
 func (s *Session) onAlarm() {
-	s.mu.Lock()
 	if s.err == nil {
-		if err := s.fireAlarms(time.Now(), s.writer, s.writer.buffer[:]); err != nil {
+		if err := s.alarms.fireAlarms(time.Now()); err != nil {
 			s.fail(err, s.silent)
 		}
 	}
-	s.mu.Unlock()
 	s.resumeIO()
 }
 
 func (s *Session) onRetireConnectionIDAlarm() {
-	s.mu.Lock()
 	if s.err == nil {
 		s.onPeerIssuedConnectionIDRetired()
 	}
-	s.mu.Unlock()
 	s.resumeIO()
 }
 
 func (s *Session) onPathValidationRetry() {
-	s.mu.Lock()
 	if s.err == nil {
 		s.migration.validator.onRetryTimeout(time.Now())
 	}
-	s.mu.Unlock()
 	s.resumeIO()
 }
 
@@ -102,18 +85,10 @@ func (s *Session) SetOnClosed(callback func()) {
 	s.onClosed = callback
 }
 
-func (s *Session) closeLocal(e *ConnectionError) error {
-	reader := s.requestClose(e)
-	if reader != nil {
-		_ = reader.socket.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-	}
-	<-s.done
-	return nil
-}
-
-func (s *Session) requestClose(e *ConnectionError) *chromiumPacketReader {
-	s.mu.Lock()
-	s.fail(e, false)
+// RequestClose never waits for the next packet pump or for the host to
+// close the socket. The close watchdog bounds blocked writes.
+func (s *Session) RequestClose(code uint32, reason string) {
+	s.fail(NewConnectionError(code, reason), false)
 	if s.cancel == nil && s.reader != nil {
 		// CreateSessionComplete failed or the attempt was abandoned before
 		// CryptoConnect installed its event loop. Close owns teardown here.
@@ -126,7 +101,6 @@ func (s *Session) requestClose(e *ConnectionError) *chromiumPacketReader {
 		} else {
 			_ = s.cryptoStream.Close()
 		}
-		s.mu.Unlock()
 		cleanup := func() {
 			reader.closeSocket()
 			reader.stopReading()
@@ -138,29 +112,11 @@ func (s *Session) requestClose(e *ConnectionError) *chromiumPacketReader {
 		} else {
 			go cleanup()
 		}
-		return nil
 	}
-	reader := s.reader
-	s.mu.Unlock()
-	return reader
 }
 
-// RequestClose never waits for this sequence's next packet pump or for
-// the host to close the socket. The close watchdog bounds blocked writes.
-func (s *Session) RequestClose(code uint32, reason string) {
-	s.requestClose(NewConnectionError(code, reason))
-}
-
-func (s *Session) CloseWithQuicError(code uint32, reason string) error {
-	return s.closeLocal(NewConnectionError(code, reason))
-}
-
-func (s *Session) Close() error {
-	return s.closeLocal(newConnectionCloseFrame(qNoError, 0, "Connection closed by application", 0))
-}
-
-// Call while holding mu on the network sequence. The initial pump cannot
-// run until CryptoConnect has returned, even if the first datagram is ready.
+// The initial pump cannot run until CryptoConnect has returned, even
+// if the first datagram is ready.
 func (s *Session) startIO(events *sessionIO) {
 	events.initial = s.reader
 	events.scheduled.Store(true)
@@ -171,9 +127,7 @@ func (s *Session) startIO(events *sessionIO) {
 }
 
 func (s *Session) cancelCryptoConnect(err error) {
-	s.mu.Lock()
 	s.fail(err, true)
-	s.mu.Unlock()
 }
 
 // The attempt can immediately activate the session and allocate streams.
@@ -186,9 +140,7 @@ func (s *Session) runConnectCallback() {
 	io.onConnect = nil
 	io.stopWatching()
 	io.stopWatching = nil
-	s.mu.Unlock()
 	done(nil)
-	s.mu.Lock()
 }
 
 // Run a synchronous read burst on the current stack. The next pending
@@ -202,11 +154,10 @@ func (s *Session) pumpIO() {
 	io.woken.Store(false)
 	completed := io.pending
 	io.pending = sessionCompletions{}
-	if !completed.readReady && !completed.writeReady && !completed.probeDialReady && !completed.probeWriteReady {
+	if !completed.readReady && !completed.writeReady && !completed.probeWriteReady {
 		completed = s.pollCompletions(io.initial, s.writer)
 	}
 	for {
-		s.mu.Lock()
 		completed.cancelErr = io.ctx.Err()
 		s.dispatchCompletions(io.initial, &completed)
 		now := time.Now()
@@ -214,17 +165,16 @@ func (s *Session) pumpIO() {
 			s.finishMigrationEvents(now)
 		}
 		if s.err == nil {
-			s.resumePacketWrites(now, !completed.writeReady)
+			s.resumePacketWrites(now, completed.writeReady)
 		}
 		if s.err != nil {
 			s.events.Store(nil)
-			s.closeSessionAndUnlock(now, io)
+			s.closeSession(now, io)
 			return
 		}
 		writer := s.writer
-		s.alarms.rescheduleUnderlyingAlarms(time.Now(), s.alarmDeadlinesForWriter(writer.isWriteBlocked()))
+		s.alarms.rescheduleUnderlyingAlarms(time.Now(), writer.isWriteBlocked())
 		continuing := s.flusher.continuing || !s.bufferedPackets.Empty()
-		s.mu.Unlock()
 
 		completed = s.pollCompletions(io.initial, writer)
 		if completed.readReady {
@@ -236,7 +186,7 @@ func (s *Session) pumpIO() {
 				continue
 			}
 		}
-		if completed.readReady || completed.writeReady || completed.probeDialReady || completed.probeWriteReady {
+		if completed.readReady || completed.writeReady || completed.probeWriteReady {
 			io.pending = completed
 			s.signal()
 		} else if continuing && !writer.isWriteBlocked() {
@@ -247,20 +197,20 @@ func (s *Session) pumpIO() {
 	}
 }
 
-func (s *Session) resumePacketWrites(now time.Time, writable bool) {
-	writer := s.writer
-	if writer.retryTimer.IsRunning() {
+func (s *Session) resumePacketWrites(now time.Time, writeDispatched bool) {
+	// OnWriteUnblocked already resumed the connection on a successful write.
+	if s.writer.retryTimer.IsRunning() {
 		s.pauseStreamWrites()
-	} else if writable {
-		if err := s.writeIfNotBlocked(writer, writer.buffer[:], now); err != nil {
+	} else if !writeDispatched {
+		if err := s.writeIfNotBlocked(now); err != nil {
 			s.fail(err, s.silent)
 		}
 	}
 }
 
 // Copy the active writer before CloseConnection clears connection state.
-// Finish all blocking socket operations after releasing the transport lock.
-func (s *Session) closeSessionAndUnlock(now time.Time, io *sessionIO) {
+// Finish blocking socket operations off the network sequence.
+func (s *Session) closeSession(now time.Time, io *sessionIO) {
 	// Failed attempts must not publish their result while the host can
 	// still send the Initial flight or hold the abandoned UDP socket.
 	done, err := io.onConnect, s.err
@@ -279,7 +229,6 @@ func (s *Session) closeSessionAndUnlock(now time.Time, io *sessionIO) {
 	reader, watchdog, migration := s.reader, s.closeWatchdog, s.migration
 	s.migration = nil
 	s.reader, s.closeWatchdog, s.cancel = nil, nil, nil
-	s.mu.Unlock()
 	if s.onClosed != nil {
 		s.onClosed()
 	}
@@ -298,16 +247,15 @@ func (s *Session) closeSessionAndUnlock(now time.Time, io *sessionIO) {
 }
 
 // A write completion can arrive alongside a read or a path probe.
-// The protocol loop dispatches callbacks under the session lock.
 type sessionCompletions struct {
-	incoming                        datagramRead
-	written                         datagramWrite
-	packetReader                    *chromiumPacketReader
-	probeDialed                     net.Conn
-	probeWritten                    datagramWrite
-	probeDialReady, probeWriteReady bool
-	cancelErr                       error
-	readReady, writeReady           bool
+	incoming     datagramRead
+	written      datagramWrite
+	packetReader *chromiumPacketReader
+
+	probeWritten          datagramWrite
+	probeWriteReady       bool
+	cancelErr             error
+	readReady, writeReady bool
 }
 
 func (s *Session) dispatchCompletions(reader *chromiumPacketReader, completed *sessionCompletions) {
@@ -324,9 +272,6 @@ func (s *Session) dispatchCompletions(reader *chromiumPacketReader, completed *s
 	}
 	if completed.writeReady {
 		s.writer.dispatchWriteComplete(s, completed.written)
-	}
-	if completed.probeDialReady {
-		s.finishStartProbing(completed.probeDialed, time.Now())
 	}
 	if completed.probeWriteReady {
 		s.migration.validator.onProbeWriteComplete(completed.probeWritten)
@@ -345,18 +290,13 @@ func (s *Session) pollCompletions(reader *chromiumPacketReader, writer *chromium
 		completed.writeReady = true
 	default:
 	}
-	var probeDial <-chan net.Conn
 	var probeWrite <-chan datagramWrite
 	now := time.Now()
 	if m := s.migration; m != nil {
-		probeDial = m.dialReady
 		if path := m.validator.path; path != nil {
 			probeWrite = path.writer.completed
 		}
 		select {
-		case completed.probeDialed = <-probeDial:
-			completed.probeDialReady = true
-			return completed
 		case completed.probeWritten = <-probeWrite:
 			completed.probeWriteReady = true
 			return completed
@@ -393,20 +333,16 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 func (s *Session) RemoteAddr() net.Addr  { return s.remote }
 
 func (s *Session) LocalAddr() net.Addr {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.localAddrMu.Lock()
+	defer s.localAddrMu.Unlock()
 	return s.local
 }
 
 func (s *Session) Err() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.err
 }
 
 func (s *Session) EarlyApplicationState() []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return bytes.Clone(s.cryptoStream.earlyState)
 }
 
@@ -423,8 +359,8 @@ func (s *Session) OpenStaticStream(streamType uint64) *Stream {
 	return stream
 }
 
-// ClientApplication receives the QuicSpdySession callbacks. These may
-// reenter the transport, so release the session lock before calling them.
+// ClientApplication receives the QuicSpdySession callbacks. Each can
+// synchronously reenter the transport on the same network sequence.
 type ClientApplication interface {
 	ResumeApplicationState(state []byte) bool
 	OnAlpsData(data []byte) string
@@ -440,12 +376,7 @@ func (s *Session) onAlpsData(data []byte) error {
 	if s.application == nil {
 		return nil
 	}
-	// An application already sending early data may hold its own lock
-	// while calling into the transport. Only the packet loop drives TLS.
-	app := s.application
-	s.mu.Unlock()
-	detail := app.OnAlpsData(data)
-	s.mu.Lock()
+	detail := s.application.OnAlpsData(data)
 	if s.err != nil {
 		return s.err
 	}
@@ -456,14 +387,10 @@ func (s *Session) onAlpsData(data []byte) error {
 }
 
 func (s *Session) EarlyDataAccepted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.cryptoStream.earlyAccepted
 }
 
 func (s *Session) SetApplicationState(data []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err == nil {
 		s.cryptoStream.SetServerApplicationStateForResumption(data)
 	}

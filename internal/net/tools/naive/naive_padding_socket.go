@@ -206,11 +206,8 @@ func (c *paddingSocket) writePaddingV1Drain() (int, error) {
 			}
 			remaining = minInt(remaining, size)
 		}
+		c.writeSize = remaining
 		rv, err := c.transportSocket.WriteAsync(c.writeBuf.Data()[:remaining], c.onWritePaddingV1Complete)
-		if err == netbase.ERR_IO_PENDING {
-			c.writeSize = remaining
-			return 0, err
-		}
 		rv, err = writeResult(remaining, rv, err)
 		if err != nil {
 			return rv, err

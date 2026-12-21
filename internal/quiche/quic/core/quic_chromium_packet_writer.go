@@ -77,6 +77,14 @@ func (w *chromiumPacketWriter) retryPacketAfterNoBuffers() {
 
 func (w *chromiumPacketWriter) isWriteBlocked() bool { return w.forceWriteBlocked || w.packet != nil }
 
+func (*chromiumPacketWriter) messageTooBigErrorCode() base.NetError {
+	return base.ERR_MSG_TOO_BIG
+}
+
+func (*chromiumPacketWriter) getMaxPacketSize() uint64 {
+	return maxOutgoingPacketSize
+}
+
 func (w *chromiumPacketWriter) maybeRetryAfterWriteError(err error, packet []byte) bool {
 	if base.MapSystemError(err) != base.ERR_NO_BUFFER_SPACE {
 		return false

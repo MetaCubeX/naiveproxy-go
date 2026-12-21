@@ -73,6 +73,38 @@ func TestCBBChildren(t *testing.T) {
 		t.Fatal("discard")
 	}
 }
+func TestCBBNestedLengthExpansion(t *testing.T) {
+	for _, n := range []int{0, 1, 124, 125, 126, 127, 128, 252, 253, 254, 255, 256, 65535, 65536} {
+		// The enclosing TLS vector must include both ASN.1 length fields
+		// after CBB_flush grows each header and moves the inner contents.
+		var b, vector, sequence, payload CBB
+		var pending, wire []byte
+		if !b.Init(1) || !b.AddU24LengthPrefixed(&vector) ||
+			!vector.AddASN1(&sequence, Sequence) || !sequence.AddASN1(&payload, OctetString) ||
+			!payload.Reserve(&pending, n+1) {
+			t.Fatalf("initializing %d bytes", n)
+		}
+		for i := range pending {
+			pending[i] = byte(i + 1)
+		}
+		if payload.Len() != 0 || !payload.DidWrite(n) || !b.Finish(&wire) {
+			t.Fatalf("finishing %d bytes", n)
+		}
+		var input, fields, seq, data CBS
+		input.Init(wire)
+		if !input.GetU24LengthPrefixed(&fields) || input.Len() != 0 ||
+			!fields.GetASN1(&seq, Sequence) || fields.Len() != 0 ||
+			!seq.GetASN1(&data, OctetString) || seq.Len() != 0 || data.Len() != n {
+			t.Fatalf("incorrect nested lengths for %d bytes", n)
+		}
+		for i, b := range data.Data() {
+			if b != byte(i+1) {
+				t.Fatalf("content shifted at %d of %d", i, n)
+			}
+		}
+	}
+}
+
 func TestLegacyCursor(t *testing.T) {
 	input := []byte{1, 2, 3}
 	var out *byte

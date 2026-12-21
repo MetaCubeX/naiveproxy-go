@@ -59,7 +59,8 @@ func (q *quicFramer) removeEncrypter(level encryptionLevel) {
 
 // A nil result without an error indicates authentication failure.
 // A successfully authenticated empty payload still goes to the frame parser.
-func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *packetHeader, decryptedBuffer []byte) ([]byte, error) {
+func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *packetHeader,
+	decryptedBuffer []byte, decryptedLevel *encryptionLevel) ([]byte, error) {
 	var keyPhaseParsed, keyPhase, attemptKeyUpdate bool
 	if header.form == googleQuicQ043Packet {
 		return nil, nil
@@ -106,6 +107,7 @@ func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *pa
 			q.detailedError = fmt.Sprintf("Decrypted a 0-RTT packet with a packet number %d which is higher than a 1-RTT packet number %d", header.packetNumber, q.currentKeyPhaseFirstReceivedPacketNumber)
 			return nil, q.raiseError(qInvalid0RTTPacketNumberOutOfOrder)
 		}
+		*decryptedLevel = level
 		q.potentialPeerKeyUpdateAttemptCount = 0
 		if attemptKeyUpdate {
 			if !q.doKeyUpdate() {

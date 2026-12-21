@@ -7,6 +7,7 @@ package naive
 import (
 	"sync"
 
+	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/hpack"
 )
 
@@ -28,9 +29,7 @@ func initializeNonindexCodes() {
 				i++
 			}
 		}
-		if i != len(nonindexCodes) {
-			panic("missing HPACK nonindex codes")
-		}
+		base.Check(i == len(nonindexCodes), "missing HPACK nonindex codes")
 	})
 }
 

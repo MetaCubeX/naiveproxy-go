@@ -110,6 +110,48 @@ func (c *ClientContext) ConnectWithHTTP11(ctx context.Context, conn net.Conn, se
 	return s, nil
 }
 
+func TestSSLClientSocketTransportBeforeBIO(t *testing.T) {
+	ctx := NewClientContext(NewNaiveConfigService(), nil)
+	transport, peer := net.Pipe()
+	defer transport.Close()
+	defer peer.Close()
+	s := newSSLClientSocket(ctx, transport, base.HostPortPair{Host: "bad\x00.test", Port: 443}, ctx.testSocketConfig(false))
+	if s.bio != nil || s.LocalAddr() != transport.LocalAddr() || s.RemoteAddr() != transport.RemoteAddr() {
+		t.Fatal("transport must be accessible before binding the BIO")
+	}
+	if _, err := s.init(context.Background(), clientSSLContext); err != base.ERR_UNEXPECTED || s.bio != nil {
+		t.Fatalf("Init with invalid SNI: err=%v bio=%v", err, s.bio)
+	}
+	if s.detach() != transport || s.detach() != nil {
+		t.Fatal("failed Init must release the original transport exactly once")
+	}
+}
+
+type lookupTransport struct {
+	net.Conn
+	peerAddress func() net.Addr
+}
+
+func (s lookupTransport) RemoteAddr() net.Addr { return s.peerAddress() }
+
+func TestSSLClientSocketBindsBIOAfterSessionLookup(t *testing.T) {
+	ctx := NewClientContext(NewNaiveConfigService(), nil)
+	var s *Conn
+	raw := &lookupTransport{peerAddress: func() net.Addr {
+		if s.bio != nil || ctx.cache.lookupsSinceFlush != 1 {
+			t.Fatal("peer IP must be obtained between cache lookups and before BIO setup")
+		}
+		return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+	}}
+	s = newSSLClientSocket(ctx, raw, base.HostPortPair{Host: "proxy.test", Port: 443}, ctx.testSocketConfig(false))
+	if _, err := s.init(context.Background(), clientSSLContext); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.cache.lookupsSinceFlush != 2 || s.bio == nil || s.bio.socket != raw || s.bio.owner != s {
+		t.Fatal("BIO must borrow the original transport after both cache lookups")
+	}
+}
+
 func TestSSLClientSocketInit(t *testing.T) {
 	ctx := NewClientContext(NewNaiveConfigService(), nil)
 	for _, name := range []string{"", "proxy\x00.test", strings.Repeat("a", 256)} {
@@ -172,6 +214,7 @@ func (c *ClientContext) tlsConfig(conn net.Conn, serverName string, port int, re
 
 func newSocket(t *testing.T, conn net.Conn) *Conn {
 	c := newSSLClientSocket(new(ClientContext), conn, base.HostPortPair{}, SocketConfig{})
+	c.bio = newSocketBIOAdapter(conn, c)
 	c.startTestRunner()
 	t.Cleanup(c.context.Runner.Close)
 	return c
@@ -525,7 +568,7 @@ func readRawTLSRecord(t *testing.T, raw net.Conn) []byte {
 func TestPostedPeekOrderReference(t *testing.T) {
 	referenceDir(t)
 	keys := generateCertificate(t, false)
-	cases := []string{"buffered_first", "ready_first", "pending_read", "pending_ready", "cancel_ready", "posted_first", "deferred_eof", "close_pending"}
+	cases := []string{"buffered_first", "ready_first", "pending_read", "pending_ready", "cancel_ready", "posted_first", "deferred_eof", "wrapped_eof", "close_pending"}
 	server := launchServer(t, keys, serverSetup{13, bssl.GroupX25519, "0x1301", "http/1.1", "coalesce", len(cases)})
 	for _, mode := range cases {
 		t.Run(mode, func(t *testing.T) {
@@ -569,6 +612,26 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			ready := make(chan error, 1)
 			callback := func(err error) { ready <- err }
 			syncRead := mode == "buffered_first" || mode == "ready_first"
+			if mode == "wrapped_eof" {
+				// The first SSL_read succeeds. The second has a partial header
+				// and waits, so only the plaintext prefix may be returned now.
+				raw.set(true, bytes.Join([][]byte{first, second[:3]}, nil))
+				if n, err := conn.ReadIfReady(buf[:], callback); n != 10 || err != nil || conn.pendingReadErr != nil {
+					t.Fatalf("received %d, %v, deferred %v", n, err, conn.pendingReadErr)
+				}
+				notify := waitSocketEvent(t, raw.waiting)
+				yield()
+				notify(&net.OpError{Op: "read", Net: "tcp", Err: io.ErrUnexpectedEOF})
+				yield()
+				if n, err := conn.Read(buf[:]); n != 0 || err != io.EOF || len(ready) != 0 {
+					t.Errorf("wrapped transport close: %d %v, callbacks %d", n, err, len(ready))
+				}
+				if err := conn.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				_ = readTLSRecord(t, raw)
+				return
+			}
 			if mode == "deferred_eof" {
 				yield()
 				if err := conn.CloseWrite(); err != nil {
@@ -737,18 +800,18 @@ func TestObserveIdleTransportReference(t *testing.T) {
 			first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
 			if mode == "before_peek" {
 				raw.set(true, nil)
-				conn.ObserveIdleTransport()
+				conn.context.Runner.Call(conn.ObserveIdleTransport)
 				if len(raw.waiting) != 0 {
 					t.Fatal("idle probe raced the posted DoPeek task")
 				}
-				conn.postHandshakePeek()
+				conn.context.Runner.Call(conn.postHandshakePeek)
 				notify := waitSocketEvent(t, raw.waiting)
 				raw.set(true, first)
 				notify(nil)
 			} else {
 				raw.set(true, first)
-				conn.postHandshakePeek()
-				conn.ObserveIdleTransport()
+				conn.context.Runner.Call(conn.postHandshakePeek)
+				conn.context.Runner.Call(conn.ObserveIdleTransport)
 			}
 			notify := waitSocketEvent(t, raw.waiting)
 			if !conn.IsConnectedAndIdle() || !conn.peekComplete || conn.WasEverUsed() {
@@ -986,6 +1049,19 @@ func TestNaiveConfigServiceReturnsCopy(t *testing.T) {
 	other := svc.getSSLContextConfig()
 	if other.supportedNamedGroups[0].groupID == 0 || bytes.Equal(other.trustAnchorIDs, cfg.trustAnchorIDs) {
 		t.Fatal("connection mutated the service config")
+	}
+}
+
+func TestProxyEarlyDataOverridesContext(t *testing.T) {
+	client := NewClientContext(NewNaiveConfigService(), nil)
+	socket := newSSLClientSocket(client, nil, base.HostPortPair{Host: "proxy.test", Port: 443}, client.testSocketConfig(false))
+	defaults := newSSLContext(false)
+	defaults.EnableEarlyData = true
+	if _, err := socket.init(context.Background(), defaults); err != nil {
+		t.Fatal(err)
+	}
+	if socket.tls.EnableEarlyData || !socket.tls.EnableFalseStart || !defaults.EnableEarlyData {
+		t.Fatal("proxy SSLConfig must disable TCP early data per socket and preserve False Start")
 	}
 }
 

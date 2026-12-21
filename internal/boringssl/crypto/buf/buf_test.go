@@ -36,3 +36,25 @@ func TestReserveAndAppend(t *testing.T) {
 		}
 	}
 }
+
+// BUF_MEM_reserve calls OPENSSL_realloc on data. The caller may already
+// have written part of a record in spare space before advancing length.
+func TestReservePreservesPendingBytes(t *testing.T) {
+	var buf []byte
+	if !Append(&buf, []byte{1, 2}) || !Reserve(&buf, 5) {
+		t.Fatal("initial allocation")
+	}
+	oldCap := cap(buf)
+	pending := buf[len(buf):oldCap]
+	for i := range pending {
+		pending[i] = byte(3 + i)
+	}
+	if !Reserve(&buf, oldCap+1) || len(buf) != 2 ||
+		!bytes.Equal(buf[len(buf):oldCap], pending) {
+		t.Fatal("reallocation lost bytes in the reserved region")
+	}
+	buf = buf[:oldCap]
+	if !Append(&buf, []byte{9}) || !bytes.Equal(buf, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+		t.Fatalf("commit followed by append yielded %x", buf)
+	}
+}

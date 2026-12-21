@@ -28,7 +28,7 @@ func (c writeHookConn) Write(packet []byte) (int, error) { return c.write(packet
 func TestBlockedPacketWriterYieldsToTimer(t *testing.T) {
 	s := activeTestSession(t)
 	runner := newRunningSessionPool(t).Runner
-	s.alarms = newAlarmMultiplexer(quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
+	s.alarms = newAlarmMultiplexer(&s.quicConnection, quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
 	// Neither end of the pipe supplies data or drains the writer.
 	pipe := s.reader.socket
 	defer pipe.Close()
@@ -181,15 +181,15 @@ func TestPacketWriterNoBuffers(t *testing.T) {
 
 func TestPacketWriterAlarms(t *testing.T) {
 	s := activeTestSession(t)
-	now := s.start
+	now := s.stats.start
 	retry := now.Add(100 * time.Millisecond)
-	s.sendAlarm = now
-	s.received.receivedPacketManagers[applicationData].ackTimeout = now
+	s.alarms.deadlines[sendSlot] = now
+	s.uberReceivedPacketManager.receivedPacketManagers[applicationData].ackTimeout = now
 	if got := s.nextAlarm(retry); got != retry {
 		t.Fatal("write-only alarm during backoff", got)
 	}
-	s.retransmissionAlarm = now.Add(50 * time.Millisecond)
-	if got := s.nextAlarm(retry); got != s.retransmissionAlarm {
+	s.alarms.deadlines[retransmissionSlot] = now.Add(50 * time.Millisecond)
+	if got := s.nextAlarm(retry); got != s.alarms.deadlines[retransmissionSlot] {
 		t.Fatal("PTO masked during backoff", got)
 	}
 	if got := s.nextAlarm(time.Time{}); got != now {
@@ -289,9 +289,7 @@ func TestPacketWriterClose(t *testing.T) {
 		close(proceed)
 		t.Fatal("missing scheduled write")
 	}
-	s.mu.Lock()
-	s.fail(newConnectionCloseFrame(qNoError, 0, "local shutdown", 0), false)
-	s.mu.Unlock()
+	s.onTestSequence(func() { s.fail(newConnectionCloseFrame(qNoError, 0, "local shutdown", 0), false) })
 	close(proceed)
 	select {
 	case <-s.Done():
@@ -321,13 +319,13 @@ func TestMigrationWriteUnblocked(t *testing.T) {
 			if err := w.onWriteComplete(<-w.completed); err != nil {
 				t.Fatal(err)
 			}
-			now := s.start.Add(time.Millisecond)
+			now := s.stats.start.Add(time.Millisecond)
 			want := uint64(fPing)
 			switch mode {
 			case "ack":
-				ack := &s.received.receivedPacketManagers[applicationData]
+				ack := &s.uberReceivedPacketManager.receivedPacketManagers[applicationData]
 				ack.recordPacketReceived(&packetHeader{packetNumber: 8}, now)
-				ack.ackTimeout, s.ackAlarm = now, now
+				ack.ackTimeout, s.alarms.deadlines[ackSlot] = now, now
 				want = fAck
 			case "stream":
 				if err := s.createStream(0).WriteOrBufferData([]byte("pending"), false); err != nil {
@@ -441,25 +439,24 @@ func TestPacketWriterPendingCompletion(t *testing.T) {
 			case "read":
 				b.Close()
 			case "timeout":
-				s.mu.Lock()
-				s.setNetworkTimeouts(s.config().maxTimeBeforeCryptoHandshake, 10*time.Millisecond)
-				s.signal()
-				s.mu.Unlock()
+				s.onTestSequence(func() {
+					s.setNetworkTimeouts(s.config().maxTimeBeforeCryptoHandshake, 10*time.Millisecond)
+					s.signal()
+				})
 			case "cancel":
 				cancel()
 			case "watchdog":
 				// Force the watchdog to win while the event loop cannot yet
 				// tear down the connection. Its Close releases the blocked Write.
-				s.mu.Lock()
-				s.fail(net.ErrClosed, true)
-				s.closeWatchdog.Reset(0)
+				s.onTestSequence(func() {
+					s.fail(net.ErrClosed, true)
+					s.closeWatchdog.Reset(0)
+				})
 				select {
 				case <-wire.unblock:
 				case <-time.After(time.Second):
-					s.mu.Unlock()
 					t.Fatal("watchdog did not unblock the socket")
 				}
-				s.mu.Unlock()
 			}
 			select {
 			case <-s.Done():
@@ -533,7 +530,7 @@ func TestChromiumWriteErrorMuslCloseReason(t *testing.T) {
 		{net.ErrClosed, "Write failed with error: -3 (No error information)", true},
 	} {
 		s := activeTestSession(t)
-		s.received.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: 17}, s.start)
+		s.uberReceivedPacketManager.receivedPacketManagers[applicationData].recordPacketReceived(&packetHeader{packetNumber: 17}, s.stats.start)
 		s.onWriteError(tc.err)
 		var ce *ConnectionError
 		if !errors.As(s.err, &ce) || !errors.Is(ce, tc.err) || ce.Reason != tc.reason || s.silent != tc.silent {
@@ -543,7 +540,7 @@ func TestChromiumWriteErrorMuslCloseReason(t *testing.T) {
 		if s.silent {
 			continue
 		}
-		packets := s.sendConnectionClosePacket(ce, make([]byte, maxOutgoingPacketSize), s.start)
+		packets := s.sendConnectionClosePacket(ce, make([]byte, maxOutgoingPacketSize), s.stats.start)
 		if len(packets) != 1 {
 			t.Fatal("close datagrams", len(packets))
 		}

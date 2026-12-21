@@ -123,14 +123,14 @@ func newSerializedPacket(number uint64, packetNumberLength uint8, encrypted []by
 }
 
 // Coalescing calls CopySerializedPacket with copy_buffer=false. Preserve
-// the Initial header and frame values, including a private ACK snapshot,
+// the Initial packet number, its width and a private copy of the frames,
 // while retaining the encrypted slice only for its length.
 func copySerializedPacket(packet *packetBuilder) *packetBuilder {
 	c := *packet
-	c.frames = make([]quicFrame, 0, len(packet.retransmittableFrames))
-	for _, frame := range packet.frames {
+	c.queuedFrames = make([]quicFrame, 0, len(packet.retransmittableFrames))
+	for _, frame := range packet.queuedFrames {
 		if isRetransmittableFrame(frame.typ) {
-			c.frames = append(c.frames, copyQuicFrame(frame))
+			c.queuedFrames = append(c.queuedFrames, copyQuicFrame(frame))
 		}
 	}
 	c.retransmittableFrames = append([]frameRecord(nil), packet.retransmittableFrames...)

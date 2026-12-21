@@ -13,7 +13,7 @@ func (conn *quicConnection) onStreamReset(id uint32, code resetErrorCode) {
 	if code == rStreamNoError {
 		return
 	}
-	if conn.creator.hasPendingStreamFramesOfStream(id) {
+	if conn.packetCreator.hasPendingStreamFramesOfStream(id) {
 		// An active packet always belongs to an outer flusher. Serialize it
 		// before the stream releases the ranges referenced by the packet.
 		flusher := conn.scopedPacketFlusher(nil, time.Now())
@@ -27,33 +27,69 @@ func (conn *quicConnection) sendCryptoData(flusher *scopedPacketFlusher, level e
 	if writeLength == 0 {
 		return 0, 0
 	}
+	if flusher.packetAtLevel(level) == nil {
+		return 0, 0
+	}
 	substream := &conn.visitor.cryptoStream.substreams[getPacketNumberSpace(level)]
-	return flusher.current.consumeCryptoData(flusher, substream, writeLength, offset)
+	return conn.packetCreator.consumeCryptoData(flusher, substream, writeLength, offset)
 }
 
-func (conn *quicConnection) sendStreamData(p *packetBuilder, id uint32, writeLength, offset uint64, fin bool, fast *bool) (uint64, bool) {
+func (conn *quicConnection) sendStreamData(id uint32, writeLength, offset uint64, fin bool, fast *bool) (uint64, bool) {
 	if !fin && writeLength == 0 {
 		return 0, false
 	}
-	return p.consumeData(id, writeLength, offset, fin, fast)
+	return conn.packetCreator.consumeData(id, writeLength, offset, fin, fast)
 }
 
-func (conn *quicConnection) sendControlFrame(p *packetBuilder, frame quicFrame) bool {
+// The sequence may stage complete datagrams only while the writer owns
+// a free batch slot. Keep the last slot for the outer packet flusher.
+func (conn *quicConnection) startNextPacket(level encryptionLevel, now time.Time) bool {
+	c := &conn.coalescedPacket
+	w := conn.flusher.batchWriter
+	if c.length == 0 || conn.fillCoalescedPacket || w == nil || w.isWriteBlocked() || !w.canBatchPacket() {
+		return false
+	}
+	p := &conn.packetCreator.packet
+	if c.direct != nil {
+		w.appendPacket(c.direct)
+		c.direct, c.length, c.limit = nil, 0, uint16(conn.maxPacketLength())
+	} else {
+		// An Initial is padded only when its entire datagram is known.
+		// Copy the finished datagram before reusing the writer's buffer.
+		buffer := c.buffer
+		wire, err := conn.flushCoalescedPacket()
+		c.buffer, c.limit = buffer, uint16(conn.maxPacketLength())
+		if err != nil {
+			p.err = err
+			return false
+		}
+		if len(wire) == 0 {
+			return false
+		}
+		w.appendPacket(wire)
+	}
+	*p = conn.packetCreator.startPacket(level, conn.packetCreator.packetNumberLength, int(c.limit))
+	p.delegate, p.now = conn, now
+	return true
+}
+
+func (conn *quicConnection) sendControlFrame(frame quicFrame) bool {
+	p := &conn.packetCreator.packet
 	level := p.encryptionLevel
 	if (level == initial || level == handshake) && frame.typ != fPing {
 		return false
 	}
-	if !p.consumeRetransmittableControlFrame(frame) {
+	if !conn.packetCreator.consumeRetransmittableControlFrame(frame) {
 		return false
 	}
 	if frame.typ == fPing {
 		if err := p.flushCurrentPacket(conn, p.now); err != nil {
 			p.err = err
 		}
-		conn.sent.stats.pingFramesSent++
+		conn.stats.pingFramesSent++
 	}
 	if frame.typ == fDataBlocked || frame.typ == fStreamDataBlocked {
-		conn.sent.stats.blockedFramesSent++
+		conn.stats.blockedFramesSent++
 	}
 	return true
 }
@@ -62,14 +98,14 @@ func (conn *quicConnection) sendPathResponse(dataBuffer []byte) bool {
 	if conn.framer.encrypter[application] == nil {
 		return false
 	}
-	if m := conn.visitor.migration; m != nil && m.receiving != nil && m.receiving != conn.visitor.reader {
-		path := m.validator.path
-		if path != nil && m.receiving != path.reader {
-			path = nil
+	if !conn.isDefaultPath() {
+		var path *pathValidationContext
+		if conn.isAlternativePath() {
+			path = conn.visitor.migration.validator.path
 		}
 		return conn.writePathProbe(path, fPathResponse, dataBuffer, conn.lastReceivedPacketInfo.now)
 	}
-	if !conn.creator.flusherAttached {
+	if !conn.packetCreator.flusherAttached {
 		return false
 	}
 	// On the default path, queue the response in the packet being
@@ -83,18 +119,18 @@ func (conn *quicConnection) sendPathResponse(dataBuffer []byte) bool {
 func (conn *quicConnection) sendConnectivityProbingPacket(dst []byte, now time.Time) ([]byte, error) {
 	conn.probePending = false
 	var challenge [8]byte
-	if err := conn.creator.random.randBytes(challenge[:]); err != nil {
+	if err := conn.packetCreator.random.randBytes(challenge[:]); err != nil {
 		return nil, err
 	}
 
 	if len(dst) < conn.maxPacketLength() {
 		return nil, newConnectionCloseFrame(qFailedToSerializePacket, 0, "Insufficient datagram capacity", 0)
 	}
-	packet, ok := conn.creator.serializePathChallengeConnectivityProbingPacket(dst[:conn.maxPacketLength()], challenge[:])
+	packet, ok := conn.packetCreator.serializePathChallengeConnectivityProbingPacket(dst[:conn.maxPacketLength()], challenge[:])
 	if !ok {
 		return nil, newConnectionCloseFrame(qFailedToSerializePacket, 0, "Failed to encrypt connectivity probe", 0)
 	}
-	conn.sent.onPacketSent(&packet, now, false, true)
+	conn.sentPacketManager.onPacketSent(&packet, now, false, true)
 	return packet.encryptedBuffer, nil
 }
 
@@ -117,7 +153,7 @@ func (conn *quicConnection) onCanWrite(dst []byte, now time.Time) ([]byte, error
 		flusher.clear()
 		return conn.sendConnectivityProbingPacket(dst, now)
 	}
-	ackTimeout := conn.received.getEarliestAckTimeout()
+	ackTimeout := conn.uberReceivedPacketManager.getEarliestAckTimeout()
 	if expired(ackTimeout, now) {
 		conn.sendAllPendingAcks(&flusher)
 	}
@@ -125,18 +161,19 @@ func (conn *quicConnection) onCanWrite(dst []byte, now time.Time) ([]byte, error
 		conn.visitor.pauseStreamWrites()
 		return flusher.flush()
 	}
+	conn.flusher.batchWriter = flusher.writer
 	conn.visitor.onCanWrite(&flusher)
 	// The rest of a synchronous stream write has not re-entered
 	// QUICHE's blocked stream list.
 	if !conn.flusher.continuing && len(conn.flusher.direct) == 0 &&
-		conn.visitor.willingAndAbleToWrite() && conn.sendAlarm.IsZero() && conn.canWrite(hasRetransmittableData, now) {
-		conn.sendAlarm = now
+		conn.visitor.willingAndAbleToWrite() && !conn.sendAlarm().isSet() && conn.canWrite(hasRetransmittableData, now) {
+		conn.sendAlarm().set(now)
 	}
 	return flusher.flush()
 }
 
 func (conn *quicConnection) hasQueuedData() bool {
-	return conn.creator.hasPendingFrames() || !conn.bufferedPackets.Empty()
+	return conn.packetCreator.hasPendingFrames() || !conn.bufferedPackets.Empty()
 }
 
 // Take one datagram from the front of buffered_packets_ per submission.
@@ -149,17 +186,24 @@ func (conn *quicConnection) writeQueuedPackets() []byte {
 	return wire
 }
 
-// QuicConnection::OnSendAlarm and WriteIfNotBlocked. The Go session
-// lends the connection its UDP writer and reusable datagram buffer.
-func (conn *quicConnection) writeIfNotBlocked(writer *chromiumPacketWriter, dst []byte, now time.Time) error {
+func (conn *quicConnection) writeIfNotBlocked(now time.Time) error {
 	if conn.framer.isProcessingPacket {
 		return nil
 	}
 	if conn.isMissingDestinationConnectionID() {
 		return nil
 	}
+	writer := conn.writer
 	for writer != nil && !writer.isWriteBlocked() {
-		wire, err := conn.onCanWrite(dst, now)
+		// ProcessUdpPacket may already own a flusher. In that case its
+		// final packet and any staged stream packets are one submission.
+		if conn.packetCreator.flusherAttached && (conn.hasQueuedPackets() || conn.probePending) {
+			return nil
+		}
+		wire, err := conn.onCanWrite(writer.buffer[:], now)
+		if conn.packetCreator.flusherAttached {
+			return err
+		}
 		// ConsumeData continues synchronously until the socket, pacing
 		// or congestion control blocks the next datagram.
 		if !writer.submitPacket(wire, err == nil && conn.flusher.continuing) {
@@ -171,7 +215,7 @@ func (conn *quicConnection) writeIfNotBlocked(writer *chromiumPacketWriter, dst 
 }
 
 func (conn *quicConnection) isMissingDestinationConnectionID() bool {
-	return conn.peerIssuedCIDManager.limit != 0 && conn.creator.serverID.isEmpty()
+	return conn.peerIssuedCIDManager.activeConnectionIDLimit != 0 && conn.packetCreator.serverConnectionID.isEmpty()
 }
 
 func (conn *quicConnection) shouldGeneratePacket(retransmittable bool, now time.Time) bool {
@@ -199,7 +243,7 @@ func (conn *quicConnection) canWrite(retransmittable bool, now time.Time) bool {
 	if conn.fillCoalescedPacket {
 		return conn.coalescedPacket.hasSoftMaxPacketLength()
 	}
-	if conn.sent.pendingTimerTransmissionCount > 0 {
+	if conn.sentPacketManager.pendingTimerTransmissionCount > 0 {
 		return true
 	}
 	// Flushing a previous datagram does not block filling the current one.
@@ -209,16 +253,16 @@ func (conn *quicConnection) canWrite(retransmittable bool, now time.Time) bool {
 	if !retransmittable {
 		return true
 	}
-	if !conn.sendAlarm.IsZero() {
+	if conn.sendAlarm().isSet() {
 		return false
 	}
-	delay := conn.sent.timeUntilSend(now)
+	delay := conn.sentPacketManager.timeUntilSend(now)
 	if delay == infiniteDuration {
-		conn.sendAlarm = time.Time{}
+		conn.sendAlarm().cancel()
 		return false
 	}
 	if delay != 0 {
-		updateAlarm(&conn.sendAlarm, now.Add(delay), alarmGranularity)
+		conn.sendAlarm().update(now.Add(delay), alarmGranularity)
 		return false
 	}
 	return true
@@ -229,8 +273,8 @@ func (conn *quicConnection) maybeBundleCryptoDataWithAcks(flusher *scopedPacketF
 		return
 	}
 	space := handshakeData
-	ackTimeout := conn.received.getAckTimeout(space)
-	if ackTimeout.IsZero() || (ackTimeout.After(flusher.now) && ackTimeout.After(conn.received.getEarliestAckTimeout())) {
+	ackTimeout := conn.uberReceivedPacketManager.getAckTimeout(space)
+	if ackTimeout.IsZero() || (ackTimeout.After(flusher.now) && ackTimeout.After(conn.uberReceivedPacketManager.getEarliestAckTimeout())) {
 		return
 	}
 	if flusher.coalesced.length > 0 {
@@ -239,25 +283,29 @@ func (conn *quicConnection) maybeBundleCryptoDataWithAcks(flusher *scopedPacketF
 	if !conn.framer.hasAnEncrypterForSpace(space) {
 		return
 	}
-	conn.sent.retransmitDataOfSpaceIfAny(space, flusher.now)
+	conn.sentPacketManager.retransmitDataOfSpaceIfAny(space, flusher.now)
 }
 
-func (conn *quicConnection) onAckAlarm(writer *chromiumPacketWriter, dst []byte, now time.Time) error {
-	flusher := conn.scopedPacketFlusher(dst, now)
+func (conn *quicConnection) onAckAlarm(now time.Time) error {
+	if conn.writer == nil || conn.writer.isWriteBlocked() {
+		// OnCanWrite checks the ACK timeout again when the socket unblocks.
+		return nil
+	}
+	flusher := conn.scopedPacketFlusher(nil, now)
 	conn.sendAllPendingAcks(&flusher)
-	return flusher.submit(writer)
+	return flusher.submit()
 }
 
 func (conn *quicConnection) sendAllPendingAcks(flusher *scopedPacketFlusher) {
-	conn.ackAlarm = time.Time{}
+	conn.ackAlarm().cancel()
 	conn.maybeBundleCryptoDataWithAcks(flusher)
 	conn.visitor.maybeBundleOpportunistically()
-	earliestAckTimeout := conn.received.getEarliestAckTimeout()
+	earliestAckTimeout := conn.uberReceivedPacketManager.getEarliestAckTimeout()
 	if earliestAckTimeout.IsZero() {
 		return
 	}
 	for space := initialData; space <= applicationData; space++ {
-		ackTimeout := conn.received.getAckTimeout(space)
+		ackTimeout := conn.uberReceivedPacketManager.getAckTimeout(space)
 		if ackTimeout.IsZero() {
 			continue
 		}
@@ -269,8 +317,7 @@ func (conn *quicConnection) sendAllPendingAcks(flusher *scopedPacketFlusher) {
 		}
 		level := getEncryptionLevelToSendAckOfSpace(space)
 		scope := conn.scopedEncryptionLevelContext(level)
-		p := flusher.packetAtLevel(level)
-		if p == nil || !p.flushAckFrame(conn.received.getUpdatedAckFrame(space, flusher.now)) {
+		if flusher.packetAtLevel(level) == nil || !conn.packetCreator.flushAckFrame(conn.uberReceivedPacketManager.getUpdatedAckFrame(space, flusher.now)) {
 			scope.restore()
 			break
 		}
@@ -280,8 +327,8 @@ func (conn *quicConnection) sendAllPendingAcks(flusher *scopedPacketFlusher) {
 	if conn.err != nil {
 		return
 	}
-	if timeout := conn.received.getEarliestAckTimeout(); !timeout.IsZero() {
-		updateAlarm(&conn.ackAlarm, timeout, alarmGranularity)
+	if timeout := conn.uberReceivedPacketManager.getEarliestAckTimeout(); !timeout.IsZero() {
+		conn.ackAlarm().update(timeout, alarmGranularity)
 	}
 	if conn.encryptionLevel != application || !conn.shouldBundleRetransmittableFrameWithAck() {
 		return
@@ -301,37 +348,37 @@ func (conn *quicConnection) shouldBundleRetransmittableFrameWithAck() bool {
 	return conn.consecutiveNonRetransmittable >= maxConsecutiveNonRetransmittablePackets
 }
 
-func (conn *quicConnection) maybeBundleOpportunistically(p *packetBuilder, typ transmissionType, now time.Time) {
-	if typ == notRetransmission {
-		conn.visitor.maybeBundleOpportunistically()
-	}
-	conn.maybeBundleAck(p, now)
-}
-
 func (conn *quicConnection) getUpdatedAckFrame(now time.Time) quicFrame {
-	return conn.received.getUpdatedAckFrame(getPacketNumberSpace(conn.encryptionLevel), now)
+	return conn.uberReceivedPacketManager.getUpdatedAckFrame(getPacketNumberSpace(conn.encryptionLevel), now)
 }
 
 func (conn *quicConnection) resetAckStates() {
-	conn.ackAlarm = time.Time{}
-	conn.received.resetAckStates(conn.encryptionLevel)
+	conn.ackAlarm().cancel()
+	conn.uberReceivedPacketManager.resetAckStates(conn.encryptionLevel)
 }
 
-func (conn *quicConnection) maybeBundleAck(p *packetBuilder, now time.Time) {
-	if p.framer == nil || conn.encryptionLevel == earlyData || p.hasAck || !conn.canWrite(noRetransmittableData, now) {
+func (conn *quicConnection) maybeBundleOpportunistically(transmissionType transmissionType, now time.Time) {
+	p := &conn.packetCreator.packet
+	if transmissionType == notRetransmission {
+		conn.visitor.maybeBundleOpportunistically()
+	}
+	if p.creator == nil || conn.encryptionLevel == earlyData || p.hasAck || !conn.canWrite(noRetransmittableData, now) {
 		return
 	}
 	space := getPacketNumberSpace(conn.encryptionLevel)
-	if conn.received.getAckTimeout(space).IsZero() {
+	hasPendingAck := !conn.uberReceivedPacketManager.getAckTimeout(space).IsZero()
+	if !hasPendingAck {
 		return
 	}
-	m := &conn.received.receivedPacketManagers[space]
-	saved, alarm := *m, conn.ackAlarm
+	m := &conn.uberReceivedPacketManager.receivedPacketManagers[space]
+	saved, alarm := *m, conn.ackAlarm().deadline()
 	conn.resetAckStates()
-	if !p.flushAckFrame(conn.getUpdatedAckFrame(now)) {
+	updatedAckFrame := conn.getUpdatedAckFrame(now)
+	if !conn.packetCreator.flushAckFrame(updatedAckFrame) {
 		// A full packet can consume the last write opportunity while the
 		// previous datagram is still in flight. Leave this ACK pending.
-		*m, conn.ackAlarm = saved, alarm
+		*m = saved
+		conn.ackAlarm().update(alarm, 0)
 	}
 }
 
@@ -343,7 +390,7 @@ func (conn *quicConnection) checkIfApplicationLimited() {
 	if !applicationLimited {
 		return
 	}
-	conn.sent.onApplicationLimited()
+	conn.sentPacketManager.onApplicationLimited()
 }
 
 func (conn *quicConnection) shouldDiscardPacket(level encryptionLevel) bool {
@@ -377,19 +424,6 @@ func (conn *quicConnection) getSerializedPacketFate(level encryptionLevel) seria
 	return sendToWriter
 }
 
-func (conn *quicConnection) serializePacket(p packetBuilder, now time.Time) error {
-	p.header.destinationConnectionID = conn.creator.serverID
-	p.packetNumber = conn.creator.assignPacketNumber(&p.header)
-	p.fate = conn.getSerializedPacketFate(p.encryptionLevel)
-	if !p.serializePacket(conn.coalescedPacket.getPacketBuffer(p.limit), true) {
-		if p.err != nil {
-			return p.err
-		}
-		return newConnectionCloseFrame(qFailedToSerializePacket, 0, "Failed to serialize packet", 0)
-	}
-	return conn.creator.onSerializedPacket(conn, &p, now)
-}
-
 func (conn *quicConnection) onSerializedPacket(p *packetBuilder, now time.Time) error {
 	packet := &p.serializedPacket
 	if packet.encryptedBuffer == nil {
@@ -407,20 +441,31 @@ func (conn *quicConnection) onSerializedPacket(p *packetBuilder, now time.Time) 
 func (conn *quicConnection) writePacket(p *packetBuilder, now time.Time) error {
 	c := &conn.coalescedPacket
 	packet := &p.serializedPacket
-	if largest := conn.sent.unacked.largestSent; largest != noPacketNumber && packet.packetNumber < largest {
+	if largest := conn.sentPacketManager.unackedPackets.largestSentPacket; largest != noPacketNumber && packet.packetNumber < largest {
 		return newConnectionCloseFrame(qInternalError, 0, "Packet written out of order.", 0)
 	}
 	fate := packet.fate
-	termination := isTerminationPacket(packet)
+	isTermination := isTerminationPacket(packet)
 	packetNumber := packet.packetNumber
 	encryptedLength := uint64(len(packet.encryptedBuffer))
 	switch fate {
 	case discardPacket:
-		conn.sent.stats.packetsDiscarded++
+		conn.stats.packetsDiscarded++
 		return nil
 	case coalescePacket:
-		if err := conn.coalesceSerializedPacket(p); err != nil {
-			return err
+		if !c.maybeCoalescePacket(p, uint16(conn.maxPacketLength())) {
+			// A soft length limit may have been lifted for an empty packet.
+			// Flush the previous datagram before retrying the actual length.
+			flushed, err := conn.flushCoalescedPacket()
+			if err != nil {
+				return err
+			}
+			if len(flushed) > 0 {
+				conn.bufferedPackets.PushBack(flushed)
+			}
+			// v154 sets only WriteResult.error_code if the retry fails.
+			// Its status stays WRITE_STATUS_OK and accounting continues.
+			_ = c.maybeCoalescePacket(p, uint16(conn.maxPacketLength()))
 		}
 	case bufferPacket:
 		conn.bufferSerializedPacket(packet)
@@ -429,7 +474,7 @@ func (conn *quicConnection) writePacket(p *packetBuilder, now time.Time) error {
 		c.direct = packet.encryptedBuffer
 		c.length = uint16(len(c.direct))
 	}
-	if isRetransmittable(packet) && !termination {
+	if isRetransmittable(packet) && !isTermination {
 		if !conn.blackholeDetector.isDetectionInProgress() {
 			conn.blackholeDetector.restartDetection(conn.getPathDegradingDeadline(now), conn.getNetworkBlackholeDeadline(now), conn.getPathMTUReductionDeadline(now))
 		}
@@ -437,7 +482,7 @@ func (conn *quicConnection) writePacket(p *packetBuilder, now time.Time) error {
 	}
 	// OnPacketSent sees the actual protected length before padding the
 	// coalesced Initial. A truncated ACK may use less than its reservation.
-	inFlight := conn.sent.onPacketSent(packet, now, isRetransmittable(packet), true)
+	inFlight := conn.sentPacketManager.onPacketSent(packet, now, isRetransmittable(packet), true)
 
 	if packet.encryptionLevel == handshake {
 		conn.handshakePacketSent = true
@@ -446,41 +491,33 @@ func (conn *quicConnection) writePacket(p *packetBuilder, now time.Time) error {
 		if conn.lowestPacketSentInCurrentKeyPhase == noPacketNumber {
 			conn.lowestPacketSentInCurrentKeyPhase = packetNumber
 		}
-		if !termination {
+		if !isTermination {
 			if err := conn.maybeHandleAEADConfidentialityLimits(packet); err != nil {
 				return err
 			}
 		}
 	}
-	if inFlight || conn.retransmissionAlarm.IsZero() {
+	if inFlight || !conn.retransmissionAlarm().isSet() {
 		conn.setRetransmissionAlarm(now)
 	}
 	conn.setPingAlarm(now)
 	conn.retirePeerIssuedConnectionIDsNoLongerOnPath()
-	conn.creator.updatePacketNumberLength(conn.sent.leastPacketAwaitedByPeer(conn.encryptionLevel), conn.sent.estimateMaxPacketsInFlight(conn.maxPacketLength()))
+	conn.packetCreator.updatePacketNumberLength(
+		conn.sentPacketManager.leastPacketAwaitedByPeer(conn.encryptionLevel),
+		conn.sentPacketManager.estimateMaxPacketsInFlight(conn.maxPacketLength()))
 
-	conn.sent.stats.recordSentPacket(packet, encryptedLength)
-	return nil
-}
-
-func (conn *quicConnection) coalesceSerializedPacket(p *packetBuilder) error {
-	c := &conn.coalescedPacket
-	if c.maybeCoalescePacket(p, uint16(conn.maxPacketLength())) {
-		return nil
+	conn.stats.bytesSent += encryptedLength
+	conn.stats.packetsSent++
+	if packet.hasAckECN {
+		conn.stats.numAckFramesSentWithECN++
 	}
-	// A soft length limit may be lifted for an empty packet. Flush the
-	// previous datagram before retrying with the actual encrypted length.
-	flushed, err := conn.flushCoalescedPacket()
-	if err != nil {
-		return err
+	bytesNotRetransmitted := packet.bytesNotRetransmitted
+	if packet.transmissionType != notRetransmission {
+		if encryptedLength >= bytesNotRetransmitted {
+			conn.stats.bytesRetransmitted += encryptedLength - bytesNotRetransmitted
+		}
+		conn.stats.packetsRetransmitted++
 	}
-	if len(flushed) > 0 {
-		conn.bufferedPackets.PushBack(flushed)
-	}
-	*c = coalescedPacket{limit: uint16(conn.maxPacketLength()), buffer: make([]byte, conn.maxPacketLength())}
-	// v154 sets only WriteResult.error_code if the retry fails. Its
-	// status stays WRITE_STATUS_OK and WritePacket continues accounting.
-	_ = c.maybeCoalescePacket(p, uint16(conn.maxPacketLength()))
 	return nil
 }
 
@@ -493,20 +530,6 @@ func (conn *quicConnection) bufferSerializedPacket(packet *serializedPacket) {
 		c.direct, c.length = nil, 0
 	}
 	conn.bufferedPackets.PushBack(bytes.Clone(packet.encryptedBuffer))
-}
-
-func (stats *quicConnectionStats) recordSentPacket(packet *serializedPacket, encryptedLength uint64) {
-	stats.bytesSent += encryptedLength
-	stats.packetsSent++
-	if packet.hasAckECN {
-		stats.numAckFramesSentWithECN++
-	}
-	if packet.transmissionType != notRetransmission {
-		if encryptedLength >= packet.bytesNotRetransmitted {
-			stats.bytesRetransmitted += encryptedLength - packet.bytesNotRetransmitted
-		}
-		stats.packetsRetransmitted++
-	}
 }
 
 func isRetransmittable(packet *serializedPacket) bool {
@@ -535,21 +558,21 @@ func (conn *quicConnection) getEncryptionLevelToSendPingForSpace(space packetNum
 	}
 }
 
-func (conn *quicConnection) sendPingAtLevel(level encryptionLevel, writer *chromiumPacketWriter, dst []byte, now time.Time) error {
+func (conn *quicConnection) sendPingAtLevel(level encryptionLevel, now time.Time) error {
 	if !encryptionLevelIsValid(level) || conn.framer.encrypter[level] == nil {
 		return nil
 	}
 	defer conn.scopedEncryptionLevelContext(level).restore()
-	flusher := conn.scopedPacketFlusher(dst, now)
+	flusher := conn.scopedPacketFlusher(nil, now)
 	// PING bypasses ShouldGeneratePacket. A blocked writer still queues
 	// the protected datagram in order and starts the retransmission timer.
 	flusher.sendingPing = true
-	p := flusher.packetForData(level, notRetransmission)
+	p := flusher.packetAtLevel(level)
 	flusher.sendingPing = false
 	if p != nil {
-		conn.sendControlFrame(p, quicFrame{typ: fPing})
+		conn.sendControlFrame(quicFrame{typ: fPing})
 	}
-	return flusher.submit(writer)
+	return flusher.submit()
 }
 
 // An Initial or Handshake retransmission may give the peer enough
@@ -573,7 +596,7 @@ func (conn *quicConnection) maybeCoalescePacketOfHigherSpace(now time.Time) {
 			conn.framer.encrypter[coalescedLevel] != nil &&
 			!c.containsPacketOfEncryptionLevel(coalescedLevel) {
 			conn.fillCoalescedPacket = true
-			conn.sent.retransmitDataOfSpaceIfAny(getPacketNumberSpace(coalescedLevel), now)
+			conn.sentPacketManager.retransmitDataOfSpaceIfAny(getPacketNumberSpace(coalescedLevel), now)
 			conn.fillCoalescedPacket = false
 		}
 	}
@@ -596,7 +619,7 @@ func (conn *quicConnection) flushCoalescedPacket() ([]byte, error) {
 		// A path MTU increase may exceed the previously borrowed buffer.
 		dst = make([]byte, c.limit)
 	}
-	wire, err := conn.creator.serializeCoalescedPacket(c, dst)
+	wire, err := conn.packetCreator.serializeCoalescedPacket(c, dst)
 	if err != nil {
 		conn.silent = true
 		return nil, err
@@ -607,15 +630,15 @@ func (conn *quicConnection) flushCoalescedPacket() ([]byte, error) {
 		wire = nil
 	}
 	if paddingSize > 0 {
-		conn.sent.stats.bytesSent += paddingSize
+		conn.stats.bytesSent += paddingSize
 		if c.initialPacket != nil && c.initialPacket.transmissionType != notRetransmission {
-			conn.sent.stats.bytesRetransmitted += paddingSize
+			conn.stats.bytesRetransmitted += paddingSize
 		}
 	}
 	return wire, nil
 }
 
-// The UDP writer drains these datagrams after releasing the session lock.
+// The socket writer drains these datagrams outside the network sequence.
 func (conn *quicConnection) sendConnectionClosePacket(e *ConnectionError, dst []byte, now time.Time) [][]byte {
 	conn.sendingConnectionClose = true
 	defer func() { conn.sendingConnectionClose = false }()
@@ -631,7 +654,7 @@ func (conn *quicConnection) sendConnectionClosePacket(e *ConnectionError, dst []
 			continue
 		}
 		scope := conn.scopedEncryptionLevelContext(level)
-		if p.framer == nil {
+		if p.creator == nil {
 			var ok bool
 			*p, ok = conn.startPacket(level, int(c.limit)-int(c.length))
 			if !ok {
@@ -641,8 +664,8 @@ func (conn *quicConnection) sendConnectionClosePacket(e *ConnectionError, dst []
 		p.delegate, p.now = conn, now
 		// RFC 9000 section 12.4 excludes ACK in 0-RTT.
 		space := getPacketNumberSpace(conn.encryptionLevel)
-		if e.internal != qPacketWriteError && level != earlyData && !conn.received.isAckFrameEmpty(space) && !p.hasAck {
-			p.flushAckFrame(conn.getUpdatedAckFrame(now))
+		if e.internal != qPacketWriteError && level != earlyData && !conn.uberReceivedPacketManager.isAckFrameEmpty(space) && !p.hasAck {
+			conn.packetCreator.flushAckFrame(conn.getUpdatedAckFrame(now))
 		}
 		frame := quicFrame{typ: fConnectionClose, close: e}
 		if e.Application {
@@ -652,7 +675,7 @@ func (conn *quicConnection) sendConnectionClosePacket(e *ConnectionError, dst []
 				frame = quicFrame{typ: fConnectionClose, close: &ConnectionError{Code: 0xc, internal: qIETFGQUICErrorMissing}}
 			}
 		}
-		flushed := p.consumeRetransmittableControlFrame(frame) && flusher.flushCurrentPacket()
+		flushed := conn.packetCreator.consumeRetransmittableControlFrame(frame) && flusher.flushCurrentPacket()
 		scope.restore()
 		if !flushed {
 			break

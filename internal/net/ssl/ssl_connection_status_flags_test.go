@@ -2,11 +2,6 @@ package ssl
 
 import "testing"
 
-func (c *Conn) Version() uint16 { return c.tls.Version() }
-func (c *Conn) CipherSuite() uint16 {
-	return c.tls.CipherSuite()
-}
-
 func TestSSLConnectionStatus(t *testing.T) {
 	for version := ConnectionVersionTLS1; version <= ConnectionVersionQUIC; version++ {
 		for suite := 0; suite <= 0xffff; suite++ {
@@ -27,8 +22,8 @@ func TestSSLConnectionStatus(t *testing.T) {
 
 func TestGetSSLInfoBeforePeerCertificate(t *testing.T) {
 	c := &Conn{}
-	info := Info{ConnectionStatus: -1}
-	if c.GetSSLInfo(&info) || info.ConnectionStatus != 0 {
+	info := Info{ConnectionStatus: -1, HandshakeType: HandshakeResume, EncryptedClientHello: true}
+	if c.GetSSLInfo(&info) || info != (Info{}) {
 		t.Fatal("GetSSLInfo must reset its result and report no certificate")
 	}
 }

@@ -114,7 +114,8 @@ func doPartialPathInternal(path *string, pathBeginInOutput int, canonMode Parser
 					output.pushBack(outCh)
 				}
 			} else if outCh == '%' {
-				if _, ok := decodeEscaped(pathValue, &i); ok {
+				var unusedUnescapedValue byte
+				if decodeEscaped(pathValue, &i, &unusedUnescapedValue) {
 					output.pushBack('%')
 					output.pushBack(pathValue[i-1])
 					output.pushBack(pathValue[i])
@@ -122,7 +123,7 @@ func doPartialPathInternal(path *string, pathBeginInOutput int, canonMode Parser
 					output.pushBack('%')
 				}
 			} else if flags&pathEscapeBit != 0 {
-				*output = AppendEscapedChar(*output, outCh)
+				AppendEscapedChar(outCh, output)
 			}
 		} else {
 			output.pushBack(outCh)

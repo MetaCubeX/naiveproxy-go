@@ -90,7 +90,8 @@ func TestCertificateEntryBeforeVerify(t *testing.T) {
 	}
 	client := NewClientContext(NewNaiveConfigService(), v)
 	client.certificateTime = func() time.Time { return now }
-	tcp := client.tlsConfig(nil, host, 443, false).VerifyPeer
+	socket := client.tlsConfig(nil, host, 443, false)
+	tcp := socket.VerifyPeer
 	quic := client.NewQUICCryptoConfig(map[string]struct{}{host: {}}).ForServer(host, 443).VerifyPeerAsync
 	for _, chain := range [][][]byte{nil, {{1}}, {bad}} {
 		if err := tcp(ctx, chain, nil, nil); !errors.Is(err, base.ERR_SSL_SERVER_CERT_BAD_FORMAT) {
@@ -114,6 +115,20 @@ func TestCertificateEntryBeforeVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TCP intermediate: %v", err)
 	}
+	if socket.certVerifierRequest != nil || socket.certVerificationResult != certVerifyPending {
+		t.Fatal("synchronous verification retained state after returning its result")
+	}
+	if socket.serverCert == nil || len(socket.serverCert.CertBuffers) != 2 || &socket.serverCert.CertBuffers[0][0] != &root[0] {
+		t.Fatal("the socket must retain the peer's original immutable buffers")
+	}
+	// The self-signed target occupies the leaf and trust anchor positions.
+	// The verifier replaces the malformed issuer only in the selected chain.
+	result := &socket.serverCertVerifyResult
+	if result.VerifiedCert == nil || len(result.VerifiedCert.CertBuffers) != 2 ||
+		!bytes.Equal(result.VerifiedCert.CertBuffers[1], root) || cert.IsCertStatusError(result.CertStatus) ||
+		!bytes.Equal(socket.serverCert.CertBuffers[1], []byte{1}) {
+		t.Fatal("lost the original or verified chain on a synchronous cache hit")
+	}
 }
 
 func TestDisconnectDuringSharedVerification(t *testing.T) {
@@ -135,6 +150,10 @@ func TestDisconnectDuringSharedVerification(t *testing.T) {
 		tcp := client.tlsConfig(nil, host, 443, false)
 		if rv := tcp.VerifyPeer(ctx, [][]byte{root}, nil, nil); rv != bssl.ErrWantCertificateVerify || tcp.certVerifierRequest == nil {
 			t.Errorf("TLS verification: %v", rv)
+		}
+		request := tcp.certVerifierRequest
+		if rv := tcp.VerifyPeer(ctx, [][]byte{root}, nil, nil); rv != bssl.ErrWantCertificateVerify || tcp.certVerifierRequest != request || tcp.certVerificationResult != base.ERR_IO_PENDING {
+			t.Errorf("BIO retry did not resume the pending verification: %v", rv)
 		}
 		_, rv := cfg.VerifyPeerAsync(ctx, runner, [][]byte{root}, nil, nil, func(err error) { done <- err })
 		if rv != bssl.ErrWantCertificateVerify {

@@ -92,16 +92,45 @@ func TestResetPostedHandle(t *testing.T) {
 	}
 	next := &callbackResultPair{handle: &h}
 	second := post(2, next)
-	p.runPostedUserCallback(old)
+	p.invokeUserCallback(old)
 	if first.closed.Load() != 1 || second.closed.Load() != 0 || h.Socket != second || calls != 0 {
 		t.Fatal("stale completion took the replacement's socket")
 	}
-	p.runPostedUserCallback(next)
+	p.invokeUserCallback(next)
 	h.Reset()
 	if second.closed.Load() != 1 || calls != 1 {
 		t.Fatal("replacement callback did not release its socket")
 	}
 	noPoolSockets(t, p)
+}
+
+func TestImmediateHandleCompletion(t *testing.T) {
+	p := testPool(t, 1, 1)
+	defer p.Close()
+	for _, tc := range []struct {
+		socket StreamSocket
+		result error
+	}{
+		{new(poolSocket), nil},
+		{nil, base.ERR_CONNECTION_FAILED},
+		{new(poolSocket), base.ERR_CONNECTION_CLOSED},
+	} {
+		p.runner.Call(func() {
+			var h ClientSocketHandle
+			rv := h.Init(context.Background(), p, preamble(1), spdy.Highest, true,
+				func(context.Context, *ConnectState, ConnectCallback) (StreamSocket, error) {
+					return tc.socket, tc.result
+				}, func(error) { t.Error("callback on synchronous completion") })
+			if rv != tc.result || h.Socket != tc.socket || h.initialized != (tc.socket != nil) {
+				t.Errorf("immediate result %v, socket %v, initialized %t", rv, h.Socket, h.initialized)
+			}
+			if h.callback != nil || len(p.pendingCallbackMap) != 0 || p.connectingSocketCount != 0 {
+				t.Error("immediate result left a pending connect job or callback")
+			}
+			h.Reset()
+		})
+		noPoolSockets(t, p)
+	}
 }
 
 func TestFailedHandleCompletion(t *testing.T) {
@@ -186,10 +215,11 @@ func TestUsedIdleTimeoutIsPerPool(t *testing.T) {
 type blockingConnect func(context.Context, *ConnectState) (StreamSocket, error)
 
 func (f blockingConnect) async(p *Pool) ConnectFunc {
-	return func(ctx context.Context, state *ConnectState, done ConnectCallback) {
+	return func(ctx context.Context, state *ConnectState, done ConnectCallback) (StreamSocket, error) {
 		go func() {
 			socket, err := f(ctx, state)
 			p.runner.PostTask(func() { done(socket, err) })
 		}()
+		return nil, base.ERR_IO_PENDING
 	}
 }

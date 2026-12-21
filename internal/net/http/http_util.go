@@ -255,9 +255,7 @@ func (it *nameValuePairsIterator) value() string {
 }
 
 func (it *nameValuePairsIterator) getNext() bool {
-	if !it.valid {
-		panic("invalid name/value pair iterator")
-	}
+	base.Check(it.valid, "invalid name/value pair iterator")
 	if it.props.getNext() {
 		it.valid = it.parseNameValuePair(it.props.value())
 		if it.valid {

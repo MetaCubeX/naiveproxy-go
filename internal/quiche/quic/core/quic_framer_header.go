@@ -86,16 +86,16 @@ func isLongHeader(typeByte byte) bool {
 	return typeByte&flagLongHeader != 0
 }
 
-func getMinPacketNumberLength(number uint64) uint8 {
-	switch {
-	case number < 1<<8:
+func getMinPacketNumberLength(packetNumber uint64) uint8 {
+	if packetNumber < 1<<8 {
 		return 1
-	case number < 1<<16:
+	} else if packetNumber < 1<<16 {
 		return 2
-	case number < 1<<32:
+	} else if packetNumber < 1<<32 {
 		return 4
+	} else {
+		return 6
 	}
-	return 6
 }
 
 const hpSampleLen = 16
@@ -193,8 +193,8 @@ func parseLongHeaderConnectionIDs(r *dataReader, hasLengthPrefix bool, versionLa
 	return ""
 }
 
-func processVersionLabel(r *dataReader, label *uint32) bool {
-	return r.ReadUInt32(label)
+func processVersionLabel(reader *dataReader, versionLabel *uint32) bool {
+	return reader.ReadUInt32(versionLabel)
 }
 
 // Only the IETF path is used. Connection IDs and token borrow the packet
@@ -255,94 +255,101 @@ func parsePublicHeader(r *dataReader, expectedLength uint8, h *packetHeader, des
 	return ""
 }
 
-func (q *quicFramer) validateReceivedConnectionIDs(h *packetHeader) bool {
+func (q *quicFramer) validateReceivedConnectionIDs(header *packetHeader) bool {
 	// The framer validates against its active version even when the long
 	// header advertises a different version or a reserved label.
-	skipServerConnectionIDValidation := h.form == ietfShortHeaderPacket
-	if !skipServerConnectionIDValidation && !isConnectionIDValidForVersion(h.getServerConnectionIDAsRecipient(), q.version) {
+	skipServerConnectionIDValidation := header.form == ietfShortHeaderPacket
+	if !skipServerConnectionIDValidation &&
+		!isConnectionIDValidForVersion(header.getServerConnectionIDAsRecipient(), q.version) {
 		q.detailedError = "Received server connection ID with invalid length."
 		return false
 	}
-	if q.version.isIETFQuic() && !isConnectionIDValidForVersion(h.getClientConnectionIDAsRecipient(), q.version) {
+	if q.version.isIETFQuic() &&
+		!isConnectionIDValidForVersion(header.getClientConnectionIDAsRecipient(), q.version) {
 		q.detailedError = "Received client connection ID with invalid length."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processIETFPacketHeader(r *dataReader, h *packetHeader) bool {
-	*h = newPacketHeader()
-	var destination, source []byte
-	if detail := parsePublicHeader(r, q.expectedClientConnectionIDLength, h, &destination, &source); detail != "" {
-		q.detailedError = detail
+func (q *quicFramer) processIETFPacketHeader(reader *dataReader, header *packetHeader) bool {
+	*header = newPacketHeader()
+	var destinationConnectionID, sourceConnectionID []byte
+	expectedDestinationConnectionIDLength := q.expectedClientConnectionIDLength
+	detailedError := parsePublicHeader(reader, expectedDestinationConnectionIDLength,
+		header, &destinationConnectionID, &sourceConnectionID)
+	if detailedError != "" {
+		q.detailedError = detailedError
 		return false
 	}
-	h.destinationConnectionID = connectionID(destination)
-	h.sourceConnectionID = connectionID(source)
-	h.destinationConnectionIDIncluded = connectionIDPresent
-	if h.versionFlag {
-		h.sourceConnectionIDIncluded = connectionIDPresent
+	header.destinationConnectionID = connectionID(destinationConnectionID)
+	header.sourceConnectionID = connectionID(sourceConnectionID)
+	header.destinationConnectionIDIncluded = connectionIDPresent
+	if header.versionFlag {
+		header.sourceConnectionIDIncluded = connectionIDPresent
 	} else {
-		h.sourceConnectionIDIncluded = connectionIDAbsent
+		header.sourceConnectionIDIncluded = connectionIDAbsent
 	}
-	if !q.validateReceivedConnectionIDs(h) {
+	if !q.validateReceivedConnectionIDs(header) {
 		return false
 	}
-	if h.versionFlag && h.longPacketType != versionNegotiation && h.typeByte&flagFixedBit == 0 {
+	if header.versionFlag && header.longPacketType != versionNegotiation &&
+		header.typeByte&flagFixedBit == 0 {
 		q.detailedError = "Fixed bit is 0 in long header."
 		return false
 	}
-	if !h.versionFlag && h.typeByte&flagFixedBit == 0 {
+	if !header.versionFlag && header.typeByte&flagFixedBit == 0 {
 		q.detailedError = "Fixed bit is 0 in short header."
 		return false
 	}
-	if !h.versionFlag {
-		h.spinBit = h.typeByte&flagSpinBit != 0
+	if !header.versionFlag {
+		header.spinBit = header.typeByte&flagSpinBit != 0
 		return true
 	}
-	if h.longPacketType == retryPacket {
+	if header.longPacketType == retryPacket {
 		return true
 	}
-	if h.version.isKnown() && !h.version.isIETFQuic() {
-		h.packetNumberLength = getLongHeaderPacketNumberLength(h.typeByte)
+	if header.version.isKnown() && !header.version.isIETFQuic() {
+		header.packetNumberLength = getLongHeaderPacketNumberLength(header.typeByte)
 	}
 	return true
 }
 
-func (q *quicFramer) maybeProcessCoalescedPacket(r *dataReader, remainingBytesLength uint64, h *packetHeader) {
-	if h.remainingPacketLength >= remainingBytesLength {
+func (q *quicFramer) maybeProcessCoalescedPacket(encryptedReader *dataReader, remainingBytesLength uint64, header *packetHeader) {
+	if header.remainingPacketLength >= remainingBytesLength {
 		return
 	}
-	remaining := r.PeekRemainingPayload()
-	data := remaining[h.remainingPacketLength:]
-	reader := newReader(data)
-	var other packetHeader
-	if !q.processIETFPacketHeader(&reader, &other) {
+	remainingData := encryptedReader.PeekRemainingPayload()
+	coalescedData := remainingData[header.remainingPacketLength:remainingBytesLength]
+	coalescedReader := newReader(coalescedData)
+	var coalescedHeader packetHeader
+	if !q.processIETFPacketHeader(&coalescedReader, &coalescedHeader) {
 		return
 	}
-	if other.destinationConnectionID != h.destinationConnectionID {
+	if coalescedHeader.destinationConnectionID !=
+		header.destinationConnectionID {
 		return
 	}
-	q.visitor.onCoalescedPacket(data)
+	q.visitor.onCoalescedPacket(coalescedData)
 }
 
-func (q *quicFramer) maybeProcessIETFLength(r *dataReader, h *packetHeader) bool {
-	if !h.version.isIETFQuic() || h.form != ietfLongHeaderPacket ||
-		(h.longPacketType != initialPacket && h.longPacketType != handshakePacket && h.longPacketType != zeroRTTProtected) {
+func (q *quicFramer) maybeProcessIETFLength(encryptedReader *dataReader, header *packetHeader) bool {
+	if !header.version.isIETFQuic() || header.form != ietfLongHeaderPacket ||
+		(header.longPacketType != initialPacket && header.longPacketType != handshakePacket && header.longPacketType != zeroRTTProtected) {
 		return true
 	}
-	h.lengthLength = uint8(r.PeekVarInt62Length())
-	if !r.ReadVarInt62(&h.remainingPacketLength) {
+	header.lengthLength = uint8(encryptedReader.PeekVarInt62Length())
+	if !encryptedReader.ReadVarInt62(&header.remainingPacketLength) {
 		q.detailedError = "Unable to read long header payload length."
 		return false
 	}
-	remainingBytesLength := uint64(r.BytesRemaining())
-	if h.remainingPacketLength > remainingBytesLength {
+	remainingBytesLength := uint64(encryptedReader.BytesRemaining())
+	if header.remainingPacketLength > remainingBytesLength {
 		q.detailedError = "Long header payload length longer than packet."
 		return false
 	}
-	q.maybeProcessCoalescedPacket(r, remainingBytesLength, h)
-	if !r.TruncateRemaining(int(h.remainingPacketLength)) {
+	q.maybeProcessCoalescedPacket(encryptedReader, remainingBytesLength, header)
+	if !encryptedReader.TruncateRemaining(int(header.remainingPacketLength)) {
 		q.detailedError = "Length TruncateRemaining failed."
 		return false
 	}
@@ -353,11 +360,12 @@ func isVersionNegotiation(header *packetHeader) bool {
 	return header.form == ietfLongHeaderPacket && header.longPacketType == versionNegotiation
 }
 
-func (q *quicFramer) processVersionNegotiationPacket(r *dataReader, header *packetHeader) (bool, error) {
+func (q *quicFramer) processVersionNegotiationPacket(reader *dataReader, header *packetHeader) (bool, error) {
 	packet := versionNegotiationPacket{connectionID: header.getServerConnectionIDAsRecipient()}
-	for {
+	// The first version is mandatory, including for an empty payload.
+	for first := true; first || !reader.IsDoneReading(); first = false {
 		var versionLabel uint32
-		if !processVersionLabel(r, &versionLabel) {
+		if !processVersionLabel(reader, &versionLabel) {
 			q.detailedError = "Unable to read supported version in negotiation."
 			return false, q.raiseError(qInvalidVersionNegotiationPacket)
 		}
@@ -365,35 +373,32 @@ func (q *quicFramer) processVersionNegotiationPacket(r *dataReader, header *pack
 		if parsedVersion != versionUnsupported {
 			packet.versions = append(packet.versions, parsedVersion)
 		}
-		if r.IsDoneReading() {
-			break
-		}
 	}
 	return true, q.visitor.onVersionNegotiationPacket(&packet)
 }
 
-func (q *quicFramer) processRetryPacket(r *dataReader, header *packetHeader) (bool, error) {
+func (q *quicFramer) processRetryPacket(reader *dataReader, header *packetHeader) (bool, error) {
 	if q.dropIncomingRetryPackets {
 		return true, nil
 	}
-	remaining := r.BytesRemaining()
-	if remaining <= retryIntegrityTagLength {
+	bytesRemaining := reader.BytesRemaining()
+	if bytesRemaining <= retryIntegrityTagLength {
 		q.detailedError = "Retry packet too short to parse integrity tag."
 		return false, nil
 	}
-	retryTokenLength := remaining - retryIntegrityTagLength
+	retryTokenLength := bytesRemaining - retryIntegrityTagLength
 	var retryToken []byte
-	if !r.ReadStringPiece(&retryToken, uint64(retryTokenLength)) {
+	if !reader.ReadStringPiece(&retryToken, uint64(retryTokenLength)) {
 		q.detailedError = "Failed to read retry token."
 		return false, nil
 	}
-	retryWithoutTag := r.PreviouslyReadPayload()
-	integrityTag := r.ReadRemainingPayload()
+	retryWithoutTag := reader.PreviouslyReadPayload()
+	integrityTag := reader.ReadRemainingPayload()
 	return true, q.visitor.onRetryPacket(header.sourceConnectionID, retryToken, integrityTag, retryWithoutTag)
 }
 
-func packetNumberLengthToOnWireValue(length uint8) byte {
-	return length - 1
+func packetNumberLengthToOnWireValue(packetNumberLength uint8) byte {
+	return packetNumberLength - 1
 }
 
 func longHeaderTypeToOnWireValue(typ quicLongHeaderType, version parsedQuicVersion) byte {
@@ -443,11 +448,12 @@ func (q *quicFramer) appendIETFHeaderTypeByte(h *packetHeader, w *dataWriter) bo
 }
 
 // This client always uses the length-prefixed IETF format for long headers.
-func appendIETFConnectionIDs(versionFlag bool, destination, source connectionID, w *dataWriter) bool {
+func appendIETFConnectionIDs(versionFlag bool, destinationConnectionID, sourceConnectionID connectionID, writer *dataWriter) bool {
 	if !versionFlag {
-		return w.writeConnectionID(destination)
+		return writer.writeConnectionID(destinationConnectionID)
 	}
-	return w.writeLengthPrefixedConnectionID(destination) && w.writeLengthPrefixedConnectionID(source)
+	return writer.writeLengthPrefixedConnectionID(destinationConnectionID) &&
+		writer.writeLengthPrefixedConnectionID(sourceConnectionID)
 }
 
 func isValidPacketNumberLength(length uint8) bool {

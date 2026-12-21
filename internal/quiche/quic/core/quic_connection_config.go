@@ -9,38 +9,51 @@ import "fmt"
 // ValidateConfigConnectionIds uses only the client side of IETF QUIC.
 // The caller propagates the close through the event loop.
 func (conn *quicConnection) validateConfigConnectionIDs(config *quicConfig) error {
-	expectedInitialSourceConnectionID := conn.creator.serverID
+	expectedInitialSourceConnectionID := conn.packetCreator.serverConnectionID
 	if config.receivedInitialSourceConnectionID == nil ||
 		*config.receivedInitialSourceConnectionID != expectedInitialSourceConnectionID {
-		receivedValue := "none"
+		var receivedValue string
 		if config.receivedInitialSourceConnectionID != nil {
 			receivedValue = config.receivedInitialSourceConnectionID.String()
+		} else {
+			receivedValue = "none"
 		}
-		errorDetails := fmt.Sprintf("Bad initial_source_connection_id: expected %s, received %s", expectedInitialSourceConnectionID.String(), receivedValue)
+		errorDetails := fmt.Sprintf(
+			"Bad initial_source_connection_id: expected %s, received %s",
+			expectedInitialSourceConnectionID.String(), receivedValue)
 		return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
 	}
 	if config.receivedOriginalDestinationConnectionID == nil ||
 		*config.receivedOriginalDestinationConnectionID != conn.getOriginalDestinationConnectionID() {
-		receivedValue := "none"
+		var receivedValue string
 		if config.receivedOriginalDestinationConnectionID != nil {
 			receivedValue = config.receivedOriginalDestinationConnectionID.String()
+		} else {
+			receivedValue = "none"
 		}
-		errorDetails := fmt.Sprintf("Bad original_destination_connection_id: expected %s, received %s", conn.getOriginalDestinationConnectionID().String(), receivedValue)
+		errorDetails := fmt.Sprintf(
+			"Bad original_destination_connection_id: expected %s, received %s",
+			conn.getOriginalDestinationConnectionID().String(), receivedValue)
 		return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
 	}
 	if conn.retrySourceConnectionID != nil {
 		if config.receivedRetrySourceConnectionID == nil ||
 			*config.receivedRetrySourceConnectionID != *conn.retrySourceConnectionID {
-			receivedValue := "none"
+			var receivedValue string
 			if config.receivedRetrySourceConnectionID != nil {
 				receivedValue = config.receivedRetrySourceConnectionID.String()
+			} else {
+				receivedValue = "none"
 			}
-			errorDetails := fmt.Sprintf("Bad retry_source_connection_id: expected %s, received %s", conn.retrySourceConnectionID.String(), receivedValue)
+			errorDetails := fmt.Sprintf(
+				"Bad retry_source_connection_id: expected %s, received %s",
+				conn.retrySourceConnectionID.String(), receivedValue)
 			return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
 		}
 	} else {
 		if config.receivedRetrySourceConnectionID != nil {
-			errorDetails := "Bad retry_source_connection_id: did not receive RETRY but received " + config.receivedRetrySourceConnectionID.String()
+			errorDetails := "Bad retry_source_connection_id: did not receive RETRY but " +
+				"received " + config.receivedRetrySourceConnectionID.String()
 			return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
 		}
 	}
@@ -75,7 +88,7 @@ func (conn *quicConnection) setFromConfig(config *quicConfig) error {
 	if config.connectionMigrationDisabled.hasReceiveValue {
 		conn.activeMigrationDisabled = true
 	}
-	conn.sent.setFromConfig(config)
+	conn.sentPacketManager.setFromConfig(config)
 	conn.maxUndecryptablePackets = config.maxUndecryptablePackets
 	if config.receivedStatelessResetToken != nil {
 		conn.peerResetToken = config.receivedStatelessResetToken
@@ -95,10 +108,10 @@ func (conn *quicConnection) setFromConfig(config *quicConfig) error {
 	}
 	if config.maxUDPPayloadSize.hasReceiveValue {
 		conn.peerMaxPacketSize = config.maxUDPPayloadSize.receiveValue
-		conn.creator.setMaxPacketLength(conn.getLimitedMaxPacketSize(conn.creator.maxPacketLength))
+		conn.packetCreator.setMaxPacketLength(conn.getLimitedMaxPacketSize(conn.packetCreator.maxPacketLength))
 	}
 	if config.maxDatagramFrameSize.hasReceiveValue {
-		conn.creator.setMaxDatagramFrameSize(config.maxDatagramFrameSize.receiveValue)
+		conn.packetCreator.setMaxDatagramFrameSize(config.maxDatagramFrameSize.receiveValue)
 	}
 	return nil
 }

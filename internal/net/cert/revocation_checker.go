@@ -6,6 +6,9 @@ package cert
 
 import (
 	"crypto/sha256"
+	"time"
+
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
@@ -26,23 +29,27 @@ func markCertificateRevoked(errs *pki.CertErrors) {
 	errs.AddError(pki.ErrCertificateRevoked)
 }
 
-func checkCertRevocation(certs pki.ParsedCertificateList, i int, policy revocationPolicy, stapled []byte, maxAgeSeconds *int64, now int64,
-	errs *pki.CertErrors, result *pki.OCSPVerifyResult) bool {
-	cert := certs[i]
-	var issuer *pki.ParsedCertificate
-	if i+1 < len(certs) {
-		issuer = certs[i+1]
+func checkCertRevocation(certs pki.ParsedCertificateList, targetCertIndex int, policy revocationPolicy, deadline time.Time,
+	stapledOCSPResponse []byte, maxAgeSeconds *int64, currentTime time.Time,
+	certErrors *pki.CertErrors, stapledOCSPVerifyResult *pki.OCSPVerifyResult) bool {
+	cert := certs[targetCertIndex]
+	var issuerCert *pki.ParsedCertificate
+	if targetCertIndex+1 < len(certs) {
+		issuerCert = certs[targetCertIndex+1]
 	}
-	if len(stapled) > 0 && issuer != nil {
-		var details pki.OCSPResponseStatus
-		status := pki.CheckOCSP(stapled, cert, issuer, now, maxAgeSeconds, &details)
-		if result != nil {
-			result.ResponseStatus = details
-			result.RevocationStatus = status
+	timeNow := currentTime.Unix()
+
+	// A stapled response is checked before consulting the online policy.
+	if len(stapledOCSPResponse) > 0 && issuerCert != nil {
+		var responseDetails pki.OCSPResponseStatus
+		ocspStatus := pki.CheckOCSP(stapledOCSPResponse, cert, issuerCert, timeNow, maxAgeSeconds, &responseDetails)
+		if stapledOCSPVerifyResult != nil {
+			stapledOCSPVerifyResult.ResponseStatus = responseDetails
+			stapledOCSPVerifyResult.RevocationStatus = ocspStatus
 		}
-		switch status {
+		switch ocspStatus {
 		case pki.OCSPRevoked:
-			markCertificateRevoked(errs)
+			markCertificateRevoked(certErrors)
 			return false
 		case pki.OCSPGood:
 			return true
@@ -57,34 +64,40 @@ func checkCertRevocation(certs pki.ParsedCertificateList, i int, policy revocati
 	// still distinguish absent information from an unavailable check.
 	foundRevocationInfo := false
 	if cert.HasAuthorityInfoAccess {
-		for _, uri := range cert.OCSPURIs {
-			parsed := url.NewGURL(uri)
-			if !parsed.IsValid() || parsed.Scheme() != "http" {
+		for _, ocspURI := range cert.OCSPURIs {
+			parsedOCSPURL := url.NewGURL(ocspURI)
+			if !parsedOCSPURL.IsValid() || parsedOCSPURL.Scheme() != "http" {
 				continue
 			}
 			foundRevocationInfo = true
+			if !deadline.IsZero() && chromium.TimeTicksNow().After(deadline) {
+				break
+			}
 		}
 	}
 	var crlDPExtension pki.ParsedExtension
 	if policy.crlAllowed && cert.GetExtension(der.Input(pki.CRLDistributionPointsOID), &crlDPExtension) {
-		var points []pki.ParsedDistributionPoint
-		if pki.ParseCrlDistributionPoints(crlDPExtension.Value, &points) {
-			for _, point := range points {
-				if point.CRLIssuer != nil {
+		var distributionPoints []pki.ParsedDistributionPoint
+		if pki.ParseCrlDistributionPoints(crlDPExtension.Value, &distributionPoints) {
+			for _, distributionPoint := range distributionPoints {
+				if distributionPoint.CRLIssuer != nil {
 					continue
 				}
-				if point.Reasons != nil {
+				if distributionPoint.Reasons != nil {
 					continue
 				}
-				if point.DistributionPointFullname == nil {
+				if distributionPoint.DistributionPointFullname == nil {
 					continue
 				}
-				for _, uri := range point.DistributionPointFullname.UniformResourceIdentifiers {
-					parsed := url.NewGURL(uri)
-					if !parsed.IsValid() || parsed.Scheme() != "http" {
+				for _, crlURI := range distributionPoint.DistributionPointFullname.UniformResourceIdentifiers {
+					parsedCRLURL := url.NewGURL(crlURI)
+					if !parsedCRLURL.IsValid() || parsedCRLURL.Scheme() != "http" {
 						continue
 					}
 					foundRevocationInfo = true
+					if !deadline.IsZero() && chromium.TimeTicksNow().After(deadline) {
+						break
+					}
 				}
 			}
 		}
@@ -93,31 +106,31 @@ func checkCertRevocation(certs pki.ParsedCertificateList, i int, policy revocati
 		if policy.allowMissingInfo {
 			return true
 		}
-		errs.AddError(pki.ErrNoRevocationMechanism)
+		certErrors.AddError(pki.ErrNoRevocationMechanism)
 		return false
 	}
 	if policy.allowUnableToCheck {
 		return true
 	}
-	errs.AddError(pki.ErrUnableToCheckRevocation)
+	certErrors.AddError(pki.ErrUnableToCheckRevocation)
 	return false
 }
 
-func checkValidatedChainRevocation(certs pki.ParsedCertificateList, policy revocationPolicy, stapled []byte, now int64,
-	errs *pki.CertPathErrors, result *pki.OCSPVerifyResult) {
-	if result != nil {
-		*result = pki.OCSPVerifyResult{RevocationStatus: pki.OCSPUnknown}
+func checkValidatedChainRevocation(certs pki.ParsedCertificateList, policy revocationPolicy, deadline time.Time,
+	stapledLeafOCSPResponse []byte, currentTime time.Time, errs *pki.CertPathErrors, stapledOCSPVerifyResult *pki.OCSPVerifyResult) {
+	if stapledOCSPVerifyResult != nil {
+		*stapledOCSPVerifyResult = pki.OCSPVerifyResult{RevocationStatus: pki.OCSPUnknown}
 	}
-	for reverse := 0; reverse < len(certs); reverse++ {
-		i := len(certs) - reverse - 1
-		if reverse == 0 {
+	for reverseI := 0; reverseI < len(certs); reverseI++ {
+		i := len(certs) - reverseI - 1
+		if reverseI == 0 {
 			continue
 		}
-		var raw []byte
+		var stapledOCSP []byte
 		var out *pki.OCSPVerifyResult
 		if i == 0 {
-			raw = stapled
-			out = result
+			stapledOCSP = stapledLeafOCSPResponse
+			out = stapledOCSPVerifyResult
 		}
 		var maxAgeSeconds *int64
 		if policy.enforceBaselineRequirements {
@@ -127,7 +140,9 @@ func checkValidatedChainRevocation(certs pki.ParsedCertificateList, policy revoc
 			}
 			maxAgeSeconds = &age
 		}
-		if !checkCertRevocation(certs, i, policy, raw, maxAgeSeconds, now, errs.GetErrorsForCert(i), out) {
+		certOK := checkCertRevocation(certs, i, policy, deadline, stapledOCSP, maxAgeSeconds, currentTime,
+			errs.GetErrorsForCert(i), out)
+		if !certOK {
 			break
 		}
 	}

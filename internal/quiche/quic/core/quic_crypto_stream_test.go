@@ -1,13 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"testing"
 	"time"
 )
 
 func TestCryptoStreamEncryptionLevels(t *testing.T) {
 	h := initialTestHandshaker(t)
-	if l := boringLevel(levelCount); l != boringLevel(initial) || quicLevel(255) != initial {
+	if l := boringEncryptionLevel(levelCount); l != boringEncryptionLevel(initial) || QuicEncryptionLevel(255) != initial {
 		t.Fatal("unexpected invalid-level fallback")
 	}
 	for _, tc := range []struct {
@@ -38,23 +39,23 @@ func TestCryptoStreamEncryptionLevels(t *testing.T) {
 func TestCryptoStreamWriteInPacketScope(t *testing.T) {
 	h := initialTestHandshaker(t)
 	s := h.session
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
-	if err := h.AddHandshakeData(boringLevel(initial), []byte("initial")); err != nil {
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	if err := h.AddHandshakeData(boringEncryptionLevel(initial), []byte("initial")); err != nil {
 		t.Fatal(err)
 	}
-	if !s.creator.hasPendingFrames() || h.state != handshakeStart || s.cryptoStream.hasBufferedCryptoFrames() {
+	if !s.packetCreator.hasPendingFrames() || h.state != handshakeStart || s.cryptoStream.hasBufferedCryptoFrames() {
 		t.Fatal("Initial did not enter the active packet")
 	}
-	if err := h.SetWriteSecret(boringLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
+	if err := h.SetWriteSecret(boringEncryptionLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
-	if s.creator.hasPendingFrames() || !f.coalesced.containsPacketOfEncryptionLevel(initial) {
+	if s.packetCreator.hasPendingFrames() || !f.coalesced.containsPacketOfEncryptionLevel(initial) {
 		t.Fatal("switch did not serialize pending Initial")
 	}
-	if err := h.AddHandshakeData(boringLevel(handshake), []byte("handshake")); err != nil {
+	if err := h.AddHandshakeData(boringEncryptionLevel(handshake), []byte("handshake")); err != nil {
 		t.Fatal(err)
 	}
-	if h.state != handshakeProcessed || h.oneRTTKeysAvailable() || s.creator.hasPendingFrames() || !f.coalesced.containsPacketOfEncryptionLevel(handshake) {
+	if h.state != handshakeProcessed || h.oneRTTKeysAvailable() || s.packetCreator.hasPendingFrames() || !f.coalesced.containsPacketOfEncryptionLevel(handshake) {
 		t.Fatal("Handshake not serialized immediately")
 	}
 	if err := h.FlushFlight(); err != nil {
@@ -66,12 +67,12 @@ func TestCryptoStreamWriteInPacketScope(t *testing.T) {
 	if !h.initialKeysDropped || s.framer.encrypter[initial] != nil || s.framer.decrypter[initial] != nil {
 		t.Fatal("Initial keys not dropped")
 	}
-	if err := h.onHandshakeDoneReceived(s.start); err == nil {
+	if err := h.onHandshakeDoneReceived(s.stats.start); err == nil {
 		t.Fatal("HANDSHAKE_DONE before handshake completion")
 	}
 	h.state = handshakeComplete
 	for i := 0; i < 2; i++ {
-		if err := h.onHandshakeDoneReceived(s.start); err != nil {
+		if err := h.onHandshakeDoneReceived(s.stats.start); err != nil {
 			t.Fatal(err)
 		}
 		if h.state != handshakeConfirmed || !h.oneRTTKeysAvailable() || s.framer.encrypter[handshake] != nil {
@@ -83,16 +84,16 @@ func TestCryptoStreamWriteInPacketScope(t *testing.T) {
 func TestCryptoStreamDefersWhileProcessingWithInitialKeys(t *testing.T) {
 	h := initialTestHandshaker(t)
 	s := h.session
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
-	if err := h.SetWriteSecret(boringLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	if err := h.SetWriteSecret(boringEncryptionLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 	s.framer.isProcessingPacket = true
-	if err := h.AddHandshakeData(boringLevel(handshake), []byte("finished")); err != nil {
+	if err := h.AddHandshakeData(boringEncryptionLevel(handshake), []byte("finished")); err != nil {
 		t.Fatal(err)
 	}
 	b := &s.cryptoStream.substreams[handshakeData].sendBuffer
-	if b.streamBytesWritten != 0 || b.streamBytesOutstanding != 0 || !s.cryptoStream.hasBufferedCryptoFrames() || s.creator.hasPendingFrames() || f.coalesced.length != 0 {
+	if b.streamBytesWritten != 0 || b.streamBytesOutstanding != 0 || !s.cryptoStream.hasBufferedCryptoFrames() || s.packetCreator.hasPendingFrames() || f.coalesced.length != 0 {
 		t.Fatal("handshake data consumed before leaving the packet callback")
 	}
 	s.framer.isProcessingPacket = false
@@ -105,10 +106,111 @@ func TestCryptoStreamDefersWhileProcessingWithInitialKeys(t *testing.T) {
 	}
 }
 
+func TestCryptoStreamFlushesAckWhenPaced(t *testing.T) {
+	h := initialTestHandshaker(t)
+	s := h.session
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	if err := h.SetWriteSecret(boringEncryptionLevel(handshake), tlsAES128GCMSHA256, make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	m := &s.uberReceivedPacketManager.receivedPacketManagers[handshakeData]
+	m.recordPacketReceived(&packetHeader{packetNumber: 1}, s.stats.start)
+	m.ackTimeout = s.stats.start.Add(time.Millisecond)
+	s.sendAlarm().set(s.stats.start.Add(time.Second))
+	if err := h.AddHandshakeData(boringEncryptionLevel(handshake), []byte("finished")); err != nil {
+		t.Fatal(err)
+	}
+	// ConsumeCryptoData ends with FlushCurrentPacket outside Initial,
+	// even if pacing only allowed the opportunistic ACK.
+	if !s.cryptoStream.hasBufferedCryptoFrames() || s.packetCreator.hasPendingFrames() || !f.coalesced.containsPacketOfEncryptionLevel(handshake) {
+		t.Fatal("expected a serialized ACK and buffered CRYPTO data")
+	}
+	if wire, err := f.flush(); err != nil || len(wire) == 0 {
+		t.Fatal("ACK flush", err)
+	}
+}
+
+func TestCryptoStreamInitialFlight(t *testing.T) {
+	for _, length := range []int{2048, 5000} {
+		newFlight := func() *Session {
+			s := initialTestHandshaker(t).session
+			s.setMaxPacketLength(1250)
+			const cid = connectionID("serverid")
+			s.replaceInitialServerConnectionID(cid)
+			if err := s.installInitialCrypters(cid); err != nil {
+				t.Fatal(err)
+			}
+			s.packetCreator.random.state = [4]uint64{1, 2, 3, 4}
+			data := make([]byte, length)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			s.cryptoStream.substreams[initialData].sendBuffer.saveStreamData(data)
+			return s
+		}
+
+		// A writer that yields after each datagram must produce the same
+		// Initial flight as one that accepts the whole write synchronously.
+		single := newFlight()
+		var want [][]byte
+		for single.cryptoStream.hasBufferedCryptoFrames() {
+			wire, err := single.quicConnection.onCanWrite(make([]byte, maxOutgoingPacketSize), single.stats.start)
+			if err != nil || len(wire) == 0 || len(want) == maxPacketsPerBatch {
+				t.Fatalf("single packet %d, CRYPTO length %d: %v", len(want), length, err)
+			}
+			want = append(want, wire)
+		}
+
+		// Leave only two slots on the first pass to exercise resumption
+		// after the first and last parts of the ClientHello were sent.
+		for _, used := range []int{0, maxPacketsPerBatch - 2} {
+			s := newFlight()
+			w := &chromiumPacketWriter{}
+			s.writer = w
+			for i := 0; i < used; i++ {
+				w.appendPacket([]byte{0})
+			}
+			sub := &s.cryptoStream.substreams[initialData]
+			for sent := 0; sent < len(want); {
+				last, err := s.quicConnection.onCanWrite(w.buffer[:], s.stats.start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := len(want) - sent
+				if n > maxPacketsPerBatch-used {
+					n = maxPacketsPerBatch - used
+				}
+				if w.batch == nil || w.batch.count != used+n-1 {
+					t.Fatalf("expected %d datagrams after %d for CRYPTO length %d", n, sent, length)
+				}
+				for i := 0; i < n; i++ {
+					got := last
+					if i+1 < n {
+						got = w.batch.packet(used + i)
+					}
+					if !bytes.Equal(got, want[sent+i]) {
+						t.Fatalf("datagram %d changed for CRYPTO length %d", sent+i, length)
+					}
+				}
+				sent += n
+				w.releaseBatch()
+				used = 0
+				if sent < len(want) && (sub.middle.empty() || !s.flusher.continuing) {
+					t.Fatal("lost the remaining middle of the ClientHello")
+				}
+			}
+			b := &sub.sendBuffer
+			if !sub.middle.empty() || b.streamBytesWritten != uint64(length) || b.streamBytesOutstanding != uint64(length) {
+				t.Fatal("incomplete flight", sub.middle, b.streamBytesWritten, b.streamBytesOutstanding)
+			}
+		}
+	}
+}
+
 func TestCryptoStreamPartialInitialAccounting(t *testing.T) {
 	s := initialTestHandshaker(t).session
 	s.setMaxPacketLength(1250)
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	const length = 2048
 	if err := s.cryptoStream.writeCryptoData(initial, make([]byte, length)); err != nil {
 		t.Fatal(err)
@@ -135,13 +237,13 @@ func TestCryptoStreamPartialInitialAccounting(t *testing.T) {
 	if b.streamBytesOutstanding != 0 || !s.cryptoStream.hasBufferedCryptoFrames() {
 		t.Fatal("unsent middle counted as outstanding")
 	}
-	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
-	s.sendAlarm = s.start.Add(time.Second)
+	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 	s.cryptoStream.writeBufferedCryptoFrames(&f)
 	if b.streamBytesWritten != written || sub.middle != middle {
 		t.Fatal("blocked middle was consumed")
 	}
-	s.sendAlarm = time.Time{}
+	s.alarms.deadlines[sendSlot] = time.Time{}
 	s.cryptoStream.writeBufferedCryptoFrames(&f)
 	if b.streamBytesWritten != length || b.streamBytesOutstanding != middle.length() || s.cryptoStream.hasBufferedCryptoFrames() {
 		t.Fatal("resumed middle consumption")
@@ -163,7 +265,7 @@ func TestCryptoStreamRetryAfterSplitInitial(t *testing.T) {
 	buf := &s.cryptoStream.substreams[initialData].sendBuffer
 	buf.saveStreamData(make([]byte, length))
 	for i := 0; i < 2; i++ {
-		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 		s.cryptoStream.writeBufferedCryptoFrames(&f)
 		if wire, err := f.flush(); err != nil || len(wire) == 0 {
 			t.Fatal("original Initial", i, err)
@@ -180,13 +282,13 @@ func TestCryptoStreamRetryAfterSplitInitial(t *testing.T) {
 	if !s.framer.processIETFPacketHeader(&r, &h) {
 		t.Fatal(s.framer.detailedError)
 	}
-	if ok, err := s.framer.processRetryPacket(&r, &h); err != nil || !ok || !s.sent.stats.retryPacketProcessed {
+	if ok, err := s.framer.processRetryPacket(&r, &h); err != nil || !ok || !s.stats.retryPacketProcessed {
 		t.Fatal("Retry", ok, err)
 	}
 	if pending := buf.nextPendingRetransmission(); pending.offset != 0 || pending.length != length {
 		t.Fatal("Retry did not combine all ranges", pending)
 	}
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	s.cryptoStream.writePendingCryptoRetransmission(&f)
 	p := f.coalesced.initialPacket
 	if p == nil || len(p.retransmittableFrames) != 2 {
@@ -210,13 +312,13 @@ func TestCryptoStreamRetryAfterSplitInitial(t *testing.T) {
 	if buf.streamBytesOutstanding != middle.length() || buf.streamBytesWritten != length {
 		t.Fatal("Retry counted new bytes", buf.streamBytesOutstanding, buf.streamBytesWritten)
 	}
-	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
-	s.sendAlarm = s.start.Add(time.Second)
+	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 	s.cryptoStream.writePendingCryptoRetransmission(&f)
 	if len(buf.pendingRetransmissions) != 1 || buf.pendingRetransmissions[0] != middle {
 		t.Fatal("paced middle consumed")
 	}
-	s.sendAlarm = time.Time{}
+	s.alarms.deadlines[sendSlot] = time.Time{}
 	s.cryptoStream.writePendingCryptoRetransmission(&f)
 	if wire, err := f.flush(); err != nil || len(wire) == 0 || buf.hasPendingRetransmission() {
 		t.Fatal("middle Retry datagram", err, buf.pendingRetransmissions)
@@ -240,7 +342,7 @@ func TestCryptoStreamRetransmitAcrossAckedHole(t *testing.T) {
 	if !stream.onCryptoFrameAcked(initial, frameRecord{offset: 2048, length: 128}, 0) {
 		t.Fatal("overlapping ACK")
 	}
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	if stream.retransmitData(&f, initial, lost, ptoRetransmission) {
 		t.Fatal("PTO consumed the whole range in a single packet")
 	}
@@ -259,7 +361,7 @@ func TestCryptoStreamRetransmitAcrossAckedHole(t *testing.T) {
 		t.Fatal("PTO datagram", err)
 	}
 	for i := 0; i < 4 && buf.hasPendingRetransmission(); i++ {
-		f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+		f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 		stream.writePendingCryptoRetransmission(&f)
 		if wire, err := f.flush(); err != nil || len(wire) == 0 {
 			t.Fatal("resumed retransmission", i, err)
@@ -287,7 +389,7 @@ func TestPendingCryptoRetransmissionAcrossAckedHole(t *testing.T) {
 
 	// WritePendingCryptoRetransmission continues with the next pending
 	// interval when the first one fits, even in the same Initial packet.
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.start)
+	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	stream.writePendingCryptoRetransmission(&f)
 	wire, err := f.flush()
 	if err != nil || len(wire) == 0 {

@@ -100,7 +100,7 @@ func (p *interopServer) dial(t *testing.T, wrap func(net.Conn) net.Conn) *Sessio
 }
 
 func echoStream(st *Stream, data []byte) error {
-	if err := st.WriteOrBufferData(data, true); err != nil {
+	if err := st.testWrite(data, true); err != nil {
 		return err
 	}
 	echoed, err := io.ReadAll(newTestStreamReader(st, 40*time.Second))
@@ -149,9 +149,7 @@ func TestQUICInteropKeyUpdate(t *testing.T) {
 	p.echo(t, s, []byte("before"))
 	for i := 0; i < 3; i++ {
 		p.echo(t, s, []byte("key_update"))
-		s.mu.Lock()
-		phase := s.framer.currentKeyPhaseBit
-		s.mu.Unlock()
+		phase := testResult(s, func() bool { return s.framer.currentKeyPhaseBit })
 		if phase != (i%2 == 0) {
 			t.Fatal("key phase", phase)
 		}
@@ -211,7 +209,7 @@ func TestQUICInteropEarlyData(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := echoServer(t, mode)
 			s := p.dial(t, nil)
-			s.SetApplicationState([]byte("encoded settings"))
+			s.onTestSequence(func() { s.SetApplicationState([]byte("encoded settings")) })
 			p.echo(t, s, []byte("ticket"))
 			s.Close()
 			srtt := p.pool.getServerNetworkStatsSmoothedRTT(p.key).Microseconds()
@@ -223,7 +221,7 @@ func TestQUICInteropEarlyData(t *testing.T) {
 			if got := s.config().initialRoundTripTimeUS.sendValue; got != uint64(srtt) {
 				t.Fatalf("initial RTT = %d, want %d", got, srtt)
 			}
-			if state := string(s.EarlyApplicationState()); state != "encoded settings" {
+			if state := string(testResult(s, s.EarlyApplicationState)); state != "encoded settings" {
 				t.Fatal("cached settings", state)
 			}
 			p.echo(t, s, bytes.Repeat([]byte("early bytes"), 3500))
@@ -232,11 +230,11 @@ func TestQUICInteropEarlyData(t *testing.T) {
 			default:
 				t.Fatal("no 0-RTT packet sent")
 			}
-			if !s.OneRTTKeysAvailable() {
+			if !testResult(s, s.OneRTTKeysAvailable) {
 				t.Fatal("handshake incomplete")
 			}
-			if s.EarlyDataAccepted() != (mode != "reject") {
-				t.Fatal("0-RTT outcome", s.EarlyDataAccepted())
+			if accepted := testResult(s, s.EarlyDataAccepted); accepted != (mode != "reject") {
+				t.Fatal("0-RTT outcome", accepted)
 			}
 			p.echo(t, s, []byte("after ticket"))
 		})
@@ -248,7 +246,7 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := echoServer(t, mode)
 			first := p.dial(t, nil)
-			first.SetApplicationState([]byte("settings"))
+			first.onTestSequence(func() { first.SetApplicationState([]byte("settings")) })
 			p.echo(t, first, []byte("ticket"))
 			_ = first.Close()
 
@@ -266,7 +264,7 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 				if st.ID() != id {
 					t.Fatalf("stream %d got %d", id, st.ID())
 				}
-				if err := st.WriteOrBufferData(data, false); err != nil {
+				if err := st.testWrite(data, false); err != nil {
 					t.Fatal(err)
 				}
 				waiting[id+1] = data
@@ -288,8 +286,8 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 			default:
 				t.Fatal("no dropped 0-RTT datagram")
 			}
-			if s.EarlyDataAccepted() != (mode == "accept") {
-				t.Fatalf("0-RTT outcome: %v", s.EarlyDataAccepted())
+			if accepted := testResult(s, s.EarlyDataAccepted); accepted != (mode == "accept") {
+				t.Fatalf("0-RTT outcome: %v", accepted)
 			}
 		})
 	}
@@ -372,7 +370,7 @@ func TestQUICInteropFlowControl(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st.SetPriority(HttpStreamPriority{int32(i % 8), i%2 == 1}, nil)
+		s.onTestSequence(func() { st.SetPriority(HttpStreamPriority{int32(i % 8), i%2 == 1}, nil) })
 		go func(st *Stream, size int) {
 			b := make([]byte, size)
 			rand.New(rand.NewSource(int64(size))).Read(b)
@@ -384,30 +382,32 @@ func TestQUICInteropFlowControl(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.flowController.bytesSent < 17<<20 || s.flowController.bytesConsumed != s.flowController.bytesSent || s.flowController.receiveWindowOffset <= 15<<20 {
-		t.Fatalf("flow %+v", s.flowController)
-	}
+	s.onTestSequence(func() {
+		if s.flowController.bytesSent < 17<<20 || s.flowController.bytesConsumed != s.flowController.bytesSent || s.flowController.receiveWindowOffset <= 15<<20 {
+			t.Errorf("flow %+v", s.flowController)
+		}
+	})
 }
 
 // The echo peer grants additional unidirectional streams for testing
 // transport control frames. Chromium creates only the static HTTP/3 streams.
-func (s *Session) openTestUniStream(ctx context.Context) (*Stream, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if s.err != nil {
-		return nil, s.err
-	}
-	if !s.ietfStreamIDManager.canOpenNextOutgoingUnidirectionalStream() {
-		return nil, errors.New("echo peer did not grant a unidirectional stream")
-	}
-	stream := newStream(s.getNextOutgoingUnidirectionalStreamID(), s, false)
-	s.activateStream(stream)
-	return stream, nil
+func (s *Session) openTestUniStream(ctx context.Context) (stream *Stream, err error) {
+	s.onTestSequence(func() {
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		if s.err != nil {
+			err = s.err
+			return
+		}
+		if !s.ietfStreamIDManager.canOpenNextOutgoingUnidirectionalStream() {
+			err = errors.New("echo peer did not grant a unidirectional stream")
+			return
+		}
+		stream = newStream(s.getNextOutgoingUnidirectionalStreamID(), s, false)
+		s.activateStream(stream)
+	})
+	return
 }
 
 // The raw echo peer reflects each client stream on a known server ID.
@@ -417,9 +417,9 @@ func (s *Session) waitForTestStream(ctx context.Context, id uint32) (*Stream, er
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		s.mu.Lock()
-		st, err := s.streamMap[id], s.err
-		s.mu.Unlock()
+		var st *Stream
+		var err error
+		s.onTestSequence(func() { st, err = s.streamMap[id], s.err })
 		if st != nil || err != nil {
 			return st, err
 		}
@@ -443,7 +443,7 @@ func TestQUICInteropControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := bytes.Repeat([]byte("settings"), 4096)
-	if err = w.WriteOrBufferData(data, true); err != nil {
+	if err = w.testWrite(data, true); err != nil {
 		t.Fatal(err)
 	}
 	r, err := s.waitForTestStream(ctx, 15)
@@ -462,20 +462,18 @@ func TestQUICInteropControls(t *testing.T) {
 	}
 	got := peekTestMessage(t, r, len(data))
 
-	if !bytes.Equal(data, got) || !r.ReadState().FinReceived {
+	if !bytes.Equal(data, got) || !testResult(s, r.ReadState).FinReceived {
 		t.Fatal("bad uni echo")
 	}
-	s.mu.Lock()
-	consumed := r.flowController.bytesConsumed
-	s.mu.Unlock()
+	consumed := testResult(s, func() uint64 { return r.flowController.bytesConsumed })
 	if consumed != 0 {
 		t.Fatal("premature consumption", consumed)
 	}
-	r.MarkConsumed(103)
-	r.MarkConsumed(uint64(len(data) - 103))
-	s.mu.Lock()
-	consumed = r.flowController.bytesConsumed
-	s.mu.Unlock()
+	s.onTestSequence(func() {
+		r.MarkConsumed(103)
+		r.MarkConsumed(uint64(len(data) - 103))
+		consumed = r.flowController.bytesConsumed
+	})
 	if consumed != uint64(len(data)) {
 		t.Fatal("incorrect consumed", consumed)
 	}
@@ -483,7 +481,7 @@ func TestQUICInteropControls(t *testing.T) {
 	// the first control bytes arrive after a later unidirectional stream.
 	control := testStaticStreams(s)[0]
 
-	if err = control.WriteOrBufferData([]byte("late"), false); err != nil {
+	if err = control.testWrite([]byte("late"), false); err != nil {
 		t.Fatal(err)
 	}
 	late, err := s.waitForTestStream(ctx, 3)
@@ -498,7 +496,7 @@ func TestQUICInteropControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = w.WriteOrBufferData([]byte("stop"), false); err != nil {
+	if err = w.testWrite([]byte("stop"), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.waitForTestState(ctx, func() bool { return w.writeSideClosed }); err != nil {
@@ -512,7 +510,7 @@ func TestQUICInteropControls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = st.WriteOrBufferData([]byte("reset"), true); err != nil {
+	if err = st.testWrite([]byte("reset"), true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = newTestStreamReader(st, time.Second).Read(got); !errors.As(err, &se) || se.Code != 0x113 || !se.Remote {
@@ -588,7 +586,7 @@ func TestQUICInteropBlockedWriteShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(w.stall)
-	if err = st.WriteOrBufferData(make([]byte, 8192), false); err != nil {
+	if err = st.testWrite(make([]byte, 8192), false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -596,9 +594,7 @@ func TestQUICInteropBlockedWriteShutdown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("waiting for datagram")
 	}
-	s.mu.Lock()
-	s.fail(newConnectionCloseFrame(qInternalError, 0, "test", 0), false)
-	s.mu.Unlock()
+	s.onTestSequence(func() { s.fail(newConnectionCloseFrame(qInternalError, 0, "test", 0), false) })
 	select {
 	case <-s.Done():
 	case <-time.After(2 * time.Second):

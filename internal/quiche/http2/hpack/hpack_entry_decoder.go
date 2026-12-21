@@ -6,25 +6,28 @@ package hpack
 
 import "math"
 
-type nameDecoderListener struct{ listener HpackEntryDecoderListener }
+// QUICHE's name and value adapters each hold one listener pointer.
+// Keep that pointer concrete through HpackBlockDecoder and HpackEntryDecoder
+// so Start and Resume need no allocation per string fragment.
+type nameDecoderListener[L HpackEntryDecoderListener] struct{ listener L }
 
-func (n nameDecoderListener) OnStringStart(huffmanEncoded bool, length uint64) bool {
+func (n nameDecoderListener[L]) OnStringStart(huffmanEncoded bool, length uint64) bool {
 	n.listener.OnNameStart(huffmanEncoded, length)
 	return true
 }
 
-func (n nameDecoderListener) OnStringData(data []byte) { n.listener.OnNameData(data) }
-func (n nameDecoderListener) OnStringEnd()             { n.listener.OnNameEnd() }
+func (n nameDecoderListener[L]) OnStringData(data []byte) { n.listener.OnNameData(data) }
+func (n nameDecoderListener[L]) OnStringEnd()             { n.listener.OnNameEnd() }
 
-type valueDecoderListener struct{ listener HpackEntryDecoderListener }
+type valueDecoderListener[L HpackEntryDecoderListener] struct{ listener L }
 
-func (v valueDecoderListener) OnStringStart(huffmanEncoded bool, length uint64) bool {
+func (v valueDecoderListener[L]) OnStringStart(huffmanEncoded bool, length uint64) bool {
 	v.listener.OnValueStart(huffmanEncoded, length)
 	return true
 }
 
-func (v valueDecoderListener) OnStringData(data []byte) { v.listener.OnValueData(data) }
-func (v valueDecoderListener) OnStringEnd()             { v.listener.OnValueEnd() }
+func (v valueDecoderListener[L]) OnStringData(data []byte) { v.listener.OnValueData(data) }
+func (v valueDecoderListener[L]) OnStringEnd()             { v.listener.OnValueEnd() }
 
 type entryDecoderState uint8
 
@@ -37,14 +40,14 @@ const (
 	resumeDecodingValue
 )
 
-type HpackEntryDecoder struct {
+type HpackEntryDecoder[L HpackEntryDecoderListener] struct {
 	entryTypeDecoder HpackEntryTypeDecoder
 	stringDecoder    HpackStringDecoder
 	state            entryDecoderState
 	err              HpackDecodingError
 }
 
-func (d *HpackEntryDecoder) Start(db *DecodeBuffer, listener HpackEntryDecoderListener) DecodeStatus {
+func (d *HpackEntryDecoder[L]) Start(db *DecodeBuffer, listener L) DecodeStatus {
 	status := d.entryTypeDecoder.Start(db)
 	switch status {
 	case DecodeDone:
@@ -68,7 +71,7 @@ func (d *HpackEntryDecoder) Start(db *DecodeBuffer, listener HpackEntryDecoderLi
 	return DecodeError
 }
 
-func (d *HpackEntryDecoder) Resume(db *DecodeBuffer, listener HpackEntryDecoderListener) DecodeStatus {
+func (d *HpackEntryDecoder[L]) Resume(db *DecodeBuffer, listener L) DecodeStatus {
 	var status DecodeStatus
 	for {
 		switch d.state {
@@ -92,7 +95,8 @@ func (d *HpackEntryDecoder) Resume(db *DecodeBuffer, listener HpackEntryDecoderL
 			}
 			continue
 		case startDecodingName:
-			status = d.stringDecoder.Start(db, nameDecoderListener{listener})
+			ncb := nameDecoderListener[L]{listener}
+			status = d.stringDecoder.Start(db, ncb)
 			if status != DecodeDone {
 				d.state = resumeDecodingName
 				if status == DecodeError {
@@ -103,7 +107,8 @@ func (d *HpackEntryDecoder) Resume(db *DecodeBuffer, listener HpackEntryDecoderL
 			d.state = startDecodingValue
 			fallthrough
 		case startDecodingValue:
-			status = d.stringDecoder.Start(db, valueDecoderListener{listener})
+			vcb := valueDecoderListener[L]{listener}
+			status = d.stringDecoder.Start(db, vcb)
 			if status == DecodeError {
 				d.err = ValueLengthVarintError
 			}
@@ -113,7 +118,8 @@ func (d *HpackEntryDecoder) Resume(db *DecodeBuffer, listener HpackEntryDecoderL
 			d.state = resumeDecodingValue
 			return status
 		case resumeDecodingName:
-			status = d.stringDecoder.Resume(db, nameDecoderListener{listener})
+			ncb := nameDecoderListener[L]{listener}
+			status = d.stringDecoder.Resume(db, ncb)
 			if status != DecodeDone {
 				d.state = resumeDecodingName
 				if status == DecodeError {
@@ -123,7 +129,8 @@ func (d *HpackEntryDecoder) Resume(db *DecodeBuffer, listener HpackEntryDecoderL
 			}
 			d.state = startDecodingValue
 		case resumeDecodingValue:
-			status = d.stringDecoder.Resume(db, valueDecoderListener{listener})
+			vcb := valueDecoderListener[L]{listener}
+			status = d.stringDecoder.Resume(db, vcb)
 			if status == DecodeError {
 				d.err = ValueLengthVarintError
 			}
@@ -136,7 +143,7 @@ func (d *HpackEntryDecoder) Resume(db *DecodeBuffer, listener HpackEntryDecoderL
 	}
 }
 
-func (d *HpackEntryDecoder) dispatchOnType(listener HpackEntryDecoderListener) bool {
+func (d *HpackEntryDecoder[L]) dispatchOnType(listener L) bool {
 	entryType, varint := d.entryTypeDecoder.EntryType(), d.entryTypeDecoder.Varint()
 	switch entryType {
 	case IndexedHeader:

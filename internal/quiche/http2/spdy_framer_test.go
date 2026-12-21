@@ -355,8 +355,8 @@ func TestFrameEncoder(t *testing.T) {
 
 func TestAltSvcRoundTrip(t *testing.T) {
 	for _, v := range []string{"clear", "h2=\":443\"", "hq=\":433\"; quic=1; quic=facd", "foo=\"[::1]:443\"; ma=442; v=\"8,9,211\"", "%3Fh2=\"a\\\"b:43\",h3=\"c\\\\d:456\"", "%CFh2=\":444\""} {
-		got, ok := ParseAltSvcHeaderFieldValue(v)
-		if !ok || SerializeAltSvcHeaderFieldValue(got) != v {
+		var got []AlternativeService
+		if !ParseAltSvcHeaderFieldValue(v, &got) || SerializeAltSvcHeaderFieldValue(got) != v {
 			t.Errorf("round trip %q: %v", v, got)
 		}
 	}

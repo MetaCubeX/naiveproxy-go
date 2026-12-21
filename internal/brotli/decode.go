@@ -35,7 +35,8 @@ func (s *Decoder) saveErrorCode(code Code, consumed int) Result {
 	if s.bufferLength != 0 && s.br.getAvailIn() == 0 {
 		s.bufferLength = 0
 	}
-	s.br.in = nil
+	// Leave no reference or offset into the caller's input between calls.
+	s.br.setInput(nil, 0)
 	switch code {
 	case success:
 		return ResultSuccess
@@ -70,10 +71,10 @@ func (s *Decoder) DecompressStream(input, output []byte) (used, written int, sta
 	br := &s.br
 	out := output
 	if s.bufferLength == 0 {
-		br.setInput(input)
+		br.setInput(input, 0)
 	} else {
 		result = needInput
-		br.setInput(s.buffer[:s.bufferLength])
+		br.setInput(s.buffer[:s.bufferLength], 0)
 	}
 
 decode:
@@ -90,7 +91,7 @@ decode:
 					if br.getAvailIn() == 0 {
 						s.bufferLength = 0
 						result = success
-						br.setInput(input[used:])
+						br.setInput(input, used)
 						continue
 					} else if used != len(input) {
 						result = success
@@ -100,8 +101,8 @@ decode:
 						}
 						s.buffer[s.bufferLength] = input[used]
 						s.bufferLength++
+						br.setInput(s.buffer[:s.bufferLength], 0)
 						used++
-						br.setInput(s.buffer[:s.bufferLength])
 						continue
 					}
 					break

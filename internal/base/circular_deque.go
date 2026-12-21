@@ -4,6 +4,8 @@
 
 package base
 
+import "math"
+
 const circularBufferInitialCapacity = 3
 
 // CircularDeque leaves one slot empty to distinguish full from empty.
@@ -15,9 +17,7 @@ type CircularDeque[T any] struct {
 
 // At and Front return values, so a caller cannot retain a slot across a move.
 func (d *CircularDeque[T]) At(i int) T {
-	if i < 0 || i >= d.Size() {
-		panic("circular_deque: index out of range")
-	}
+	Check(i >= 0 && i < d.Size(), "circular_deque: index out of range")
 	rightSize := len(d.buffer) - d.begin
 	if d.begin <= d.end || i < rightSize {
 		return d.buffer[d.begin+i]
@@ -26,9 +26,7 @@ func (d *CircularDeque[T]) At(i int) T {
 }
 
 func (d *CircularDeque[T]) Front() T {
-	if d.Empty() {
-		panic("circular_deque: front of empty deque")
-	}
+	Check(!d.Empty(), "circular_deque: front of empty deque")
 	return d.buffer[d.begin]
 }
 
@@ -55,9 +53,7 @@ func (d *CircularDeque[T]) Size() int {
 // Erase removes one entry. The successor, if any, now has the same
 // logical index. Unlike PopFront, erase does not shrink the allocation.
 func (d *CircularDeque[T]) Erase(pos int) {
-	if pos < 0 || pos >= d.Size() {
-		panic("circular_deque: index out of range")
-	}
+	Check(pos >= 0 && pos < d.Size(), "circular_deque: index out of range")
 	capacity := len(d.buffer)
 	moveDest := (d.begin + pos) % capacity
 	moveSrc := (moveDest + 1) % capacity
@@ -77,7 +73,9 @@ func (d *CircularDeque[T]) Erase(pos int) {
 	d.end = moveDest
 }
 
-func (d *CircularDeque[T]) PushBack(value T) {
+func (d *CircularDeque[T]) PushBack(value T) { d.emplaceBack(value) }
+
+func (d *CircularDeque[T]) emplaceBack(value T) {
 	d.expandCapacityIfNecessary(1)
 	d.buffer[d.end] = value
 	if d.end == len(d.buffer)-1 {
@@ -88,9 +86,7 @@ func (d *CircularDeque[T]) PushBack(value T) {
 }
 
 func (d *CircularDeque[T]) PopFront() {
-	if d.Empty() {
-		panic("circular_deque: pop of empty deque")
-	}
+	Check(!d.Empty(), "circular_deque: pop of empty deque")
 	var zero T
 	d.buffer[d.begin] = zero
 	d.begin++
@@ -126,17 +122,13 @@ func (d *CircularDeque[T]) setCapacityTo(newCapacity int) {
 func (d *CircularDeque[T]) expandCapacityIfNecessary(additionalElts int) {
 	curSize := d.Size()
 	curCapacity := d.capacity()
+	Check(additionalElts <= math.MaxInt-curSize, "circular_deque: capacity overflow")
 	minNewCapacity := curSize + additionalElts
 	if curCapacity >= minNewCapacity {
 		return
 	}
-	if minNewCapacity < circularBufferInitialCapacity {
-		minNewCapacity = circularBufferInitialCapacity
-	}
-	if minNewCapacity < curCapacity+curCapacity/4 {
-		minNewCapacity = curCapacity + curCapacity/4
-	}
-	d.setCapacityTo(minNewCapacity)
+	minNewCapacity = maxInt(minNewCapacity, circularBufferInitialCapacity)
+	d.setCapacityTo(maxInt(minNewCapacity, curCapacity+curCapacity/4))
 }
 
 func (d *CircularDeque[T]) shrinkCapacityIfNecessary() {
@@ -148,11 +140,15 @@ func (d *CircularDeque[T]) shrinkCapacityIfNecessary() {
 	if emptySpaces < sz {
 		return
 	}
-	newCapacity := sz + sz/4
-	if newCapacity < circularBufferInitialCapacity {
-		newCapacity = circularBufferInitialCapacity
-	}
+	newCapacity := maxInt(circularBufferInitialCapacity, sz+sz/4)
 	if newCapacity < d.capacity() {
 		d.setCapacityTo(newCapacity)
 	}
+}
+
+func maxInt(a, b int) int {
+	if a < b {
+		return b
+	}
+	return a
 }

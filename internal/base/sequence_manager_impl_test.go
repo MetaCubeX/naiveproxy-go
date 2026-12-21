@@ -73,6 +73,14 @@ func TestTaskOrderSequenceNumberRollover(t *testing.T) {
 	}
 }
 
+func TestEmptyDelayedTaskHandle(t *testing.T) {
+	var handle DelayedTaskHandle
+	if handle.IsValid() {
+		t.Fatal("a default-constructed handle has no delegate")
+	}
+	handle.CancelTask()
+}
+
 func TestCancelDelayedTask(t *testing.T) {
 	now := time.Unix(1, 0)
 	r, c := newTestSequence(&now)

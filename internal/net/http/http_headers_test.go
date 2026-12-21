@@ -94,7 +94,7 @@ func newTestStreamParser(socket io.ReadWriter, port int) *streamParser {
 
 func (p *streamParser) readTestHeaders() (*ResponseHeaders, error) {
 	response := p.response
-	if err := p.readResponseHeaders(); err != nil {
+	if err := p.readResponseHeaders(unexpectedCompletion); err != nil {
 		return nil, err
 	}
 	return response.headers, nil

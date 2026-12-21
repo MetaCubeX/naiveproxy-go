@@ -42,19 +42,13 @@ func NewSessionRequest(pool *SessionPool) *SessionRequest {
 }
 
 func (r *SessionRequest) addedToJob() {
-	if r.wasAddedToJob {
-		panic("QUIC request already added to a job")
-	}
+	chromium.Check(!r.wasAddedToJob, "QUIC request already added to a job")
 	r.wasAddedToJob = true
 }
 
 func (r *SessionRequest) removedFromJob() {
-	if !r.wasAddedToJob {
-		panic("QUIC request was never added to a job")
-	}
-	if r.wasRemovedFromJob {
-		panic("QUIC request was already removed from a job")
-	}
+	chromium.Check(r.wasAddedToJob, "QUIC request was never added to a job")
+	chromium.Check(!r.wasRemovedFromJob, "QUIC request was already removed from a job")
 	r.wasRemovedFromJob = true
 }
 
@@ -178,7 +172,11 @@ func (s *SessionPool) requestSession(ctx context.Context, sessionKey quic.Sessio
 		return base.ERR_UNEXPECTED
 	}
 	job := newDirectJob(s, key, s.createCryptoConfigHandle(newQuicCryptoClientConfigKey(sessionKey)))
-	rv := job.run(ctx, (*SessionPool).onJobComplete)
+	rv := job.run(ctx, func(rv error) {
+		defer close(job.done)
+		defer job.cancel()
+		s.onJobComplete(job, rv)
+	})
 	if rv == base.ERR_IO_PENDING {
 		job.addRequest(request)
 		s.activeJobs[sessionKey] = job
@@ -206,9 +204,8 @@ func (s *SessionPool) onSessionGoingAway(session *Session) {
 
 func (s *SessionPool) onSessionClosed(session *Session) {
 	s.onSessionGoingAway(session)
-	if _, ok := s.allSessions[session]; !ok {
-		panic("unknown QUIC session")
-	}
+	_, ok := s.allSessions[session]
+	chromium.Check(ok, "unknown QUIC session")
 	session.cryptoConfigHandle.release()
 	delete(s.allSessions, session)
 }
@@ -227,39 +224,36 @@ func (s *SessionPool) cancelRequest(request *SessionRequest) {
 // they may still be initializing. Only pool destruction clears cached configs.
 func (s *SessionPool) Close() {
 	s.cancelAndWaitForJobs()
-	s.closeAllSessions(base.ERR_ABORTED, core.QUICConnectionCancelled)
+	s.closeAllSessionsAndWait(base.ERR_ABORTED, core.QUICConnectionCancelled)
 	s.Runner.Call(s.recentCryptoConfigMap.Clear)
 }
 
-// Initiate every close before waiting for a host socket. Sessions can
-// synchronously remove their own aliases from CloseSessionOnError.
-func (s *SessionPool) closeAllSessions(netError error, quicError uint32) {
-	var current []*Session
-	s.Runner.Call(func() {
-		for _, session := range s.activeSessions {
+// Close active sessions first, then the rest. Closing a session removes
+// its alias inline but leaves it in allSessions until transport cleanup.
+func (s *SessionPool) closeAllSessions(netError error, quicError uint32) []*Session {
+	current := make([]*Session, 0, len(s.allSessions))
+	for _, session := range s.activeSessions {
+		current = append(current, session)
+	}
+	for session := range s.allSessions {
+		if s.activeSessions[session.sessionAliasKey.SessionKey] != session {
 			current = append(current, session)
 		}
-		for session := range s.allSessions {
-			if s.activeSessions[session.sessionAliasKey.SessionKey] != session {
-				current = append(current, session)
-			}
-		}
-		for _, session := range current {
-			session.closeSessionOnError(netError, quicError)
-		}
-	})
-	for _, session := range current {
-		<-session.done
-		<-session.conn.Done()
 	}
+	for _, session := range current {
+		session.closeSessionOnError(netError, quicError)
+	}
+	return current
 }
 
 func (s *SessionPool) onJobComplete(job *directJob, rv error) {
 	key := job.key.SessionKey
-	if s.activeJobs[key] != job {
-		panic("unknown QUIC session job")
-	}
+	chromium.Check(s.activeJobs[key] == job, "unknown QUIC session job")
+	// Remove the job before calling any request, but keep its crypto
+	// configuration alive until the last callback returns.
 	delete(s.activeJobs, key)
+	defer job.cryptoConfigHandle.release()
+
 	// GOAWAY or transport shutdown can arrive between DoConfirmConnection
 	// and the completion callback on the owning network sequence.
 	if s.closed {
@@ -268,7 +262,9 @@ func (s *SessionPool) onJobComplete(job *directJob, rv error) {
 		rv = base.ERR_CONNECTION_CLOSED
 	}
 	if rv == nil {
-		s.SetHasQuicEverWorkedOnCurrentNetwork(true)
+		if !s.HasQuicEverWorkedOnCurrentNetwork() {
+			s.SetHasQuicEverWorkedOnCurrentNetwork(true)
+		}
 		session := s.activeSessions[key]
 		// Set every handle before a callback can start a new request.
 		for request := range job.requests {
@@ -277,42 +273,31 @@ func (s *SessionPool) onJobComplete(job *directJob, rv error) {
 	}
 	// Callbacks may request another session or cancel a sibling inline.
 	// All handles are visible and the completed job is no longer reusable.
-	job.cryptoConfigHandle.release()
 	for request := range job.requests {
 		request.onRequestComplete(rv)
 	}
 }
 
-// The host connects and configures the UDP socket off the network sequence.
-// The job owns the endpoint until FinishCreateSession runs on that sequence.
-func (s *SessionPool) createSessionAsync(ctx context.Context, key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint, callback func(*Session, error)) error {
-	go func() {
-		udp, rv := s.configureSocket(ctx, endpoint.AddrPort)
-		s.Runner.PostTask(func() {
-			s.finishCreateSession(key, requireConfirmation, endpoint, udp, rv, callback)
-		})
-	}()
+func (s *SessionPool) createSessionAsync(ctx context.Context, callback func(*Session, error), key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint) error {
+	connectAndConfigureCallback := func(udp net.Conn, rv error) {
+		s.finishCreateSession(callback, key, requireConfirmation, endpoint, udp, rv)
+	}
+	s.connectAndConfigureSocket(ctx, connectAndConfigureCallback, endpoint.AddrPort)
 	return base.ERR_IO_PENDING
 }
 
-func (s *SessionPool) finishCreateSession(key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint, udp net.Conn, rv error, callback func(*Session, error)) {
+func (s *SessionPool) finishCreateSession(callback func(*Session, error), key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint, udp net.Conn, rv error) {
 	if rv != nil {
 		callback(nil, rv)
 		return
 	}
-	session, rv := s.createSessionHelper(key, requireConfirmation, udp, endpoint.ECHConfigList)
-	if rv == nil {
-		// A port probe may change the local port, never the resolved peer.
-		session.conn.SetPortMigrationDialer(endpoint.AddrPort, func(ctx context.Context) (net.Conn, error) {
-			return s.configureSocket(ctx, endpoint.AddrPort)
-		})
-	}
+	session, rv := s.createSessionHelper(key, requireConfirmation, endpoint, udp)
 	callback(session, rv)
 }
 
 // CreateSessionHelper takes ownership of a connected datagram socket.
 // The direct job and the connection each own a crypto configuration handle.
-func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfirmation bool, udp net.Conn, echConfigList []byte) (*Session, error) {
+func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfirmation bool, endpoint socket.ServiceEndpoint, udp net.Conn) (*Session, error) {
 	if s.closed {
 		if udp != nil {
 			base.CloseHost(s.Runner, udp, nil)
@@ -322,7 +307,7 @@ func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfi
 	handle := s.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
 
 	serverID := key.SessionKey.ServerID
-	cryptoConfig := handle.getConfig().ForEndpoint(serverID.Host, int(serverID.Port), echConfigList)
+	cryptoConfig := handle.getConfig().ForEndpoint(serverID.Host, int(serverID.Port), endpoint.ECHConfigList)
 	conn, err := s.NewClientSession(udp, key.SessionKey, requireConfirmation, cryptoConfig)
 	if err != nil {
 		handle.release()
@@ -337,6 +322,11 @@ func (s *SessionPool) createSessionHelper(key quic.SessionAliasKey, requireConfi
 		s.onSessionClosed(session)
 		return nil, base.ERR_CONNECTION_CLOSED
 	}
+	// A port probe may change the local port, never the resolved peer.
+	peerAddress := endpoint.AddrPort
+	conn.SetPortMigrationDialer(peerAddress, func(ctx context.Context) (net.Conn, error) {
+		return s.configureSocket(ctx, peerAddress)
+	})
 	conn.SetOnClosed(session.onConnectionClosed)
 	return session, nil
 }
@@ -348,9 +338,7 @@ func (s *SessionPool) activateSession(key quic.SessionAliasKey, session *Session
 	if session.err != nil || session.h3.GoAwayReceived {
 		return base.ERR_CONNECTION_CLOSED
 	}
-	if s.activeSessions[key.SessionKey] != nil {
-		panic("duplicate QUIC session")
-	}
+	chromium.Check(s.activeSessions[key.SessionKey] == nil, "duplicate QUIC session")
 	if err := session.conn.Activate(); err != nil {
 		return err
 	}

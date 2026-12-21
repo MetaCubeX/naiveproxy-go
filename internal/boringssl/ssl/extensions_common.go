@@ -126,7 +126,7 @@ func (h *handshake) extTicketAddClientHello(out, _ *bs.CBB, typ clientHelloType)
 		return true
 	}
 	var ticket []byte
-	if !c.HandshakeComplete() && c.session != nil && c.session.sessionType() == sessionTicket {
+	if !c.initialHandshakeComplete && c.session != nil && c.session.sessionType() == sessionTicket {
 		ticket = c.session.ticket
 	}
 	var ticketCBB bs.CBB

@@ -23,7 +23,7 @@ func (h *handshake) doFinishClientHandshake() (hsWait, error) {
 	hasNewSession := h.newSession != nil
 	if hasNewSession {
 		c.established = h.newSession.duplicate(sessionDupAll)
-		if !c.HandshakeComplete() {
+		if !c.initialHandshakeComplete {
 			c.established.notResumable = false
 		}
 		h.newSession = nil
@@ -31,7 +31,7 @@ func (h *handshake) doFinishClientHandshake() (hsWait, error) {
 		c.established = c.session
 	}
 	h.handshakeFinalized = true
-	c.handshakeComplete.Store(true)
+	c.initialHandshakeComplete = true
 	if hasNewSession {
 		c.updateCache()
 	}

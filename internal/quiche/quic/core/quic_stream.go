@@ -97,7 +97,7 @@ func streamFlowController(id uint32, session *Session) flowController {
 }
 
 // PendingStream and QuicStream use the same backing storage. Promotion
-// keeps the sequencer, flow controller and stream ID without copying a lock.
+// preserves the sequencer, flow controller and stream ID.
 type pendingStream struct{ Stream }
 
 func newPendingStream(id uint32, session *Session) *pendingStream {
@@ -169,7 +169,7 @@ func newStreamFromPending(pending *pendingStream, isStatic bool) *Stream {
 	st := &pending.Stream
 	// ApproximateNow returns monotonic microsecond ticks. Sample each
 	// endpoint at that precision before subtracting the creation time.
-	start := st.session.start
+	start := st.session.stats.start
 	elapsed := time.Since(start).Microseconds() - pending.creationTime.Sub(start).Microseconds()
 	st.initializeStream(isStatic, microseconds(elapsed))
 	return st
@@ -206,22 +206,17 @@ func (st *Stream) initializeStream(isStatic bool, pendingDuration time.Duration)
 func (st *Stream) ID() uint64 { return uint64(st.id) }
 
 // SetPriority updates the stream before invoking QuicSpdyStream's virtual
-// hook. The control stream can reenter the transport. The HTTP/3 caller
-// serializes priority changes while the session lock is released.
+// hook. Sending the priority update may reenter the transport.
 func (st *Stream) SetPriority(priority HttpStreamPriority, maybeSendPriorityUpdateFrame func(HttpStreamPriority) error) error {
 	s := st.session
-	s.mu.Lock()
 	st.priority = priority
 
 	var err error
 	if maybeSendPriorityUpdateFrame != nil {
-		s.mu.Unlock()
 		err = maybeSendPriorityUpdateFrame(priority)
-		s.mu.Lock()
 	}
 
 	s.updateStreamPriority(st.id, priority)
-	s.mu.Unlock()
 	return err
 }
 
@@ -285,14 +280,7 @@ func (st *Stream) onStopSending(code resetStreamError) error {
 	if st.writeSideClosed && !st.isWaitingForAcks() {
 		return nil
 	}
-	if st.isStatic {
-		if st.staticType == 0 {
-			return newConnectionCloseFrame(qHTTPClosedCriticalStream, 0, "STOP_SENDING received for send control stream", fStopSending)
-		}
-		return newConnectionCloseFrame(qHTTPClosedCriticalStream, 0, "STOP_SENDING received for QPACK send stream", fStopSending)
-	}
 	st.streamError = code
-	notifyClose := st.readSideClosed && !st.writeSideClosed
 	st.maybeSendRSTStream(code, true)
 	if st.session.err != nil {
 		return st.session.err
@@ -300,35 +288,10 @@ func (st *Stream) onStopSending(code resetStreamError) error {
 	if st.readSideClosed && st.writeSideClosed && !st.isWaitingForAcks() {
 		st.session.maybeCloseZombieStream(st.id)
 	}
-	// QuicChromiumClientStream::OnClose notifies its handle only when
-	// both directions have closed. If RESET_STREAM came first the
-	// decoder needs another callback to complete pending header/body reads.
-	if notifyClose && st.writeSideClosed && st.onDataAvailable != nil {
-		return st.notifyDataAvailable()
-	}
 	return nil
 }
 
 func (st *Stream) onStreamReset(f quicFrame) error {
-	if st.isStatic {
-		if st.staticType == 0 {
-			return newConnectionCloseFrame(qHTTPClosedCriticalStream, 0, "RESET_STREAM received for receive control stream", fRSTStream)
-		}
-		return newConnectionCloseFrame(qHTTPClosedCriticalStream, 0, "RESET_STREAM received for QPACK receive stream", fRSTStream)
-	}
-	// QuicSpdyStream::OnStreamReset runs for every frame, before the
-	// base class checks its final offset. A later STOP_SENDING may
-	// repeat the read notification, but is not another reset frame.
-	s := st.session
-	if app := s.application; app != nil {
-		s.mu.Unlock()
-		app.OnStreamReset(st)
-		s.mu.Lock()
-		if s.err != nil {
-			return s.err
-		}
-	}
-
 	st.rstReceived = true
 	if f.offset > maxStreamLength {
 		return newConnectionCloseFrame(qStreamLengthOverflow, 0, "Reset frame stream offset overflow.", fRSTStream)
@@ -344,10 +307,7 @@ func (st *Stream) onStreamReset(f quicFrame) error {
 	st.streamError = f.resetStreamError()
 	st.readErr = &StreamError{ID: st.ID(), Code: f.value, Remote: true}
 	st.closeReadSide()
-	if st.onDataAvailable != nil && s.err == nil {
-		return st.notifyDataAvailable()
-	}
-	return s.err
+	return st.session.err
 }
 
 func (st *Stream) onConnectionClosed() {
@@ -396,8 +356,7 @@ func (st *Stream) resetWithError(code resetStreamError) {
 		return
 	}
 	st.streamError = code
-	s.flusher.depth++
-	defer s.endPacketFlusher()
+	defer s.ScopedPacketFlusher()()
 	st.maybeSendStopSending(code)
 	st.maybeSendRSTStream(code, false)
 	if st.readSideClosed && st.writeSideClosed && !st.isWaitingForAcks() {
@@ -471,8 +430,8 @@ func (st *Stream) maybeSendRSTStream(code resetStreamError, remote bool) {
 		return
 	}
 	s := st.session
-	// Bundling QPACK instructions can release the session lock and flush
-	// queued writes. Stop writes before fixing RESET_STREAM's final size.
+	// Bundling QPACK instructions can flush queued writes. Stop writes
+	// before fixing the final size in RESET_STREAM.
 	st.rstSent = true
 	if s.err == nil {
 		st.writeErr = &StreamError{ID: st.ID(), Code: code.ietfApplicationCode, Remote: remote}
@@ -583,6 +542,10 @@ func (st *Stream) onStreamFrameLost(f frameRecord) {
 		st.finLost = true
 	}
 }
+
+// FinBuffered includes a FIN waiting for stream or connection flow control.
+// The write side closes only after WriteBufferedData consumes that FIN.
+func (st *Stream) FinBuffered() bool { return st.finBuffered }
 
 func (st *Stream) hasReceivedFinalOffset() bool {
 	return st.finReceived || st.rstReceived

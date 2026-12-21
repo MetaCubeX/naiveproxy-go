@@ -28,9 +28,14 @@ func Size(md NID) int {
 // CopyEx copies the digest state for callers which will append more data.
 // Each SHA primitive in methodForNID supports binary state transfer.
 func (c *Context) CopyEx(in *Context) bool {
-	if in == nil || in.md == nil || c == in {
+	if in == nil || in.md == nil {
 		return false
 	}
+	if c == in {
+		return false
+	}
+	// Duplicate the source before replacing the destination. Failure must
+	// leave the destination available to its caller.
 	state, err := in.hash.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
 		return false
@@ -48,6 +53,8 @@ func (c *Context) InitEx(md NID) bool {
 	if m == nil || m.init == nil {
 		return false
 	}
+	// EVP_DigestInit_ex replaces all previous digest state. Reuse the
+	// primitive when Reset is equivalent to initializing the same method.
 	if c.md == m {
 		c.hash.Reset()
 	} else {

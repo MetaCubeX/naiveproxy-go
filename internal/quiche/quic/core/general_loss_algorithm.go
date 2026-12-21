@@ -17,7 +17,7 @@ func detectionResponseTime(rtt time.Duration, sendTime, detectionTime time.Time)
 }
 
 func getMaxRTT(rttStats *rttStats) time.Duration {
-	return maxDelta(alarmGranularity, maxDelta(rttStats.previous, rttStats.latest))
+	return maxDelta(alarmGranularity, maxDelta(rttStats.previousSRTT, rttStats.latestRTT))
 }
 
 // The ORIG client retains GeneralLossAlgorithm's default time threshold
@@ -50,14 +50,14 @@ func (a *generalLossAlgorithm) detectLosses(unackedPackets *unackedPacketMap, no
 	var detectionStats lossDetectionStats
 
 	a.lossDetectionTimeout = time.Time{}
-	if len(packetsAcked) != 0 && a.leastInFlight != noPacketNumber && packetsAcked[0].number == a.leastInFlight {
-		if packetsAcked[len(packetsAcked)-1].number == largestNewlyAcked &&
+	if len(packetsAcked) != 0 && a.leastInFlight != noPacketNumber && packetsAcked[0].packetNumber == a.leastInFlight {
+		if packetsAcked[len(packetsAcked)-1].packetNumber == largestNewlyAcked &&
 			a.leastInFlight+uint64(len(packetsAcked))-1 == largestNewlyAcked {
 			a.leastInFlight = largestNewlyAcked + 1
 			return detectionStats
 		}
 		for _, acked := range packetsAcked {
-			if acked.number != a.leastInFlight {
+			if acked.packetNumber != a.leastInFlight {
 				break
 			}
 			a.leastInFlight++
@@ -65,16 +65,17 @@ func (a *generalLossAlgorithm) detectLosses(unackedPackets *unackedPacketMap, no
 	}
 
 	maxRTT := getMaxRTT(rttStats)
-	packetNumber := unackedPackets.least
+	packetNumber := unackedPackets.leastUnacked
 	if a.leastInFlight != noPacketNumber && a.leastInFlight >= packetNumber {
-		if a.leastInFlight <= unackedPackets.largestSent+1 {
+		if a.leastInFlight <= unackedPackets.largestSentPacket+1 {
 			packetNumber = a.leastInFlight
 		}
 	}
 	a.leastInFlight = noPacketNumber
-	for i := packetNumber - unackedPackets.least; i < uint64(unackedPackets.packets.Size()) && packetNumber <= largestNewlyAcked; i, packetNumber = i+1, packetNumber+1 {
+	for i := packetNumber - unackedPackets.leastUnacked; i < uint64(unackedPackets.packets.Size()) &&
+		packetNumber <= largestNewlyAcked; i, packetNumber = i+1, packetNumber+1 {
 		info := unackedPackets.packets.At(int(i))
-		if getPacketNumberSpace(info.level) != a.packetNumberSpace {
+		if getPacketNumberSpace(info.encryptionLevel) != a.packetNumberSpace {
 			continue
 		}
 		if !info.inFlight {
@@ -89,17 +90,17 @@ func (a *generalLossAlgorithm) detectLosses(unackedPackets *unackedPacketMap, no
 		}
 
 		skipPacketThresholdDetection := !a.usePacketThresholdForRuntPackets &&
-			info.bytes > unackedPackets.getTransmissionInfo(largestNewlyAcked).bytes
+			info.bytesSent > unackedPackets.getTransmissionInfo(largestNewlyAcked).bytesSent
 		if !skipPacketThresholdDetection && largestNewlyAcked-packetNumber >= a.reorderingThreshold {
-			*packetsLost = append(*packetsLost, lostPacket{packetNumber, info.bytes})
-			detectionStats.totalLossDetectionResponseTime += detectionResponseTime(maxRTT, info.sent, now)
+			*packetsLost = append(*packetsLost, lostPacket{packetNumber, info.bytesSent})
+			detectionStats.totalLossDetectionResponseTime += detectionResponseTime(maxRTT, info.sentTime, now)
 			continue
 		}
 
 		lossDelay := maxRTT + microseconds(maxRTT.Microseconds()>>a.reorderingShift)
-		whenLost := info.sent.Add(lossDelay)
+		whenLost := info.sentTime.Add(lossDelay)
 		if now.Before(whenLost) {
-			if !now.Before(info.sent.Add(maxRTT).Add(microseconds(maxRTT.Microseconds() >> (a.reorderingShift + 1)))) {
+			if !now.Before(info.sentTime.Add(maxRTT).Add(microseconds(maxRTT.Microseconds() >> (a.reorderingShift + 1)))) {
 				detectionStats.sentPacketsNumBorderlineTimeReorderings++
 			}
 			a.lossDetectionTimeout = whenLost
@@ -108,8 +109,8 @@ func (a *generalLossAlgorithm) detectLosses(unackedPackets *unackedPacketMap, no
 			}
 			break
 		}
-		*packetsLost = append(*packetsLost, lostPacket{packetNumber, info.bytes})
-		detectionStats.totalLossDetectionResponseTime += detectionResponseTime(maxRTT, info.sent, now)
+		*packetsLost = append(*packetsLost, lostPacket{packetNumber, info.bytesSent})
+		detectionStats.totalLossDetectionResponseTime += detectionResponseTime(maxRTT, info.sentTime, now)
 	}
 	if a.leastInFlight == noPacketNumber {
 		a.leastInFlight = largestNewlyAcked + 1
@@ -124,8 +125,8 @@ func (a *generalLossAlgorithm) getLossTimeout() time.Time {
 func (a *generalLossAlgorithm) spuriousLossDetected(unackedPackets *unackedPacketMap, rtt *rttStats,
 	ackReceiveTime time.Time, packetNumber, previousLargestAcked uint64) {
 	if a.useAdaptiveTimeThreshold && a.reorderingShift > 0 {
-		timeNeeded := ackReceiveTime.Sub(unackedPackets.getTransmissionInfo(packetNumber).sent)
-		maxRTT := maxDelta(rtt.previous, rtt.latest)
+		timeNeeded := ackReceiveTime.Sub(unackedPackets.getTransmissionInfo(packetNumber).sentTime)
+		maxRTT := maxDelta(rtt.previousSRTT, rtt.latestRTT)
 		for maxRTT+microseconds(maxRTT.Microseconds()>>a.reorderingShift) < timeNeeded && a.reorderingShift > 0 {
 			a.reorderingShift--
 		}

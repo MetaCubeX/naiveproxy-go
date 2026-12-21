@@ -282,53 +282,55 @@ func setRLEBlock(dst []byte, b byte, size int) int {
 	return size
 }
 
+// ip and len(ip) carry the source pointer and remainingSrcSize together.
+// Commit both to the caller only after checking the frame size and checksum.
 func (dctx *DStream) decompressFrame(dst []byte, srcPtr *[]byte) int {
-	src := *srcPtr
-	ip, op := 0, 0
-	remainingSrcSize := len(src)
-	if remainingSrcSize < frameHeaderSizeMin+blockHeaderSize {
+	ip := *srcPtr
+	oend := len(dst)
+	op := 0
+	if len(ip) < frameHeaderSizeMin+blockHeaderSize {
 		return errSrcSizeWrong
 	}
-	frameHeaderSize := frameHeaderSizeInternal(src[:minInputSize])
+	frameHeaderSize := frameHeaderSizeInternal(ip[:minInputSize])
 	if frameHeaderSize < 0 {
 		return frameHeaderSize
 	}
-	if remainingSrcSize < frameHeaderSize+blockHeaderSize {
+	if len(ip) < frameHeaderSize+blockHeaderSize {
 		return errSrcSizeWrong
 	}
-	if r := dctx.decodeFrameHeader(src[:frameHeaderSize]); r < 0 {
+	if r := dctx.decodeFrameHeader(ip[:frameHeaderSize]); r < 0 {
 		return r
 	}
-	ip += frameHeaderSize
-	remainingSrcSize -= frameHeaderSize
+	ip = ip[frameHeaderSize:]
+
+	// The client leaves maxBlockSizeParam at zero.
 	for {
-		oBlockEnd := len(dst)
+		oBlockEnd := oend
+		var decodedSize int
 		var bp blockProperties
-		cBlockSize := getCBlockSize(src[ip:], &bp)
+		cBlockSize := getCBlockSize(ip, &bp)
 		if cBlockSize < 0 {
 			return cBlockSize
 		}
-		ip += blockHeaderSize
-		remainingSrcSize -= blockHeaderSize
-		if cBlockSize > remainingSrcSize {
+		ip = ip[blockHeaderSize:]
+		if cBlockSize > len(ip) {
 			return errSrcSizeWrong
 		}
 		// In-place decompression must leave the current input block intact,
 		// including when literals are stored past the end of the output.
-		if ip < len(src) && op < oBlockEnd {
-			if distance := uintptr(unsafe.Pointer(&src[ip])) - uintptr(unsafe.Pointer(&dst[op])); distance < uintptr(oBlockEnd-op) {
+		if len(ip) != 0 && op < oBlockEnd {
+			if distance := uintptr(unsafe.Pointer(&ip[0])) - uintptr(unsafe.Pointer(&dst[op])); distance < uintptr(oBlockEnd-op) {
 				oBlockEnd = op + int(distance)
 			}
 		}
-		var decodedSize int
 		switch bp.blockType {
 		case btCompressed:
-			decodedSize = dctx.decompressBlockInternal(dst[:oBlockEnd:oBlockEnd], op, src[ip:ip+cBlockSize], false)
+			decodedSize = dctx.decompressBlockInternal(dst[:oBlockEnd:oBlockEnd], op, ip[:cBlockSize:cBlockSize], false)
 		case btRaw:
 			// Like memmove, copy permits overlapping source and destination.
-			decodedSize = copyRawBlock(dst[op:], src[ip:ip+cBlockSize])
+			decodedSize = copyRawBlock(dst[op:oend], ip[:cBlockSize:cBlockSize])
 		case btRLE:
-			decodedSize = setRLEBlock(dst[op:oBlockEnd], src[ip], int(bp.origSize))
+			decodedSize = setRLEBlock(dst[op:oBlockEnd], ip[0], int(bp.origSize))
 		default:
 			return errCorruption
 		}
@@ -341,36 +343,36 @@ func (dctx *DStream) decompressFrame(dst []byte, srcPtr *[]byte) int {
 		if decodedSize != 0 {
 			op += decodedSize
 		}
-		ip += cBlockSize
-		remainingSrcSize -= cBlockSize
+		ip = ip[cBlockSize:]
 		if bp.lastBlock != 0 {
 			break
 		}
 	}
+
 	if dctx.fParams.frameContentSize != contentSizeUnknown {
 		if uint64(op) != dctx.fParams.frameContentSize {
 			return errCorruption
 		}
 	}
 	if dctx.fParams.checksumFlag != 0 {
-		if remainingSrcSize < 4 {
+		if len(ip) < 4 {
 			return errChecksumWrong
 		}
 		checkCalc := uint32(dctx.xxhState.digest())
-		checkRead := le.Uint32(src[ip:])
+		checkRead := le.Uint32(ip)
 		if checkRead != checkCalc {
 			return errChecksumWrong
 		}
-		ip += 4
+		ip = ip[4:]
 	}
-	*srcPtr = src[ip:]
+	*srcPtr = ip
 	return op
 }
 
 // ZSTD_decompress_usingDDict passes a null dictionary to
 // ZSTD_decompressMultiFrame on the buffered stream's single-pass shortcut.
 func (dctx *DStream) decompressMultiFrame(dst, src []byte) int {
-	dstStart := len(dst)
+	op := 0
 	moreThan1Frame := false
 	for len(src) >= minInputSize {
 		magic := le.Uint32(src)
@@ -383,8 +385,9 @@ func (dctx *DStream) decompressMultiFrame(dst, src []byte) int {
 			continue
 		}
 		dctx.decompressBegin()
-		dctx.checkContinuity(dst, 0)
-		res := dctx.decompressFrame(dst, &src)
+		dctx.checkContinuity(dst[op:], 0)
+		res := dctx.decompressFrame(dst[op:], &src)
+		// After a successful frame, a bad prefix means trailing input.
 		if res == errPrefixUnknown && moreThan1Frame {
 			return errSrcSizeWrong
 		}
@@ -392,14 +395,14 @@ func (dctx *DStream) decompressMultiFrame(dst, src []byte) int {
 			return res
 		}
 		if res != 0 {
-			dst = dst[res:]
+			op += res
 		}
 		moreThan1Frame = true
 	}
 	if len(src) != 0 {
 		return errSrcSizeWrong
 	}
-	return dstStart - len(dst)
+	return op
 }
 
 func (dctx *DStream) nextSrcSizeToDecompress() uint64 {

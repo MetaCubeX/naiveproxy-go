@@ -284,6 +284,47 @@ func TestCloseOneIdleSocketAtCapacity(t *testing.T) {
 	noPoolSockets(t, p)
 }
 
+func TestSynchronousBackupConnect(t *testing.T) {
+	p := testPool(t, 2, 2)
+	defer p.Close()
+	id := GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "example", Port: 443}}
+	var first ConnectCallback
+	winner := new(poolSocket)
+	connect := func(_ context.Context, state *ConnectState, done ConnectCallback) (StreamSocket, error) {
+		if first == nil {
+			first = done
+			state.set(netbase.LoadStateConnecting, false)
+			return nil, netbase.ERR_IO_PENDING
+		}
+		return winner, nil
+	}
+	var h ClientSocketHandle
+	calls := 0
+	p.runner.Call(func() {
+		rv := h.Init(context.Background(), p, id, spdy.Highest, true, connect, func(rv error) {
+			calls++
+			if rv != nil || h.Socket != winner || !h.initialized {
+				t.Errorf("backup returned %v, socket %v", rv, h.Socket)
+			}
+			h.Reset()
+		})
+		if rv != netbase.ERR_IO_PENDING {
+			t.Errorf("first connect returned %v", rv)
+			return
+		}
+		h.group.stopBackupJobTimer()
+		h.group.onBackupJobTimerFired()
+		if calls != 0 || h.Socket != winner || p.connectingSocketCount != 1 {
+			t.Error("backup must assign the socket inline and post the callback")
+		}
+		first(nil, netbase.ERR_CONNECTION_FAILED)
+	})
+	noPoolSockets(t, p)
+	if calls != 1 || winner.closed.Load() != 1 {
+		t.Errorf("callbacks %d, socket closes %d", calls, winner.closed.Load())
+	}
+}
+
 func TestBackupJobTimer(t *testing.T) {
 	p := testPool(t, 2, 2)
 	defer p.Close()
@@ -435,7 +476,7 @@ func TestCancelPostedCallback(t *testing.T) {
 		if !h.CancelRequest(disconnect) || h.Socket != nil || h.callback != nil {
 			t.Fatal("completed socket not reclaimed")
 		}
-		p.runPostedUserCallback(pending)
+		p.invokeUserCallback(pending)
 		if (sock.closed.Load() != 0) != disconnect {
 			t.Fatal("unexpected socket reuse")
 		}

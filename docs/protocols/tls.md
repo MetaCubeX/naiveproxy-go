@@ -37,6 +37,11 @@ and time remains, it tries ordinary domain validation. Until an asynchronous
 verification completes, OCSP remains unchecked and revocation status is
 unknown. Cancellation leaves those statuses unchanged.
 
+The [HTTPS socket](../../internal/net/ssl/ssl_client_socket_impl.go) keeps the
+chain sent by the peer separate from the path selected by the verifier.
+Its [connection information](../../internal/net/ssl/ssl_info.go) records
+both chains, the verification status and whether the root is known.
+
 [QUIC verification](../../internal/net/ssl/proof_verifier_chromium.go)
 also checks whether the root is a known public root. A private root is
 allowed for the proxy host in the session pool's forced-QUIC origins.

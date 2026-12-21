@@ -85,7 +85,7 @@ func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker,
 				if len(data) < n {
 					n = len(data)
 				}
-				if err := client.HandleData(level, data[:n]); err != nil {
+				if err := client.ProcessInput(data[:n], core.QuicEncryptionLevel(level)); err != nil {
 					t.Fatalf("handshake input level %d: %v", level, err)
 				}
 				data = data[n:]

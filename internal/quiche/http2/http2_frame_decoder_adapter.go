@@ -61,7 +61,7 @@ func NewDecoderAdapter() *DecoderAdapter {
 	d.hpackDecoder = hpack.NewHpackDecoderAdapter()
 	d.frameDecoder = decoder.NewFrameDecoder(d)
 	d.spdyState = ReadyForFrame
-	d.maxFrameSize = decoder.DefaultMaxFrameSize
+	d.maxFrameSize = http2DefaultFramePayloadLimit
 	// CorruptFrameHeader and the header bookkeeping used only by DCHECKs
 	// have no effect in the release build.
 	return d
@@ -334,8 +334,8 @@ func (d *DecoderAdapter) OnAltSvcValueData(data []byte) {
 }
 
 func (d *DecoderAdapter) OnAltSvcEnd() {
-	altSvcVector, ok := ParseAltSvcHeaderFieldValue(string(d.altSvcValue))
-	if !ok {
+	var altSvcVector []AlternativeService
+	if !ParseAltSvcHeaderFieldValue(string(d.altSvcValue), &altSvcVector) {
 		d.setSpdyErrorAndNotify(InvalidControlFrame, "")
 		return
 	}

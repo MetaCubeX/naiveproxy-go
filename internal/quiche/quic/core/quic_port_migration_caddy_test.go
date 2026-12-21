@@ -76,10 +76,9 @@ func sendSourceRequest(t *testing.T, s *Session, st *Stream) *Stream {
 	// HEADERS containing a static-only QPACK GET / for proxy.example.
 	fieldSection := append([]byte{0, 0, 0xd1, 0xd7, 0xc1, 0x50, 13}, []byte("proxy.example")...)
 	frame := append([]byte{1, byte(len(fieldSection))}, fieldSection...)
-	if err := st.WriteOrBufferData(frame, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.CloseWrite(); err != nil {
+	// Send FIN with HEADERS, as WriteHeaders does for a bodyless GET.
+	// Otherwise Caddy can send STOP_SENDING before a separate CloseWrite.
+	if err := st.testWrite(frame, true); err != nil {
 		t.Fatal(err)
 	}
 	return st

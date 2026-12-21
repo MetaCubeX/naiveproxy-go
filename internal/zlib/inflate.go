@@ -9,54 +9,57 @@ package zlib
 
 import "math/bits"
 
-func (s *Stream) inflateStateCheck() bool {
-	// The state is embedded in Stream. There are no allocator callbacks
-	// or back-pointer to check, and MEM and SYNC are never entered.
-	if s == nil {
+func (strm *Stream) inflateStateCheck() bool {
+	// The default allocator is implicit. MEM and SYNC are never entered.
+	if strm == nil {
 		return true
 	}
-	if s.mode < head || s.mode > bad {
+	state := &strm.state
+	if state.strm != strm || state.mode < head || state.mode > bad {
 		return true
 	}
 	return false
 }
 
-func (s *Stream) resetKeep() int {
-	if s.inflateStateCheck() {
+func (strm *Stream) resetKeep() int {
+	if strm.inflateStateCheck() {
 		return StreamError
 	}
-	s.totalIn = 0
-	s.totalOut = 0
-	s.msg = ""
-	if s.wrap != 0 {
-		s.adler = uint32(s.wrap & 1)
+	state := &strm.state
+	strm.totalIn = 0
+	strm.totalOut = 0
+	strm.msg = ""
+	if state.wrap != 0 {
+		strm.adler = uint32(state.wrap & 1)
 	}
-	s.mode = head
-	s.last = false
-	s.dmax = 32768
-	s.hold = 0
-	s.bits = 0
-	s.lencode = s.codes[:]
-	s.distcode = s.codes[:]
-	s.next = s.codes[:]
-	s.back = -1
+	state.mode = head
+	state.last = false
+	state.dmax = 32768
+	state.hold = 0
+	state.bits = 0
+	state.lencode = state.codes[:]
+	state.distcode = state.codes[:]
+	state.next = state.codes[:]
+	state.back = -1
 	return OK
 }
 
-func (s *Stream) Reset() int {
-	if s.inflateStateCheck() {
+func (strm *Stream) Reset() int {
+	if strm.inflateStateCheck() {
 		return StreamError
 	}
-	s.wsize = 0
-	s.whave = 0
-	s.wnext = 0
-	return s.resetKeep()
+	state := &strm.state
+	state.wsize = 0
+	state.whave = 0
+	state.wnext = 0
+	return strm.resetKeep()
 }
 
-func (s *Stream) reset2(windowBits int) int {
-	if s.inflateStateCheck() {
+func (strm *Stream) reset2(windowBits int) int {
+	if strm.inflateStateCheck() {
 		return StreamError
 	}
+	state := &strm.state
 	var wrap int
 	if windowBits < 0 {
 		if windowBits < -15 {
@@ -71,92 +74,96 @@ func (s *Stream) reset2(windowBits int) int {
 	if windowBits != 0 && (windowBits < 8 || windowBits > 15) {
 		return StreamError
 	}
-	if s.window != nil && s.wbits != windowBits {
-		s.window = nil
+	if state.window != nil && state.wbits != windowBits {
+		state.window = nil
 	}
-	s.wrap = wrap
-	s.wbits = windowBits
-	return s.Reset()
+	state.wrap = wrap
+	state.wbits = windowBits
+	return strm.Reset()
 }
 
 func NewStream(windowBits int) *Stream {
 	// inflateInit2_ receives the matching z_stream ABI and the default
 	// allocator on every call from the HTTP filter.
-	s := new(Stream)
-	s.mode = head
-	s.check = 1
-	ret := s.reset2(windowBits)
+	strm := new(Stream)
+	state := &strm.state
+	state.strm = strm
+	state.mode = head
+	state.check = 1
+	ret := strm.reset2(windowBits)
 	if ret != OK {
 		return nil
 	}
-	return s
+	return strm
 }
 
-func (s *Stream) fixedTables() {
-	s.lencode = lenfix[:]
-	s.lenbits = 9
-	s.distcode = distfix[:]
-	s.distbits = 5
+func (state *inflateState) fixedTables() {
+	state.lencode = lenfix[:]
+	state.lenbits = 9
+	state.distcode = distfix[:]
+	state.distbits = 5
 }
 
-func (s *Stream) updateWindow(end []byte, count int) {
-	if s.window == nil {
-		wsize := 1 << s.wbits
-		s.window = make([]byte, wsize+chunkCopyChunkSize)
+func (strm *Stream) updateWindow(end []byte, count int) {
+	state := &strm.state
+	if state.window == nil {
+		wsize := 1 << state.wbits
+		state.window = make([]byte, wsize+chunkCopyChunkSize)
 	}
-	if s.wsize == 0 {
-		s.wsize = 1 << s.wbits
-		s.wnext = 0
-		s.whave = 0
+	if state.wsize == 0 {
+		state.wsize = 1 << state.wbits
+		state.wnext = 0
+		state.whave = 0
 	}
-	if count >= s.wsize {
-		copy(s.window, end[len(end)-s.wsize:])
-		s.wnext = 0
-		s.whave = s.wsize
+	if count >= state.wsize {
+		copy(state.window, end[len(end)-state.wsize:])
+		state.wnext = 0
+		state.whave = state.wsize
 	} else {
-		dist := s.wsize - s.wnext
+		dist := state.wsize - state.wnext
 		if dist > count {
 			dist = count
 		}
-		copy(s.window[s.wnext:], end[len(end)-count:][:dist])
+		copy(state.window[state.wnext:], end[len(end)-count:][:dist])
 		count -= dist
 		if count != 0 {
-			copy(s.window, end[len(end)-count:])
-			s.wnext = count
-			s.whave = s.wsize
+			copy(state.window, end[len(end)-count:])
+			state.wnext = count
+			state.whave = state.wsize
 		} else {
-			s.wnext += dist
-			if s.wnext == s.wsize {
-				s.wnext = 0
+			state.wnext += dist
+			if state.wnext == state.wsize {
+				state.wnext = 0
 			}
-			if s.whave < s.wsize {
-				s.whave += dist
+			if state.whave < state.wsize {
+				state.whave += dist
 			}
 		}
 	}
 }
 
-// LOAD and RESTORE carry next and put as indices into the caller's
-// slices. The bit accumulator alone survives a call to Inflate.
+// next and put stand in for next_in and next_out and stay local to this
+// call. LOAD computes avail_in and avail_out from those offsets, including
+// any bytes returned by inflate_fast_chunk_. Only hold and bits persist.
 type buffers struct {
-	src, dst  []byte
-	next, put int
-	hold      uint64
-	bits      int
+	src, dst   []byte
+	next, put  int
+	have, left int
+	hold       uint64
+	bits       int
 }
 
-func (b *buffers) load(s *Stream) {
-	b.hold = s.hold
-	b.bits = s.bits
+func (b *buffers) load(state *inflateState) {
+	b.left = len(b.dst) - b.put
+	b.have = len(b.src) - b.next
+	b.hold = state.hold
+	b.bits = state.bits
 }
 
-func (b *buffers) restore(s *Stream) {
-	s.hold = b.hold
-	s.bits = b.bits
+func (b *buffers) restore(state *inflateState) {
+	state.hold = b.hold
+	state.bits = b.bits
 }
-
-func (b *buffers) have() int { return len(b.src) - b.next }
-func (b *buffers) left() int { return len(b.dst) - b.put }
 
 func (b *buffers) initBits() {
 	b.hold = 0
@@ -164,9 +171,10 @@ func (b *buffers) initBits() {
 }
 
 func (b *buffers) pullByte() bool {
-	if b.have() == 0 {
+	if b.have == 0 {
 		return false
 	}
+	b.have--
 	b.hold += uint64(b.src[b.next]) << b.bits
 	b.next++
 	b.bits += 8
@@ -200,55 +208,56 @@ var order = [19]uint16{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14
 // Inflate runs the Z_NO_FLUSH path of inflate(). The caller retains both
 // buffers, including unread input whenever output becomes full. A nil
 // output is Z_NULL, distinct from a non-nil buffer with avail_out == 0.
-func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
-	if s.inflateStateCheck() || output == nil {
+func (strm *Stream) Inflate(input, output []byte) (used, written, status int) {
+	if strm.inflateStateCheck() || output == nil {
 		return 0, 0, StreamError
 	}
-	if s.mode == blockType {
-		s.mode = typeDo
+	state := &strm.state
+	if state.mode == blockType {
+		state.mode = typeDo
 	}
 	b := buffers{src: input, dst: output}
-	b.load(s)
-	in := b.have()
-	out := b.left()
+	b.load(state)
+	in := b.have
+	out := b.left
 	ret := OK
 	for {
-		switch s.mode {
+		switch state.mode {
 		case head:
-			if s.wrap == 0 {
-				s.mode = typeDo
+			if state.wrap == 0 {
+				state.mode = typeDo
 				break
 			}
 			if !b.needBits(16) {
 				goto infLeave
 			}
 			if ((b.peekBits(8)<<8)+int(b.hold>>8))%31 != 0 {
-				s.msg = "incorrect header check"
-				s.mode = bad
+				strm.msg = "incorrect header check"
+				state.mode = bad
 				break
 			}
-			if b.peekBits(4) != 8 {
-				s.msg = "unknown compression method"
-				s.mode = bad
+			if b.peekBits(4) != deflated {
+				strm.msg = "unknown compression method"
+				state.mode = bad
 				break
 			}
 			b.dropBits(4)
 			length := b.peekBits(4) + 8
-			if s.wbits == 0 {
-				s.wbits = length
+			if state.wbits == 0 {
+				state.wbits = length
 			}
-			if length > 15 || length > s.wbits {
-				s.msg = "invalid window size"
-				s.mode = bad
+			if length > 15 || length > state.wbits {
+				strm.msg = "invalid window size"
+				state.mode = bad
 				break
 			}
-			s.dmax = 1 << length
-			s.check = adler32(0, nil)
-			s.adler = s.check
+			state.dmax = 1 << length
+			state.check = adler32(0, nil)
+			strm.adler = state.check
 			if b.hold&0x200 != 0 {
-				s.mode = dictID
+				state.mode = dictID
 			} else {
-				s.mode = blockType
+				state.mode = blockType
 			}
 			b.initBits()
 
@@ -256,38 +265,38 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 			if !b.needBits(32) {
 				goto infLeave
 			}
-			s.check = bits.ReverseBytes32(uint32(b.hold))
-			s.adler = s.check
+			state.check = bits.ReverseBytes32(uint32(b.hold))
+			strm.adler = state.check
 			b.initBits()
-			s.mode = dict
+			state.mode = dict
 			fallthrough
 		case dict:
 			// The outbound never calls inflateSetDictionary.
-			b.restore(s)
+			b.restore(state)
 			return b.next, b.put, NeedDict
 
 		case blockType, typeDo:
-			if s.last {
+			if state.last {
 				b.byteBits()
-				s.mode = check
+				state.mode = check
 				break
 			}
 			if !b.needBits(3) {
 				goto infLeave
 			}
-			s.last = b.peekBits(1) != 0
+			state.last = b.peekBits(1) != 0
 			b.dropBits(1)
 			switch b.peekBits(2) {
 			case 0:
-				s.mode = stored
+				state.mode = stored
 			case 1:
-				s.fixedTables()
-				s.mode = lenStart
+				state.fixedTables()
+				state.mode = lenStart
 			case 2:
-				s.mode = table
+				state.mode = table
 			case 3:
-				s.msg = "invalid block type"
-				s.mode = bad
+				strm.msg = "invalid block type"
+				state.mode = bad
 			}
 			b.dropBits(2)
 
@@ -297,86 +306,88 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 				goto infLeave
 			}
 			if b.hold&0xffff != ((b.hold >> 16) ^ 0xffff) {
-				s.msg = "invalid stored block lengths"
-				s.mode = bad
+				strm.msg = "invalid stored block lengths"
+				state.mode = bad
 				break
 			}
-			s.length = b.peekBits(16)
+			state.length = b.peekBits(16)
 			b.initBits()
-			s.mode = copyStart
+			state.mode = copyStart
 			fallthrough
 		case copyStart:
-			s.mode = copying
+			state.mode = copying
 			fallthrough
 		case copying:
-			copyCount := s.length
+			copyCount := state.length
 			if copyCount != 0 {
-				if copyCount > b.have() {
-					copyCount = b.have()
+				if copyCount > b.have {
+					copyCount = b.have
 				}
-				if copyCount > b.left() {
-					copyCount = b.left()
+				if copyCount > b.left {
+					copyCount = b.left
 				}
 				if copyCount == 0 {
 					goto infLeave
 				}
 				copy(output[b.put:], input[b.next:b.next+copyCount])
+				b.have -= copyCount
 				b.next += copyCount
+				b.left -= copyCount
 				b.put += copyCount
-				s.length -= copyCount
+				state.length -= copyCount
 				break
 			}
-			s.mode = blockType
+			state.mode = blockType
 
 		case table:
 			if !b.needBits(14) {
 				goto infLeave
 			}
-			s.nlen = b.peekBits(5) + 257
+			state.nlen = b.peekBits(5) + 257
 			b.dropBits(5)
-			s.ndist = b.peekBits(5) + 1
+			state.ndist = b.peekBits(5) + 1
 			b.dropBits(5)
-			s.ncode = b.peekBits(4) + 4
+			state.ncode = b.peekBits(4) + 4
 			b.dropBits(4)
-			if s.nlen > 286 || s.ndist > 30 {
-				s.msg = "too many length or distance symbols"
-				s.mode = bad
+			if state.nlen > 286 || state.ndist > 30 {
+				strm.msg = "too many length or distance symbols"
+				state.mode = bad
 				break
 			}
-			s.have = 0
-			s.mode = lenLens
+			state.have = 0
+			state.mode = lenLens
 			fallthrough
 		case lenLens:
-			for s.have < s.ncode {
+			for state.have < state.ncode {
 				if !b.needBits(3) {
 					goto infLeave
 				}
-				s.lens[order[s.have]] = uint16(b.peekBits(3))
-				s.have++
+				state.lens[order[state.have]] = uint16(b.peekBits(3))
+				state.have++
 				b.dropBits(3)
 			}
-			for s.have < 19 {
-				s.lens[order[s.have]] = 0
-				s.have++
+			for state.have < 19 {
+				state.lens[order[state.have]] = 0
+				state.have++
 			}
-			s.next = s.codes[:]
-			s.lencode = s.next
-			s.distcode = s.next
-			s.lenbits = 7
-			ret = inflateTable(codes, s.lens[:19], &s.next, &s.lenbits, s.work[:])
+			state.next = state.codes[:]
+			state.lencode = state.next
+			state.distcode = state.next
+			state.lenbits = 7
+			ret = inflateTable(codes, state.lens[:19], &state.next, &state.lenbits, state.work[:])
 			if ret != 0 {
-				s.msg = "invalid code lengths set"
-				s.mode = bad
+				strm.msg = "invalid code lengths set"
+				state.mode = bad
 				break
 			}
-			s.have = 0
-			s.mode = codeLens
+			state.have = 0
+			state.mode = codeLens
 			fallthrough
 		case codeLens:
-			for s.have < s.nlen+s.ndist {
+			for state.have < state.nlen+state.ndist {
 				var here code
 				for {
-					here = s.lencode[b.peekBits(s.lenbits)]
+					here = state.lencode[b.peekBits(state.lenbits)]
 					if int(here.bits) <= b.bits {
 						break
 					}
@@ -387,8 +398,8 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 
 				if here.val < 16 {
 					b.dropBits(int(here.bits))
-					s.lens[s.have] = here.val
-					s.have++
+					state.lens[state.have] = here.val
+					state.have++
 				} else {
 					var length uint16
 					var copyCount int
@@ -397,12 +408,12 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 							goto infLeave
 						}
 						b.dropBits(int(here.bits))
-						if s.have == 0 {
-							s.msg = "invalid bit length repeat"
-							s.mode = bad
+						if state.have == 0 {
+							strm.msg = "invalid bit length repeat"
+							state.mode = bad
 							break
 						}
-						length = s.lens[s.have-1]
+						length = state.lens[state.have-1]
 						copyCount = 3 + b.peekBits(2)
 						b.dropBits(2)
 					} else if here.val == 17 {
@@ -422,61 +433,62 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 						copyCount = 11 + b.peekBits(7)
 						b.dropBits(7)
 					}
-					if s.have+copyCount > s.nlen+s.ndist {
-						s.msg = "invalid bit length repeat"
-						s.mode = bad
+					if state.have+copyCount > state.nlen+state.ndist {
+						strm.msg = "invalid bit length repeat"
+						state.mode = bad
 						break
 					}
 					for ; copyCount > 0; copyCount-- {
-						s.lens[s.have] = length
-						s.have++
+						state.lens[state.have] = length
+						state.have++
 					}
 				}
 			}
-			if s.mode == bad {
+			if state.mode == bad {
 				break
 			}
-			if s.lens[256] == 0 {
-				s.msg = "invalid code -- missing end-of-block"
-				s.mode = bad
+			if state.lens[256] == 0 {
+				strm.msg = "invalid code -- missing end-of-block"
+				state.mode = bad
 				break
 			}
-			s.next = s.codes[:]
-			s.lencode = s.next
-			s.lenbits = 10
-			ret = inflateTable(lens, s.lens[:s.nlen], &s.next, &s.lenbits, s.work[:])
+			// These root widths determine ENOUGH_LENS and ENOUGH_DISTS in inftrees.h.
+			state.next = state.codes[:]
+			state.lencode = state.next
+			state.lenbits = 10
+			ret = inflateTable(lens, state.lens[:state.nlen], &state.next, &state.lenbits, state.work[:])
 			if ret != 0 {
-				s.msg = "invalid literal/lengths set"
-				s.mode = bad
+				strm.msg = "invalid literal/lengths set"
+				state.mode = bad
 				break
 			}
-			s.distcode = s.next
-			s.distbits = 9
-			ret = inflateTable(dists, s.lens[s.nlen:s.nlen+s.ndist], &s.next, &s.distbits, s.work[:])
+			state.distcode = state.next
+			state.distbits = 9
+			ret = inflateTable(dists, state.lens[state.nlen:state.nlen+state.ndist], &state.next, &state.distbits, state.work[:])
 			if ret != 0 {
-				s.msg = "invalid distances set"
-				s.mode = bad
+				strm.msg = "invalid distances set"
+				state.mode = bad
 				break
 			}
-			s.mode = lenStart
+			state.mode = lenStart
 			fallthrough
 		case lenStart:
-			s.mode = lengthCode
+			state.mode = lengthCode
 			fallthrough
 		case lengthCode:
-			if b.have() >= fastMinInput && b.left() >= fastMinOutput {
-				b.restore(s)
-				s.inflateFastChunk(&b, out)
-				b.load(s)
-				if s.mode == blockType {
-					s.back = -1
+			if b.have >= fastMinInput && b.left >= fastMinOutput {
+				b.restore(state)
+				strm.inflateFastChunk(&b, out)
+				b.load(state)
+				if state.mode == blockType {
+					state.back = -1
 				}
 				break
 			}
-			s.back = 0
+			state.back = 0
 			var here code
 			for {
-				here = s.lencode[b.peekBits(s.lenbits)]
+				here = state.lencode[b.peekBits(state.lenbits)]
 				if int(here.bits) <= b.bits {
 					break
 				}
@@ -487,7 +499,7 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 			if here.op != 0 && here.op&0xf0 == 0 {
 				last := here
 				for {
-					here = s.lencode[int(last.val)+(b.peekBits(int(last.bits+last.op))>>last.bits)]
+					here = state.lencode[int(last.val)+(b.peekBits(int(last.bits+last.op))>>last.bits)]
 					if int(last.bits+here.bits) <= b.bits {
 						break
 					}
@@ -496,45 +508,45 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 					}
 				}
 				b.dropBits(int(last.bits))
-				s.back += int(last.bits)
+				state.back += int(last.bits)
 			}
 			b.dropBits(int(here.bits))
-			s.back += int(here.bits)
+			state.back += int(here.bits)
 
-			s.length = int(here.val)
+			state.length = int(here.val)
 			if here.op == 0 {
-				s.mode = literal
+				state.mode = literal
 				break
 			}
 			if here.op&32 != 0 {
-				s.back = -1
-				s.mode = blockType
+				state.back = -1
+				state.mode = blockType
 				break
 			}
 			if here.op&64 != 0 {
-				s.msg = "invalid literal/length code"
-				s.mode = bad
+				strm.msg = "invalid literal/length code"
+				state.mode = bad
 				break
 			}
-			s.extra = int(here.op & 15)
-			s.mode = lenExt
+			state.extra = int(here.op & 15)
+			state.mode = lenExt
 			fallthrough
 		case lenExt:
-			if s.extra != 0 {
-				if !b.needBits(s.extra) {
+			if state.extra != 0 {
+				if !b.needBits(state.extra) {
 					goto infLeave
 				}
-				s.length += b.peekBits(s.extra)
-				b.dropBits(s.extra)
-				s.back += s.extra
+				state.length += b.peekBits(state.extra)
+				b.dropBits(state.extra)
+				state.back += state.extra
 			}
-			s.was = s.length
-			s.mode = distCode
+			state.was = state.length
+			state.mode = distCode
 			fallthrough
 		case distCode:
 			var here code
 			for {
-				here = s.distcode[b.peekBits(s.distbits)]
+				here = state.distcode[b.peekBits(state.distbits)]
 				if int(here.bits) <= b.bits {
 					break
 				}
@@ -545,7 +557,7 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 			if here.op&0xf0 == 0 {
 				last := here
 				for {
-					here = s.distcode[int(last.val)+(b.peekBits(int(last.bits+last.op))>>last.bits)]
+					here = state.distcode[int(last.val)+(b.peekBits(int(last.bits+last.op))>>last.bits)]
 					if int(last.bits+here.bits) <= b.bits {
 						break
 					}
@@ -554,101 +566,103 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 					}
 				}
 				b.dropBits(int(last.bits))
-				s.back += int(last.bits)
+				state.back += int(last.bits)
 			}
 			b.dropBits(int(here.bits))
-			s.back += int(here.bits)
+			state.back += int(here.bits)
 
 			if here.op&64 != 0 {
-				s.msg = "invalid distance code"
-				s.mode = bad
+				strm.msg = "invalid distance code"
+				state.mode = bad
 				break
 			}
-			s.offset = int(here.val)
-			s.extra = int(here.op & 15)
-			s.mode = distExt
+			state.offset = int(here.val)
+			state.extra = int(here.op & 15)
+			state.mode = distExt
 			fallthrough
 		case distExt:
-			if s.extra != 0 {
-				if !b.needBits(s.extra) {
+			if state.extra != 0 {
+				if !b.needBits(state.extra) {
 					goto infLeave
 				}
-				s.offset += b.peekBits(s.extra)
-				b.dropBits(s.extra)
-				s.back += s.extra
+				state.offset += b.peekBits(state.extra)
+				b.dropBits(state.extra)
+				state.back += state.extra
 			}
-			s.mode = match
+			state.mode = match
 			fallthrough
 		case match:
-			if b.left() == 0 {
+			if b.left == 0 {
 				goto infLeave
 			}
-			copyCount := out - b.left()
-			if s.offset > copyCount {
-				copyCount = s.offset - copyCount
-				if copyCount > s.whave {
-					s.msg = "invalid distance too far back"
-					s.mode = bad
+			copyCount := out - b.left
+			if state.offset > copyCount {
+				copyCount = state.offset - copyCount
+				if copyCount > state.whave {
+					strm.msg = "invalid distance too far back"
+					state.mode = bad
 					break
 				}
 				var from []byte
-				if copyCount > s.wnext {
-					copyCount -= s.wnext
-					from = s.window[s.wsize-copyCount:]
+				if copyCount > state.wnext {
+					copyCount -= state.wnext
+					from = state.window[state.wsize-copyCount:]
 				} else {
-					from = s.window[s.wnext-copyCount:]
+					from = state.window[state.wnext-copyCount:]
 				}
-				if copyCount > s.length {
-					copyCount = s.length
+				if copyCount > state.length {
+					copyCount = state.length
 				}
-				if copyCount > b.left() {
-					copyCount = b.left()
+				if copyCount > b.left {
+					copyCount = b.left
 				}
-				b.put = chunkCopySafe(output, b.put, from, copyCount, len(output))
+				b.put = chunkCopySafe(output, b.put, from, copyCount, b.put+b.left)
 			} else {
-				copyCount = s.length
-				if copyCount > b.left() {
-					copyCount = b.left()
+				copyCount = state.length
+				if copyCount > b.left {
+					copyCount = b.left
 				}
-				b.put = chunkCopyLappedSafe(output, b.put, s.offset, copyCount, len(output))
+				b.put = chunkCopyLappedSafe(output, b.put, state.offset, copyCount, b.put+b.left)
 			}
-			s.length -= copyCount
-			if s.length == 0 {
-				s.mode = lengthCode
+			b.left -= copyCount
+			state.length -= copyCount
+			if state.length == 0 {
+				state.mode = lengthCode
 			}
 
 		case literal:
-			if b.left() == 0 {
+			if b.left == 0 {
 				goto infLeave
 			}
-			output[b.put] = byte(s.length)
+			output[b.put] = byte(state.length)
 			b.put++
-			s.mode = lengthCode
+			b.left--
+			state.mode = lengthCode
 
 		case check:
-			if s.wrap != 0 {
+			if state.wrap != 0 {
 				if !b.needBits(32) {
 					goto infLeave
 				}
-				out -= b.left()
-				s.totalOut += uint64(out)
-				if s.wrap&4 != 0 && out != 0 {
-					s.check = adler32(s.check, output[b.put-out:b.put])
-					s.adler = s.check
+				out -= b.left
+				strm.totalOut += uint64(out)
+				if state.wrap&4 != 0 && out != 0 {
+					state.check = adler32(state.check, output[b.put-out:b.put])
+					strm.adler = state.check
 				}
-				out = b.left()
-				if s.wrap&4 != 0 && bits.ReverseBytes32(uint32(b.hold)) != s.check {
-					s.msg = "incorrect data check"
-					s.mode = bad
+				out = b.left
+				if state.wrap&4 != 0 && bits.ReverseBytes32(uint32(b.hold)) != state.check {
+					strm.msg = "incorrect data check"
+					state.mode = bad
 					break
 				}
 				b.initBits()
 			}
-			s.mode = length
+			state.mode = length
 			fallthrough
 		case length:
 			// GzipSourceStream consumes the gzip trailer outside inflate().
-			s.mode = done
+			state.mode = done
 			fallthrough
 		case done:
 			ret = StreamEnd
@@ -662,27 +676,28 @@ func (s *Stream) Inflate(input, output []byte) (used, written, status int) {
 		}
 	}
 infLeave:
-	b.restore(s)
-	if s.wsize != 0 || (out != b.left() && s.mode < bad) {
-		s.updateWindow(output[:b.put], out-b.left())
+	// As in inf_leave, CHECK may already have accounted for the output.
+	b.restore(state)
+	if state.wsize != 0 || (out != b.left && state.mode < bad) {
+		strm.updateWindow(output[:b.put], out-b.left)
 	}
-	in -= b.have()
-	out -= b.left()
-	s.totalIn += uint64(in)
-	s.totalOut += uint64(out)
-	if s.wrap&4 != 0 && out != 0 {
-		s.check = adler32(s.check, output[b.put-out:b.put])
-		s.adler = s.check
+	in -= b.have
+	out -= b.left
+	strm.totalIn += uint64(in)
+	strm.totalOut += uint64(out)
+	if state.wrap&4 != 0 && out != 0 {
+		state.check = adler32(state.check, output[b.put-out:b.put])
+		strm.adler = state.check
 	}
-	s.dataType = s.bits
-	if s.last {
-		s.dataType += 64
+	strm.dataType = state.bits
+	if state.last {
+		strm.dataType += 64
 	}
-	if s.mode == blockType {
-		s.dataType += 128
+	if state.mode == blockType {
+		strm.dataType += 128
 	}
-	if s.mode == lenStart || s.mode == copyStart {
-		s.dataType += 256
+	if state.mode == lenStart || state.mode == copyStart {
+		strm.dataType += 256
 	}
 	if in == 0 && out == 0 && ret == OK {
 		ret = BufError

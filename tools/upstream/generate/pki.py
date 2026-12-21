@@ -47,8 +47,11 @@ def ssl_reasons(read, emit):
     for name, value in sorted(defines.items()):
         if name == "SSL_AD_REASON_OFFSET":
             lines.append(f"{name} = {int(value)}")
+        elif name.startswith(("SSL3_AD_", "TLS1_AD_")):
+            lines.append(f"{name} = {int(value)}")
         elif name.startswith("SSL_AD_"):
-            lines.append(f"{name} byte = {int(defines.get(value, value))}")
+            # ssl.h aliases the wire constants used directly by ssl_stat.cc.
+            lines.append(f"{name} byte = {value}")
 
     # Reason accepts arbitrary numeric SSL codes, including peer alerts.
     reasons = {}

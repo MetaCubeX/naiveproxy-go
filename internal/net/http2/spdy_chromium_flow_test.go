@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
+	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
@@ -70,7 +71,8 @@ func TestChromiumSpdySendFlow(t *testing.T) {
 	prng := rand.New(rand.NewSource(36725))
 	run := func(window, initial int, priorities []spdy.Priority, steps []flowStep) {
 		t.Helper()
-		s := &Session{sessionSendWindowSize: window, streamInitialSendWindowSize: initial,
+		var f wire.Framer
+		s := &Session{conn: &synchronousFrameSocket{}, sessionSendWindowSize: window, streamInitialSendWindowSize: initial,
 			activeStreams: make(map[uint32]*Stream), pingInFlight: true, timeFunc: time.Now}
 		s.runner = newManualRunner()
 		s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
@@ -105,7 +107,7 @@ func TestChromiumSpdySendFlow(t *testing.T) {
 				st.sendData(buf, status)
 			case 'I':
 				in.u32(step.value)
-				s.OnWindowUpdate(step.id, step.value)
+				s.readTestFrames(f.SerializeWindowUpdate(wire.NewWindowUpdateIR(step.id, int32(step.value))))
 			case 'S':
 				in.u32(step.value)
 				s.handleSetting(decoder.InitialWindowSize, uint32(step.value))

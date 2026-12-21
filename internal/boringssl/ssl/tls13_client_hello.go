@@ -19,7 +19,7 @@ var tls13Zeroes [digest.MaxMDSize]byte
 
 func (h *handshake) closeEarlyData(level EncryptionLevel) error {
 	c := h.ssl
-	c.canEarlyWrite.Store(false)
+	h.canEarlyWrite = false
 	if c.isQUIC() {
 		if c.writeLevel != level {
 			return internalError("wrong level after early data")
@@ -315,7 +315,7 @@ func (h *handshake) doReadServerHelloTLS13() (hsWait, error) {
 		c.sessionReused = true
 		h.newSession = session.duplicate(sessionDupAuthOnly)
 		c.setSession(nil)
-		h.newSession.renewTimeout(uint64(c.now().Unix()), c.ctx.sessionPSKDHETimeout)
+		h.newSession.renewTimeout(uint64(c.ctx.getCurrentTime().Unix()), c.ctx.sessionPSKDHETimeout)
 	} else {
 		h.getNewSession()
 	}

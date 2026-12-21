@@ -12,10 +12,10 @@ func TestClientAckDelayByPacketNumberSpace(t *testing.T) {
 	now := time.Unix(300, 0)
 	check := func(space packetNumberSpace, delay time.Duration) {
 		t.Helper()
-		m := &s.received.receivedPacketManagers[space]
+		m := &s.uberReceivedPacketManager.receivedPacketManagers[space]
 		for n := uint64(0); n < 2; n++ {
 			m.recordPacketReceived(&packetHeader{packetNumber: n}, now)
-			m.maybeUpdateAckTimeout(true, n, now, now, &s.sent.rtt)
+			m.maybeUpdateAckTimeout(true, n, now, now, &s.sentPacketManager.rttStats)
 			if got := m.ackTimeout.Sub(now); got != delay {
 				t.Fatalf("space %d packet %d delay %s, want %s", space, n, got, delay)
 			}
@@ -43,7 +43,7 @@ func TestAckWhenMissingPacketArrives(t *testing.T) {
 	r := newRTTStats()
 	m.maybeUpdateAckTimeout(false, 2, now, now, &r)
 	if m.hasMissingPackets() || !m.ackTimeout.Equal(now) {
-		t.Fatalf("gap filled by non-eliciting packet, ranges %v timeout %v", m.frame.packets, m.ackTimeout)
+		t.Fatalf("gap filled by non-eliciting packet, ranges %v timeout %v", m.ackFrame.packets, m.ackTimeout)
 	}
 }
 

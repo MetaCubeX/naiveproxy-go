@@ -31,10 +31,13 @@ func (it *intervalDequeIterator) advance() {
 	}
 	it.index++
 	if d.cacheValid {
+		cachedIndex := d.cachedIndex
 		if it.index == containerSize {
 			d.cacheValid = false
-		} else if d.cachedIndex < it.index {
-			d.cachedIndex = it.index
+		} else {
+			if cachedIndex < it.index {
+				d.cachedIndex = it.index
+			}
 		}
 	}
 }

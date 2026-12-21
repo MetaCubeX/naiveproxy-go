@@ -16,14 +16,19 @@ import (
 
 // The socket pool keeps a connect job alive if its caller goes away.
 // Each job captures its own parameters, including the transient key.
-func (s *NetworkSession) startConnect(ctx context.Context, endpoint url.SchemeHostPort, key base.NetworkAnonymizationKey, state *socket.ConnectState, callback func(socket.StreamSocket, error)) {
+func (s *NetworkSession) startConnect(ctx context.Context, endpoint url.SchemeHostPort, key base.NetworkAnonymizationKey, state *socket.ConnectState, callback socket.ConnectCallback) (socket.StreamSocket, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	params := s.createProxyParams(base.HostPortPairFromSchemeHostPort(endpoint), s.Chain.Length()-1, key)
 	j := newHTTPProxyConnectJob(s, params, state)
 	j.Context = ctx
 	j.Delegate = func(rv error) { callback(j.takeResult(rv)) }
-	if rv := j.Connect(j.connectInternal); rv != base.ERR_IO_PENDING {
-		callback(j.takeResult(rv))
+	rv := j.Connect(j.connectInternal)
+	if rv == base.ERR_IO_PENDING {
+		return nil, rv
 	}
+	return j.takeResult(rv)
 }
 
 // The nested dial already observes cancellation. Start watching the job's
@@ -67,21 +72,14 @@ func (j *httpProxyConnectJob) takeResult(rv error) (socket.StreamSocket, error) 
 	return conn, nil
 }
 
-func (j *httpProxyConnectJob) startTransportConnect(factory ClientSocketFactory, scheme base.ProxyScheme) error {
-	if scheme == base.SchemeHTTP {
-		conn, rv := factory.ConnectTCP(j.Context, j.state, j.session.Runner, func(conn net.Conn, err error) {
-			j.setTransportSocket(conn)
-			j.onConnectJobComplete(err)
-		})
-		j.setTransportSocket(conn)
-		return rv
-	}
-	var rv error
-	j.nestedSocket, rv = factory.ConnectSSL(j.Context, j.state, j.session.sslClientContext, j.params.sslParams, func(conn ssl.ClientSocket, err error) {
-		j.nestedSocket = conn
-		j.onConnectJobComplete(err)
-	})
-	return rv
+func (j *httpProxyConnectJob) onTCPConnectComplete(conn net.Conn, rv error) {
+	j.setTransportSocket(conn)
+	j.onConnectJobComplete(rv)
+}
+
+func (j *httpProxyConnectJob) onSSLConnectComplete(conn ssl.ClientSocket, rv error) {
+	j.nestedSocket = conn
+	j.onConnectJobComplete(rv)
 }
 
 func (j *httpProxyConnectJob) setTransportSocket(conn net.Conn) {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
@@ -58,9 +59,7 @@ func (h *SessionHandle) RequestStream(ctx context.Context, callback func(error))
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if h.streamRequest != nil {
-		panic("QUIC stream request already pending")
-	}
+	chromium.Check(h.streamRequest == nil, "QUIC stream request already pending")
 	if !h.IsConnected() || h.session.conn.GoingAway() {
 		return base.ERR_CONNECTION_CLOSED
 	}
@@ -70,27 +69,36 @@ func (h *SessionHandle) RequestStream(ctx context.Context, callback func(error))
 }
 
 func (h *SessionHandle) ReleaseStream() *streamHandle {
+	chromium.Check(h.streamRequest != nil, "missing QUIC stream request")
 	stream := h.streamRequest.releaseStream()
 	h.streamRequest = nil
 	return stream
 }
 
 func (h *SessionHandle) CancelRequest() {
-	if r := h.streamRequest; r != nil {
+	if request := h.streamRequest; request != nil {
 		h.streamRequest = nil
-		r.callback = nil
-		h.session.conn.CancelStreamRequest(r)
-		if r.stream != nil {
-			_ = r.stream.Close()
-		}
+		request.cancel()
+	}
+}
+
+func (h *SessionHandle) cancelRequest(request *streamRequest) {
+	if h.session != nil {
+		h.session.conn.CancelRequest(request)
 	}
 }
 
 func (h *SessionHandle) tryCreateStream(request *streamRequest) error {
-	if !h.IsConnected() {
+	if !h.IsConnected() || h.session.h3.GoAwayReceived || h.session.err != nil {
 		return base.ERR_CONNECTION_CLOSED
 	}
-	return h.session.tryCreateStream(request)
+	raw, rv := h.session.conn.TryCreateStream(request)
+	if rv == nil {
+		request.setStream(raw)
+	} else if rv != base.ERR_IO_PENDING {
+		return base.ERR_CONNECTION_CLOSED
+	}
+	return rv
 }
 
 func newClientSession(conn *core.Session, pool *SessionPool, key quic.SessionAliasKey, handle cryptoClientConfigHandle) *Session {
@@ -123,20 +131,16 @@ func (s *Session) initialize() error {
 // the Chromium session callback.
 func (s *Session) OnHttp3GoAway(id uint64) {
 	s.notifyFactoryOfSessionGoingAway()
-	s.performActionOnActiveStreams(func(st *Stream) bool {
-		st.onHTTP3GoAway(id)
+
+	s.performActionOnActiveStreams(func(stream *Stream) bool {
+		if stream.ID() >= id {
+			stream.onError(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
+			// Only the handle goes away. The transport must keep processing
+			// QPACK and buffered stream data until the stream itself closes.
+			stream.raw.DetachHandle(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
+		}
 		return true
 	})
-}
-
-func (st *Stream) onHTTP3GoAway(id uint64) {
-	if st.ID() >= id {
-		// OnHttp3GoAway calls QuicChromiumClientStream::OnError.
-		// The handle detaches, so a later Disconnect cannot reset
-		// the transport stream.
-		st.onError(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
-		st.raw.DetachHandle(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
-	}
 }
 
 func (s *Session) OnAcceptCHFrameReceivedViaAlps(frame qh.AcceptCHFrame) {
@@ -217,12 +221,7 @@ func (s *Session) onConnectionClosed() {
 	})
 
 	s.h3.Close()
-	// InvokeCallbacksOnClose was posted by the streams. Release the
-	// session only after those callbacks have run on the same sequence.
-	s.runner.PostTask(func() {
-		s.notifyFactoryOfSessionClosed()
-		close(s.done)
-	})
+	s.notifyFactoryOfSessionClosedLater()
 }
 
 // Record the local error for stream callbacks before starting shutdown.
@@ -233,33 +232,6 @@ func (s *Session) closeSessionOnError(netError error, quicError uint32) {
 		s.notifyFactoryOfSessionGoingAway()
 	}
 	s.conn.RequestClose(quicError, "net error")
-}
-
-// The transport handles CanOpenNextOutgoingBidirectionalStream, the
-// pending request queue and CancelRequest under its own connection lock.
-func (s *Session) tryCreateStream(request *streamRequest) error {
-	if s.h3.GoAwayReceived {
-		return base.ERR_CONNECTION_CLOSED
-	}
-	if s.err != nil {
-		return base.ERR_CONNECTION_CLOSED
-	}
-
-	raw, rv := s.conn.TryCreateStream(request)
-	if rv == nil {
-		request.stream = s.createOutgoingReliableStreamImpl(raw).createHandle()
-		return nil
-	}
-	if rv != base.ERR_IO_PENDING {
-		return base.ERR_CONNECTION_CLOSED
-	}
-	return base.ERR_IO_PENDING
-}
-
-func (s *Session) createOutgoingReliableStreamImpl(raw *core.Stream) *Stream {
-	stream := newStream(s, raw)
-	s.active[raw.ID()] = stream
-	return stream
 }
 
 func (s *Session) notifyAllStreamsOfError(netError error) {
@@ -276,10 +248,17 @@ func (s *Session) notifyFactoryOfSessionGoingAway() {
 	}
 }
 
+// The streams posted InvokeCallbacksOnClose first. Destroy the session
+// only after those callbacks on the same sequence.
+func (s *Session) notifyFactoryOfSessionClosedLater() {
+	s.runner.PostTask(s.notifyFactoryOfSessionClosed)
+}
+
 func (s *Session) notifyFactoryOfSessionClosed() {
 	if pool := s.sessionPool; pool != nil {
 		pool.onSessionClosed(s)
 	}
+	close(s.done)
 }
 
 // quiche/quic/core/quic_session.cc, QuicSession::PerformActionOnActiveStreams.

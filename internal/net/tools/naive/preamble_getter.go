@@ -44,7 +44,6 @@ type preambleRequest struct {
 	lastContent        string
 	callback           func(error)
 
-	index   int
 	pending *preambleJob
 }
 
@@ -67,13 +66,9 @@ type preambleGetter struct {
 func newPreambleGetter(ctx context.Context, session *http.NetworkSession, networkAnonymizationKey netbase.NetworkAnonymizationKey, delegate *proxyDelegate) *preambleGetter {
 	ctx, cancel := context.WithCancel(ctx)
 	g := &preambleGetter{session: session, networkAnonymizationKey: networkAnonymizationKey, delegate: delegate, ctx: ctx, cancel: cancel}
-	if session.Chain.IsDirect() {
-		panic("preamble requires a proxy")
-	}
+	base.Check(!session.Chain.IsDirect(), "preamble requires a proxy")
 	g.proxyServer = session.Chain.Last()
-	if !g.proxyServer.IsSecureHTTPLike() {
-		panic("preamble requires a secure HTTP proxy")
-	}
+	base.Check(g.proxyServer.IsSecureHTTPLike(), "preamble requires a secure HTTP proxy")
 	g.requests = append(g.requests, &preambleRequest{nextState: preambleNone})
 	g.requests[0].path = "/"
 	g.root = url.NewGURL("https://" + g.proxyServer.HostPortPair().ToString()).GetAsReferrer()
@@ -85,27 +80,27 @@ func newPreambleGetter(ctx context.Context, session *http.NetworkSession, networ
 	return g
 }
 
-func (g *preambleGetter) onIOComplete(ctx context.Context, req *preambleRequest, n int, result error) {
-	if ctx.Err() != nil || req.pending == nil {
-		return
-	}
-	if rv := g.doLoop(req, n, result); rv != netbase.ERR_IO_PENDING {
-		g.finishJob(req)
-		g.doCallback(req, rv)
+func (g *preambleGetter) onIOComplete(preambleIndex, result int, err error) {
+	rv := g.doLoop(preambleIndex, result, err)
+	if rv != netbase.ERR_IO_PENDING {
+		g.finishJob(g.requests[preambleIndex])
+		g.doCallback(preambleIndex, rv)
 	}
 }
 
-func (g *preambleGetter) doLoop(req *preambleRequest, result int, rv error) error {
+func (g *preambleGetter) doLoop(preambleIndex, result int, lastIOResult error) error {
+	req := g.requests[preambleIndex]
+	rv := lastIOResult
 	for {
 		state := req.nextState
 		req.nextState = preambleNone
 		switch state {
 		case preambleConnectServerComplete:
-			rv = g.doConnectServerComplete(req, rv)
+			rv = g.doConnectServerComplete(preambleIndex, rv)
 		case preambleRead:
-			result, rv = g.doRead(req)
+			result, rv = g.doRead(preambleIndex)
 		case preambleReadComplete:
-			rv = g.doReadComplete(req, result, rv)
+			rv = g.doReadComplete(preambleIndex, result, rv)
 		default:
 			rv = netbase.ERR_UNEXPECTED
 		}
@@ -184,20 +179,15 @@ func (p *preambleGetter) addHeaders(path, ext string, headers *http.RequestHeade
 // The socket handle either returns an immediate result or transfers
 // completion to onIOComplete on the same network sequence.
 func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
-	if err := g.ctx.Err(); err != nil {
+	req, err := g.beginJob(preambleIndex)
+	if err != nil {
 		return err
-	}
-	req := g.requests[preambleIndex]
-	if req.pending != nil {
-		g.cancelJob(req, false)
 	}
 	req.nextState = preambleConnectServerComplete
 	// The delegate and callback keep the original index. SchemeHostPort
 	// narrows only the synthetic port passed to the proxy socket.
 	endpoint := url.NewSchemeHostPort("http", "preamble", uint16(preambleIndex), url.AlreadyCanonicalized)
-	if !endpoint.IsValid() {
-		panic("invalid preamble endpoint")
-	}
+	base.Check(endpoint.IsValid(), "invalid preamble endpoint")
 
 	req.callback = callback
 
@@ -217,11 +207,10 @@ func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
 		priority = spdy.Low
 	}
 
-	ctx, cancel := context.WithCancel(g.ctx)
-	req.pending = &preambleJob{ctx: ctx, cancel: cancel}
+	job := req.pending
 	rv := g.session.InitSocketHandleForHTTPRequest(
-		ctx, endpoint, socket.LoadNormal, priority, g.networkAnonymizationKey,
-		&req.serverSocketHandle, func(result error) { g.onIOComplete(ctx, req, 0, result) })
+		job.ctx, endpoint, socket.LoadNormal, priority, g.networkAnonymizationKey,
+		&req.serverSocketHandle, func(result error) { job.onIOComplete(0, result) })
 	if rv != netbase.ERR_IO_PENDING {
 		req.callback = nil
 		g.finishJob(req)
@@ -229,25 +218,29 @@ func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
 	return rv
 }
 
-func (g *preambleGetter) doConnectServerComplete(req *preambleRequest, result error) error {
+func (g *preambleGetter) doConnectServerComplete(preambleIndex int, result error) error {
 	if result != nil {
 		return result
 	}
-	headers := g.delegate.getPreambleResponseHeaders(g.proxyServer, req.index)
+	req := g.requests[preambleIndex]
+	headers := g.delegate.getPreambleResponseHeaders(g.proxyServer, preambleIndex)
 	if headers == nil {
 		return netbase.ERR_INVALID_ARGUMENT
 	}
 
-	req.upstream = &preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}
-	if req.index == 0 {
+	if preambleIndex == 0 {
 		types := filter.GetContentEncodingTypes(headers)
-		req.upstream = filter.CreateDecodingSourceStream(req.upstream, types)
+		req.upstream = filter.CreateDecodingSourceStream(
+			&preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}, types)
+	} else {
+		req.upstream = &preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}
 	}
 	req.nextState = preambleRead
 	return nil
 }
 
-func (g *preambleGetter) doCallback(req *preambleRequest, result error) {
+func (g *preambleGetter) doCallback(preambleIndex int, result error) {
+	req := g.requests[preambleIndex]
 	if req.callback != nil {
 		callback := req.callback
 		req.callback = nil
@@ -256,17 +249,15 @@ func (g *preambleGetter) doCallback(req *preambleRequest, result error) {
 	req.readBuffer = nil
 }
 
-func (g *preambleGetter) doRead(req *preambleRequest) (int, error) {
+func (g *preambleGetter) doRead(preambleIndex int) (int, error) {
+	req := g.requests[preambleIndex]
 	req.nextState = preambleReadComplete
 	readSize := preambleBufferSize
 	// The completed read returns ownership before the next DoRead.
 	if req.readBuffer == nil {
 		req.readBuffer = make([]byte, readSize)
 	}
-	ctx := req.pending.ctx
-	return req.upstream.ReadData(req.readBuffer[:readSize], func(n int, err error) {
-		g.onIOComplete(ctx, req, n, err)
-	})
+	return req.upstream.ReadData(req.readBuffer[:readSize], req.pending.onIOComplete)
 }
 
 func consumeAttrValue(input string, i *int) (string, bool) {
@@ -373,14 +364,15 @@ func extractLinkAndScriptURLs(html string) []string {
 	return results
 }
 
-func (g *preambleGetter) doReadComplete(req *preambleRequest, result int, readErr error) error {
+func (g *preambleGetter) doReadComplete(preambleIndex, result int, readErr error) error {
 	if result <= 0 {
 		return readErr
 	}
-	if req.index != 0 {
+	if preambleIndex != 0 {
 		return nil
 	}
 
+	req := g.requests[preambleIndex]
 	newData := string(req.readBuffer[:result])
 	req.lastContent += newData
 	links := extractLinkAndScriptURLs(req.lastContent)
@@ -419,22 +411,21 @@ func (g *preambleGetter) doReadComplete(req *preambleRequest, result int, readEr
 			continue
 		}
 
-		index := len(g.requests)
-		g.requests = append(g.requests, &preambleRequest{index: index, path: path, ext: ext})
-		_ = g.start(nil, index)
+		g.requests = append(g.requests, &preambleRequest{path: path, ext: ext})
+		_ = g.start(nil, len(g.requests)-1)
 	}
 	req.lastContent = newData
 	req.nextState = preambleRead
 	return nil
 }
 
-func (g *preambleGetter) startOne() error {
+func (g *preambleGetter) startOne() {
 	if len(g.requests) == 0 {
-		return nil
+		return
 	}
 	index, err := base.RandIntInclusive(g.delegate.entropy, 0, len(g.requests)-1)
 	if err != nil {
-		return err
+		return
 	}
-	return g.start(nil, index)
+	_ = g.start(nil, index)
 }

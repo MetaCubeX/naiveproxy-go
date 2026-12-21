@@ -8,6 +8,7 @@ package ssl
 import (
 	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
@@ -47,6 +48,7 @@ func (h *handshake) certVerifySignatureInput(out *[]byte) bool {
 }
 
 func (h *handshake) processCertificate(msg message) error {
+	ssl := h.ssl
 	body := msg.body
 	if msg.typ == mtCompressedCertificate {
 		var compressed bs.CBS
@@ -56,30 +58,34 @@ func (h *handshake) processCertificate(msg message) error {
 			!body.GetU24(&uncompressedLen) ||
 			!body.GetU24LengthPrefixed(&compressed) ||
 			body.Len() != 0 {
-			return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_DECODE_ERROR)
+			return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_DECODE_ERROR)
 		}
 
 		if uncompressedLen > MaxCertList {
-			return h.ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_UNCOMPRESSED_CERT_TOO_LARGE)
+			return ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER,
+				fmt.Errorf("%w: requested=%d", SSL_R_UNCOMPRESSED_CERT_TOO_LARGE, uncompressedLen))
 		}
 
 		var decompress func(int, []byte) ([]byte, bool)
-		for _, alg := range h.ssl.ctx.CertCompression {
+		for _, alg := range ssl.ctx.CertCompression {
 			if alg.ID == algID {
 				decompress = alg.Decompress
 				break
 			}
 		}
 		if decompress == nil {
-			return h.ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_UNKNOWN_CERT_COMPRESSION_ALG)
+			return ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER,
+				fmt.Errorf("%w: alg=%d", SSL_R_UNKNOWN_CERT_COMPRESSION_ALG, algID))
 		}
 
 		decompressed, ok := decompress(int(uncompressedLen), compressed.Data())
 		if !ok {
-			return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_CERT_DECOMPRESSION_FAILED)
+			return ssl.sendFatal(SSL_AD_DECODE_ERROR,
+				fmt.Errorf("%w: alg=%d", SSL_R_CERT_DECOMPRESSION_FAILED, algID))
 		}
 		if len(decompressed) != int(uncompressedLen) {
-			return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_CERT_DECOMPRESSION_FAILED)
+			return ssl.sendFatal(SSL_AD_DECODE_ERROR,
+				fmt.Errorf("%w: alg=%d got=%d expected=%d", SSL_R_CERT_DECOMPRESSION_FAILED, algID, len(decompressed), uncompressedLen))
 		}
 		body.Init(decompressed)
 	}
@@ -87,9 +93,11 @@ func (h *handshake) processCertificate(msg message) error {
 	var context, certificateList bs.CBS
 	if !body.GetU8LengthPrefixed(&context) || context.Len() != 0 ||
 		!body.GetU24LengthPrefixed(&certificateList) || body.Len() != 0 {
-		return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_DECODE_ERROR)
+		return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_DECODE_ERROR)
 	}
 
+	// TLS_with_buffers_method uses the DER chain directly. Only the leaf
+	// contributes a public key and stapled OCSP and SCT data to the session.
 	var certs [][]byte
 	var pkey *evp.PKey
 	for certificateList.Len() > 0 {
@@ -97,7 +105,7 @@ func (h *handshake) processCertificate(msg message) error {
 		if !certificateList.GetU24LengthPrefixed(&certificate) ||
 			!certificateList.GetU16LengthPrefixed(&extensions) ||
 			certificate.Len() == 0 {
-			return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_CERT_LENGTH_MISMATCH)
+			return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_CERT_LENGTH_MISMATCH)
 		}
 
 		isFirstEntry := pkey == nil
@@ -106,25 +114,22 @@ func (h *handshake) processCertificate(msg message) error {
 			pkey, err = certParsePubkey(certificate)
 			if err != nil {
 				// TLS 1.3 appends SSL_R_DECODE_ERROR after the parse error.
-				return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, errors.Join(err, SSL_R_DECODE_ERROR))
+				return ssl.sendFatal(SSL_AD_DECODE_ERROR, errors.Join(err, SSL_R_DECODE_ERROR))
 			}
 			if err := certCheckKeyUsage(certificate, keyUsageDigitalSignature); err != nil {
-				return h.ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, err)
+				return ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, err)
 			}
 		}
 
 		certs = append(certs, bytes.Clone(certificate.Data()))
 
-		statusRequest := wantExtension(extStatusRequest)
-		statusRequest.allowed = h.config.EnableOCSP
-		sct := wantExtension(extSCT)
-		sct.allowed = h.config.EnableSCT
-		trustAnchors := wantExtension(extTrustAnchors)
-		trustAnchors.allowed = isFirstEntry && h.config.RequestedTrustAnchors != nil
+		statusRequest := extension{typ: extStatusRequest, allowed: h.config.EnableOCSP}
+		sct := extension{typ: extSCT, allowed: h.config.EnableSCT}
+		trustAnchors := extension{typ: extTrustAnchors, allowed: isFirstEntry && h.config.RequestedTrustAnchors != nil}
 
 		alert := SSL_AD_DECODE_ERROR
-		if err := parseExtensions(extensions, &alert, false, statusRequest, sct, trustAnchors); err != nil {
-			h.ssl.sendAlert(alertFatal, alert)
+		if err := parseExtensions(extensions, &alert, false, &statusRequest, &sct, &trustAnchors); err != nil {
+			ssl.sendAlert(alertFatal, alert)
 			return err
 		}
 
@@ -135,7 +140,7 @@ func (h *handshake) processCertificate(msg message) error {
 				statusType != statusTypeOCSP ||
 				!statusRequest.data.GetU24LengthPrefixed(&ocspResponse) ||
 				ocspResponse.Len() == 0 || statusRequest.data.Len() != 0 {
-				return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_DECODE_ERROR)
+				return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_DECODE_ERROR)
 			}
 
 			if len(certs) == 1 {
@@ -145,7 +150,7 @@ func (h *handshake) processCertificate(msg message) error {
 
 		if sct.present {
 			if !isSCTListValid(sct.data) {
-				return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_ERROR_PARSING_EXTENSION)
+				return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_ERROR_PARSING_EXTENSION)
 			}
 			if len(certs) == 1 {
 				h.newSession.scts = bytes.Clone(sct.data.Data())
@@ -154,7 +159,7 @@ func (h *handshake) processCertificate(msg message) error {
 
 		if trustAnchors.present {
 			if trustAnchors.data.Len() != 0 {
-				return h.ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_ERROR_PARSING_EXTENSION)
+				return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_ERROR_PARSING_EXTENSION)
 			}
 			h.peerMatchedTrustAnchor = true
 		}
@@ -165,7 +170,7 @@ func (h *handshake) processCertificate(msg message) error {
 		h.newSession.certs = certs
 	}
 	if !h.newSession.hasPeerCred() {
-		return h.ssl.sendFatal(SSL_AD_CERTIFICATE_REQUIRED, SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE)
+		return ssl.sendFatal(SSL_AD_CERTIFICATE_REQUIRED, SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE)
 	}
 	return nil
 }
@@ -265,9 +270,7 @@ func (c *connection) receiveKeyUpdate(msg message) error {
 		return err
 	}
 	if keyUpdateRequest == keyUpdateRequested {
-		// The response and application writes share the write traffic key.
-		c.sealMu.Lock()
-		defer c.sealMu.Unlock()
+
 		return c.addKeyUpdate(keyUpdateNotRequested)
 	}
 	return nil

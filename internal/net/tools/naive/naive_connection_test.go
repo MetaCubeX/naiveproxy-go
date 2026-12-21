@@ -22,14 +22,14 @@ import (
 // them. There is no local TCP socket or dependence on OS write coalescing.
 type relayPeer struct {
 	net.Conn
-	reads       chan int
-	receive     chan []byte
-	writes      chan []byte
-	release     chan struct{}
-	fin, closed chan struct{}
-	once        sync.Once
-	closeCount  atomic.Int32
-	writeErr    error
+	reads             chan int
+	receive           chan []byte
+	writes            chan []byte
+	release           chan struct{}
+	fin, closed       chan struct{}
+	once              sync.Once
+	closeCount        atomic.Int32
+	readErr, writeErr error
 }
 
 func (s *relayPeer) Read(b []byte) (int, error) {
@@ -43,7 +43,7 @@ func (s *relayPeer) Read(b []byte) (int, error) {
 		if data == nil {
 			return 0, io.EOF
 		}
-		return copy(b, data), nil
+		return copy(b, data), s.readErr
 	case <-s.closed:
 		return 0, net.ErrClosed
 	}
@@ -235,6 +235,30 @@ func TestRelayReadBudgetAndDeadline(t *testing.T) {
 	receive(t, peer.closed)
 }
 
+func TestRelayLastReadWithError(t *testing.T) {
+	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		var elapsed atomic.Int64
+		c, peer := runRelay(t, paddingNone, func() time.Time { return time.Unix(elapsed.Load(), 0) })
+		receive(t, peer.reads)
+		elapsed.Store(1)
+		peer.readErr = terminal
+		peer.receive <- []byte("last")
+		var b [4]byte
+		if n, err := io.ReadFull(c, b[:]); n != 4 || err != nil || string(b[:]) != "last" {
+			t.Fatal(n, err, b)
+		}
+		receive(t, peer.closed)
+		if n, err := c.Read(b[:]); n != 0 || err != terminal {
+			t.Fatal(n, err)
+		}
+		select {
+		case <-peer.reads:
+			t.Fatal("retried a terminal read")
+		default:
+		}
+	}
+}
+
 func TestRelayWriteBackpressure(t *testing.T) {
 	c, peer := runRelay(t, paddingNone, nil)
 	_, _ = c.Write([]byte("blocked"))
@@ -319,7 +343,9 @@ func push(write func([]byte) (int, error), data []byte) (int, error) {
 	e := &relayEndpoint{write: write}
 	c := e.connection(time.Now)
 	defer c.Close()
-	c.push(clientSide, serverSide, data)
+	c.readBuffers[clientSide] = relayBuffers.Get().(*relayBuffer)
+	copy(c.readBuffers[clientSide][:], data)
+	c.onPullComplete(clientSide, serverSide, len(data), nil)
 	return e.accepted, c.errors[serverSide]
 }
 
@@ -408,7 +434,9 @@ func TestRelayYieldAfterTick(t *testing.T) {
 	c.yieldAfterTime[clientSide] = start.Add(http2.YieldAfterDuration)
 	for i, ns := range []int64{0, 1, 999, 1000} {
 		elapsed = int64(http2.YieldAfterDuration) + ns
-		c.push(clientSide, serverSide, []byte("x"))
+		c.readBuffers[clientSide] = relayBuffers.Get().(*relayBuffer)
+		c.readBuffers[clientSide][0] = 'x'
+		c.push(clientSide, serverSide, 1)
 		if endpoint.accepted != i+1 || c.errors[serverSide] != nil {
 			t.Fatal(endpoint.accepted, c.errors[serverSide])
 		}

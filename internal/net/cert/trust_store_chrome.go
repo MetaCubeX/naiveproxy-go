@@ -72,37 +72,39 @@ func (s *chromeRootStoreData) createFromCompiledRootStore() bool {
 }
 
 func (s *chromeRootStoreData) init(certs []chromeRootCertInfo, certsAreStatic bool, version int64) bool {
-	var anchors []chromeRootAnchor
-	for _, info := range certs {
-		cert := info.rootCertDER
-		if !certsAreStatic {
-			cert = bytes.Clone(cert)
+	trustAnchors := make([]chromeRootAnchor, 0, len(certs))
+	for _, certInfo := range certs {
+		var cert []byte
+		if certsAreStatic {
+			cert = certInfo.rootCertDER
+		} else {
+			cert = bytes.Clone(certInfo.rootCertDER)
 		}
 		var errors pki.CertErrors
 		parsed := parseCertificateFromBuffer(cert, &errors)
 		if parsed == nil {
 			return false
 		}
-		var constraints []chromeRootCertConstraints
-		for _, raw := range info.constraints {
+		certConstraints := make([]chromeRootCertConstraints, 0, len(certInfo.constraints))
+		for _, raw := range certInfo.constraints {
 			constraint, ok := newChromeRootCertConstraints(raw)
 			if !ok {
 				return false
 			}
-			constraints = append(constraints, constraint)
+			certConstraints = append(certConstraints, constraint)
 		}
-		anchors = append(anchors, chromeRootAnchor{
+		trustAnchors = append(trustAnchors, chromeRootAnchor{
 			certificate:              parsed,
-			constraints:              constraints,
-			enforceAnchorExpiry:      info.enforceAnchorExpiry,
-			enforceAnchorConstraints: info.enforceAnchorConstraints,
-			crsRootID:                info.crsRootID,
+			constraints:              certConstraints,
+			enforceAnchorExpiry:      certInfo.enforceAnchorExpiry,
+			enforceAnchorConstraints: certInfo.enforceAnchorConstraints,
+			crsRootID:                certInfo.crsRootID,
 		})
 	}
-	if len(anchors) == 0 {
+	if len(trustAnchors) == 0 {
 		return false
 	}
-	s.trustAnchors = anchors
+	s.trustAnchors = trustAnchors
 	s.version = version
 	return true
 }
@@ -126,23 +128,32 @@ type trustStoreChrome struct {
 	version         int64
 }
 
-func (s *trustStoreChrome) init(data *chromeRootStoreData) {
-	s.anchorExtraData = make([]anchorExtraDataEntry, 0, len(data.trustAnchors))
-	for _, anchor := range data.trustAnchors {
+func (s *trustStoreChrome) init(rootStoreData *chromeRootStoreData) {
+	s.anchorExtraData = make([]anchorExtraDataEntry, 0, len(rootStoreData.trustAnchors))
+	for _, anchor := range rootStoreData.trustAnchors {
 		if anchor.crsRootID != 0 || len(anchor.constraints) != 0 {
-			extra := anchorExtraData{crsRootID: anchor.crsRootID, constraints: anchor.constraints}
-			*s.lookupOrInsertAnchorData(anchor.certificate.Cert) = extra
+			// The map borrows its DER key, but AnchorExtraData owns a copy
+			// of each constraint and both base::Version component vectors.
+			var trustStoreAnchorData anchorExtraData
+			trustStoreAnchorData.crsRootID = anchor.crsRootID
+			trustStoreAnchorData.constraints = append([]chromeRootCertConstraints(nil), anchor.constraints...)
+			for i := range trustStoreAnchorData.constraints {
+				constraint := &trustStoreAnchorData.constraints[i]
+				constraint.minVersion = append(base.Version(nil), constraint.minVersion...)
+				constraint.maxVersionExclusive = append(base.Version(nil), constraint.maxVersionExclusive...)
+			}
+			*s.lookupOrInsertAnchorData(anchor.certificate.Cert) = trustStoreAnchorData
 		}
-		trust := pki.ForTrustAnchor()
+		certificateTrust := pki.ForTrustAnchor()
 		if anchor.enforceAnchorExpiry {
-			trust = trust.WithEnforceAnchorExpiry(true)
+			certificateTrust = certificateTrust.WithEnforceAnchorExpiry(true)
 		}
 		if anchor.enforceAnchorConstraints {
-			trust = trust.WithEnforceAnchorConstraints(true)
+			certificateTrust = certificateTrust.WithEnforceAnchorConstraints(true)
 		}
-		s.anchors.AddCertificate(anchor.certificate, trust)
+		s.anchors.AddCertificate(anchor.certificate, certificateTrust)
 	}
-	s.version = data.version
+	s.version = rootStoreData.version
 }
 
 func (s *trustStoreChrome) SyncGetIssuersOf(cert *pki.ParsedCertificate, issuers *pki.ParsedCertificateList) {
