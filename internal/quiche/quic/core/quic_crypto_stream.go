@@ -17,47 +17,54 @@ type quicCryptoStream struct {
 func (stream *quicCryptoStream) initialize(parser *TLSClientHandshaker) {
 	stream.parser = parser
 	for i := range stream.substreams {
-		stream.substreams[i].sequencer = newStreamSequencer()
+		stream.substreams[i].sequencer = newStreamSequencer(stream)
 	}
 }
 
 type cryptoSubstream struct {
 	sequencer  streamSequencer
 	sendBuffer streamSendBufferInlining
-	middle     interval
 }
 
-func (stream *quicCryptoStream) onCryptoFrame(f quicFrame) error {
+func (stream *quicCryptoStream) onCryptoFrame(f quicFrame) {
 	level := stream.parser.session.lastReceivedPacketInfo.decryptedLevel
 	if !stream.parser.isCryptoFrameExpectedForEncryptionLevel(level) {
-		return newConnectionCloseFrame(qProtocolViolation, 0, fmt.Sprintf("CRYPTO_FRAME is unexpectedly received at level %s", level), fCrypto)
+		stream.onUnrecoverableError(qProtocolViolation, fmt.Sprintf("CRYPTO_FRAME is unexpectedly received at level %s", level))
+		return
 	}
 	sequencer := &stream.substreams[getPacketNumberSpace(level)].sequencer
-	available, err := sequencer.onCryptoFrame(f)
-	if err != nil {
-		return err
-	}
-	if available {
-		if err := stream.onDataAvailableInSequencer(sequencer, level); err != nil {
-			return err
-		}
-	}
+	sequencer.onCryptoFrame(f)
 	if sequencer.numBytesBuffered() > stream.parser.bufferSizeLimitForLevel(level) {
-		return newConnectionCloseFrame(qFlowControlReceivedTooMuchData, 0, "Too much crypto data received", fCrypto)
+		stream.onUnrecoverableError(qFlowControlReceivedTooMuchData, "Too much crypto data received")
 	}
-	return nil
 }
 
-func (stream *quicCryptoStream) onDataAvailableInSequencer(sequencer *streamSequencer, level encryptionLevel) error {
+func (stream *quicCryptoStream) onUnrecoverableError(code QuicErrorCode, details string) {
+	stream.parser.session.onStreamError(code, details)
+}
+
+// CRYPTO frames have no FIN, reset or flow-control credit.
+func (stream *quicCryptoStream) ID() uint64                      { return maxQuicStreamID }
+func (stream *quicCryptoStream) onFinRead()                      {}
+func (stream *quicCryptoStream) ResetWithError(ResetStreamError) {}
+func (stream *quicCryptoStream) addBytesConsumed(uint64)         {}
+
+func (stream *quicCryptoStream) OnDataAvailable() {
+	level := stream.parser.session.lastReceivedPacketInfo.decryptedLevel
+	stream.onDataAvailableInSequencer(&stream.substreams[getPacketNumberSpace(level)].sequencer, level)
+}
+
+func (stream *quicCryptoStream) onDataAvailableInSequencer(sequencer *streamSequencer, level encryptionLevel) {
 	for {
-		data := sequencer.getReadableRegion()
+		data := sequencer.GetReadableRegion()
 		if len(data) == 0 {
-			return nil
+			return
 		}
-		if err := stream.parser.ProcessInput(data, level); err != nil {
-			return err
+		if !stream.parser.ProcessInput(data, level) {
+			stream.parser.session.closeWithError(stream.parser.parserError, sendConnectionClosePacket)
+			return
 		}
-		sequencer.markConsumed(uint64(len(data)))
+		sequencer.MarkConsumed(uint64(len(data)))
 		// TlsHandshaker::InputBytesRemaining always returns zero.
 		if stream.parser.oneRTTKeysAvailable() {
 			sequencer.releaseBufferIfEmpty()
@@ -65,34 +72,24 @@ func (stream *quicCryptoStream) onDataAvailableInSequencer(sequencer *streamSequ
 	}
 }
 
-func (stream *quicCryptoStream) writeCryptoData(level encryptionLevel, data []byte) error {
+func (stream *quicCryptoStream) writeCryptoData(level encryptionLevel, data []byte) {
 	if len(data) == 0 {
-		return nil
+		return
 	}
 	hadBufferedData := stream.hasBufferedCryptoFrames()
 	sendBuffer := &stream.substreams[getPacketNumberSpace(level)].sendBuffer
 	offset := sendBuffer.streamOffset
 	sendBuffer.saveStreamData(data)
 	if maxStreamLength-offset < uint64(len(data)) {
-		return newConnectionCloseFrame(qInternalError, 0, "Writing too much crypto handshake data", stream.parser.session.framer.currentFrameType)
+		stream.onUnrecoverableError(qInternalError, "Writing too much crypto handshake data")
+		return
 	}
 	if hadBufferedData {
-		return nil
+		return
 	}
-	// Write immediately inside a packet callback. A call made without a
-	// packet scope (e.g. the first ClientHello) resumes on OnCanWrite.
 	s := stream.parser.session
-	var flusher *scopedPacketFlusher
-	if s.packetCreator.flusherAttached && (s.writer == nil || !s.writer.isWriteBlocked()) {
-		nested := s.scopedPacketFlusher(nil, time.Now())
-		flusher = &nested
-	}
-	bytesConsumed, _ := s.sendCryptoData(flusher, level, uint64(len(data)), offset, notRetransmission)
-	if flusher != nil && flusher.err != nil {
-		return flusher.err
-	}
+	bytesConsumed := s.sendCryptoData(level, uint64(len(data)), offset, notRetransmission)
 	sendBuffer.onStreamDataConsumed(bytesConsumed)
-	return s.err
 }
 
 func (stream *quicCryptoStream) neuterStreamDataOfEncryptionLevel(level encryptionLevel) {
@@ -105,16 +102,15 @@ func (stream *quicCryptoStream) neuterStreamDataOfEncryptionLevel(level encrypti
 	for _, span := range toAck {
 		sendBuffer.onStreamDataAcked(span.lo, span.length())
 	}
-	substream.middle = interval{}
 }
 
-func (stream *quicCryptoStream) onCryptoFrameAcked(level encryptionLevel, frame frameRecord, _ time.Duration) bool {
+func (stream *quicCryptoStream) onCryptoFrameAcked(frame quicFrame, _ time.Duration) bool {
 	if stream.parser == nil {
 		return false
 	}
-	newlyAckedLength, ok := stream.substreams[getPacketNumberSpace(level)].sendBuffer.onStreamDataAcked(frame.offset, frame.length)
+	newlyAckedLength, ok := stream.substreams[getPacketNumberSpace(frame.level)].sendBuffer.onStreamDataAcked(frame.offset, uint64(frame.dataLength))
 	if !ok {
-		stream.parser.session.fail(newConnectionCloseFrame(qInternalError, 0, "Trying to ack unsent crypto data.", stream.parser.session.framer.currentFrameType), false)
+		stream.parser.session.onStreamError(qInternalError, "Trying to ack unsent crypto data.")
 		return false
 	}
 	return newlyAckedLength > 0
@@ -129,26 +125,22 @@ func (stream *quicCryptoStream) hasPendingCryptoRetransmission() bool {
 	return false
 }
 
-func (stream *quicCryptoStream) writePendingCryptoRetransmission(flusher *scopedPacketFlusher) {
+func (stream *quicCryptoStream) writePendingCryptoRetransmission() {
 	for space := initialData; space <= applicationData; space++ {
 		sendBuffer := &stream.substreams[space].sendBuffer
 		for sendBuffer.hasPendingRetransmission() {
 			pending := sendBuffer.nextPendingRetransmission()
 			level := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(space)
-			bytesConsumed, tailLength := stream.parser.session.sendCryptoData(flusher, level, pending.length, pending.offset, handshakeRetransmission)
-			sendBuffer.onStreamDataRetransmitted(pending.offset, bytesConsumed-tailLength)
-			if tailLength != 0 {
-				sendBuffer.onStreamDataRetransmitted(pending.offset+pending.length-tailLength, tailLength)
-			}
+			bytesConsumed := stream.parser.session.sendCryptoData(level, pending.length, pending.offset, handshakeRetransmission)
+			sendBuffer.onStreamDataRetransmitted(pending.offset, bytesConsumed)
 			if bytesConsumed < pending.length {
-				flusher.conn.flusher.continuing = true
 				return
 			}
 		}
 	}
 }
 
-func (stream *quicCryptoStream) writeBufferedCryptoFrames(flusher *scopedPacketFlusher) {
+func (stream *quicCryptoStream) writeBufferedCryptoFrames() {
 	for space := initialData; space <= applicationData; space++ {
 		substream := &stream.substreams[space]
 		sendBuffer := &substream.sendBuffer
@@ -157,10 +149,9 @@ func (stream *quicCryptoStream) writeBufferedCryptoFrames(flusher *scopedPacketF
 			continue
 		}
 		level := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(space)
-		bytesConsumed, _ := stream.parser.session.sendCryptoData(flusher, level, dataLength, sendBuffer.streamBytesWritten, notRetransmission)
+		bytesConsumed := stream.parser.session.sendCryptoData(level, dataLength, sendBuffer.streamBytesWritten, notRetransmission)
 		sendBuffer.onStreamDataConsumed(bytesConsumed)
 		if bytesConsumed < dataLength {
-			flusher.conn.flusher.continuing = true
 			break
 		}
 	}
@@ -180,14 +171,20 @@ func (stream *quicCryptoStream) writeCryptoFrame(level encryptionLevel, offset, 
 	return stream.substreams[getPacketNumberSpace(level)].sendBuffer.writeStreamData(offset, dataLength, writer)
 }
 
-func (stream *quicCryptoStream) onCryptoFrameLost(level encryptionLevel, cryptoFrame frameRecord) {
-	stream.substreams[getPacketNumberSpace(level)].sendBuffer.onStreamDataLost(cryptoFrame.offset, cryptoFrame.length)
+func (stream *quicCryptoStream) onCryptoFrameLost(cryptoFrame quicFrame) {
+	if stream.parser == nil {
+		return
+	}
+	stream.substreams[getPacketNumberSpace(cryptoFrame.level)].sendBuffer.onStreamDataLost(cryptoFrame.offset, uint64(cryptoFrame.dataLength))
 }
 
-func (stream *quicCryptoStream) retransmitData(flusher *scopedPacketFlusher, level encryptionLevel, cryptoFrame frameRecord, typ transmissionType) bool {
+func (stream *quicCryptoStream) retransmitData(cryptoFrame quicFrame, typ transmissionType) bool {
+	if stream.parser == nil {
+		return false
+	}
 	var retransmission intervalSet
-	retransmission.add(cryptoFrame.offset, cryptoFrame.offset+cryptoFrame.length)
-	sendBuffer := &stream.substreams[getPacketNumberSpace(level)].sendBuffer
+	retransmission.add(cryptoFrame.offset, cryptoFrame.offset+uint64(cryptoFrame.dataLength))
+	sendBuffer := &stream.substreams[getPacketNumberSpace(cryptoFrame.level)].sendBuffer
 	retransmission.differenceSet(sendBuffer.bytesAcked)
 	if len(retransmission) == 0 {
 		return true
@@ -195,12 +192,9 @@ func (stream *quicCryptoStream) retransmitData(flusher *scopedPacketFlusher, lev
 	for _, interval := range retransmission {
 		retransmissionOffset := interval.lo
 		retransmissionLength := interval.length()
-		retransmissionEncryptionLevel := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(getPacketNumberSpace(level))
-		bytesConsumed, tailLength := stream.parser.session.sendCryptoData(flusher, retransmissionEncryptionLevel, retransmissionLength, retransmissionOffset, typ)
-		sendBuffer.onStreamDataRetransmitted(retransmissionOffset, bytesConsumed-tailLength)
-		if tailLength != 0 {
-			sendBuffer.onStreamDataRetransmitted(interval.hi-tailLength, tailLength)
-		}
+		retransmissionEncryptionLevel := stream.parser.getEncryptionLevelToSendCryptoDataOfSpace(getPacketNumberSpace(cryptoFrame.level))
+		bytesConsumed := stream.parser.session.sendCryptoData(retransmissionEncryptionLevel, retransmissionLength, retransmissionOffset, typ)
+		sendBuffer.onStreamDataRetransmitted(retransmissionOffset, bytesConsumed)
 		if bytesConsumed < retransmissionLength {
 			return false
 		}
@@ -210,4 +204,13 @@ func (stream *quicCryptoStream) retransmitData(flusher *scopedPacketFlusher, lev
 
 func (stream *quicCryptoStream) isFrameOutstanding(level encryptionLevel, offset, length uint64) bool {
 	return stream.substreams[getPacketNumberSpace(level)].sendBuffer.isStreamDataOutstanding(offset, length)
+}
+
+func (stream *quicCryptoStream) isWaitingForAcks() bool {
+	for i := range stream.substreams {
+		if stream.substreams[i].sendBuffer.streamBytesOutstanding != 0 {
+			return true
+		}
+	}
+	return false
 }

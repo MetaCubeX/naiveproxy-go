@@ -5,19 +5,23 @@
 
 package ssl
 
-func (c *connection) onHandshakeComplete() {
+// A rejected secret fails the state transition without adding a reason to
+// the error queue. The Go handshake must still return a non-nil error.
+const errNoReason Reason = 0
+
+func (c *Conn) onHandshakeComplete() {
 	if len(c.hsBuf) == 0 {
 		c.hsBuf = nil
 	}
 }
 
-func (c *connection) setReadState(level EncryptionLevel, aead aeadContext, secret []byte) error {
+func (c *Conn) setReadState(level EncryptionLevel, aead aeadContext, secret []byte) error {
 	if c.hasUnprocessedHandshakeData() {
 		return c.sendFatal(SSL_AD_UNEXPECTED_MESSAGE, SSL_R_EXCESS_HANDSHAKE_DATA)
 	}
 	if c.isQUIC() {
-		if err := c.quic.SetReadSecret(level, aead.suite.id, secret); err != nil {
-			return err
+		if !c.quicMethod.SetReadSecret(c, level, aead.cipher, secret) {
+			return errNoReason
 		}
 		if level == EncryptionEarlyData {
 			return nil
@@ -29,13 +33,13 @@ func (c *connection) setReadState(level EncryptionLevel, aead aeadContext, secre
 	return nil
 }
 
-func (c *connection) setWriteState(level EncryptionLevel, aead aeadContext, secret []byte) error {
+func (c *Conn) setWriteState(level EncryptionLevel, aead aeadContext, secret []byte) error {
 	if err := c.flushPendingHSData(); err != nil {
 		return err
 	}
 	if c.isQUIC() {
-		if err := c.quic.SetWriteSecret(level, aead.suite.id, secret); err != nil {
-			return err
+		if !c.quicMethod.SetWriteSecret(c, level, aead.cipher, secret) {
+			return errNoReason
 		}
 		if level == EncryptionEarlyData {
 			return nil

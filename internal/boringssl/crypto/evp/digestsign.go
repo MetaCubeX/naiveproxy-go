@@ -13,7 +13,7 @@ type MDContext struct {
 
 func usesPrehash(pctx *PKeyContext) bool { return pctx.pmeth.verify != nil }
 
-func (c *MDContext) doSigverInit(out **PKeyContext, md digest.NID, key *PKey) bool {
+func (c *MDContext) doSigverInit(out **PKeyContext, md *digest.MD, key *PKey) bool {
 	pctx := newPKeyContext(key)
 	if pctx == nil {
 		return false
@@ -21,12 +21,12 @@ func (c *MDContext) doSigverInit(out **PKeyContext, md digest.NID, key *PKey) bo
 	if !pctx.verifyInit() {
 		return false
 	}
-	if md != digest.Undef && !pctx.setSignatureMD(md) {
+	if md != nil && !pctx.setSignatureMD(md) {
 		return false
 	}
 
 	if usesPrehash(pctx) {
-		if md == digest.Undef {
+		if md == nil {
 			return false
 		}
 		if !c.hash.InitEx(md) {
@@ -42,7 +42,7 @@ func (c *MDContext) doSigverInit(out **PKeyContext, md digest.NID, key *PKey) bo
 	return true
 }
 
-func (c *MDContext) DigestVerifyInit(out **PKeyContext, md digest.NID, key *PKey) bool {
+func (c *MDContext) DigestVerifyInit(out **PKeyContext, md *digest.MD, key *PKey) bool {
 	return c.doSigverInit(out, md, key)
 }
 

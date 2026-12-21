@@ -120,26 +120,17 @@ func PosixToTM(t int64, out *TM) bool {
 	return true
 }
 
-// OPENSSL_timegm has separate time_t widths. Both forms convert to
-// int64 first, then assign the caller's result only after validation.
-func TimeGM(tm *TM, out *int64) bool {
+// TimeGM accepts either time_t width and checks for narrowing before
+// changing the caller's output.
+func TimeGM[T int32 | int64](tm *TM, out *T) bool {
 	var posixTime int64
 	if !TMToPosix(tm, &posixTime) {
 		return false
 	}
-	*out = posixTime
-	return true
-}
-
-func TimeGM32(tm *TM, out *int32) bool {
-	var posixTime int64
-	if !TMToPosix(tm, &posixTime) {
+	if int64(T(posixTime)) != posixTime {
 		return false
 	}
-	if posixTime > math.MaxInt32 || posixTime < math.MinInt32 {
-		return false
-	}
-	*out = int32(posixTime)
+	*out = T(posixTime)
 	return true
 }
 

@@ -5,13 +5,15 @@
 package pki
 
 import (
+	"bytes"
+
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/base64"
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
 
-func verifyHash(md digest.NID, hash, value der.Input) bool {
+func verifyHash(md *digest.MD, hash, value der.Input) bool {
 	var valueHashLen int
 	var valueHash [digest.MaxMDSize]byte
 	if !digest.Digest(value, valueHash[:], &valueHashLen, md) {
@@ -35,18 +37,18 @@ func getSubjectPublicKeyBytes(spkiTLV der.Input, spkTLV *der.Input) bool {
 }
 
 func checkCertIDMatchesCertificate(id *OCSPCertID, certificate, issuerCertificate *ParsedCertificate) bool {
-	var md digest.NID
+	var md *digest.MD
 	switch id.HashAlgorithm {
 	case Md2, Md4, Md5:
 		return false
 	case Sha1:
-		md = digest.SHA1
+		md = digest.SHA1()
 	case Sha256:
-		md = digest.SHA256
+		md = digest.SHA256()
 	case Sha384:
-		md = digest.SHA384
+		md = digest.SHA384()
 	case Sha512:
-		md = digest.SHA512
+		md = digest.SHA512()
 	default:
 		return false
 	}
@@ -66,7 +68,7 @@ func checkCertIDMatchesCertificate(id *OCSPCertID, certificate, issuerCertificat
 func ocspParseCertificate(raw der.Input) *ParsedCertificate {
 	parseOptions := ParseCertificateOptions{AllowInvalidSerialNumbers: true}
 	var errors CertErrors
-	return CreateParsedCertificateFromDER(raw, parseOptions, &errors)
+	return CreateParsedCertificateFromBuffer(bytes.Clone(raw), parseOptions, &errors)
 }
 
 func checkResponderIDMatchesCertificate(id *ResponderID, cert *ParsedCertificate) bool {
@@ -85,7 +87,7 @@ func checkResponderIDMatchesCertificate(id *ResponderID, cert *ParsedCertificate
 		if !getSubjectPublicKeyBytes(cert.TBS.SPKITLV, &key) {
 			return false
 		}
-		return verifyHash(digest.SHA1, id.KeyHash, key)
+		return verifyHash(digest.SHA1(), id.KeyHash, key)
 	}
 	return false
 }
@@ -285,7 +287,7 @@ func CheckOCSP(rawResponse der.Input, certificate, issuerCertificate *ParsedCert
 		verifyTimeEpochSeconds, maxAgeSeconds, responseDetails)
 }
 
-func appendHashAsOctetString(md digest.NID, cbb *bs.CBB, value der.Input) bool {
+func appendHashAsOctetString(md *digest.MD, cbb *bs.CBB, value der.Input) bool {
 	var octetString bs.CBB
 	var hashLen int
 	var hashBuffer [digest.MaxMDSize]byte
@@ -324,7 +326,7 @@ func CreateOCSPRequest(cert, issuer *ParsedCertificate, requestDER *[]byte) bool
 		return false
 	}
 
-	md := digest.SHA1
+	md := digest.SHA1()
 	if !digest.MarshalDigestAlgorithm(&reqCert, md) {
 		return false
 	}

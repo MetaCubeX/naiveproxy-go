@@ -84,22 +84,21 @@ func (m *alarmMultiplexer) maybeRescheduleUnderlyingAlarms() {
 	if m.deferUpdatesOfUnderlyingAlarms || m.permanentlyCancelled {
 		return
 	}
-	// The Go socket starts in CryptoConnect. Its first pump schedules
-	// the deadlines set by the constructor and Initialize.
+	// CryptoConnect starts the socket and arms the initial deadlines.
 	if m.connection == nil || m.connection.writer == nil {
 		return
 	}
-	m.rescheduleUnderlyingAlarms(time.Now(), m.connection.writer.isWriteBlocked())
+	m.rescheduleUnderlyingAlarms(time.Now())
 }
 
-func (m *alarmMultiplexer) fireAlarms(now time.Time) error {
+func (m *alarmMultiplexer) fireAlarms(now time.Time) {
 	if m.permanentlyCancelled || m.connection.err != nil {
-		return nil
+		return
 	}
 	var slots [alarmSlotCount]alarmSlot
 	scheduled := slots[:0]
 	for slotNumber, deadline := range m.deadlines {
-		if !deadline.IsZero() && !deadline.After(now) {
+		if expired(deadline, now) {
 			scheduled = append(scheduled, alarmSlot(slotNumber))
 		}
 	}
@@ -110,31 +109,27 @@ func (m *alarmMultiplexer) fireAlarms(now time.Time) error {
 		}
 	}
 	for _, slot := range scheduled {
-		if err := m.fire(slot, now); err != nil {
-			return err
+		m.fire(slot, now)
+		// The host tears down the connection after the callback returns.
+		if m.connection.err != nil {
+			return
 		}
 	}
 	m.maybeRescheduleUnderlyingAlarms()
-	return nil
 }
 
 // quic_multiplexer_alarm_granularity_us applies to the underlying alarm,
 // separately from the granularity used to update an individual slot.
 const multiplexerAlarmGranularity = 1000 * time.Microsecond
 
-func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time, writeBlocked bool) {
+func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time) {
 	if m.permanentlyCancelled {
 		return
 	}
 	scheduleNow := false
 	var laterAlarmDeadline time.Time
-	for slot, deadline := range m.deadlines {
+	for _, deadline := range m.deadlines {
 		if deadline.IsZero() {
-			continue
-		}
-		// A blocked net.Conn owns the outgoing packet. OnCanWrite
-		// handles overdue sends and ACKs when that write completes.
-		if writeBlocked && (alarmSlot(slot) == sendSlot || alarmSlot(slot) == ackSlot) {
 			continue
 		}
 		if !deadline.After(now) {
@@ -156,32 +151,31 @@ func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time, writeBlocke
 	}
 }
 
-func (m *alarmMultiplexer) fire(slot alarmSlot, now time.Time) error {
+func (m *alarmMultiplexer) fire(slot alarmSlot, now time.Time) {
 	// Another callback may have cancelled this slot.
 	if m.deadlines[slot].IsZero() {
-		return nil
+		return
 	}
 	m.deadlines[slot] = time.Time{}
 	conn := m.connection
 	switch slot {
 	case ackSlot:
-		return conn.onAckAlarm(now)
+		conn.onAckAlarm(now)
 	case retransmissionSlot:
-		return conn.onRetransmissionAlarm(now)
+		conn.onRetransmissionAlarm(now)
 	case sendSlot:
-		return conn.onSendAlarm(now)
+		conn.onSendAlarm(now)
 	case processUndecryptablePacketsSlot:
-		return conn.onProcessUndecryptablePacketsAlarm(now)
+		conn.onProcessUndecryptablePacketsAlarm(now)
 	case discardPreviousOneRTTKeysSlot:
 		conn.onDiscardPreviousOneRTTKeysAlarm()
 	case idleNetworkDetectorSlot:
-		return conn.onIdleDetectorAlarm(now)
+		conn.onIdleDetectorAlarm(now)
 	case networkBlackholeDetectorSlot:
-		return conn.onNetworkBlackholeDetectorAlarm()
+		conn.onNetworkBlackholeDetectorAlarm()
 	case pingSlot:
-		return conn.onPingAlarm(now)
+		conn.onPingAlarm(now)
 	}
-	return nil
 }
 
 func (m *alarmMultiplexer) cancelAllAlarms() {

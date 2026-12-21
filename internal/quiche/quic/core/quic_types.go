@@ -23,6 +23,38 @@ const (
 	allInitialRetransmission
 )
 
+// QuicFrameType is the in-memory tag. A single frame type may have
+// several IETF encodings. Only the framer selects or parses those codes.
+type quicFrameType uint8
+
+const (
+	framePadding quicFrameType = iota
+	frameRSTStream
+	frameConnectionClose
+	frameGoAway
+	frameWindowUpdate
+	frameBlocked
+	frameStopWaiting
+	framePing
+	frameCrypto
+	frameHandshakeDone
+	frameStream
+	frameAck
+	frameMTUDiscovery
+	frameNewConnectionID
+	frameMaxStreams
+	frameStreamsBlocked
+	framePathResponse
+	framePathChallenge
+	frameStopSending
+	frameDatagram
+	frameNewToken
+	frameRetireConnectionID
+	frameAckFrequency
+	frameImmediateAck
+	frameResetStreamAt
+)
+
 func isIETFAckFrame(frameType uint64) bool {
 	switch frameType {
 	case fAck, fAckECN, fAckReceiveTimestamps, fAckReceiveTimestampsECN:
@@ -37,6 +69,14 @@ const ietfStreamFrameTypeMask = 0xfffffffffffffff8
 func isIETFStreamFrame(frameType uint64) bool {
 	return frameType&ietfStreamFrameTypeMask == fStream
 }
+
+// Perspective identifies the client or server side of a QUIC connection.
+type Perspective uint8
+
+const (
+	IsServer Perspective = iota
+	IsClient
+)
 
 type encryptionLevel int8
 
@@ -68,9 +108,29 @@ func (level encryptionLevel) String() string {
 	}
 }
 
+type newConnectionIDResult uint8
+
+const (
+	newConnectionIDOK newConnectionIDResult = iota
+	newConnectionIDDuplicateFrame
+	newConnectionIDProtocolViolation
+)
+
+// The client uses two of the ConnectionCloseBehavior values. Only a
+// silent close skips serialization of the CONNECTION_CLOSE packet.
+const (
+	silentClose               = true
+	sendConnectionClosePacket = false
+)
+
 const (
 	noRetransmittableData  = false
 	hasRetransmittableData = true
+)
+
+const (
+	notHandshake = false
+	isHandshake  = true
 )
 
 type sentPacketState uint8

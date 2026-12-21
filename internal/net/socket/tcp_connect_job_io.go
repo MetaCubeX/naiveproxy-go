@@ -29,23 +29,32 @@ type Network struct {
 
 type DialEndpoint func(context.Context, string, netip.AddrPort) (net.Conn, error)
 
-func (network Network) ConnectTCP(ctx context.Context, state *ConnectState, runner *chromium.SingleThreadTaskRunner, done func(net.Conn, error)) (net.Conn, error) {
-	job := newTCPConnectJob(ctx, network, state)
-	job.Runner = runner
-	job.Delegate = func(rv error) { done(job.PassSocket(), rv) }
-	rv := job.Connect(job.connectInternal)
-	return job.PassSocket(), rv
+// TransportConnectJob::Factory::CreateJob selects TcpConnectJob with
+// HappyEyeballsV2 enabled in the pinned client.
+func (network Network) NewTCPConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *ConnectJob {
+	return &newTCPConnectJob(ctx, network, runner).ConnectJob
+}
+
+// Pool removal destroys the job immediately. Join an active resolver or
+// dialer at client shutdown, off the network sequence. A timeout has already
+// detached its delegate and must not wait for an unresponsive host.
+func (j *tcpConnectJob) CloseInternal() {
+	if j.Delegate != nil {
+		j.Runner.RunBlocking(j.hostCalls.Wait)
+	}
 }
 
 // Capture the stage context on the network sequence. Workers only run
 // the host call and return its result to the owner of the state machine.
 func (j *tcpConnectJob) startServiceEndpointRequest() error {
 	ctx := j.Context
+	j.hostCalls.Add(1)
 	go func() {
+		defer j.hostCalls.Done()
 		endpoint, err := j.network.Resolve(ctx)
 		j.Runner.PostTask(func() {
 			if j.Delegate == nil {
-				return // OnTimeout already completed the job.
+				return // The job has timed out or been removed.
 			}
 			j.endpoint = endpoint
 			if err == base.ERR_IO_PENDING {
@@ -59,11 +68,13 @@ func (j *tcpConnectJob) startServiceEndpointRequest() error {
 
 func (c *tcpConnector) connectTransportSocket() error {
 	j, ctx, address := c.parent, c.parent.Context, c.currentAddress
+	j.hostCalls.Add(1)
 	go func() {
+		defer j.hostCalls.Done()
 		conn, err := j.network.Dial(ctx, "tcp", address)
 		if !j.Runner.PostTask(func() {
 			if j.Delegate == nil {
-				// The host may deliver a socket after OnTimeout.
+				// A socket can arrive after cancellation or timeout.
 				if conn != nil {
 					base.CloseHost(j.Runner, conn, nil)
 				}

@@ -81,6 +81,77 @@ func TestEmptyDelayedTaskHandle(t *testing.T) {
 	handle.CancelTask()
 }
 
+func TestDelayedWakeUpUsesFreshTimeAfterCallback(t *testing.T) {
+	var now time.Time
+	r, c := newTestSequence(&now)
+	reads := 0
+	c.taskSource.nowTicks = func() time.Time { reads++; return now }
+	r.PostDelayedTask(func() { now = now.Add(time.Second) }, time.Second)
+	r.PostDelayedTask(func() {}, 2*time.Second)
+	if reads != 2 {
+		t.Fatal("a post must reuse its clock sample when scheduling", reads)
+	}
+	now = now.Add(time.Second)
+	reads = 0
+	if next := c.doWork(); !next.immediate || reads != 2 {
+		t.Fatal("expected one sample for selection and another after the task", next, reads)
+	}
+	if next := c.doWork(); next.immediate || !next.delayedRunTime.IsZero() {
+		t.Fatal("the second timer should already have run", next)
+	}
+}
+
+func TestOverdueWakeUpAfterCancel(t *testing.T) {
+	now := time.Unix(1, 0)
+	r, c := newTestSequence(&now)
+	first := r.PostCancelableDelayedTask(func() { t.Fatal("canceled task ran") }, time.Second)
+	var fired bool
+	r.PostDelayedTask(func() { fired = true }, 2*time.Second)
+	<-c.pump.wake
+	now = now.Add(2 * time.Second)
+	first.CancelTask()
+	if c.workDeduplicator.state.Load() != doWorkPending || len(c.pump.wake) != 1 {
+		t.Fatal("the next deadline is due and must schedule immediate work")
+	}
+	<-c.pump.wake
+	r.PostTask(func() {})
+	if len(c.pump.wake) != 0 {
+		t.Fatal("immediate post woke a pump already scheduled for overdue work")
+	}
+	if !c.doWork().immediate || fired {
+		t.Fatal("a new immediate task must precede the overdue group")
+	}
+	if next := c.doWork(); !fired || next.immediate || !next.delayedRunTime.IsZero() {
+		t.Fatal("overdue work did not run exactly once", next)
+	}
+}
+
+func TestCancelFrontWithSameWakeUp(t *testing.T) {
+	now := time.Unix(1, 0)
+	r, c := newTestSequence(&now)
+	first := r.PostCancelableDelayedTask(func() { t.Fatal("canceled task ran") }, time.Second)
+	var fired bool
+	second := r.PostCancelableDelayedTask(func() { fired = true }, time.Second)
+	select {
+	case <-c.pump.wake:
+	default:
+		t.Fatal("first deadline did not wake the pump")
+	}
+	first.CancelTask()
+	select {
+	case <-c.pump.wake:
+		t.Fatal("cancellation woke the pump without moving the deadline")
+	default:
+	}
+	if next := c.doWork(); !next.delayedRunTime.Equal(now.Add(time.Second)) {
+		t.Fatal(next)
+	}
+	now = now.Add(time.Second)
+	if next := c.doWork(); next.immediate || !next.delayedRunTime.IsZero() || !fired || second.IsValid() {
+		t.Fatal("replacement timer was lost or left a stale wake-up", next)
+	}
+}
+
 func TestCancelDelayedTask(t *testing.T) {
 	now := time.Unix(1, 0)
 	r, c := newTestSequence(&now)

@@ -4,10 +4,42 @@
 
 package core
 
+func (p *packetCreator) serializePathChallengeConnectivityProbingPacket(dst []byte, payload []byte) (serializedPacket, bool) {
+	p.removeSoftMaxPacketLength()
+	if len(dst) < int(p.maxPacketLength) {
+		return serializedPacket{}, false
+	}
+	// This client probes only after application keys are installed.
+	header := p.fillPacketHeader(application, p.packet.packetNumberLength)
+	if p.framer.encrypter[application] == nil {
+		return serializedPacket{}, false
+	}
+	length := p.buildPaddedPathChallengePacket(&header, dst[:p.maxPlaintextSize], payload)
+	if length == 0 {
+		return serializedPacket{}, false
+	}
+	encrypted, ok := p.framer.encryptInPlace(application, header.packetNumber, header.getPacketHeaderSize(), length, dst)
+	if !ok {
+		return serializedPacket{}, false
+	}
+	probe := newSerializedPacket(header.packetNumber, header.packetNumberLength, encrypted, false)
+	probe.encryptionLevel = application
+	probe.transmissionType = notRetransmission
+	return probe, true
+}
+
+func (p *packetCreator) buildPaddedPathChallengePacket(h *packetHeader, dst []byte, payload []byte) int {
+	frames := []quicFrame{{typ: framePathChallenge, data: payload}, {typ: framePadding, value: ^uint64(0)}}
+	return p.framer.buildDataPacket(h, frames, dst, application)
+}
+
 func (p *packetCreator) serializePathResponseConnectivityProbingPacket(dst []byte, payloads [][]byte, padded bool) (serializedPacket, bool) {
-	p.packet.removeSoftMaxPacketLength()
-	header := p.fillPacketHeader(application, p.packetNumberLength)
-	length := p.buildPathResponsePacket(&header, dst[:p.framer.getMaxPlaintextSize(len(dst))], payloads, padded)
+	p.removeSoftMaxPacketLength()
+	if len(dst) < int(p.maxPacketLength) {
+		return serializedPacket{}, false
+	}
+	header := p.fillPacketHeader(application, p.packet.packetNumberLength)
+	length := p.buildPathResponsePacket(&header, dst[:p.maxPlaintextSize], payloads, padded)
 	if length == 0 {
 		return serializedPacket{}, false
 	}
@@ -27,10 +59,33 @@ func (p *packetCreator) buildPathResponsePacket(h *packetHeader, dst []byte, pay
 	}
 	frames := make([]quicFrame, 0, len(payloads)+1)
 	for _, payload := range payloads {
-		frames = append(frames, quicFrame{typ: fPathResponse, data: payload})
+		frames = append(frames, quicFrame{typ: framePathResponse, data: payload})
 	}
 	if padded {
-		frames = append(frames, quicFrame{typ: fPadding, value: ^uint64(0)})
+		frames = append(frames, quicFrame{typ: framePadding, value: ^uint64(0)})
 	}
 	return p.framer.buildDataPacket(h, frames, dst, application)
+}
+
+// The proxy uses a connected socket for each path. ScopedPeerAddressContext
+// therefore switches the connection IDs while the socket owns the address.
+type scopedPeerAddressContext struct {
+	creator               *packetCreator
+	oldClientConnectionID connectionID
+	oldServerConnectionID connectionID
+}
+
+func (p *packetCreator) scopedPeerAddressContext(clientID, serverID connectionID) scopedPeerAddressContext {
+	scope := scopedPeerAddressContext{p, p.clientConnectionID, p.serverConnectionID}
+	if len(clientID) != len(scope.oldClientConnectionID) || len(serverID) != len(scope.oldServerConnectionID) {
+		p.flushCurrentPacket()
+	}
+	p.clientConnectionID = clientID
+	p.setServerConnectionID(serverID)
+	return scope
+}
+
+func (scope scopedPeerAddressContext) restore() {
+	scope.creator.clientConnectionID = scope.oldClientConnectionID
+	scope.creator.setServerConnectionID(scope.oldServerConnectionID)
 }

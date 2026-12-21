@@ -99,10 +99,11 @@ func TestChromeAnchorExtraData(t *testing.T) {
 }
 
 func TestCompiledRootConstraints(t *testing.T) {
-	v, err := NewVerifier(nil)
+	v, err := createBuiltinWithChromeRootStore(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	chrome := v.systemTrustStore.chrome
 	if len(chrome.anchorExtraData) != len(chromeRootCertList) {
 		t.Fatal("missing compiled root entries")
 	}
@@ -112,7 +113,7 @@ func TestCompiledRootConstraints(t *testing.T) {
 		}
 	}
 	var constrained int
-	trust := newCertVerifyProcTrustStore(v.store, &v.additionalTrustStore)
+	trust := newCertVerifyProcTrustStore(v.systemTrustStore, &v.additionalTrustStore)
 	delegate := pathBuilderDelegateImpl{trustStore: trust}
 	for _, info := range chromeRootCertList {
 		// Look up a separate copy of the DER, as on a path supplied by a peer.
@@ -212,17 +213,18 @@ func TestEVRootCAMetadata(t *testing.T) {
 }
 
 func TestVerificationTrustStore(t *testing.T) {
-	v, err := NewVerifier(nil)
+	v, err := createBuiltinWithChromeRootStore(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaults := newCertVerifyProcTrustStore(v.store, &v.additionalTrustStore)
+	chrome := v.systemTrustStore.chrome
+	defaults := newCertVerifyProcTrustStore(v.systemTrustStore, &v.additionalTrustStore)
 	roots := compiledRoots(t)
-	explicit, err := NewVerifier(roots[0])
+	explicit, err := createBuiltinWithChromeRootStore(roots[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	local := newCertVerifyProcTrustStore(explicit.store, &explicit.additionalTrustStore)
+	local := newCertVerifyProcTrustStore(explicit.systemTrustStore, &explicit.additionalTrustStore)
 	for i, raw := range roots {
 		c := parseCertificateFromBuffer(raw, nil)
 		if c == nil || !defaults.isKnownRoot(c) || !local.isKnownRoot(c) || defaults.isNonChromeRootStoreTrustAnchor(c) {
@@ -251,7 +253,7 @@ func TestVerificationTrustStore(t *testing.T) {
 	c := parseCertificateFromBuffer(roots[0], nil)
 	var additional pki.TrustStoreInMemory
 	additional.AddDistrustedCertificateBySPKI(string(c.TBS.SPKITLV))
-	combined := newCertVerifyProcTrustStore(v.store, &additional)
+	combined := newCertVerifyProcTrustStore(v.systemTrustStore, &additional)
 	if !combined.trustStore().GetTrust(c).IsDistrusted() || !defaults.trustStore().GetTrust(c).IsTrustAnchor() {
 		t.Fatal("distrust decision was lost or escaped its verification")
 	}

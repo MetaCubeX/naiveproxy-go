@@ -34,7 +34,7 @@ func (h *handshake) doReadCertificateRequestTLS13() (hsWait, error) {
 		h.state13 = state13ReadServerCertificate
 		return hsOK, nil
 	}
-	sigAlgs, ca := wantExtension(extSignatureAlgorithms), wantExtension(extCertificateAuthorities)
+	sigAlgs, ca := newSSLExtension(extSignatureAlgorithms, true), newSSLExtension(extCertificateAuthorities, true)
 	body := msg.body
 	var context, exts, algorithms bs.CBS
 	alert := SSL_AD_DECODE_ERROR
@@ -44,7 +44,7 @@ func (h *handshake) doReadCertificateRequestTLS13() (hsWait, error) {
 		body.Len() != 0 {
 		return hsError, c.sendFatal(alert, SSL_R_DECODE_ERROR)
 	}
-	if err := parseExtensions(exts, &alert, true, sigAlgs, ca); err != nil {
+	if err := parseExtensions(exts, &alert, []*sslExtension{&sigAlgs, &ca}, true); err != nil {
 		c.sendAlert(alertFatal, alert)
 		return hsError, errors.Join(err, SSL_R_DECODE_ERROR)
 	}
@@ -175,7 +175,7 @@ func (h *handshake) doSendEndOfEarlyData() (hsWait, error) {
 			if !initMessage(&cbb, &body, mtEndOfEarlyData) {
 				return hsError, ERR_R_INTERNAL_ERROR
 			}
-			if err := c.finishAndAddMessage(&cbb); err != nil {
+			if err := c.addMessageCBB(&cbb); err != nil {
 				return hsError, err
 			}
 		}
@@ -198,7 +198,7 @@ func (h *handshake) doSendClientEncryptedExtensions() (hsWait, error) {
 			!exts.AddU16(typ) || !exts.AddU16LengthPrefixed(&ext) || !ext.AddBytes(h.newSession.localApplicationSettings) {
 			return hsError, ERR_R_INTERNAL_ERROR
 		}
-		if err := h.ssl.finishAndAddMessage(&cbb); err != nil {
+		if err := h.ssl.addMessageCBB(&cbb); err != nil {
 			return hsError, err
 		}
 	}
@@ -211,8 +211,8 @@ func (h *handshake) doSendClientCertificateTLS13() (hsWait, error) {
 		h.state13 = state13CompleteSecondFlight
 		return hsOK, nil
 	}
-	if cb := h.config.ClientCertRequested; h.ssl.echStatus != echRejected && cb != nil {
-		if err := cb(); err != nil {
+	if cb := h.config.CertCallback; h.ssl.echStatus != echRejected && cb != nil {
+		if err := cb(h.ssl); err != nil {
 			if err == ErrWantX509Lookup {
 				h.state13 = state13SendClientCertificate
 				return hsX509Lookup, nil
@@ -294,7 +294,7 @@ func (h *handshake) tls13ClientHandshake() (hsWait, error) {
 	return hsOK, nil
 }
 
-func (c *connection) processNewSessionTicket(msg message) error {
+func (c *Conn) processNewSessionTicket(msg message) error {
 	if c.writeShutdown != shutdownNone {
 		return nil
 	}
@@ -304,13 +304,13 @@ func (c *connection) processNewSessionTicket(msg message) error {
 		return err
 	}
 
-	if cb := c.NewSession; cb != nil {
-		cb(session)
+	if cb := c.ctx.NewSessionCallback; cb != nil {
+		cb(c, session)
 	}
 	return nil
 }
 
-func (c *connection) createSessionWithTicket(body bs.CBS) (*Session, error) {
+func (c *Conn) createSessionWithTicket(body bs.CBS) (*Session, error) {
 	session := c.established.duplicate(sessionIncludeNonAuth)
 	session.rebaseTime(uint64(c.ctx.getCurrentTime().Unix()))
 
@@ -336,10 +336,10 @@ func (c *connection) createSessionWithTicket(body bs.CBS) (*Session, error) {
 		return nil, ERR_R_INTERNAL_ERROR
 	}
 
-	earlyData := wantExtension(extEarlyData)
-	flags := wantExtension(extTLSFlags)
+	earlyData := newSSLExtension(extEarlyData, true)
+	flags := newSSLExtension(extTLSFlags, true)
 	alert := SSL_AD_DECODE_ERROR
-	if err := parseExtensions(extensions, &alert, true, earlyData, flags); err != nil {
+	if err := parseExtensions(extensions, &alert, []*sslExtension{&earlyData, &flags}, true); err != nil {
 		c.sendAlert(alertFatal, alert)
 		return nil, err
 	}

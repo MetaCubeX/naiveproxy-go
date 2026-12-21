@@ -43,15 +43,17 @@ func scalarEncode1(out []byte, s *scalar) {
 	}
 }
 
-func vectorEncode10(out []byte, v *vector) {
+func vectorEncode(out []byte, v *vector, bits int) {
 	for i := range v {
-		scalarEncode10(out[i*10*degree/8:], &v[i])
-	}
-}
-
-func vectorEncode12(out []byte, v *vector) {
-	for i := range v {
-		scalarEncode12(out[i*12*degree/8:], &v[i])
+		dst := out[i*bits*degree/8:]
+		switch bits {
+		case 10:
+			scalarEncode10(dst, &v[i])
+		case 12:
+			scalarEncode12(dst, &v[i])
+		default:
+			panic("invalid vector encoding width")
+		}
 	}
 }
 

@@ -14,8 +14,8 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hkdf"
 )
 
-func (h *handshake) initKeySchedule(t *transcript, suite *cipherSuite) bool {
-	if !t.initHash(suite) {
+func (h *handshake) initKeySchedule(t *transcript, cipher *Cipher) bool {
+	if !t.initHash(cipher) {
 		return false
 	}
 	h.secret = make([]byte, t.digestLen())
@@ -23,7 +23,7 @@ func (h *handshake) initKeySchedule(t *transcript, suite *cipherSuite) bool {
 }
 
 func (h *handshake) extractToSecret(t *transcript, in []byte) {
-	h.secret = hkdf.Extract(t.digest().HashFunc(), in, h.secret)
+	h.secret = hkdf.Extract(t.digest(), in, h.secret)
 }
 
 func (h *handshake) tls13InitKeySchedule(psk []byte) bool {
@@ -40,7 +40,7 @@ func (h *handshake) initEarlyKeySchedule(s *Session) bool {
 	if h.selectedECHConfig != nil {
 		t = &h.innerTranscript
 	}
-	if !h.initKeySchedule(t, s.suite) {
+	if !h.initKeySchedule(t, s.cipher) {
 		return false
 	}
 	h.extractToSecret(t, s.secret)
@@ -53,7 +53,7 @@ func (h *handshake) advanceKeySchedule(in []byte) bool {
 	if !digest.Digest(nil, context, nil, md) {
 		return false
 	}
-	derived := hkdf.ExpandLabel(md.HashFunc(), h.secret, "derived", context, len(h.secret))
+	derived := hkdf.ExpandLabel(md, h.secret, "derived", context, len(h.secret))
 	if derived == nil {
 		return false
 	}
@@ -67,7 +67,7 @@ func (h *handshake) deriveSecretWithTranscript(out *[]byte, t *transcript, label
 	if contextHash == nil {
 		return false
 	}
-	*out = hkdf.ExpandLabel(t.digest().HashFunc(), h.secret, label, contextHash, t.digestLen())
+	*out = hkdf.ExpandLabel(t.digest(), h.secret, label, contextHash, t.digestLen())
 	return *out != nil
 }
 
@@ -75,27 +75,27 @@ func (h *handshake) deriveSecret(out *[]byte, label string) bool {
 	return h.deriveSecretWithTranscript(out, &h.transcript, label)
 }
 
-func (c *connection) setTrafficKey(level EncryptionLevel, direction aead.Direction, session *Session, trafficSecret []byte) error {
+func (c *Conn) setTrafficKey(level EncryptionLevel, direction aead.Direction, session *Session, trafficSecret []byte) error {
 	version := session.version
-	newHash := session.digest().HashFunc()
+	md := session.digest()
 	var trafficAEAD aeadContext
 	if c.isQUIC() {
-		trafficAEAD = createPlaceholderForQUIC(session.suite)
+		trafficAEAD = createPlaceholderForQUIC(session.cipher)
 	} else {
-		algorithm, _, _ := session.suite.getEVPAEAD(version)
+		algorithm, _, _ := session.cipher.getEVPAEAD(version)
 		if algorithm == nil {
 			return SSL_R_CIPHER_OR_HASH_UNAVAILABLE
 		}
-		key := hkdf.ExpandLabel(newHash, trafficSecret, "key", nil, algorithm.KeyLength())
+		key := hkdf.ExpandLabel(md, trafficSecret, "key", nil, algorithm.KeyLength())
 		if key == nil {
 			return ERR_R_INTERNAL_ERROR
 		}
-		iv := hkdf.ExpandLabel(newHash, trafficSecret, "iv", nil, algorithm.NonceLength())
+		iv := hkdf.ExpandLabel(md, trafficSecret, "iv", nil, algorithm.NonceLength())
 		if iv == nil {
 			return ERR_R_INTERNAL_ERROR
 		}
 		var err error
-		trafficAEAD, err = createAEAD(direction, version, session.suite, key, nil, iv)
+		trafficAEAD, err = createAEAD(direction, version, session.cipher, key, nil, iv)
 		if err != nil {
 			return err
 		}
@@ -134,7 +134,7 @@ func (h *handshake) deriveApplicationSecrets() bool {
 		h.deriveSecret(&h.ssl.exporterSecret, "exp master")
 }
 
-func (c *connection) rotateTrafficKey(direction aead.Direction) error {
+func (c *Conn) rotateTrafficKey(direction aead.Direction) error {
 	var secret []byte
 	if direction == aead.Open {
 		secret = c.readSecret
@@ -142,7 +142,7 @@ func (c *connection) rotateTrafficKey(direction aead.Direction) error {
 		secret = c.writeSecret
 	}
 	session := c.GetSession()
-	secret = hkdf.ExpandLabel(session.digest().HashFunc(), secret, "traffic upd", nil, len(secret))
+	secret = hkdf.ExpandLabel(session.digest(), secret, "traffic upd", nil, len(secret))
 	if secret == nil {
 		return ERR_R_INTERNAL_ERROR
 	}
@@ -153,8 +153,8 @@ func (h *handshake) deriveResumptionSecret() bool {
 	return h.deriveSecret(&h.newSession.secret, "res master")
 }
 
-func tls13VerifyData(md digest.NID, secret, context []byte) []byte {
-	key := hkdf.ExpandLabel(md.HashFunc(), secret, "finished", nil, digest.Size(md))
+func tls13VerifyData(md *digest.MD, secret, context []byte) []byte {
+	key := hkdf.ExpandLabel(md, secret, "finished", nil, digest.Size(md))
 	if key == nil {
 		return nil
 	}
@@ -176,7 +176,7 @@ func (h *handshake) tls13FinishedMAC(server bool) []byte {
 }
 
 func (s *Session) deriveSessionPSK(nonce []byte) bool {
-	psk := hkdf.ExpandLabel(s.digest().HashFunc(), s.secret, "resumption", nonce, len(s.secret))
+	psk := hkdf.ExpandLabel(s.digest(), s.secret, "resumption", nonce, len(s.secret))
 	if psk == nil {
 		return false
 	}
@@ -190,8 +190,8 @@ func (t *transcript) pskBinder(session *Session, clientHello []byte, bindersLen 
 	if !digest.Digest(nil, binderContext, nil, md) {
 		return nil, ERR_R_INTERNAL_ERROR
 	}
-	earlySecret := hkdf.Extract(md.HashFunc(), session.secret, nil)
-	binderKey := hkdf.ExpandLabel(md.HashFunc(), earlySecret, "res binder", binderContext, digest.Size(md))
+	earlySecret := hkdf.Extract(md, session.secret, nil)
+	binderKey := hkdf.ExpandLabel(md, earlySecret, "res binder", binderContext, digest.Size(md))
 	if binderKey == nil {
 		return nil, ERR_R_INTERNAL_ERROR
 	}
@@ -235,7 +235,7 @@ func echAcceptConfirmation(clientRandom []byte, t *transcript, isHRR bool, msg [
 		!ctx.FinalEx(context[:], &contextLen) {
 		return nil
 	}
-	md := t.digest().HashFunc()
+	md := t.digest()
 	secret := hkdf.Extract(md, clientRandom, tls13Zeroes[:t.digestLen()])
 	label := "ech accept confirmation"
 	if isHRR {

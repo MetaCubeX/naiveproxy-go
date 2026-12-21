@@ -193,28 +193,21 @@ func isInC0ControlPercentEncodeSet(ch byte) bool {
 	return ch < 0x20 || ch > 0x7e
 }
 
-// Go cannot index string | []uint16 directly. Select the string_view
-// specialization once before scanning. Keep UTF-16 wide through Is8BitChar.
-func codeUnits[S string | []uint16](s S) (string, []uint16) {
-	narrow, _ := any(s).(string)
-	wide, _ := any(s).([]uint16)
-	return narrow, wide
-}
-
-func codeUnitAt(narrow string, wide []uint16, i int) uint16 {
-	if wide != nil {
-		return wide[i]
+// Go cannot index string | []uint16 directly. Keep the full code unit
+// until the caller has decided whether it fits in a byte.
+func codeUnitAt[S string | []uint16](s S, i int) uint16 {
+	if narrow, ok := any(s).(string); ok {
+		return uint16(narrow[i])
 	}
-	return uint16(narrow[i])
+	return any(s).([]uint16)[i]
 }
 
 func decodeEscaped[S string | []uint16](spec S, begin *int, unescapedValue *byte) bool {
 	if *begin+3 > len(spec) {
 		return false
 	}
-	narrow, wide := codeUnits(spec)
-	a := codeUnitAt(narrow, wide, *begin+1)
-	b := codeUnitAt(narrow, wide, *begin+2)
+	a := codeUnitAt(spec, *begin+1)
+	b := codeUnitAt(spec, *begin+2)
 	if a > 255 || b > 255 {
 		return false
 	}
@@ -288,9 +281,8 @@ func doAppendStringOfType(source string, kind sharedCharTypes, output *CanonOutp
 
 func doAppendInvalidNarrowString[S string | []uint16](input S, output *CanonOutput) {
 	end := len(input)
-	narrow, wide := codeUnits(input)
 	for i := 0; i < end; i++ {
-		uch := codeUnitAt(narrow, wide, i)
+		uch := codeUnitAt(input, i)
 		if uch >= 0x80 {
 			appendUTF8EscapedChar(input, &i, output)
 		} else if uch <= ' ' || uch == 0x7f {

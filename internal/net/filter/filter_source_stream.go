@@ -29,6 +29,7 @@ const (
 )
 
 type filterSourceStream struct {
+	typ                  SourceStreamType
 	upstream             SourceStream
 	decoder              decoder
 	nextState            sourceState
@@ -37,6 +38,10 @@ type filterSourceStream struct {
 	outputBuffer         []byte
 	callback             func(int, error)
 	upstreamEndReached   bool
+}
+
+func newFilterSourceStream(typ SourceStreamType, upstream SourceStream, d decoder) filterSourceStream {
+	return filterSourceStream{typ: typ, upstream: upstream, decoder: d}
 }
 
 func (s *filterSourceStream) ReadData(outputBuffer []byte, callback func(int, error)) (int, error) {
@@ -61,11 +66,13 @@ func (s *filterSourceStream) ReadData(outputBuffer []byte, callback func(int, er
 
 func (s *filterSourceStream) onIOComplete(n int, err error) {
 	n, err = s.doLoop(n, err)
-	if err != netbase.ERR_IO_PENDING {
-		callback := s.callback
-		s.callback, s.outputBuffer = nil, nil
-		callback(n, err)
+	if err == netbase.ERR_IO_PENDING {
+		return
 	}
+	s.outputBuffer = nil
+	callback := s.callback
+	s.callback = nil
+	callback(n, err)
 }
 
 // The entries of kEncodingMap in the order used by MakeFixedFlatMap.
@@ -82,7 +89,7 @@ var encodingMap = [...]struct {
 }
 
 func parseEncodingType(encoding string) SourceStreamType {
-	lowerEncoding := base.LowerASCII(encoding)
+	lowerEncoding := base.ToLowerASCII(encoding)
 	encodingType, found := sort.Find(len(encodingMap), func(i int) int {
 		return strings.Compare(lowerEncoding, encodingMap[i].name)
 	})

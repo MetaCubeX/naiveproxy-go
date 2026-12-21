@@ -81,26 +81,16 @@ func (p params) verifyInternalNoSelfTest(pub *PublicKey, sig, msg, prefix, conte
 	return p.verifyMuNoSelfTest(pub, sig, mu[:])
 }
 
-// Verify combines the MLDSA{44,65,87}_verify entry points in crypto/mldsa/mldsa.cc.
-func Verify(pub *PublicKey, sig, msg, context []byte) bool {
-	var p params
-	switch len(pub.t1) {
-	case 4:
-		p = params44
-	case 6:
-		p = params65
-	case 8:
-		p = params87
-	default:
+// MLDSA{44,65,87}_verify in crypto/mldsa/mldsa.cc. EVP binds the same
+// parameter set to public key parsing and signature verification.
+func (p params) Verify(pub *PublicKey, sig, msg, context []byte) bool {
+	if len(context) > 255 || len(sig) != p.signatureBytes || len(pub.t1) != p.k {
 		return false
 	}
-	if len(context) > 255 || len(sig) != p.signatureBytes {
-		return false
-	}
-	return p.verify(pub, sig, msg, context)
+	return p.bcmVerify(pub, sig, msg, context)
 }
 
-func (p params) verify(pub *PublicKey, sig, msg, context []byte) bool {
+func (p params) bcmVerify(pub *PublicKey, sig, msg, context []byte) bool {
 	if len(context) > 255 {
 		panic("ML-DSA: context too long")
 	}

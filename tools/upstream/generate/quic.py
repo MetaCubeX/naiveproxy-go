@@ -99,9 +99,9 @@ def generate(repo, emit):
     import "strconv"
     """
     for prefix, table, typ in (
-        ("q", errors, "quicErrorCode"),
+        ("q", errors, "QuicErrorCode"),
         ("f", frames, "uint64"),
-        ("r", stream, "resetErrorCode"),
+        ("r", stream, "RstStreamErrorCode"),
     ):
         src += "\nconst (\n"
         for key, v in table.items():
@@ -116,7 +116,7 @@ def generate(repo, emit):
     src += "}\nvar quicResetToIETF=[...]uint64{\n"
     for key, value in rst.items():
         src += f"{ident('r', key)}:{value:#x},\n"
-    src += "}\nfunc ietfResetStreamErrorCodeToRSTStreamErrorCode(code uint64)resetErrorCode{\nswitch code{\n"
+    src += "}\nfunc ietfResetStreamErrorCodeToRSTStreamErrorCode(code uint64)RstStreamErrorCode{\nswitch code{\n"
     for value, key in reverse.items():
         src += f"case {value:#x}:return {ident('r', key)}\n"
     src += "}\nreturn rStreamUnknownApplicationErrorCode\n}\n"
@@ -126,7 +126,7 @@ def generate(repo, emit):
             continue
         src += f'case {value:#x}:return "{key}"\n'
     src += '}\nreturn "Private value ("+strconv.FormatUint(typ,10)+")"\n}\n'
-    src += "\nfunc tlsAlertToQuicErrorCode(alert uint8)quicErrorCode{switch alert{\n"
+    src += "\nfunc tlsAlertToQuicErrorCode(alert uint8)QuicErrorCode{switch alert{\n"
     for ad, key in re.findall(r"case SSL_AD_(\w+):\s*return (QUIC_TLS_\w+);", impl):
         src += f"case {alerts[ad]}:return {ident('q', key)}\n"
     src += "}\nreturn qHandshakeFailed\n}\n"

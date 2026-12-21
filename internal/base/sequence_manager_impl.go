@@ -11,6 +11,7 @@ import "time"
 type sequenceManagerImpl struct {
 	defaultTaskQueue   *taskQueueImpl
 	selector           taskQueueSelector
+	wakeUpQueue        wakeUpQueue
 	controller         threadControllerWithMessagePumpImpl
 	nowTicks           func() time.Time
 	nextSequenceNumber uint64
@@ -33,22 +34,23 @@ func (m *sequenceManagerImpl) reloadEmptyWorkQueues() {
 	}
 }
 
-func (m *sequenceManagerImpl) moveReadyDelayedTasksToWorkQueues() {
+func (m *sequenceManagerImpl) moveReadyDelayedTasksToWorkQueues(lazyNow *lazyNow) {
 	delayedTaskGroupEnqueueOrder := m.getNextSequenceNumber()
-	// WakeUpQueue has a single entry. One clock sample and one enqueue
-	// order cover all tasks made ready by this wake-up.
-	q := m.defaultTaskQueue
-	if len(q.delayedIncomingQueue) != 0 {
-		now := m.nowTicks()
-		if !q.getNextDesiredWakeUp().After(now) {
-			q.moveReadyDelayedTasksToWorkQueue(now, delayedTaskGroupEnqueueOrder)
-		}
+	m.wakeUpQueue.moveReadyDelayedTasksToWorkQueues(lazyNow, delayedTaskGroupEnqueueOrder)
+}
+
+func (m *sequenceManagerImpl) setNextWakeUp(lazyNow *lazyNow, wakeUp time.Time) {
+	nextWakeUp := m.adjustWakeUp(wakeUp, lazyNow)
+	if nextWakeUp.immediate {
+		m.controller.scheduleWork()
+	} else {
+		m.controller.setNextDelayedDoWork()
 	}
 }
 
-func (m *sequenceManagerImpl) selectNextTaskImpl() func() {
+func (m *sequenceManagerImpl) selectNextTaskImpl(lazyNow *lazyNow) func() {
 	m.reloadEmptyWorkQueues()
-	m.moveReadyDelayedTasksToWorkQueues()
+	m.moveReadyDelayedTasksToWorkQueues(lazyNow)
 
 	q := m.defaultTaskQueue
 	workQueue := m.selector.selectWorkQueueToService(q)
@@ -63,7 +65,7 @@ func (m *sequenceManagerImpl) selectNextTaskImpl() func() {
 	return pendingTask.callback
 }
 
-func (m *sequenceManagerImpl) getPendingWakeUp() nextWorkInfo {
+func (m *sequenceManagerImpl) getPendingWakeUp(lazyNow *lazyNow) nextWorkInfo {
 	q := m.defaultTaskQueue
 	if !q.immediateWorkQueue.tasks.Empty() || !q.delayedWorkQueue.tasks.Empty() {
 		return nextWorkInfo{immediate: true}
@@ -72,14 +74,14 @@ func (m *sequenceManagerImpl) getPendingWakeUp() nextWorkInfo {
 	if !q.immediateWorkQueue.tasks.Empty() {
 		return nextWorkInfo{immediate: true}
 	}
-	return m.adjustWakeUp(q.getNextDesiredWakeUp())
+	return m.adjustWakeUp(m.wakeUpQueue.getNextDelayedWakeUp(), lazyNow)
 }
 
-func (m *sequenceManagerImpl) adjustWakeUp(wakeUp time.Time) nextWorkInfo {
+func (m *sequenceManagerImpl) adjustWakeUp(wakeUp time.Time, lazyNow *lazyNow) nextWorkInfo {
 	if wakeUp.IsZero() {
 		return nextWorkInfo{}
 	}
-	now := m.nowTicks()
+	now := lazyNow.now()
 	if !now.Before(wakeUp) {
 		return nextWorkInfo{immediate: true}
 	}

@@ -13,6 +13,7 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
+	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
 type proofVerifierChromium struct {
@@ -39,6 +40,7 @@ type proofVerifierJob struct {
 	certVerifierRequest   *cert.Request
 	result                cert.CertVerifyResult
 	proof                 *proofVerifierChromium
+	certVerifyFlags       uint32
 	hostname              string
 	ocspResponse, certSCT []byte
 	callback              func(error)
@@ -46,22 +48,29 @@ type proofVerifierJob struct {
 	nextState             proofState
 }
 
-func newProofVerifierChromium(verifier *cert.Verifier, allowedHosts map[string]struct{}, certificateTime func() time.Time) *proofVerifierChromium {
+// NewProofVerifierChromium takes ownership of the partition's hostname set.
+func (c *ClientContext) NewProofVerifierChromium(allowedHosts map[string]struct{}) qcrypto.ProofVerifier {
 	return &proofVerifierChromium{
-		verifier:                     verifier,
+		verifier:                     c.verifier,
 		hostnamesToAllowUnknownRoots: allowedHosts,
-		certificateTime:              certificateTime,
+		certificateTime:              c.certificateTime,
 	}
 }
 
-func (p *proofVerifierChromium) verifyCertChain(ctx context.Context, runner *chromium.SingleThreadTaskRunner, hostname string, certs [][]byte, ocsp, sct []byte, callback func(error)) (*cert.Request, error) {
+func (p *proofVerifierChromium) VerifyCertChain(ctx context.Context, hostname string, _ uint16, certs [][]byte, ocsp, sct []byte, verifyContext *qcrypto.ProofVerifyContext, _ *byte, callback func(error)) (func(), error) {
+	if verifyContext == nil {
+		return nil, errors.New("Missing context")
+	}
 	if callback == nil {
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
-	job := proofVerifierJob{proof: p, runner: runner}
+	job := proofVerifierJob{proof: p, runner: verifyContext.Runner, certVerifyFlags: verifyContext.CertVerifyFlags}
 	rv := job.verifyCertChain(ctx, hostname, certs, ocsp, sct, callback)
-	// An asynchronous Request retains the job via OnIOComplete.
-	return job.certVerifierRequest, rv
+	if rv == base.ERR_IO_PENDING {
+		// The pending request keeps the job alive until completion or cancellation.
+		return job.certVerifierRequest.Cancel, rv
+	}
+	return nil, rv
 }
 
 func (j *proofVerifierJob) verifyCertChain(ctx context.Context, hostname string, certs [][]byte, ocsp, sct []byte, callback func(error)) error {
@@ -142,7 +151,7 @@ func (j *proofVerifierJob) doVerifyCert(_ error) error {
 	if j.proof.verifier == nil {
 		return errors.New("naive: missing certificate verifier")
 	}
-	params := cert.NewRequestParams(j.certificate, j.hostname, j.ocspResponse, j.certSCT)
+	params := cert.NewRequestParams(j.certificate, j.hostname, j.certVerifyFlags, j.ocspResponse, j.certSCT)
 	j.ocspResponse, j.certSCT = nil, nil
 	var err error
 	j.certVerifierRequest, err = j.proof.verifier.Verify(j.runner, params, &j.result, j.onIOComplete, j.proof.certificateTime)

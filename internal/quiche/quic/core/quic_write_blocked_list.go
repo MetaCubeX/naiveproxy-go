@@ -91,6 +91,8 @@ func (w *writeBlockedList) addStream(id uint32) {
 	if w.staticStreamCollection.setBlocked(id) {
 		return
 	}
+	// quic_priority_respect_incremental and quic_disable_batch_write
+	// are both off in the proxy.
 	p := w.lastPriorityPopped
 	pushFront := id == w.batchWriteStreamID[p] && w.bytesLeftForBatchWrite[p] > 0
 	w.priorityWriteScheduler.markStreamReady(id, pushFront)

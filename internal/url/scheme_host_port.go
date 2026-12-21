@@ -62,16 +62,15 @@ func isValidInput(scheme, host string, policy ConstructPolicy) bool {
 	return false
 }
 
-func NewSchemeHostPort(scheme, host string, port uint16, policy ConstructPolicy) SchemeHostPort {
+func NewSchemeHostPortWithPolicy(scheme, host string, port uint16, policy ConstructPolicy) SchemeHostPort {
 	if !isValidInput(scheme, host, policy) {
 		return SchemeHostPort{}
 	}
 	return SchemeHostPort{Scheme: scheme, Host: host, Port: port}
 }
 
-// The three-argument constructor is used with https by the QUIC proxy job.
-func CheckedHTTPSOrigin(host string, port uint16) SchemeHostPort {
-	return NewSchemeHostPort("https", host, port, CheckCanonicalization)
+func NewSchemeHostPort(scheme, host string, port uint16) SchemeHostPort {
+	return NewSchemeHostPortWithPolicy(scheme, host, port, CheckCanonicalization)
 }
 
 func SchemeHostPortFromURL(url GURL) SchemeHostPort {

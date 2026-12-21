@@ -45,7 +45,7 @@ func (v parsedQuicVersion) isIETFQuic() bool        { return v > versionQ046 }
 func (v parsedQuicVersion) usesV2PacketTypes() bool { return v == versionRFCv2 }
 
 func makeVersionLabel(a, b, c, d uint8) uint32 {
-	return makeQuicTag(d, c, b, a)
+	return MakeQuicTag(d, c, b, a)
 }
 
 // The reserved label uses createRandomVersionLabelForNegotiation directly

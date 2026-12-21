@@ -28,6 +28,27 @@ func scalarEncode6(out []byte, s *scalar) {
 	}
 }
 
+func scalarEncode10(out []byte, s *scalar) {
+	for i := 0; i < degree/4; i++ {
+		a, b, c, d := s[4*i], s[4*i+1], s[4*i+2], s[4*i+3]
+		out[5*i] = byte(a)
+		out[5*i+1] = byte(a>>8 | b<<2)
+		out[5*i+2] = byte(b>>6 | c<<4)
+		out[5*i+3] = byte(c>>4 | d<<6)
+		out[5*i+4] = byte(d >> 2)
+	}
+}
+
+func scalarDecode10(out *scalar, in []byte) {
+	for i := 0; i < degree/4; i++ {
+		v := binary.LittleEndian.Uint32(in[5*i:])
+		out[4*i] = v & 0x3ff
+		out[4*i+1] = (v >> 10) & 0x3ff
+		out[4*i+2] = (v >> 20) & 0x3ff
+		out[4*i+3] = v>>30 | uint32(in[5*i+4])<<2
+	}
+}
+
 func scalarDecodeSigned18(out *scalar, in []byte) bool {
 	const max = 1 << 17
 	for i := 0; i < degree/4; i++ {
@@ -145,34 +166,41 @@ func (p params) matrixExpand(out []scalar, rho []byte) {
 	}
 }
 
-func (p params) vectorDecodeSigned(out []scalar, in []byte) bool {
-	// Keep the two template instantiations as direct calls.
-	if p.gamma1Bits == 17 {
-		for i := range out {
-			if !scalarDecodeSigned18(&out[i], in[i*18*degree/8:]) {
-				return false
-			}
+func vectorEncode(out []byte, v []scalar, bits int) {
+	for i := range v {
+		dst := out[i*bits*degree/8:]
+		switch bits {
+		case 4:
+			scalarEncode4(dst, &v[i])
+		case 6:
+			scalarEncode6(dst, &v[i])
+		case 10:
+			scalarEncode10(dst, &v[i])
+		default:
+			panic("invalid vector encoding width")
 		}
-	} else {
-		for i := range out {
-			if !scalarDecodeSigned20(&out[i], in[i*20*degree/8:]) {
+	}
+}
+
+func vectorDecode10(out []scalar, in []byte) {
+	for i := range out {
+		scalarDecode10(&out[i], in[i*10*degree/8:])
+	}
+}
+
+func (p params) vectorDecodeSigned(out []scalar, in []byte) bool {
+	bits := p.gamma1Bits + 1
+	for i := range out {
+		src := in[i*bits*degree/8:]
+		if bits == 18 {
+			if !scalarDecodeSigned18(&out[i], src) {
 				return false
 			}
+		} else if !scalarDecodeSigned20(&out[i], src) {
+			return false
 		}
 	}
 	return true
-}
-
-func vectorEncode(out []byte, v []scalar, bits int) {
-	if bits == 6 {
-		for i := range v {
-			scalarEncode6(out[i*6*degree/8:], &v[i])
-		}
-	} else {
-		for i := range v {
-			scalarEncode4(out[i*4*degree/8:], &v[i])
-		}
-	}
 }
 
 func (p params) w1Encode(out []byte, v []scalar) { vectorEncode(out, v, p.w1Bits) }

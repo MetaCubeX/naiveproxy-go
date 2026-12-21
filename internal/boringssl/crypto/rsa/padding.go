@@ -47,7 +47,7 @@ func paddingCheckPKCS1Type1(out []byte, outLen *int, from []byte) bool {
 	return true
 }
 
-func PKCS1MGF1(out, seed []byte, md digest.NID) bool {
+func PKCS1MGF1(out, seed []byte, md *digest.MD) bool {
 	var ctx digest.Context
 	mdLen := digest.Size(md)
 	if mdLen == 0 {
@@ -76,8 +76,8 @@ func PKCS1MGF1(out, seed []byte, md digest.NID) bool {
 	return true
 }
 
-func VerifyPKCS1PSSMGF1(key *PublicKey, mHash []byte, md, mgf1MD digest.NID, em []byte, saltLen int) bool {
-	if mgf1MD == digest.Undef {
+func VerifyPKCS1PSSMGF1(key *PublicKey, mHash []byte, md, mgf1MD *digest.MD, em []byte, saltLen int) bool {
+	if mgf1MD == nil {
 		mgf1MD = md
 	}
 	var ctx digest.Context

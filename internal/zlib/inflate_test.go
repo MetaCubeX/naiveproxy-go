@@ -13,7 +13,15 @@ type tester struct {
 	codes [3]int
 }
 
-func newStream(win int) codec.Stream { return &tester{s: NewStream(win)} }
+func newInflateStream(win int) *Stream {
+	s := new(Stream)
+	if s.Init2(win) != OK {
+		panic("invalid test window")
+	}
+	return s
+}
+
+func newStream(win int) codec.Stream { return &tester{s: newInflateStream(win)} }
 func (t *tester) Step(src, dst []byte) (int, int, bool, []int) {
 	n, w, r := t.s.Inflate(src, dst)
 	t.codes = [3]int{r, t.s.dataType, int(t.s.adler)}
@@ -24,7 +32,7 @@ func sample(data []byte, level, win, strategy int) codec.Sample {
 }
 func checkInflation(t *testing.T, s codec.Sample, src []byte) {
 	t.Helper()
-	d := NewStream(s.Window)
+	d := newInflateStream(s.Window)
 	dst := make([]byte, len(s.Data))
 	n, w, r := d.Inflate(src, dst)
 	if n != len(src) || w != len(dst) || r != StreamEnd || !bytes.Equal(dst, s.Data) {
@@ -83,7 +91,10 @@ func TestInflate(t *testing.T) {
 
 func TestInflateResetAndState(t *testing.T) {
 	// The dictionary branch exits via RESTORE before inf_leave.
-	stream := NewStream(15)
+	stream := new(Stream)
+	if stream.Init() != OK || stream.state.wbits != MaxWBits {
+		t.Fatal("default window")
+	}
 	src := []byte{0x78, 0x20, 1, 2, 3, 4}
 	n, w, status := stream.Inflate(src, make([]byte, 1))
 	if n != len(src) || w != 0 || status != NeedDict || stream.adler != 0x01020304 || stream.totalIn != 0 {
@@ -95,7 +106,11 @@ func TestInflateResetAndState(t *testing.T) {
 	// A shallow copy still points at the original stream and code tables.
 	// inflateStateCheck rejects it before consuming input or resetting either.
 	copied := *stream
-	for _, invalid := range []*Stream{nil, {}, &copied} {
+	var failed Stream
+	if failed.Init2(-MaxWBits-1) != StreamError || (*Stream)(nil).Init() != StreamError {
+		t.Fatal("init accepted invalid arguments")
+	}
+	for _, invalid := range []*Stream{nil, {}, &copied, &failed} {
 		if n, w, status := invalid.Inflate(src, make([]byte, 1)); n != 0 || w != 0 || status != StreamError {
 			t.Fatal("inflate accepted invalid state", n, w, status)
 		}
@@ -109,7 +124,7 @@ func TestInflateOutputAndTrailerBoundaries(t *testing.T) {
 	// A single fixed-code literal 'A', then an Adler-32 trailer. The
 	// sequence follows inflate(Z_NO_FLUSH) through LIT, LEN and CHECK.
 	src := []byte{0x78, 0x9c, 0x73, 0x04, 0, 0, 0x42, 0, 0x42}
-	s := NewStream(15)
+	s := newInflateStream(15)
 	var dst [1]byte
 	pos, sent := 0, 0
 	for i, step := range []struct {
@@ -165,7 +180,7 @@ func TestInflateFastChunkErrors(t *testing.T) {
 			{15, 260, tc.back}, {16, 259, tc.back}, {16, 260, -1},
 		} {
 			trials = append(trials, codec.Trial{Src: src, Win: -15, Chunk: size.chunk, Space: size.space})
-			s := NewStream(-15)
+			s := newInflateStream(-15)
 			n, w, r := s.Inflate(src[:size.chunk], make([]byte, size.space))
 			if n != 2 || w != 0 || r != DataError || s.state.mode != bad || s.msg != tc.msg || s.state.bits != tc.bits || s.state.hold != 0 || s.state.back != size.back {
 				t.Fatalf("%x %v: used=%d written=%d status=%d mode=%d msg=%q bits=%d hold=%x back=%d", tc.prefix, size, n, w, r, s.state.mode, s.msg, s.state.bits, s.state.hold, s.state.back)
@@ -237,7 +252,7 @@ func FuzzInflate(f *testing.F) {
 		if wrapped {
 			win = 15
 		}
-		d := NewStream(win)
+		d := newInflateStream(win)
 		var out [433]byte
 		for i := 0; i < 2000; i++ {
 			end := int(step) + 1

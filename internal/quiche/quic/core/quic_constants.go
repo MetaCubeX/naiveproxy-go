@@ -23,7 +23,7 @@ const (
 )
 
 const (
-	defaultMaxPacketSize                    = 1250
+	DefaultMaxPacketSize                    = 1250
 	maxV6PacketSize                         = 1452
 	maxV4PacketSize                         = 1472
 	maxIncomingPacketSize                   = maxV4PacketSize

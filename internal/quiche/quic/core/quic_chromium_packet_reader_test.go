@@ -30,7 +30,7 @@ func TestPostedTasksAtReaderYield(t *testing.T) {
 		r.completed <- datagramRead{}
 	}
 	s.writer = &chromiumPacketWriter{forceWriteBlocked: true}
-	events := &sessionIO{ctx: context.Background(), runner: runner, initial: r}
+	events := &sessionIO{ctx: context.Background(), runner: runner}
 	s.alarms = newAlarmMultiplexer(&s.quicConnection, quicChromiumAlarmFactory{taskRunner: runner}, s.onAlarm)
 	s.events.Store(events)
 	observed := make(chan int, 1)
@@ -70,6 +70,20 @@ func TestReaderYieldBudget(t *testing.T) {
 	}
 	if _, got := r.readIfReady(now); got || r.numPacketsRead != 0 {
 		t.Fatal("waiting for data must reset burst")
+	}
+
+	// An asynchronous completion calls OnReadComplete directly. The next
+	// StartReading gets a fresh budget even after a short wait.
+	r.completed <- datagramRead{}
+	d, got := r.readIfReady(now.Add(time.Microsecond))
+	if !got || r.numPacketsRead != 0 {
+		t.Fatal("asynchronous read counted against the next burst")
+	}
+	r.resume = make(chan struct{}, 1)
+	r.onReadComplete(new(Session), d, now)
+	r.completed <- datagramRead{}
+	if _, ok := r.readIfReady(r.yieldAfter); !ok || r.numPacketsRead != 1 {
+		t.Fatal("synchronous read after the callback did not start a new burst")
 	}
 }
 
@@ -124,7 +138,7 @@ func TestReaderResult(t *testing.T) {
 	if runtime.GOOS == "windows" && !r.processReadResult(s, datagramRead{err: syscall.Errno(10040)}, now) {
 		t.Fatal("WSAEMSGSIZE")
 	}
-	p := peerPacket(t, s, 1, quicFrame{typ: fPing}, quicFrame{typ: fPadding, value: 2})
+	p := peerPacket(t, s, 1, quicFrame{typ: framePing}, quicFrame{typ: framePadding, value: 2})
 	d := datagramRead{packet: new(readBuffer)}
 	d.n = copy(d.packet[:], p)
 	r.processReadResult(s, d, now)
@@ -147,7 +161,7 @@ func TestChromiumReadErrorOnLastDatagram(t *testing.T) {
 	if !r.readPending || len(r.resume) != 1 {
 		t.Fatal("scheduled over a pending read")
 	}
-	p := peerPacket(t, s, 3, quicFrame{typ: fPing}, quicFrame{typ: fPadding, value: 2})
+	p := peerPacket(t, s, 3, quicFrame{typ: framePing}, quicFrame{typ: framePadding, value: 2})
 	d := datagramRead{packet: new(readBuffer), err: io.EOF}
 	d.n = copy(d.packet[:], p)
 	if r.processReadResult(s, d, now) || r.readPending {
@@ -163,17 +177,17 @@ func TestSessionDispatchWriteBeforeRead(t *testing.T) {
 	for _, failed := range []bool{false, true} {
 		s := activeTestSession(t)
 		s.reader = &chromiumPacketReader{readPending: true}
-		s.writer = &chromiumPacketWriter{pending: make(chan []byte, 2), packet: []byte("pending")}
+		s.writer = &chromiumPacketWriter{delegate: s, pending: make(chan []byte, 2), packet: []byte("pending")}
 		s.migration = &clientMigration{sendPacketAfterMigration: true}
 		completed := sessionCompletions{
-			writeReady: true, written: datagramWrite{n: len(s.writer.packet)},
-			readReady: true, incoming: datagramRead{err: io.EOF},
+			packetWriter: s.writer, written: datagramWrite{n: len(s.writer.packet)},
+			packetReader: s.reader, incoming: datagramRead{err: io.EOF},
 		}
 		if failed {
 			completed.written = datagramWrite{err: io.ErrShortWrite}
 		}
-		s.dispatchCompletions(s.reader, &completed)
-		if s.reader.readPending || s.migration.receiving != nil {
+		s.dispatchCompletions(&completed)
+		if s.reader.readPending || s.lastReceivedPacketInfo.reader != nil {
 			t.Fatal("read completion did not release the reader")
 		}
 		if failed {
@@ -186,10 +200,10 @@ func TestSessionDispatchWriteBeforeRead(t *testing.T) {
 			t.Fatal("first migrated write did not precede the terminal read", s.err)
 		}
 		_, frames := readApplicationFrames(t, s, <-s.writer.pending)
-		if len(frames) > 0 && frames[0].typ == fPadding {
+		if len(frames) > 0 && frames[0].typ == framePadding {
 			frames = frames[1:]
 		}
-		if len(frames) != 1 || frames[0].typ != fPing {
+		if len(frames) != 1 || frames[0].typ != framePing {
 			t.Fatalf("first migrated packet contained %+v", frames)
 		}
 	}
@@ -201,20 +215,25 @@ func TestSessionDispatchReaderAfterMigration(t *testing.T) {
 	current := &chromiumPacketReader{readPending: true, numPacketsRead: 1, resume: make(chan struct{}, 1)}
 	s.reader = current
 	s.migration = &clientMigration{}
-	s.prepareStreamForDestruction(s.createStream(0))
-	s.dispatchCompletions(initial, &sessionCompletions{readReady: true, packetReader: current})
-	if len(s.closedStreams) != 1 || len(current.resume) != 1 || !initial.readPending || s.migration.receiving != nil {
+	s.createStream(0)
+	s.onStreamClosed(0)
+	s.dispatchCompletions(&sessionCompletions{packetReader: current})
+	if len(s.closedStreams) != 1 || len(current.resume) != 1 || !initial.readPending || s.lastReceivedPacketInfo.reader != nil {
 		t.Fatal("cleaned up a stream during the current socket's read burst")
 	}
 	// The original socket may still return a result via the select case.
-	result := sessionCompletions{readReady: true, incoming: datagramRead{err: io.EOF}}
-	s.dispatchCompletions(initial, &result)
-	if s.err != nil || initial.readPending || !current.readPending || len(s.closedStreams) != 0 {
+	result := sessionCompletions{packetReader: initial, incoming: datagramRead{err: io.EOF}}
+	s.dispatchCompletions(&result)
+	if s.err != nil || initial.readPending || !current.readPending || len(s.closedStreams) != 1 {
 		t.Fatal("old socket changed the current socket's state", s.err)
 	}
+	s.closedStreamsCleanUpAlarm.fire()
+	if len(s.closedStreams) != 0 {
+		t.Fatal("cleanup alarm did not release the closed stream")
+	}
 	result.packetReader = current
-	s.dispatchCompletions(initial, &result)
-	if !errors.Is(s.err, io.EOF) || current.readPending || s.migration.receiving != nil {
+	s.dispatchCompletions(&result)
+	if !errors.Is(s.err, io.EOF) || current.readPending || s.lastReceivedPacketInfo.reader != nil {
 		t.Fatal("current socket error was lost after migration", s.err)
 	}
 }
@@ -222,11 +241,11 @@ func TestSessionDispatchReaderAfterMigration(t *testing.T) {
 func TestSessionDispatchWriteRetry(t *testing.T) {
 	s := activeTestSession(t)
 	executor := chromium.NewSingleThreadTaskExecutor()
-	w := &chromiumPacketWriter{runner: executor.TaskRunner(), pending: make(chan []byte, 2), packet: []byte("pending")}
+	w := &chromiumPacketWriter{delegate: s, runner: executor.TaskRunner(), pending: make(chan []byte, 2), packet: []byte("pending")}
 	s.writer = w
 	s.migration = &clientMigration{sendPacketAfterMigration: true}
-	completed := sessionCompletions{writeReady: true, written: datagramWrite{err: noBufferError()}}
-	s.dispatchCompletions(nil, &completed)
+	completed := sessionCompletions{packetWriter: s.writer, written: datagramWrite{err: noBufferError()}}
+	s.dispatchCompletions(&completed)
 	if !w.retryTimer.IsRunning() || !s.migration.sendPacketAfterMigration || len(w.pending) != 0 {
 		t.Fatal("write unblocked while in backoff")
 	}
@@ -248,17 +267,30 @@ func TestSessionDispatchWriteRetry(t *testing.T) {
 
 func TestSessionDispatchProbeWriteError(t *testing.T) {
 	s, c := pathTestSession(t, true)
-	s.finishStartProbing(c, s.stats.start)
-	path := s.migration.validator.path
+	s.finishStartProbing(c, nil, s.stats.start)
+	path := s.pathValidator.path
 	select {
 	case <-path.writer.completed:
 	case <-time.After(time.Second):
 		t.Fatal("missing probe")
 	}
-	s.dispatchCompletions(s.reader, &sessionCompletions{
-		probeWriteReady: true, probeWritten: datagramWrite{err: io.ErrShortWrite},
-	})
-	if s.err != nil || s.migration.validator.path != nil || !c.closed || s.reader == path.reader {
+	completed := sessionCompletions{
+		probe: path, probeWritten: datagramWrite{err: io.ErrShortWrite},
+	}
+	delegate := path.writer.delegate
+	s.dispatchCompletions(&completed)
+	if s.err != nil || s.pathValidator.path != nil || !c.closed || s.reader == path.reader {
 		t.Fatal("probe failure affected the active socket", s.err)
 	}
+	// A validation timeout can also cancel a probe while the task that
+	// carries its completion is waiting behind the alarm callback.
+	next := &pathValidationContext{writer: &chromiumPacketWriter{packet: []byte("next")}}
+	s.pathValidator.path = next
+	s.dispatchCompletions(&completed)
+	delegate.onWriteError(io.ErrShortWrite)
+	delegate.onWriteUnblocked(s.stats.start)
+	if s.pathValidator.path != next || !next.writer.isWriteBlocked() {
+		t.Fatal("retired probe completed on its replacement")
+	}
+	s.pathValidator.resetPathValidation()
 }

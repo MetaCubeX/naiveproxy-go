@@ -82,19 +82,27 @@ func (strm *Stream) reset2(windowBits int) int {
 	return strm.Reset()
 }
 
-func NewStream(windowBits int) *Stream {
-	// inflateInit2_ receives the matching z_stream ABI and the default
-	// allocator on every call from the HTTP filter.
-	strm := new(Stream)
+// Init2 initializes a fresh stream. Go embeds the default allocation for
+// inflate_state in Stream, so there is no ABI or allocator negotiation.
+func (strm *Stream) Init2(windowBits int) int {
+	if strm == nil {
+		return StreamError
+	}
+	strm.msg = ""
 	state := &strm.state
 	state.strm = strm
+	state.window = nil
 	state.mode = head
 	state.check = 1
 	ret := strm.reset2(windowBits)
 	if ret != OK {
-		return nil
+		state.strm = nil
 	}
-	return strm
+	return ret
+}
+
+func (strm *Stream) Init() int {
+	return strm.Init2(defWBits)
 }
 
 func (state *inflateState) fixedTables() {

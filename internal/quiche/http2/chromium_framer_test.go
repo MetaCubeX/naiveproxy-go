@@ -34,7 +34,7 @@ func (t bufferedTrace) block(b *common.HttpHeaderBlock) {
 	}
 }
 
-func (t bufferedTrace) OnError(e http2.FramerError) { t.U8(1); t.U32(uint32(e)) }
+func (t bufferedTrace) OnError(e http2.SpdyFramerError) { t.U8(1); t.U32(uint32(e)) }
 func (t bufferedTrace) OnStreamError(id uint32, detail string) {
 	t.U8(2)
 	t.U32(id)
@@ -121,7 +121,7 @@ func TestChromiumBufferedSpdyFramer(t *testing.T) {
 			c.Output.U8(0)
 			c.Output.U32(uint32(n))
 			c.Output.U32(uint32(d.State()))
-			c.Output.U32(uint32(d.FramerError()))
+			c.Output.U32(uint32(d.SpdyFramerError()))
 			c.Output.Bool(d.HasError())
 		}
 	}

@@ -23,16 +23,16 @@ var pkcs1SigPrefixes = [...]struct {
 	hashLen int
 	prefix  string
 }{
-	{digest.MD5, 16, "\x30\x20\x30\x0c\x06\x08\x2a\x86\x48\x86\xf7\x0d\x02\x05\x05\x00\x04\x10"},
-	{digest.SHA1, 20, "\x30\x21\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x04\x14"},
-	{digest.SHA224, 28, "\x30\x2d\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x04\x05\x00\x04\x1c"},
-	{digest.SHA256, 32, "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"},
-	{digest.SHA384, 48, "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"},
-	{digest.SHA512, 64, "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40"},
+	{digest.NIDMD5, 16, "\x30\x20\x30\x0c\x06\x08\x2a\x86\x48\x86\xf7\x0d\x02\x05\x05\x00\x04\x10"},
+	{digest.NIDSHA1, 20, "\x30\x21\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x04\x14"},
+	{digest.NIDSHA224, 28, "\x30\x2d\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x04\x05\x00\x04\x1c"},
+	{digest.NIDSHA256, 32, "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04\x20"},
+	{digest.NIDSHA384, 48, "\x30\x41\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\x04\x30"},
+	{digest.NIDSHA512, 64, "\x30\x51\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\x04\x40"},
 }
 
 func checkDigestSize(nid digest.NID, digestLen int) bool {
-	if nid == digest.MD5SHA1 {
+	if nid == digest.NIDMD5SHA1 {
 		if digestLen != sslSigLength {
 			return false
 		}
@@ -53,7 +53,7 @@ func AddPKCS1Prefix(nid digest.NID, hash []byte) ([]byte, bool) {
 	if !checkDigestSize(nid, len(hash)) {
 		return nil, false
 	}
-	if nid == digest.MD5SHA1 {
+	if nid == digest.NIDMD5SHA1 {
 		return hash, true
 	}
 	for _, sigPrefix := range pkcs1SigPrefixes {
@@ -79,7 +79,7 @@ func verifyNoSelfTest(nid digest.NID, hash, sig []byte, key *PublicKey) bool {
 		return false
 	}
 	rsaSize := key.Size()
-	if nid == digest.MD5SHA1 && len(hash) != sslSigLength {
+	if nid == digest.NIDMD5SHA1 && len(hash) != sslSigLength {
 		return false
 	}
 	buf := make([]byte, rsaSize)
@@ -101,7 +101,7 @@ func Verify(nid digest.NID, hash, sig []byte, key *PublicKey) bool {
 	return verifyNoSelfTest(nid, hash, sig, key)
 }
 
-func VerifyPSSMGF1(key *PublicKey, hash []byte, md, mgf1MD digest.NID, saltLen int, sig []byte) bool {
+func VerifyPSSMGF1(key *PublicKey, hash []byte, md, mgf1MD *digest.MD, saltLen int, sig []byte) bool {
 	mdSize := digest.Size(md)
 	if mdSize == 0 || len(hash) != mdSize {
 		return false

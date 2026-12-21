@@ -28,7 +28,14 @@ func TestOctToKey(t *testing.T) {
 
 			var builder bs.CBB
 			var encoded []byte
-			if !builder.Init(0) || !PointToCBB(&builder, key) || !builder.Finish(&encoded) {
+			if !builder.Init(0) || !PointToCBB(&builder, key, PointConversionCompressed) ||
+				!builder.Finish(&encoded) || !bytes.Equal(encoded, input) {
+				t.Fatal("compressed round trip")
+			}
+			if !builder.Init(0) || PointToCBB(&builder, key, 6) || builder.Len() != 0 {
+				t.Fatal("unsupported point conversion")
+			}
+			if !PointToCBB(&builder, key, PointConversionUncompressed) || !builder.Finish(&encoded) {
 				t.Fatal("failed to encode public point")
 			}
 			if encoded[0] != 4 || !bytes.Equal(encoded[1:1+fieldLen], input[1:]) ||

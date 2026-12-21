@@ -131,37 +131,37 @@ func getPathResponseFrameSize() int {
 
 func getRetransmittableControlFrameSize(frame quicFrame) int {
 	switch frame.typ {
-	case fPing:
+	case framePing:
 		return quicFrameTypeSize
-	case fRSTStream:
+	case frameRSTStream:
 		return getRSTStreamFrameSize(frame)
-	case fConnectionClose, fApplicationClose:
+	case frameConnectionClose:
 		return getConnectionCloseFrameSize(frame.close)
-	case fMaxData, fMaxStreamData:
+	case frameWindowUpdate:
 		return getWindowUpdateFrameSize(frame)
-	case fDataBlocked, fStreamDataBlocked:
+	case frameBlocked:
 		return getBlockedFrameSize(frame)
-	case fNewConnectionID:
+	case frameNewConnectionID:
 		return getNewConnectionIDFrameSize(frame.newID)
-	case fRetireConnectionID:
+	case frameRetireConnectionID:
 		return getRetireConnectionIDFrameSize(frame)
-	case fNewToken:
+	case frameNewToken:
 		return getNewTokenFrameSize(frame)
-	case fMaxStreamsBidirectional, fMaxStreamsUnidirectional:
+	case frameMaxStreams:
 		return getMaxStreamsFrameSize(frame)
-	case fStreamsBlockedBidirectional, fStreamsBlockedUnidirectional:
+	case frameStreamsBlocked:
 		return getStreamsBlockedFrameSize(frame)
-	case fPathResponse:
+	case framePathResponse:
 		return getPathResponseFrameSize()
-	case fPathChallenge:
+	case framePathChallenge:
 		return getPathChallengeFrameSize()
-	case fStopSending:
+	case frameStopSending:
 		return getStopSendingFrameSize(frame)
-	case fHandshakeDone:
+	case frameHandshakeDone:
 		return quicFrameTypeSize
-	case fAckFrequency:
+	case frameAckFrequency:
 		return getAckFrequencyFrameSize(frame.frequency)
-	case fImmediateAck:
+	case frameImmediateAck:
 		return common.GetVarInt62Len(fImmediateAck)
 	}
 	return 0
@@ -181,11 +181,11 @@ func getNewTokenFrameSize(frame quicFrame) int {
 }
 
 func (q *quicFramer) getSerializedFrameLength(frame quicFrame, freeBytes int, firstFrame, lastFrame bool) int {
-	if (frame.typ == fAck || frame.typ == fAckECN) && frame.ack == nil {
+	if frame.typ == frameAck && frame.ack == nil {
 		q.raiseError(qInternalError)
 		return 0
 	}
-	if frame.typ == fPadding {
+	if frame.typ == framePadding {
 		if frame.value == ^uint64(0) {
 			return freeBytes
 		}
@@ -201,7 +201,7 @@ func (q *quicFramer) getSerializedFrameLength(frame quicFrame, freeBytes int, fi
 	if !firstFrame {
 		return 0
 	}
-	canTruncate := (frame.typ == fAck || frame.typ == fAckECN) && freeBytes >= q.getMinAckFrameSize(frame.ack)
+	canTruncate := frame.typ == frameAck && freeBytes >= q.getMinAckFrameSize(frame.ack)
 	if canTruncate {
 		return freeBytes
 	}
@@ -215,29 +215,29 @@ func (q *quicFramer) appendIETFFrames(frames []quicFrame, writer *dataWriter) in
 			return 0
 		}
 		switch frame.typ {
-		case fPadding:
+		case framePadding:
 			if !q.appendPaddingFrame(frame, writer) {
 				return 0
 			}
-		case fStream:
+		case frameStream:
 			if !q.appendIETFStreamFrame(frame, lastFrameInPacket, writer) {
 				return 0
 			}
-		case fAck, fAckECN:
+		case frameAck:
 			if !q.appendIETFAckFrameAndTypeByte(frame.ack, writer) {
 				return 0
 			}
-		case fPing:
+		case framePing:
 			break
-		case fRSTStream:
+		case frameRSTStream:
 			if !q.appendIETFResetStreamFrame(frame, writer) {
 				return 0
 			}
-		case fConnectionClose, fApplicationClose:
+		case frameConnectionClose:
 			if !q.appendIETFConnectionCloseFrame(frame.close, writer) {
 				return 0
 			}
-		case fMaxData, fMaxStreamData:
+		case frameWindowUpdate:
 			if frame.id == invalidStreamID {
 				if !q.appendMaxDataFrame(frame, writer) {
 					return 0
@@ -247,57 +247,57 @@ func (q *quicFramer) appendIETFFrames(frames []quicFrame, writer *dataWriter) in
 					return 0
 				}
 			}
-		case fDataBlocked, fStreamDataBlocked:
+		case frameBlocked:
 			if !q.appendBlockedFrame(frame, writer) {
 				return 0
 			}
-		case fMaxStreamsBidirectional, fMaxStreamsUnidirectional:
+		case frameMaxStreams:
 			if !q.appendMaxStreamsFrame(frame, writer) {
 				return 0
 			}
-		case fStreamsBlockedBidirectional, fStreamsBlockedUnidirectional:
+		case frameStreamsBlocked:
 			if !q.appendStreamsBlockedFrame(frame, writer) {
 				return 0
 			}
-		case fNewConnectionID:
+		case frameNewConnectionID:
 			if !q.appendNewConnectionIDFrame(frame.newID, writer) {
 				return 0
 			}
-		case fRetireConnectionID:
+		case frameRetireConnectionID:
 			if !q.appendRetireConnectionIDFrame(frame, writer) {
 				return 0
 			}
-		case fNewToken:
+		case frameNewToken:
 			if !q.appendNewTokenFrame(frame, writer) {
 				return 0
 			}
-		case fStopSending:
+		case frameStopSending:
 			if !q.appendStopSendingFrame(frame, writer) {
 				return 0
 			}
-		case fPathChallenge:
+		case framePathChallenge:
 			if !q.appendPathChallengeFrame(frame, writer) {
 				return 0
 			}
-		case fPathResponse:
+		case framePathResponse:
 			if !q.appendPathResponseFrame(frame, writer) {
 				return 0
 			}
-		case fExtensionDatagramV99, fExtensionDatagramNoLengthV99:
+		case frameDatagram:
 			if !q.appendDatagramFrameAndTypeByte(frame, lastFrameInPacket, writer) {
 				return 0
 			}
-		case fCrypto:
+		case frameCrypto:
 			if !q.appendCryptoFrame(frame, writer) {
 				return 0
 			}
-		case fHandshakeDone:
+		case frameHandshakeDone:
 			break
-		case fAckFrequency:
+		case frameAckFrequency:
 			if !q.appendAckFrequencyFrame(frame.frequency, writer) {
 				return 0
 			}
-		case fImmediateAck:
+		case frameImmediateAck:
 			break
 		default:
 			q.detailedError = "Tried to append unknown frame type."
@@ -336,15 +336,15 @@ func (q *quicFramer) getIETFAckFrameSize(frame *ackFrame) int {
 
 func (q *quicFramer) computeFrameLength(frame quicFrame, lastFrameInPacket bool) int {
 	switch frame.typ {
-	case fStream:
+	case frameStream:
 		return getMinStreamFrameSize(frame.id, frame.offset, lastFrameInPacket, int(frame.dataLength)) + int(frame.dataLength)
-	case fCrypto:
+	case frameCrypto:
 		return getMinCryptoFrameSize(frame.offset, int(frame.dataLength)) + int(frame.dataLength)
-	case fAck, fAckECN:
+	case frameAck:
 		return q.getIETFAckFrameSize(frame.ack)
-	case fExtensionDatagramV99, fExtensionDatagramNoLengthV99:
+	case frameDatagram:
 		return getDatagramFrameSize(lastFrameInPacket, len(frame.data))
-	case fPadding:
+	case framePadding:
 		// GetSerializedFrameLength handles padding before dispatch.
 		return 0
 	default:
@@ -353,63 +353,70 @@ func (q *quicFramer) computeFrameLength(frame quicFrame, lastFrameInPacket bool)
 }
 
 func (q *quicFramer) appendIETFFrameType(frame quicFrame, lastFrameInPacket bool, writer *dataWriter) bool {
-	// The Go frame already carries its IETF type for directional control
-	// frames. ACK and DATAGRAM write their own type together with the body.
+	// ACK and DATAGRAM write their own type together with the body.
 	var typeByte uint64
 	switch frame.typ {
-	case fPadding:
+	case framePadding:
 		typeByte = fPadding
-	case fRSTStream:
+	case frameRSTStream:
 		typeByte = fRSTStream
-	case fConnectionClose, fApplicationClose:
+	case frameConnectionClose:
 		if frame.close.Application {
 			typeByte = fApplicationClose
 		} else {
 			typeByte = fConnectionClose
 		}
-	case fMaxData, fMaxStreamData:
+	case frameWindowUpdate:
 		if frame.id == invalidStreamID {
 			typeByte = fMaxData
 		} else {
 			typeByte = fMaxStreamData
 		}
-	case fDataBlocked, fStreamDataBlocked:
+	case frameBlocked:
 		if frame.id == invalidStreamID {
 			typeByte = fDataBlocked
 		} else {
 			typeByte = fStreamDataBlocked
 		}
-	case fPing:
+	case framePing:
 		typeByte = fPing
-	case fStream:
+	case frameStream:
 		typeByte = getIETFStreamFrameTypeByte(frame, lastFrameInPacket)
-	case fAck, fAckECN:
+	case frameAck:
 		return true
-	case fNewConnectionID:
+	case frameNewConnectionID:
 		typeByte = fNewConnectionID
-	case fRetireConnectionID:
+	case frameRetireConnectionID:
 		typeByte = fRetireConnectionID
-	case fNewToken:
+	case frameNewToken:
 		typeByte = fNewToken
-	case fMaxStreamsBidirectional, fMaxStreamsUnidirectional:
-		typeByte = frame.typ
-	case fStreamsBlockedBidirectional, fStreamsBlockedUnidirectional:
-		typeByte = frame.typ
-	case fPathResponse:
+	case frameMaxStreams:
+		if frame.unidirectional {
+			typeByte = fMaxStreamsUnidirectional
+		} else {
+			typeByte = fMaxStreamsBidirectional
+		}
+	case frameStreamsBlocked:
+		if frame.unidirectional {
+			typeByte = fStreamsBlockedUnidirectional
+		} else {
+			typeByte = fStreamsBlockedBidirectional
+		}
+	case framePathResponse:
 		typeByte = fPathResponse
-	case fPathChallenge:
+	case framePathChallenge:
 		typeByte = fPathChallenge
-	case fStopSending:
+	case frameStopSending:
 		typeByte = fStopSending
-	case fExtensionDatagramV99, fExtensionDatagramNoLengthV99:
+	case frameDatagram:
 		return true
-	case fCrypto:
+	case frameCrypto:
 		typeByte = fCrypto
-	case fHandshakeDone:
+	case frameHandshakeDone:
 		typeByte = fHandshakeDone
-	case fAckFrequency:
+	case frameAckFrequency:
 		typeByte = fAckFrequency
-	case fImmediateAck:
+	case frameImmediateAck:
 		typeByte = fImmediateAck
 	default:
 		return false

@@ -223,10 +223,7 @@ func (d *InstructionDecoder) doReadString(data []byte, bytesConsumed *int) bool 
 	if d.instruction.fields[d.field].typ == fieldName {
 		target = &d.name
 	}
-	*bytesConsumed = d.stringLength - len(*target)
-	if *bytesConsumed > len(data) {
-		*bytesConsumed = len(data)
-	}
+	*bytesConsumed = min(d.stringLength-len(*target), len(data))
 	*target = append(*target, data[:*bytesConsumed]...)
 	if len(*target) == d.stringLength {
 		d.state = readStringDone

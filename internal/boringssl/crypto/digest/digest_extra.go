@@ -6,32 +6,32 @@ package digest
 
 import bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 
-// NIDs from include/openssl/nid.h. Only algorithm identity is needed here.
+// NID identifies an algorithm in include/openssl/nid.h.
 type NID int
 
 const (
-	Undef      NID = 0
-	MD4        NID = 257
-	MD5        NID = 4
-	SHA1       NID = 64
-	SHA224     NID = 675
-	SHA256     NID = 672
-	SHA384     NID = 673
-	SHA512     NID = 674
-	SHA512_256 NID = 962
-	MD5SHA1    NID = 114
+	Undef         NID = 0
+	NIDMD4        NID = 257
+	NIDMD5        NID = 4
+	NIDSHA1       NID = 64
+	NIDSHA224     NID = 675
+	NIDSHA256     NID = 672
+	NIDSHA384     NID = 673
+	NIDSHA512     NID = 674
+	NIDSHA512_256 NID = 962
+	NIDMD5SHA1    NID = 114
 )
 
 // The certificate parser recognizes the legacy algorithm identifiers.
 // Only the six SHA methods are used for client digest operations.
-var nidToDigestMapping = [...]*method{
-	{nid: MD4}, {nid: MD5},
+var nidToDigestMapping = [...]*MD{
+	{nid: NIDMD4}, {nid: NIDMD5},
 	&sha1Method, &sha224Method, &sha256Method,
 	&sha384Method, &sha512Method, &sha512_256Method,
-	{nid: MD5SHA1},
+	{nid: NIDMD5SHA1},
 }
 
-func methodForNID(nid NID) *method {
+func GetDigestByNID(nid NID) *MD {
 	if nid == Undef {
 		return nil
 	}
@@ -43,25 +43,17 @@ func methodForNID(nid NID) *method {
 	return nil
 }
 
-func GetDigestByNID(nid NID) NID {
-	md := methodForNID(nid)
-	if md == nil {
-		return Undef
-	}
-	return md.nid
-}
-
 var mdOIDs = [...]struct {
 	oid string
 	nid NID
 }{
-	{"\x2a\x86\x48\x86\xf7\x0d\x02\x04", MD4},
-	{"\x2a\x86\x48\x86\xf7\x0d\x02\x05", MD5},
-	{"\x2b\x0e\x03\x02\x1a", SHA1},
-	{"\x60\x86\x48\x01\x65\x03\x04\x02\x01", SHA256},
-	{"\x60\x86\x48\x01\x65\x03\x04\x02\x02", SHA384},
-	{"\x60\x86\x48\x01\x65\x03\x04\x02\x03", SHA512},
-	{"\x60\x86\x48\x01\x65\x03\x04\x02\x04", SHA224},
+	{"\x2a\x86\x48\x86\xf7\x0d\x02\x04", NIDMD4},
+	{"\x2a\x86\x48\x86\xf7\x0d\x02\x05", NIDMD5},
+	{"\x2b\x0e\x03\x02\x1a", NIDSHA1},
+	{"\x60\x86\x48\x01\x65\x03\x04\x02\x01", NIDSHA256},
+	{"\x60\x86\x48\x01\x65\x03\x04\x02\x02", NIDSHA384},
+	{"\x60\x86\x48\x01\x65\x03\x04\x02\x03", NIDSHA512},
+	{"\x60\x86\x48\x01\x65\x03\x04\x02\x04", NIDSHA224},
 }
 
 func cbsToDigestNID(c *bs.CBS) NID {
@@ -91,22 +83,23 @@ func ParseDigestAlgorithmNID(c *bs.CBS) NID {
 	return ret
 }
 
-func ParseDigestAlgorithm(c *bs.CBS) NID {
+func ParseDigestAlgorithm(c *bs.CBS) *MD {
 	nid := ParseDigestAlgorithmNID(c)
 	if nid == Undef {
-		return Undef
+		return nil
 	}
 	return GetDigestByNID(nid)
 }
 
-func marshalDigestAlgorithm(b *bs.CBB, md NID, withNull bool) bool {
+func marshalDigestAlgorithm(b *bs.CBB, md *MD, withNull bool) bool {
 	var algorithm, oid, null bs.CBB
 	if !b.AddASN1(&algorithm, bs.Sequence) || !algorithm.AddASN1(&oid, bs.Object) {
 		return false
 	}
 	found := false
+	nid := md.Type()
 	for _, entry := range mdOIDs {
-		if md == entry.nid {
+		if nid == entry.nid {
 			if !oid.AddBytes([]byte(entry.oid)) {
 				return false
 			}
@@ -123,8 +116,8 @@ func marshalDigestAlgorithm(b *bs.CBB, md NID, withNull bool) bool {
 	return true
 }
 
-func MarshalDigestAlgorithm(b *bs.CBB, md NID) bool { return marshalDigestAlgorithm(b, md, true) }
+func MarshalDigestAlgorithm(b *bs.CBB, md *MD) bool { return marshalDigestAlgorithm(b, md, true) }
 
-func MarshalDigestAlgorithmNoParams(b *bs.CBB, md NID) bool {
+func MarshalDigestAlgorithmNoParams(b *bs.CBB, md *MD) bool {
 	return marshalDigestAlgorithm(b, md, false)
 }

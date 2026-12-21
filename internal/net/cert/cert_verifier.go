@@ -10,26 +10,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"runtime"
-
-	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 )
-
-// The network sequence owns the cache and coalescing jobs. Workers only
-// read the client's immutable trust stores and verification configuration.
-type Verifier struct {
-	store                *systemTrustStore
-	additionalTrustStore pki.TrustStoreInMemory
-	cache                verificationCache
-	joinableJobs         map[[32]byte]*verificationJob
-}
-
-func NewVerifier(roots []byte) (*Verifier, error) {
-	store, err := createSSLSystemTrustStoreChromeRoot(roots)
-	if err != nil {
-		return nil, err
-	}
-	return &Verifier{store: store}, nil
-}
 
 // Chromium hashes the native representation of uint64_t lengths and the
 // int verification flags. Go 1.20 has no binary.NativeEndian.
@@ -49,7 +30,7 @@ func sha256UpdateLengthPrefixed(ctx hash.Hash, s []byte) {
 	ctx.Write(s)
 }
 
-const verifyDisableNetworkFetches uint32 = 1 << 0
+const VerifyDisableNetworkFetches uint32 = 1 << 0
 
 type RequestParams struct {
 	certificate  *X509Certificate
@@ -57,14 +38,14 @@ type RequestParams struct {
 	flags        uint32
 	ocspResponse []byte
 	sctList      []byte
-	key          [sha256.Size]byte
+	key          requestKey
 }
 
-func NewRequestParams(certificate *X509Certificate, hostname string, ocspResponse, sctList []byte) RequestParams {
+func NewRequestParams(certificate *X509Certificate, hostname string, flags uint32, ocspResponse, sctList []byte) RequestParams {
 	params := RequestParams{
 		certificate:  certificate,
 		hostname:     hostname,
-		flags:        verifyDisableNetworkFetches,
+		flags:        flags,
 		ocspResponse: bytes.Clone(ocspResponse),
 		sctList:      bytes.Clone(sctList),
 	}
@@ -76,11 +57,39 @@ func NewRequestParams(certificate *X509Certificate, hostname string, ocspRespons
 		sha256UpdateLengthPrefixed(ctx, certHandle)
 	}
 	sha256UpdateLengthPrefixed(ctx, []byte(hostname))
-	var flags [4]byte
-	cacheByteOrder().PutUint32(flags[:], params.flags)
-	ctx.Write(flags[:])
+	var rawFlags [4]byte
+	cacheByteOrder().PutUint32(rawFlags[:], params.flags)
+	ctx.Write(rawFlags[:])
 	sha256UpdateLengthPrefixed(ctx, params.ocspResponse)
 	sha256UpdateLengthPrefixed(ctx, params.sctList)
 	ctx.Sum(params.key[:0])
 	return params
+}
+
+// RequestParams::operator< compares only the digest. Keep the comparable
+// part as the key so cache and job lookups never compare certificate slices.
+type requestKey [sha256.Size]byte
+
+func (k requestKey) Less(other requestKey) bool {
+	return bytes.Compare(k[:], other[:]) < 0
+}
+
+// The default verifier has one immutable verification procedure. We
+// don't need Chromium's factory for replacing it after a config change.
+func createDefaultWithoutCaching(roots []byte) (multiThreadedCertVerifier, error) {
+	proc, err := createBuiltinWithChromeRootStore(roots)
+	if err != nil {
+		return multiThreadedCertVerifier{}, err
+	}
+	return multiThreadedCertVerifier{verifyProc: proc}, nil
+}
+
+// NewVerifier builds CertVerifier::CreateDefault's caching, coalescing
+// and worker layers in that order.
+func NewVerifier(roots []byte) (*Verifier, error) {
+	underlying, err := createDefaultWithoutCaching(roots)
+	if err != nil {
+		return nil, err
+	}
+	return newCachingCertVerifier(coalescingCertVerifier{verifier: underlying}), nil
 }

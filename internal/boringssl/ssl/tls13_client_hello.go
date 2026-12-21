@@ -55,8 +55,8 @@ func (h *handshake) checkECHConfirmation(outAlert *byte, serverHello parsedServe
 	isHRR := isHelloRetryRequest(serverHello)
 	var offset int
 	if isHRR {
-		ech := wantExtension(extECH)
-		if err := parseExtensions(serverHello.extensions, outAlert, true, ech); err != nil {
+		ech := newSSLExtension(extECH, true)
+		if err := parseExtensions(serverHello.extensions, outAlert, []*sslExtension{&ech}, true); err != nil {
 			return false, err
 		}
 		if !ech.present {
@@ -136,12 +136,11 @@ func (h *handshake) doReadHelloRetryRequest() (hsWait, error) {
 		return hsOK, nil
 	}
 
-	cookie := wantExtension(extCookie)
-	keyShare := wantExtension(extKeyShare)
-	supportedVersions := wantExtension(extSupportedVersions)
-	echUnused := wantExtension(extECH)
-	echUnused.allowed = h.selectedECHConfig != nil || h.config.EnableECHGrease
-	if err := parseExtensions(serverHello.extensions, &alert, false, cookie, keyShare, supportedVersions, echUnused); err != nil {
+	cookie := newSSLExtension(extCookie, true)
+	keyShare := newSSLExtension(extKeyShare, true)
+	supportedVersions := newSSLExtension(extSupportedVersions, true)
+	echUnused := newSSLExtension(extECH, h.selectedECHConfig != nil || h.config.EnableECHGrease)
+	if err := parseExtensions(serverHello.extensions, &alert, []*sslExtension{&cookie, &keyShare, &supportedVersions, &echUnused}, false); err != nil {
 		c.sendAlert(alertFatal, alert)
 		return hsError, err
 	}
@@ -183,7 +182,7 @@ func (h *handshake) doReadHelloRetryRequest() (hsWait, error) {
 		return hsError, ERR_R_INTERNAL_ERROR
 	}
 
-	cipherMD := cipher.handshakeDigest()
+	cipherMD := cipher.HandshakeDigest()
 	remainingPSKs := h.preSharedKeys[:0]
 	for _, psk := range h.preSharedKeys {
 		if psk.digest() == cipherMD {
@@ -229,7 +228,7 @@ func (h *handshake) checkSession(outAlert *byte, session *Session) error {
 		*outAlert = SSL_AD_ILLEGAL_PARAMETER
 		return fail(*outAlert, SSL_R_OLD_SESSION_VERSION_NOT_RETURNED)
 	}
-	if session.suite.prf != h.newCipher.prf {
+	if session.cipher.algorithmPRF != h.newCipher.algorithmPRF {
 		*outAlert = SSL_AD_ILLEGAL_PARAMETER
 		return fail(*outAlert, SSL_R_OLD_SESSION_PRF_HASH_MISMATCH)
 	}
@@ -254,7 +253,7 @@ func (h *handshake) doReadServerHelloTLS13() (hsWait, error) {
 		return hsError, c.sendFatal(SSL_AD_UNEXPECTED_MESSAGE, SSL_R_UNEXPECTED_MESSAGE)
 	}
 
-	if h.newCipher.id != serverHello.cipherSuite {
+	if h.newCipher.ProtocolID() != serverHello.cipherSuite {
 		return hsError, c.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_WRONG_CIPHER_RETURNED)
 	}
 
@@ -275,12 +274,10 @@ func (h *handshake) doReadServerHelloTLS13() (hsWait, error) {
 		c.clientRandom = h.innerClientRandom
 	}
 	copy(c.serverRandom[:], serverHello.random.Data())
-	keyShare := wantExtension(extKeyShare)
-	keyShare.allowed = len(h.keyShares) != 0
-	preSharedKey := wantExtension(extPreSharedKey)
-	preSharedKey.allowed = len(h.preSharedKeys) != 0 && c.echStatus != echRejected
-	supportedVersions := wantExtension(extSupportedVersions)
-	if err := parseExtensions(serverHello.extensions, &alert, false, keyShare, preSharedKey, supportedVersions); err != nil {
+	keyShare := newSSLExtension(extKeyShare, len(h.keyShares) != 0)
+	preSharedKey := newSSLExtension(extPreSharedKey, len(h.preSharedKeys) != 0 && c.echStatus != echRejected)
+	supportedVersions := newSSLExtension(extSupportedVersions, true)
+	if err := parseExtensions(serverHello.extensions, &alert, []*sslExtension{&keyShare, &preSharedKey, &supportedVersions}, false); err != nil {
 		c.sendAlert(alertFatal, alert)
 		return hsError, err
 	}
@@ -320,7 +317,7 @@ func (h *handshake) doReadServerHelloTLS13() (hsWait, error) {
 		h.getNewSession()
 	}
 
-	h.newSession.suite = h.newCipher
+	h.newSession.cipher = h.newCipher
 
 	if !h.tls13InitKeySchedule(pskSecret) {
 		return hsError, ERR_R_INTERNAL_ERROR
@@ -370,7 +367,7 @@ func (h *handshake) doReadEncryptedExtensions() (hsWait, error) {
 	}
 
 	if c.earlyDataAccepted {
-		if h.earlySession.suite != h.newSession.suite {
+		if h.earlySession.cipher != h.newSession.cipher {
 			return hsError, c.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_CIPHER_MISMATCH_ON_EARLY_DATA)
 		}
 		if h.earlySession.earlyALPN != c.alpn {

@@ -15,7 +15,6 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
-	"github.com/metacubex/naiveproxy-go/internal/net/http2"
 )
 
 // A transport whose reads and writes complete only when the test releases
@@ -110,8 +109,9 @@ func runRelay(t *testing.T, typ paddingType, now func() time.Time) (*connection,
 	}
 	c := &connection{proxy: p,
 		clientSocket: newClientSocket(), server: newPaddingSocket(base.HostStream{Conn: peer, Runner: p.session.Runner}, typ, serverSide)}
-	c.serverSocketHandle.Socket = peer
+	c.serverSocketHandle.Socket = base.HostStream{Conn: peer, Runner: p.session.Runner}
 	p.session.Runner.Call(func() {
+		p.tunnels = []tunnel{{nak: c.nak}}
 		p.connectionByID[c.id] = c
 		p.doRun(c)
 	})
@@ -259,6 +259,22 @@ func TestRelayLastReadWithError(t *testing.T) {
 	}
 }
 
+func TestRelayEOFBeforeFINCompletion(t *testing.T) {
+	c := (&relayEndpoint{}).connection(time.Now)
+	c.finPending = true
+	c.onServerRead(0, io.EOF)
+	if !c.isConnected(serverSide) || !c.isConnected(clientSide) || c.finSent {
+		t.Fatal("EOF disconnected a pending CloseWrite")
+	}
+	c.onFinishWrite(0, nil)
+	if !c.finSent || c.finErr != nil || c.isConnected(serverSide) || c.isConnected(clientSide) {
+		t.Fatal("FIN completion did not deliver the pending EOF")
+	}
+	if n, err := c.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatal(n, err)
+	}
+}
+
 func TestRelayWriteBackpressure(t *testing.T) {
 	c, peer := runRelay(t, paddingNone, nil)
 	_, _ = c.Write([]byte("blocked"))
@@ -312,6 +328,57 @@ func TestRelayCloseWithPendingWrites(t *testing.T) {
 	receive(t, peer.closed)
 }
 
+func TestRelayPullErrorWithPendingPush(t *testing.T) {
+	c, peer := runRelay(t, paddingNone, nil)
+	receive(t, peer.reads)
+	peer.receive <- []byte("reply")
+	var first [1]byte
+	if _, err := io.ReadFull(c, first[:]); err != nil || first[0] != 'r' {
+		t.Fatal(first, err)
+	}
+	// Exercise OnPullError while the peer's last Push is still owned by
+	// the application. Only the source can be disconnected immediately.
+	c.proxy.session.Runner.Call(func() {
+		c.onPullError(serverSide, clientSide, io.EOF)
+		if c.proxy.findConnection(c.id) != c {
+			t.Error("run completed before the pending write")
+		}
+	})
+	receive(t, peer.closed)
+	if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if rest, err := io.ReadAll(c); err != nil || string(rest) != "eply" {
+		t.Fatalf("remaining response %q, %v", rest, err)
+	}
+	c.proxy.session.Runner.Call(func() {
+		if c.proxy.findConnection(c.id) != nil {
+			t.Error("run did not complete after the final write")
+		}
+	})
+}
+
+func TestRelayPullErrorDuringUpload(t *testing.T) {
+	c, peer := runRelay(t, paddingNone, nil)
+	if _, err := c.Write([]byte("body")); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, peer.writes)
+	c.proxy.session.Runner.Call(func() {
+		c.onPullError(clientSide, serverSide, net.ErrClosed)
+		if c.isConnected(clientSide) || !c.isConnected(serverSide) || !c.writePending[serverSide] {
+			t.Error("upload lost its pending write")
+		}
+	})
+	peer.release <- struct{}{}
+	receive(t, peer.closed)
+	c.proxy.session.Runner.Call(func() {
+		if c.proxy.findConnection(c.id) != nil || c.writePending[serverSide] {
+			t.Error("upload did not finish on successful write completion")
+		}
+	})
+}
+
 // relayEndpoint counts writes above the padding layer, at the same
 // boundary as Endpoint::Write in the reference driver.
 type relayEndpoint struct {
@@ -334,7 +401,7 @@ func (e *relayEndpoint) Close() error             { return nil }
 func (e *relayEndpoint) connection(now func() time.Time) *connection {
 	p := &Proxy{now: now}
 	c := newConnection(0, p, base.NetworkAnonymizationKey{})
-	c.serverSocketHandle.Socket = e
+	c.serverSocketHandle.Socket = base.HostStream{Conn: e}
 	c.server = inlinePaddingSocket(e, paddingNone, serverSide)
 	return c
 }
@@ -391,7 +458,7 @@ func TestRelayDrainsResponseAfterUploadStops(t *testing.T) {
 		t.Fatal(b, err)
 	}
 	// The write callback runs before the application consumes the rest.
-	peer.writeErr = errors.Join(base.ERR_CONNECTION_CLOSED, http2.ErrResponseComplete)
+	peer.writeErr = errors.Join(base.ERR_CONNECTION_CLOSED, http.ErrResponseComplete)
 	peer.release <- struct{}{}
 	done := make(chan error, 1)
 	go func() { done <- c.CloseWrite() }()
@@ -431,9 +498,9 @@ func TestRelayYieldAfterTick(t *testing.T) {
 	endpoint := &relayEndpoint{write: func(p []byte) (int, error) { return len(p), nil }}
 	c := endpoint.connection(clock)
 	defer c.Close()
-	c.yieldAfterTime[clientSide] = start.Add(http2.YieldAfterDuration)
+	c.yieldAfterTime[clientSide] = start.Add(http.YieldAfterDuration)
 	for i, ns := range []int64{0, 1, 999, 1000} {
-		elapsed = int64(http2.YieldAfterDuration) + ns
+		elapsed = int64(http.YieldAfterDuration) + ns
 		c.readBuffers[clientSide] = relayBuffers.Get().(*relayBuffer)
 		c.readBuffers[clientSide][0] = 'x'
 		c.push(clientSide, serverSide, 1)

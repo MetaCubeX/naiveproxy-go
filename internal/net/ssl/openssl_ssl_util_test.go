@@ -14,11 +14,11 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-func TestMapHandshakeError(t *testing.T) {
+func TestMapLastOpenSSLError(t *testing.T) {
 	check := func(err error, want base.NetError) {
 		t.Helper()
-		if got := MapHandshakeError(err); got != want {
-			t.Errorf("MapHandshakeError(%v) = %v, want %v", err, got, want)
+		if got := mapLastOpenSSLError(err); got != want {
+			t.Errorf("mapLastOpenSSLError(%v) = %v, want %v", err, got, want)
 		}
 		mapped := mapPayloadError(err)
 		var reason bssl.Reason
@@ -37,9 +37,7 @@ func TestMapHandshakeError(t *testing.T) {
 	check(nil, base.OK)
 	check(bssl.ErrWantRead, base.ERR_IO_PENDING)
 	check(bssl.ErrWantWrite, base.ERR_IO_PENDING)
-	check(bssl.ErrWantCertificateVerify, base.ERR_IO_PENDING)
 	check(bssl.ErrEarlyDataRejected, base.ERR_EARLY_DATA_REJECTED)
-	check(bssl.ErrWantX509Lookup, base.ERR_SSL_CLIENT_AUTH_CERT_NEEDED)
 	check(context.Canceled, base.ERR_ABORTED)
 	check(net.ErrClosed, base.ERR_ABORTED)
 	check(context.DeadlineExceeded, base.ERR_TIMED_OUT)
@@ -127,7 +125,7 @@ func TestLocalSSLReasonMappings(t *testing.T) {
 		{bssl.SSL_R_UNUSABLE_ECH_CONFIG_LIST, base.ERR_SSL_PROTOCOL_ERROR},
 	} {
 		for _, err := range []error{tc.reason, &bssl.AlertError{Alert: bssl.SSL_AD_HANDSHAKE_FAILURE, Err: tc.reason}} {
-			if got := MapHandshakeError(err); got != tc.want {
+			if got := mapLastOpenSSLError(err); got != tc.want {
 				t.Errorf("%v mapped to %v, want %v", err, got, tc.want)
 			}
 			if mapped := mapPayloadError(err); !errors.Is(mapped, tc.want) || !errors.Is(mapped, tc.reason) {

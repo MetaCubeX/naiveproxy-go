@@ -34,6 +34,6 @@ func (t *authChallengeTokenizer) init(challenge string) {
 	if !tok.GetNext() {
 		return
 	}
-	t.scheme = base.LowerASCII(tok.Token())
+	t.scheme = base.ToLowerASCII(tok.Token())
 	t.params = httputil.TrimLWS(challenge[tok.TokenEnd:])
 }

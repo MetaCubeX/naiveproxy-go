@@ -12,21 +12,27 @@ import (
 // Context holds the digest portion of EVP_MD_CTX. The signature-specific
 // PKEY context is stored with it in evp.MDContext.
 type Context struct {
-	md     *method
+	md     *MD
 	hash   hash.Hash
 	active bool
 }
 
-func Size(md NID) int {
-	m := methodForNID(md)
-	if m == nil {
+func (md *MD) Type() NID {
+	if md == nil {
+		return Undef
+	}
+	return md.nid
+}
+
+func Size(md *MD) int {
+	if md == nil {
 		return 0
 	}
-	return m.mdSize
+	return md.mdSize
 }
 
 // CopyEx copies the digest state for callers which will append more data.
-// Each SHA primitive in methodForNID supports binary state transfer.
+// Each SHA primitive in the method table supports binary state transfer.
 func (c *Context) CopyEx(in *Context) bool {
 	if in == nil || in.md == nil {
 		return false
@@ -48,24 +54,23 @@ func (c *Context) CopyEx(in *Context) bool {
 	return true
 }
 
-func (c *Context) InitEx(md NID) bool {
-	m := methodForNID(md)
-	if m == nil || m.init == nil {
+func (c *Context) InitEx(md *MD) bool {
+	if md == nil || md.init == nil {
 		return false
 	}
 	// EVP_DigestInit_ex replaces all previous digest state. Reuse the
 	// primitive when Reset is equivalent to initializing the same method.
-	if c.md == m {
+	if c.md == md {
 		c.hash.Reset()
 	} else {
-		c.md = m
-		c.hash = m.init()
+		c.md = md
+		c.hash = md.init()
 	}
 	c.active = true
 	return true
 }
 
-func (c *Context) Init(md NID) bool {
+func (c *Context) Init(md *MD) bool {
 	*c = Context{}
 	return c.InitEx(md)
 }
@@ -110,14 +115,14 @@ func (c *Context) Final(out []byte, size *int) bool {
 	return ok
 }
 
-func Digest(data, out []byte, size *int, md NID) bool {
+func Digest(data, out []byte, size *int, md *MD) bool {
 	var ctx Context
 	return ctx.InitEx(md) && ctx.Update(data) && ctx.FinalEx(out, size)
 }
 
-func (c *Context) Get0MD() NID {
-	if c == nil || c.md == nil {
-		return Undef
+func (c *Context) Get0MD() *MD {
+	if c == nil {
+		return nil
 	}
-	return c.md.nid
+	return c.md
 }

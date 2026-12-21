@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/naiveproxy-go/internal/net/http2"
+	"github.com/metacubex/naiveproxy-go/internal/net/http"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/peer"
 )
 
@@ -26,7 +26,7 @@ func projectRelay(input string) []string {
 	endpoint := &relayEndpoint{write: conn.writeInline}
 	tx := endpoint.connection(func() time.Time { return now })
 	defer tx.Close()
-	tx.yieldAfterTime[clientSide] = now.Add(http2.YieldAfterDuration)
+	tx.yieldAfterTime[clientSide] = now.Add(http.YieldAfterDuration)
 	for offset := 11; offset+2 < len(s); offset += 3 {
 		size := int(binary.LittleEndian.Uint16(s[offset:]))
 		if size == 0 {

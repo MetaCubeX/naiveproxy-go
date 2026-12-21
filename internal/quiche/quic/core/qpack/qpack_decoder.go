@@ -129,7 +129,7 @@ func (d *QpackDecoder) CreateProgressiveDecoder(streamID, maxBufferedData uint64
 	return newProgressiveDecoder(streamID, maxBufferedData, d, d, d.headerTable, handler)
 }
 
-func (d *QpackDecoder) SetStreamSenderDelegate(delegate StreamSenderDelegate) {
+func (d *QpackDecoder) SetQpackStreamSenderDelegate(delegate StreamSenderDelegate) {
 	d.decoderStreamSender.setQpackStreamSenderDelegate(delegate)
 }
 

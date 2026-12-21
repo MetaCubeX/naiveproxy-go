@@ -1,6 +1,7 @@
 // Copyright 2016 The Chromium Authors
 // Licensed under the Apache License, Version 2.0. See licenses/boringssl.txt.
-// Go translation of BoringSSL pki/ocsp.{h,cc} at ac39ea6853833c1f18fd23614091d11855e71752.
+// Go translation of BoringSSL pki/ocsp.{h,cc} and include/openssl/pki/ocsp.h
+// at ac39ea6853833c1f18fd23614091d11855e71752.
 
 package pki
 

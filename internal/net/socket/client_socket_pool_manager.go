@@ -6,14 +6,14 @@ package socket
 
 import "time"
 
-// Default limits for HttpNetworkSession::SocketPoolType::kNormal.
-// Naive overrides all four before any requests are made. Keep the
-// overrides local to this client instead of changing process globals.
-const (
-	socketSoftCapPerPool    = 256
-	maxSocketsPerGroup      = 6
-	maxSocketsPerProxyChain = 128
-)
+// The normal pool defaults in ClientSocketPoolManager. Naive replaces
+// all four values before creating the session. Each client gets a copy.
+var normalPoolLimits = PoolLimits{
+	SocketSoftCapPerPool:    256,
+	MaxSocketsPerGroup:      6,
+	MaxSocketsPerProxyChain: 128,
+	UsedIdleSocketTimeout:   usedIdleSocketTimeout,
+}
 
 // PoolLimits keeps the normal pool's process-wide settings local to a client.
 type PoolLimits struct {

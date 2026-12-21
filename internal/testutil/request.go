@@ -8,7 +8,6 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 )
@@ -25,7 +24,7 @@ func NewTaskRunner() *chromium.SingleThreadTaskRunner {
 // waits for either a synchronous result or the pending callback.
 func Await[T any](runner *chromium.SingleThreadTaskRunner, start func(func(T, error)) (T, error)) (value T, rv error) {
 	ready := make(chan struct{})
-	runner.PostTask(func() {
+	if !runner.PostTask(func() {
 		value, rv = start(func(v T, err error) {
 			value, rv = v, err
 			close(ready)
@@ -33,7 +32,9 @@ func Await[T any](runner *chromium.SingleThreadTaskRunner, start func(func(T, er
 		if rv != base.ERR_IO_PENDING {
 			close(ready)
 		}
-	})
+	}) {
+		return value, net.ErrClosed
+	}
 	<-ready
 	return value, rv
 }
@@ -49,14 +50,14 @@ type Stream interface {
 
 type RequestStream interface {
 	Stream
-	SetPriority(spdy.Priority) error
+	SetPriority(base.RequestPriority)
 	SendRequestHeadersAndWait(context.Context, *common.HttpHeaderBlock, bool) error
 }
 
 // Request describes a single exchange with the HTTP/2 or HTTP/3 test peer.
 type Request struct {
 	Headers   common.Headers
-	Priority  spdy.Priority
+	Priority  base.RequestPriority
 	EndStream bool
 	OnQueued  func()
 }
@@ -66,7 +67,7 @@ type clientSession interface {
 }
 
 func OpenRequest(ctx context.Context, s clientSession, req Request) (Stream, error) {
-	if !req.Priority.Valid() {
+	if req.Priority < base.MinimumPriority || req.Priority > base.MaximumPriority {
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	// A blocked request is visible as soon as it queues for stream credit.
@@ -81,13 +82,11 @@ func OpenRequest(ctx context.Context, s clientSession, req Request) (Stream, err
 	if err != nil {
 		return nil, err
 	}
-	err = st.SetPriority(spdy.DefaultPriority)
-	if err == nil && req.Priority != spdy.DefaultPriority {
-		err = st.SetPriority(req.Priority)
+	st.SetPriority(base.DefaultPriority)
+	if req.Priority != base.DefaultPriority {
+		st.SetPriority(req.Priority)
 	}
-	if err == nil {
-		err = st.SendRequestHeadersAndWait(ctx, headerblock.New(req.Headers), req.EndStream)
-	}
+	err = st.SendRequestHeadersAndWait(ctx, headerblock.New(req.Headers), req.EndStream)
 	if err != nil {
 		_ = st.Close()
 		return nil, err

@@ -496,7 +496,7 @@ func (s *structuredHeaderSerializer) writeBareItem(value Item) bool {
 			decimalValue = math.Round(decimalValue*1000.0) / 1000.0
 		}
 		var buffer [17]byte
-		formattedNumber := formatStructuredDecimal(&buffer, decimalValue)
+		formattedNumber := floatToSink(decimalValue, &buffer)
 		truncateIndex := len(bytes.TrimRight(formattedNumber, "0")) - 1
 		if formattedNumber[truncateIndex] == '.' {
 			truncateIndex++

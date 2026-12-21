@@ -15,7 +15,6 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 )
 
 type writeHookConn struct {
@@ -37,13 +36,12 @@ func TestBlockedPacketWriterYieldsToTimer(t *testing.T) {
 		close(entered)
 		return pipe.Write(p)
 	}}
-	if err := s.createStream(0).WriteOrBufferData(make([]byte, 8<<10), true); err != nil {
-		t.Fatal(err)
+	s.createStream(0).WriteOrBufferData(make([]byte, 8<<10), true)
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
 	runner.PostTask(func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		s.cancel = cancel
-		s.startIO(&sessionIO{ctx: ctx, runner: runner})
+		s.startIO(runner)
 	})
 	select {
 	case <-entered:
@@ -75,12 +73,12 @@ func TestPacketWriterBatchRetry(t *testing.T) {
 	}}
 	w := newChromiumPacketWriter(wire, nil, func() {})
 	defer w.onSocketClosed()
-	for i := byte(1); i <= 4; i++ {
+	for i := byte(1); i < 4; i++ {
 		w.buffer[0] = i
-		if w.submitPacket(w.buffer[:1], i < 4) != (i < 4) {
-			t.Fatal("unexpected continuation", i)
-		}
+		w.appendPacket(w.buffer[:1])
 	}
+	w.buffer[0] = 4
+	w.submitPacket(w.buffer[:1])
 	for i, want := range []int32{1, 2, 1, 0} {
 		if err := w.onWriteComplete(<-w.completed); err != nil || w.retryCount != want {
 			t.Fatalf("completion %d: retry count %d, error %v", i, w.retryCount, err)
@@ -108,19 +106,24 @@ func TestPacketWriterBatchStopsOnShortWrite(t *testing.T) {
 	}}
 	w := newChromiumPacketWriter(wire, nil, func() {})
 	defer w.onSocketClosed()
-	for i := 0; i < maxPacketsPerBatch; i++ {
-		if w.submitPacket([]byte{byte(i)}, true) != (i+1 < maxPacketsPerBatch) {
+	f := packetFlusher{batchWriter: w, packet: []byte{1}}
+	for i := 0; i < maxPacketsPerBatch-1; i++ {
+		if f.remainingSlots() != maxPacketsPerBatch-1-i {
 			t.Fatal("unexpected batch boundary", i)
 		}
+		w.appendPacket([]byte{byte(i)})
 	}
+	if f.remainingSlots() != 0 {
+		t.Fatal("did not reserve the final slot")
+	}
+	w.submitPacket([]byte{maxPacketsPerBatch - 1})
 	if err := w.onWriteComplete(<-w.completed); err != io.ErrShortWrite || !bytes.Equal(attempts, []byte{0, 1}) {
 		t.Fatal("wrote past a permanent error", attempts, err)
 	}
 	// Pacing can prevent the next packet after a continuation. An empty
 	// result must still submit the preceding datagram without delay.
-	if !w.submitPacket([]byte{42}, true) || w.submitPacket(nil, false) {
-		t.Fatal("incomplete write did not flush")
-	}
+	w.appendPacket([]byte{42})
+	w.submitPacket(nil)
 	if err := w.onWriteComplete(<-w.completed); err != nil || !bytes.Equal(attempts, []byte{0, 1, 42}) {
 		t.Fatal("incorrect tail", attempts, err)
 	}
@@ -183,17 +186,25 @@ func TestPacketWriterAlarms(t *testing.T) {
 	s := activeTestSession(t)
 	now := s.stats.start
 	retry := now.Add(100 * time.Millisecond)
+	s.writer = &chromiumPacketWriter{packet: []byte("retrying")}
 	s.alarms.deadlines[sendSlot] = now
-	s.uberReceivedPacketManager.receivedPacketManagers[applicationData].ackTimeout = now
+	s.alarms.deadlines[ackSlot] = now
+	ack := &s.uberReceivedPacketManager.receivedPacketManagers[applicationData]
+	ack.recordPacketReceived(&packetHeader{packetNumber: 42}, now)
+	ack.ackTimeout = now
+	if got := s.nextAlarm(retry); got != now {
+		t.Fatal("write retry postponed transport alarms", got)
+	}
+	s.alarms.fireAlarms(now)
+	if s.err != nil || ack.ackTimeout != now || s.ackAlarm().isSet() || s.sendAlarm().isSet() {
+		t.Fatal("blocked write must retain the ACK without rearming the expired alarms", s.err)
+	}
 	if got := s.nextAlarm(retry); got != retry {
-		t.Fatal("write-only alarm during backoff", got)
+		t.Fatal("unexpected wake during backoff", got)
 	}
 	s.alarms.deadlines[retransmissionSlot] = now.Add(50 * time.Millisecond)
 	if got := s.nextAlarm(retry); got != s.alarms.deadlines[retransmissionSlot] {
 		t.Fatal("PTO masked during backoff", got)
-	}
-	if got := s.nextAlarm(time.Time{}); got != now {
-		t.Fatal("overdue ACK not released after backoff", got)
 	}
 }
 
@@ -234,8 +245,8 @@ func TestPacketWriterDialBackoff(t *testing.T) {
 				}
 				return 0, noBufferError()
 			}}
-			cfg := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
-			_, err := dialTestClient(t, ctx, wire, cfg)
+			cfg := testClientConfig()
+			_, err := dialTestClient(t, ctx, wire, testProxyKey(443), cfg)
 			switch op {
 			case "watchdog":
 				if !errors.Is(err, net.ErrClosed) {
@@ -264,7 +275,7 @@ func TestPacketWriterClose(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	cfg := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
+	cfg := testClientConfig()
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
 	writes := 0
@@ -289,7 +300,7 @@ func TestPacketWriterClose(t *testing.T) {
 		close(proceed)
 		t.Fatal("missing scheduled write")
 	}
-	s.onTestSequence(func() { s.fail(newConnectionCloseFrame(qNoError, 0, "local shutdown", 0), false) })
+	s.onTestSequence(func() { s.closeConnection(qNoError, "local shutdown", sendConnectionClosePacket) })
 	close(proceed)
 	select {
 	case <-s.Done():
@@ -312,33 +323,31 @@ func TestMigrationWriteUnblocked(t *testing.T) {
 			// completion must reach OnWriteUnblocked outside frame parsing.
 			w.packet = []byte("pending")
 			w.completed <- datagramWrite{n: len(w.packet)}
-			s.takeWriteCompletion()
-			if !w.isWriteBlocked() || len(w.completed) != 1 {
-				t.Fatal("nested callback consumed the migration write")
-			}
-			if err := w.onWriteComplete(<-w.completed); err != nil {
-				t.Fatal(err)
-			}
-			now := s.stats.start.Add(time.Millisecond)
-			want := uint64(fPing)
+			now := s.stats.start
+			want := framePing
 			switch mode {
 			case "ack":
 				ack := &s.uberReceivedPacketManager.receivedPacketManagers[applicationData]
 				ack.recordPacketReceived(&packetHeader{packetNumber: 8}, now)
 				ack.ackTimeout, s.alarms.deadlines[ackSlot] = now, now
-				want = fAck
+				want = frameAck
 			case "stream":
-				if err := s.createStream(0).WriteOrBufferData([]byte("pending"), false); err != nil {
-					t.Fatal(err)
+				s.createStream(0).WriteOrBufferData([]byte("pending"), false)
+				if s.err != nil {
+					t.Fatal(s.err)
 				}
-				want = fStream
+				want = frameStream
 			}
-			s.onWriteUnblocked(now)
+			if !w.isWriteBlocked() || len(w.completed) != 1 || len(w.pending) != 0 {
+				t.Fatal("nested callback consumed the migration write")
+			}
+			w.delegate = s
+			w.onWriteComplete(<-w.completed)
 			if s.err != nil || s.migration.sendPacketAfterMigration || len(w.pending) != 1 {
 				t.Fatal("missing first write on migrated path", s.err)
 			}
 			_, frames := readApplicationFrames(t, s, <-w.pending)
-			if len(frames) > 0 && frames[0].typ == fPadding {
+			if len(frames) > 0 && frames[0].typ == framePadding {
 				frames = frames[1:]
 			}
 			if len(frames) != 1 || frames[0].typ != want {
@@ -347,7 +356,6 @@ func TestMigrationWriteUnblocked(t *testing.T) {
 			if err := w.onWriteComplete(datagramWrite{n: len(w.packet)}); err != nil {
 				t.Fatal(err)
 			}
-			s.onWriteUnblocked(now)
 			if s.err != nil || len(w.pending) != 0 {
 				t.Fatal("sent an extra packet after unblocking", s.err)
 			}
@@ -422,7 +430,7 @@ func TestPacketWriterPendingCompletion(t *testing.T) {
 			wire := &stallWriter{Conn: counted, stall: make(chan struct{}), entered: make(chan struct{}), unblock: make(chan struct{})}
 			defer a.Close()
 			close(wire.stall)
-			cfg := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
+			cfg := testClientConfig()
 			s, err := newSession(wire, newRunningSessionPool(t), testProxyKey(443), false, cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -449,7 +457,7 @@ func TestPacketWriterPendingCompletion(t *testing.T) {
 				// Force the watchdog to win while the event loop cannot yet
 				// tear down the connection. Its Close releases the blocked Write.
 				s.onTestSequence(func() {
-					s.fail(net.ErrClosed, true)
+					s.closeWithError(net.ErrClosed, true)
 					s.closeWatchdog.Reset(0)
 				})
 				select {
@@ -545,7 +553,7 @@ func TestChromiumWriteErrorMuslCloseReason(t *testing.T) {
 			t.Fatal("close datagrams", len(packets))
 		}
 		_, frames := readApplicationFrames(t, s, packets[0])
-		if len(frames) != 1 || frames[0].typ != fConnectionClose || frames[0].close.internal != qPacketWriteError ||
+		if len(frames) != 1 || frames[0].typ != frameConnectionClose || frames[0].close.internal != qPacketWriteError ||
 			frames[0].close.Code != 1 || frames[0].close.Reason != tc.reason {
 			t.Fatal("wrong reason or unexpected ACK in writer failure close", frames)
 		}

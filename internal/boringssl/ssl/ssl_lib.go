@@ -17,10 +17,18 @@ import (
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 )
 
-// Conn is a client SSL on the owning network sequence. The BIO returns
-// ErrWantRead or ErrWantWrite while its transport operation is pending.
-// Only the BIO's socket workers may block. They never enter the SSL.
-type Conn struct{ *connection }
+// Client options and modes from include/openssl/ssl.h.
+const (
+	SSL_OP_LEGACY_SERVER_CONNECT uint32 = 0x00000004
+	SSL_OP_ALL                          = SSL_OP_LEGACY_SERVER_CONNECT
+	SSL_OP_NO_TLSv1_2            uint32 = 0x08000000
+	SSL_OP_NO_TLSv1_3            uint32 = 0x20000000
+
+	SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER uint32 = 0x00000002
+	SSL_MODE_NO_AUTO_CHAIN              uint32 = 0x00000008
+	SSL_MODE_ENABLE_FALSE_START         uint32 = 0x00000080
+	SSL_MODE_CBC_RECORD_SPLITTING       uint32 = 0x00000100
+)
 
 // SSL_get_error results which suspend the client handshake or record I/O.
 type sslError int
@@ -34,31 +42,27 @@ const (
 	ErrWantRenegotiate       sslError = 19
 )
 
-func WantsIO(err error) bool {
-	return err == ErrWantRead || err == ErrWantWrite
-}
-
 // The Go error owns the diagnostic that ERR_save_state would retain.
 // A later read must restore it before consuming any more transport input.
-func (c *connection) setReadError(err error) {
+func (c *Conn) setReadError(err error) {
 	c.readShutdown = shutdownError
 	c.readErr = err
 }
 
-func (c *connection) checkReadError() error {
+func (c *Conn) checkReadError() error {
 	if c.readShutdown == shutdownError {
 		return c.readErr
 	}
 	return nil
 }
 
-func (c *connection) canWrite() bool {
+func (c *Conn) canWrite() bool {
 	return !c.InInit() || c.hs.canEarlyWrite
 }
 
 // Save record errors before the handshake adds operation-specific reasons.
 // On retry the record method must neither consume input nor emit an alert.
-func (c *connection) sslOpenHandshake(outAlert *byte, in []byte) (consumed int, ret openRecordResult, err error) {
+func (c *Conn) sslOpenHandshake(outAlert *byte, in []byte) (consumed int, ret openRecordResult, err error) {
 	if err := c.checkReadError(); err != nil {
 		*outAlert = 0
 		return 0, openRecordError, err
@@ -70,7 +74,7 @@ func (c *connection) sslOpenHandshake(outAlert *byte, in []byte) (consumed int, 
 	return consumed, ret, err
 }
 
-func (c *connection) sslOpenChangeCipherSpec(outAlert *byte, in []byte) (consumed int, ret openRecordResult, err error) {
+func (c *Conn) sslOpenChangeCipherSpec(outAlert *byte, in []byte) (consumed int, ret openRecordResult, err error) {
 	if err := c.checkReadError(); err != nil {
 		*outAlert = 0
 		return 0, openRecordError, err
@@ -82,7 +86,7 @@ func (c *connection) sslOpenChangeCipherSpec(outAlert *byte, in []byte) (consume
 	return consumed, ret, err
 }
 
-func (c *connection) sslOpenAppData(outAlert *byte, in []byte) (body []byte, consumed int, ret openRecordResult, err error) {
+func (c *Conn) sslOpenAppData(outAlert *byte, in []byte) (body []byte, consumed int, ret openRecordResult, err error) {
 	if err := c.checkReadError(); err != nil {
 		*outAlert = 0
 		return nil, 0, openRecordError, err
@@ -122,7 +126,7 @@ const (
 	RenegotiateExplicit RenegotiateMode = 4
 )
 
-func (c *connection) canRenegotiate() bool {
+func (c *Conn) canRenegotiate() bool {
 	if c.version != 0 && c.version >= TLS13 {
 		return false
 	}
@@ -132,7 +136,7 @@ func (c *connection) canRenegotiate() bool {
 	return c.renegotiateMode == RenegotiateExplicit
 }
 
-func (c *connection) maybeShedHandshakeConfig() {
+func (c *Conn) maybeShedHandshakeConfig() {
 	if c.hs != nil || c.config == nil || !c.config.shedHandshakeConfig || c.canRenegotiate() {
 		return
 	}
@@ -145,7 +149,8 @@ func NewContext(noAESHardware bool) (*Context, error) {
 	cfg := &Context{
 		Config:               Config{NoAESHardware: noAESHardware},
 		sessionPSKDHETimeout: defaultPSKTimeout,
-		LegacyServerConnect:  true, // SSL_OP_ALL in this version.
+		options:              SSL_OP_ALL,
+		mode:                 SSL_MODE_NO_AUTO_CHAIN,
 	}
 	cfg.SetTimeout(0)
 	if !cfg.SetStrictCipherList(defaultCipherList) ||
@@ -158,33 +163,29 @@ func NewContext(noAESHardware bool) (*Context, error) {
 	return cfg, nil
 }
 
+// SSLImpl::SSLImpl inherits the per-connection modes from SSL_CTX.
+func newSSLImpl(ctx *Context) *Conn {
+	return &Conn{
+		ctx:             ctx,
+		options:         ctx.options,
+		mode:            ctx.mode,
+		EnableEarlyData: ctx.EnableEarlyData,
+	}
+}
+
 // NewSSL initializes the connection from SSL_CTX. The second result is the
 // SSL_CONFIG for use by the caller's setters before the first handshake.
 func NewSSL(ctx *Context) (*Conn, *Config, error) {
-	ssl, config, err := newSSL(ctx, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &Conn{ssl}, config, nil
-}
-
-// newSSL implements SSL_new before the caller wraps the SSL in Conn or QUICConn.
-func newSSL(ctx *Context, quic QUICMethod) (*connection, *Config, error) {
 	if ctx == nil {
 		return nil, nil, SSL_R_NULL_SSL_CTX
 	}
-	ssl := &connection{
-		ctx:                 ctx,
-		LegacyServerConnect: ctx.LegacyServerConnect,
-		EnableFalseStart:    ctx.EnableFalseStart,
-		EnableEarlyData:     ctx.EnableEarlyData,
-	}
+	ssl := newSSLImpl(ctx)
 	config := &Config{UseNewALPSCodepoint: true}
 	ssl.config = config
 	config.MinVersion = ctx.MinVersion
 	config.MaxVersion = ctx.MaxVersion
-	config.ClientCertRequested = ctx.ClientCertRequested
-	config.VerifyPeer = ctx.VerifyPeer
+	config.CertCallback = ctx.CertCallback
+	config.CustomVerifyCallback = ctx.CustomVerifyCallback
 	config.PermuteExtensions = ctx.PermuteExtensions
 	config.NoAESHardware = ctx.NoAESHardware
 	if !config.tls13CipherList.copyFrom(&ctx.tls13CipherList) {
@@ -198,7 +199,7 @@ func newSSL(ctx *Context, quic QUICMethod) (*connection, *Config, error) {
 	}
 	config.EnableSCT = ctx.EnableSCT
 	config.EnableOCSP = ctx.EnableOCSP
-	ssl.quic = quic
+	ssl.quicMethod = ctx.quicMethod
 	if err := tlsNew(ssl); err != nil {
 		return nil, nil, err
 	}
@@ -207,16 +208,16 @@ func newSSL(ctx *Context, quic QUICMethod) (*connection, *Config, error) {
 
 // SetConnectState selects ssl_client_handshake on this client-only SSL.
 // Re-selecting the role preserves any handshake already in progress.
-func (c *connection) SetConnectState() {
+func (c *Conn) SetConnectState() {
 	c.handshakeFunc = (*handshake).clientHandshake
 }
 
-func (c *connection) SetRenegotiateMode(mode RenegotiateMode) {
+func (c *Conn) SetRenegotiateMode(mode RenegotiateMode) {
 	c.renegotiateMode = mode
 	c.maybeShedHandshakeConfig()
 }
 
-func (c *connection) SetShedHandshakeConfig(enable bool) {
+func (c *Conn) SetShedHandshakeConfig(enable bool) {
 	if c.config == nil {
 		return
 	}
@@ -225,7 +226,7 @@ func (c *connection) SetShedHandshakeConfig(enable bool) {
 
 // SSL_get_ciphers consults SSL_CTX for TLS 1.2 until the caller installs
 // a connection-specific list. An explicitly empty list still overrides it.
-func (c *connection) getCiphers() *cipherPreferenceList {
+func (c *Conn) getCiphers() *cipherPreferenceList {
 	if c == nil || c.config == nil {
 		return nil
 	}
@@ -242,7 +243,7 @@ func (cfg *Config) SetStrictCipherList(rule string) bool {
 	return createCipherList(&cfg.cipherList, rule, !cfg.NoAESHardware, true) == nil
 }
 
-func (c *connection) doHandshake() error {
+func (c *Conn) doHandshake() error {
 	if c.handshakeFunc == nil {
 		return SSL_R_CONNECTION_TYPE_NOT_SET
 	}
@@ -260,7 +261,7 @@ func (c *connection) doHandshake() error {
 	return nil
 }
 
-func (c *connection) doPostHandshake(msg message) error {
+func (c *Conn) doPostHandshake(msg message) error {
 	if c.version >= TLS13 {
 		return c.tls13PostHandshake(msg)
 	}
@@ -276,7 +277,7 @@ func (c *connection) doPostHandshake(msg message) error {
 	return c.sendFatal(SSL_AD_NO_RENEGOTIATION, SSL_R_NO_RENEGOTIATION)
 }
 
-func (c *connection) readImpl() error {
+func (c *Conn) readImpl() error {
 	if c.handshakeFunc == nil {
 		return SSL_R_UNINITIALIZED
 	}
@@ -318,7 +319,7 @@ func (c *connection) readImpl() error {
 	return nil
 }
 
-func (c *connection) read(buf []byte) (int, error) {
+func (c *Conn) read(buf []byte) (int, error) {
 	n, err := c.peek(buf)
 	if n <= 0 {
 		return n, err
@@ -331,7 +332,7 @@ func (c *connection) read(buf []byte) (int, error) {
 	return n, nil
 }
 
-func (c *connection) peek(buf []byte) (int, error) {
+func (c *Conn) peek(buf []byte) (int, error) {
 	if c.isQUIC() {
 		return 0, ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
 	}
@@ -364,6 +365,15 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if c.writeErr != nil && c.writeShutdown == shutdownNone {
 		return 0, c.writeErr
 	}
+	// A host timeout returned ownership to the caller. Bind the saved
+	// prefix to the new slice once, before resuming SSL_write.
+	if c.pendingWriteCopied && c.writeShutdown == shutdownNone {
+		if !bytes.HasPrefix(p, c.pendingWrite) {
+			return 0, errBadWriteRetry
+		}
+		c.pendingWrite = p[:len(c.pendingWrite)]
+		c.pendingWriteCopied = false
+	}
 	n, err := c.writeAppData(p)
 	if err != nil {
 		return c.handleWriteError(err)
@@ -372,7 +382,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 }
 
 // Only the sending half of SSL_shutdown is exposed to the proxy.
-func (c *connection) shutdown() error {
+func (c *Conn) shutdown() error {
 	if c.handshakeFunc == nil {
 		return SSL_R_UNINITIALIZED
 	}
@@ -388,7 +398,33 @@ func (c *connection) shutdown() error {
 	return nil
 }
 
-func (c *connection) ResetEarlyDataReject() {
+func (c *Conn) SetOptions(options uint32) uint32 {
+	c.options |= options
+	return c.options
+}
+
+func (c *Conn) ClearOptions(options uint32) uint32 {
+	c.options &^= options
+	return c.options
+}
+
+func (c *Conn) GetOptions() uint32 { return c.options }
+
+func (ctx *Context) GetMode() uint32 { return ctx.mode }
+
+func (c *Conn) SetMode(mode uint32) uint32 {
+	c.mode |= mode
+	return c.mode
+}
+
+func (c *Conn) ClearMode(mode uint32) uint32 {
+	c.mode &^= mode
+	return c.mode
+}
+
+func (c *Conn) GetMode() uint32 { return c.mode }
+
+func (c *Conn) ResetEarlyDataReject() {
 	h := c.hs
 	if h == nil || h.wait != hsEarlyDataRejected {
 		panic("TLS: unexpected early data reset")
@@ -397,17 +433,31 @@ func (c *connection) ResetEarlyDataReject() {
 	h.inEarlyData = false
 	h.earlySession = nil
 	c.pendingWrite = nil
-	c.pendingWriteBorrowed = false
+	c.pendingWriteCopied = false
 	c.unreportedBytesWritten = 0
+}
+
+// Get0SignedCertTimestampList borrows the current peer session's SCT list.
+func (c *Conn) Get0SignedCertTimestampList() []byte {
+	session := c.GetSession()
+	if session == nil {
+		return nil
+	}
+	return session.scts
+}
+
+// Get0OCSPResponse borrows the current peer session's stapled response.
+func (c *Conn) Get0OCSPResponse() []byte {
+	session := c.GetSession()
+	if session == nil {
+		return nil
+	}
+	return session.ocsp
 }
 
 // SetTLSExtHostName accepts the non-null argument to SSL_set_tlsext_host_name.
 // A Go string may contain an embedded NUL, which cannot be part of the name.
-func (c *connection) SetTLSExtHostName(name string) bool {
-	return c.setTLSExtHostName(name) == nil
-}
-
-func (c *connection) setTLSExtHostName(name string) error {
+func (c *Conn) SetTLSExtHostName(name string) error {
 	c.hostname = ""
 	if len(name) == 0 || len(name) > 255 || strings.IndexByte(name, 0) >= 0 {
 		return SSL_R_SSL3_EXT_INVALID_SERVERNAME
@@ -417,17 +467,13 @@ func (c *connection) setTLSExtHostName(name string) error {
 }
 
 // ServerName returns the client SNI for TLSEXT_NAMETYPE_host_name.
-func (c *connection) ServerName() string { return c.hostname }
+func (c *Conn) ServerName() string { return c.hostname }
 
-// SetALPNProtos follows SSL_set_alpn_protos, including zero on success.
-func (config *Config) SetALPNProtos(protos []byte) int {
-	if config == nil || config.setALPNProtos(protos) != nil {
-		return 1
+// SetALPNProtos returns nil for SSL_set_alpn_protos' zero success result.
+func (config *Config) SetALPNProtos(protos []byte) error {
+	if config == nil {
+		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
 	}
-	return 0
-}
-
-func (config *Config) setALPNProtos(protos []byte) error {
 	if len(protos) != 0 && !isValidALPNList(protos) {
 		return SSL_R_INVALID_ALPN_PROTOCOL_LIST
 	}
@@ -445,11 +491,10 @@ func (config *Config) AddApplicationSettings(protocol string, settings []byte) b
 	return true
 }
 
-func (config *Config) SetRequestedTrustAnchors(ids []byte) bool {
-	return config != nil && config.setRequestedTrustAnchors(ids) == nil
-}
-
-func (config *Config) setRequestedTrustAnchors(ids []byte) error {
+func (config *Config) SetRequestedTrustAnchors(ids []byte) error {
+	if config == nil {
+		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
+	}
 	var anchors bs.CBS
 	anchors.Init(ids)
 	if !isValidTrustAnchorList(anchors) {
@@ -524,19 +569,21 @@ func (cfg *Config) setGroupIDsAndFlags(ids []uint16) error {
 	return nil
 }
 
-func (cfg *Config) SetGroupIDs(ids []uint16) bool {
-	if cfg == nil || cfg.setGroupIDsAndFlags(ids) != nil {
-		return false
+func (cfg *Config) SetGroupIDs(ids []uint16) error {
+	if cfg == nil {
+		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
+	}
+	if err := cfg.setGroupIDsAndFlags(ids); err != nil {
+		return err
 	}
 	cfg.clearKeySharesIfInvalid()
-	return true
+	return nil
 }
 
-func (cfg *Config) SetClientKeyShares(ids []uint16) bool {
-	return cfg != nil && cfg.setClientKeyShares(ids) == nil
-}
-
-func (cfg *Config) setClientKeyShares(ids []uint16) error {
+func (cfg *Config) SetClientKeyShares(ids []uint16) error {
+	if cfg == nil {
+		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
+	}
 	if err := validateKeyShares(ids, cfg.Groups); err != nil {
 		return err
 	}
@@ -556,7 +603,7 @@ func (cfg *Context) AddCertCompressionAlg(alg CertCompression) bool {
 	return true
 }
 
-func (c *connection) GroupID() uint16 {
+func (c *Conn) GroupID() uint16 {
 	session := c.GetSession()
 	if session == nil {
 		return 0
@@ -564,20 +611,20 @@ func (c *connection) GroupID() uint16 {
 	return session.groupID
 }
 
-func (c *connection) CurveID() uint16 { return c.GroupID() }
+func (c *Conn) CurveID() uint16 { return c.GroupID() }
 
-func (c *connection) InInit() bool {
+func (c *Conn) InInit() bool {
 	return c.hs != nil && !c.hs.handshakeFinalized
 }
 
-func (c *connection) InFalseStart() bool {
+func (c *Conn) InFalseStart() bool {
 	if c.hs == nil {
 		return false
 	}
 	return c.hs.inFalseStart
 }
 
-func (c *connection) PeerSignatureAlgorithm() uint16 {
+func (c *Conn) PeerSignatureAlgorithm() uint16 {
 	session := c.GetSession()
 	if session == nil {
 		return 0
@@ -586,7 +633,7 @@ func (c *connection) PeerSignatureAlgorithm() uint16 {
 }
 
 // The match is available only until SSL_do_handshake releases the handshake.
-func (c *connection) PeerMatchedTrustAnchor() bool {
+func (c *Conn) PeerMatchedTrustAnchor() bool {
 	return c.hs != nil && c.hs.peerMatchedTrustAnchor
 }
 
@@ -597,7 +644,7 @@ func (cfg *Config) SetServerPaddingRequest(numBytes uint16) {
 	cfg.serverPaddingRequest = &numBytes
 }
 
-func (c *connection) ServerSentRequestedPadding() bool {
+func (c *Conn) ServerSentRequestedPadding() bool {
 	return c.serverSentRequestedPadding
 }
 
@@ -619,3 +666,8 @@ func (code sslError) Error() string {
 		return ""
 	}
 }
+
+// Each SSL has one ex_data user, either SSLClientSocketImpl or TlsConnection.
+// Their callbacks use the same slot because the two contexts are disjoint.
+func (c *Conn) SetExData(data any) { c.exData = data }
+func (c *Conn) GetExData() any     { return c.exData }

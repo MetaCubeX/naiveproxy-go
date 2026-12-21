@@ -1,8 +1,10 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 )
@@ -14,19 +16,20 @@ func TestNegotiationResumesWritesOutsidePacket(t *testing.T) {
 			s.config().maxUnidirectionalStreams.setReceivedValue(3)
 			s.config().maxBidirectionalStreams.setReceivedValue(1)
 			st := s.createStream(0)
-			if err := st.WriteOrBufferData([]byte("pending"), false); err != nil {
+			st.WriteOrBufferData([]byte("pending"), false)
+			if err := st.session.err; err != nil {
 				t.Fatal(err)
 			}
 			writer := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 			s.writer = writer
 			s.framer.isProcessingPacket = processing
-			err := s.onConfigNegotiated()
-			if err != nil || (len(writer.pending) != 0) == processing || st.HasBufferedData() != processing {
-				t.Fatalf("waiting=%t datagrams=%d err=%v", st.HasBufferedData(), len(writer.pending), err)
+			s.onConfigNegotiated()
+			if s.err != nil || (len(writer.pending) != 0) == processing || st.HasBufferedData() != processing {
+				t.Fatalf("waiting=%t datagrams=%d s.err=%v", st.HasBufferedData(), len(writer.pending), s.err)
 			}
 			if !processing {
 				_, frames := readApplicationFrames(t, s, <-writer.pending)
-				if len(frames) != 1 || frames[0].typ != fStream || frames[0].id != st.id || string(frames[0].data) != "pending" {
+				if len(frames) != 1 || frames[0].typ != frameStream || frames[0].id != st.id || string(frames[0].data) != "pending" {
 					t.Fatal(frames)
 				}
 			}
@@ -47,37 +50,39 @@ func TestHTTP3InitialUnidirectionalLimits(t *testing.T) {
 				}
 				if rejected {
 					s.attemptedZeroRTT = true
-					early, err := ParseTransportParameters([]byte{tpInitialMaxStreamsUni, 1, 3}, true)
+					early, err := ParseTransportParameters(IsServer, []byte{byte(kInitialMaxStreamsUni), 1, 3})
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := s.processTransportParameters(early, true); err != nil {
-						t.Fatal(err)
+					if code, details := s.processTransportParameters(early, true); code != qNoError {
+						t.Fatal(code, details)
 					}
-					if err := s.onConfigNegotiated(); err != nil {
-						t.Fatal(err)
+					s.onConfigNegotiated()
+					if s.err != nil {
+						t.Fatal(s.err)
 					}
 				}
 				// An absent initial_max_streams_uni has the default value zero.
-				params := []byte{tpInitialMaxStreamDataUni, 1, 42}
+				params := []byte{byte(kInitialMaxStreamDataUni), 1, 42}
 				if limit >= 0 {
-					params = append(params, tpInitialMaxStreamsUni, 1, byte(limit))
+					params = append(params, byte(kInitialMaxStreamsUni), 1, byte(limit))
 				}
-				peer, err := ParseTransportParameters(params, true)
+				peer, err := ParseTransportParameters(IsServer, params)
 				if err != nil {
 					t.Fatal(err)
 				}
 				peer.initialSourceConnectionID = &s.packetCreator.serverConnectionID
 				originalID := s.getOriginalDestinationConnectionID()
 				peer.originalDestinationConnectionID = &originalID
-				if err := s.processTransportParameters(peer, false); err != nil {
-					t.Fatal(err)
+				if code, details := s.processTransportParameters(peer, false); code != qNoError {
+					t.Fatal(code, details)
 				}
 				if peer.initialMaxStreamsUni.hasBeenRead != (limit >= 0) || !s.config().maxUnidirectionalStreams.hasReceiveValue {
 					t.Fatal("bad transport parameter presence")
 				}
 				s.wasZeroRTTRejected = rejected
-				err = s.onConfigNegotiated()
+				s.onConfigNegotiated()
+				err = s.err
 				if limit < 3 {
 					expected := qZeroRTTResumptionLimitReduced
 					if rejected {
@@ -94,7 +99,7 @@ func TestHTTP3InitialUnidirectionalLimits(t *testing.T) {
 				}
 
 				for index, st := range testStaticStreams(s) {
-					if st.ID() != uint64(2+index*4) || !st.isStatic || st.staticType != [3]uint64{0, 3, 2}[index] {
+					if st.ID() != uint64(2+index*4) || !st.isStatic || testSendStreamType(st) != [3]uint64{0, 3, 2}[index] {
 						t.Fatalf("static stream %d: %+v", index, st)
 					}
 					if st.flowController.sendWindowOffset != 42 || st.HasBufferedData() {
@@ -111,22 +116,42 @@ func TestHTTP3InitialUnidirectionalLimits(t *testing.T) {
 
 type earlyDataVisitor struct {
 	ClientApplication
-	s                   *Session
-	levels              []encryptionLevel
-	attempted, rejected bool
+	s         *Session
+	levels    []encryptionLevel
+	attempted bool
 }
 
-func (v *earlyDataVisitor) SendInitialData() error {
-	if err := v.s.Err(); err != nil {
-		return err
-	}
+func (*earlyDataVisitor) cancelStreamCallbacks() {}
+
+func (v *earlyDataVisitor) SendInitialData() {
 	v.levels = append(v.levels, v.s.encryptionLevel)
 	v.attempted = v.s.attemptedZeroRTT
-	return nil
 }
 
-func (v *earlyDataVisitor) OnZeroRTTRejected() {
-	v.rejected = v.s.wasZeroRTTRejected && !v.s.EarlyDataAccepted()
+func TestReadKeyRequiresACKEncrypter(t *testing.T) {
+	s := activeTestSession(t)
+	h := &s.cryptoStream.TLSClientHandshaker
+	if testQUICMethod.SetReadSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) ||
+		s.framer.decrypter[handshake] != nil || h.Err() != nil {
+		t.Fatal("read key installed without an ACK key or closed the session", h.Err())
+	}
+}
+
+func TestSettingsWriteFailureClosesQUIC(t *testing.T) {
+	s := activeTestSession(t)
+	spdy := NewSpdySession(s)
+	s.application = spdy
+	spdy.SendControlStream = newSendControlStream(&capturedStream{}, SettingsFrame{}, bytes.NewReader(nil))
+	h := &s.cryptoStream.TLSClientHandshaker
+	if !testQUICMethod.SetWriteSecret(h.SSL, boringEncryptionLevel(earlyData), testAES128, make([]byte, 32)) {
+		t.Fatal("SetWriteSecret reported an HTTP/3 error to TLS")
+	}
+	if !errors.Is(s.err, io.EOF) || !s.silent || spdy.SendControlStream.settingsSent {
+		t.Fatal("missing control stream entropy failure", s.err)
+	}
+	if testQUICMethod.SetReadSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) || !errors.Is(h.Err(), io.EOF) {
+		t.Fatal("SetReadSecret accepted a key or changed the original error", h.Err())
+	}
 }
 
 func TestEarlyDataSessionNotifications(t *testing.T) {
@@ -135,21 +160,21 @@ func TestEarlyDataSessionNotifications(t *testing.T) {
 	s.application = v
 	h := &s.cryptoStream.TLSClientHandshaker
 	key := make([]byte, 32)
-	if err := h.SetWriteSecret(boringEncryptionLevel(earlyData), tlsAES128GCMSHA256, key); err != nil {
-		t.Fatal(err)
+	if !testQUICMethod.SetWriteSecret(h.SSL, boringEncryptionLevel(earlyData), testAES128, key) {
+		t.Fatal("SetWriteSecret failed")
 	}
 	if !v.attempted || len(v.levels) != 1 || v.levels[0] != earlyData {
 		t.Fatal("initial data sent before the early key was installed", v.levels)
 	}
-	if err := h.SetWriteSecret(boringEncryptionLevel(handshake), tlsAES128GCMSHA256, key); err != nil {
-		t.Fatal(err)
+	if !testQUICMethod.SetWriteSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, key) {
+		t.Fatal("SetWriteSecret failed")
 	}
 	if len(v.levels) != 2 || v.levels[1] != earlyData || s.framer.encrypter[handshake] == nil {
 		t.Fatal("handshake key changed the application data level", v.levels)
 	}
 	h.encryptionEstablished = false
 	s.onZeroRTTRejected()
-	if !v.rejected || s.err != nil {
+	if !s.wasZeroRTTRejected || s.EarlyDataAccepted() || s.err != nil {
 		t.Fatal("expected immediate rejection independent of ALPS", s.err)
 	}
 }
@@ -161,7 +186,8 @@ func TestIdleStreamWindowUpdateSchedulesOnCanWrite(t *testing.T) {
 	if st.HasBufferedData() || st.finBuffered {
 		t.Fatal("stream should start idle")
 	}
-	if err := st.onWindowUpdateFrame(quicFrame{typ: fMaxStreamData, id: st.id, offset: 1}); err != nil {
+	st.onWindowUpdateFrame(quicFrame{typ: frameWindowUpdate, id: st.id, offset: 1})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
 	if !s.writeBlockedStreams.hasWriteBlockedDataStreams() || !s.willingAndAbleToWrite() {
@@ -169,11 +195,12 @@ func TestIdleStreamWindowUpdateSchedulesOnCanWrite(t *testing.T) {
 	}
 	f := s.scopedPacketFlusher(nil, s.stats.start)
 	defer f.clear()
-	s.onCanWrite(&f)
-	if s.writeBlockedStreams.hasWriteBlockedDataStreams() || s.willingAndAbleToWrite() || s.err != nil || len(f.current.queuedFrames) != 0 {
+	s.onCanWrite()
+	if s.writeBlockedStreams.hasWriteBlockedDataStreams() || s.willingAndAbleToWrite() || s.err != nil || len(f.conn.packetCreator.queuedFrames) != 0 {
 		t.Fatal("empty write should drain without writing a packet", s.err)
 	}
-	if err := st.onWindowUpdateFrame(quicFrame{typ: fMaxStreamData, id: st.id, offset: 2}); err != nil || s.writeBlockedStreams.hasWriteBlockedDataStreams() {
+	st.onWindowUpdateFrame(quicFrame{typ: frameWindowUpdate, id: st.id, offset: 2})
+	if err := st.session.err; err != nil || s.writeBlockedStreams.hasWriteBlockedDataStreams() {
 		t.Fatal("extending an already open window should not reschedule", err)
 	}
 }
@@ -183,8 +210,9 @@ func TestChromiumNegotiatedConfigSnapshot(t *testing.T) {
 	s.config().connectionMigrationDisabled.setReceivedValue(1)
 	s.config().receivedConnectionOptions = []uint32{41, 42}
 	s.config().maxUnidirectionalStreams.setReceivedValue(3)
-	if err := s.onChromiumConfigNegotiated(); err != nil {
-		t.Fatal(err)
+	s.onChromiumConfigNegotiated()
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
 	s.config().receivedConnectionOptions[0] = 0
 	if !s.connectionMigrationDisabled || len(s.receivedConnectionOptions) != 2 || s.receivedConnectionOptions[0] != 41 {
@@ -196,7 +224,7 @@ func TestHTTP3StopSendingBeforeSettings(t *testing.T) {
 	for _, id := range []uint32{2, 6, 10} {
 		s := activeTestSession(t)
 		initializeTestStreams(s)
-		err := s.processFrame(application, quicFrame{typ: fStopSending, id: id}, time.Now())
+		err := s.processFrame(application, quicFrame{typ: frameStopSending, id: id}, time.Now())
 		var ce *ConnectionError
 		if !errors.As(err, &ce) || ce.internal != qHTTPClosedCriticalStream || !ce.Application || ce.Code != 0x104 {
 			t.Fatalf("STOP_SENDING on stream %d: %v", id, err)
@@ -227,16 +255,18 @@ func TestSavedConfigAfterHandshakeConfirmation(t *testing.T) {
 		}
 	}
 	check()
-	if err := s.cryptoStream.onHandshakeDoneReceived(s.stats.start); err != nil {
-		t.Fatal(err)
+	s.cryptoStream.onHandshakeDoneReceived(s.stats.start)
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
 	if s.config() != nil {
 		t.Fatal("confirmed session retained the handshake config")
 	}
-	*cfg = quicConfig{}
+	*cfg = QuicConfig{}
 	check()
-	if err := s.cryptoStream.onHandshakeDoneReceived(s.stats.start); err != nil {
-		t.Fatal(err)
+	s.cryptoStream.onHandshakeDoneReceived(s.stats.start)
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
 	check()
 }

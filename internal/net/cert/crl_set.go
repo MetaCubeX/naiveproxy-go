@@ -40,11 +40,11 @@ var builtinCRLSet = crlSet{
 	knownInterceptionSPKIs: knownInterception,
 }
 
-func inHashList(raw []byte, hash [32]byte) bool {
-	i := sort.Search(len(raw)/32, func(i int) bool {
-		return bytes.Compare(raw[i*32:(i+1)*32], hash[:]) >= 0
+func inHashList(raw []byte, hash [sha256.Size]byte) bool {
+	_, found := sort.Find(len(raw)/sha256.Size, func(i int) int {
+		return bytes.Compare(hash[:], raw[i*sha256.Size:(i+1)*sha256.Size])
 	})
-	return i < len(raw)/32 && bytes.Equal(raw[i*32:(i+1)*32], hash[:])
+	return found
 }
 
 func (s *crlSet) checkSPKI(hash [32]byte) crlSetResult {

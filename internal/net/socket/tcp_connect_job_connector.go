@@ -113,7 +113,6 @@ func (c *tcpConnector) doObtainIPEndPoint() error {
 
 func (c *tcpConnector) doTCPConnect() error {
 	c.nextState = tcpConnectComplete
-	c.parent.state.set(c.parent.getLoadState(), c.parent.hasEstablishedConnection)
 	return c.connectTransportSocket()
 }
 
@@ -123,7 +122,6 @@ func (c *tcpConnector) doTCPConnectComplete(result error) error {
 	}
 	c.parent.hasEstablishedConnection = true
 	c.nextState = verifyIPEndPointUsable
-	c.parent.state.set(c.parent.getLoadState(), c.parent.hasEstablishedConnection)
 	return nil
 }
 

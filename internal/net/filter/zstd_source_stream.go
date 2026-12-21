@@ -18,19 +18,21 @@ const (
 )
 
 type zstdSourceStream struct {
+	filterSourceStream
 	dctx                         *zstd.DStream
 	decodingStatus               zstdDecodingStatus
 	decodingResult               uint
 	consumedBytes, producedBytes uint
 }
 
-func createZstdSourceStream(upstream SourceStream) *filterSourceStream {
-	// Without an external dictionary Chromium sets ZSTD_d_windowLogMax to 23.
-	const windowLogMax = 23
+func newZstdSourceStream(upstream SourceStream) *zstdSourceStream {
 	source := &zstdSourceStream{decodingStatus: zstdDecodingInProgress}
+	source.filterSourceStream = newFilterSourceStream(Zstd, upstream, source)
+	// Without an external dictionary Chromium limits the window to 8 MiB.
+	const windowLogMax = 23
 	source.dctx = zstd.CreateDCtxAdvanced()
 	source.dctx.SetParameter(zstd.WindowLogMax, windowLogMax)
-	return &filterSourceStream{upstream: upstream, decoder: source}
+	return source
 }
 
 func (s *zstdSourceStream) filterData(output, input []byte, upstreamEndReached bool) (int, int, error) {
@@ -76,4 +78,8 @@ func (s *zstdSourceStream) filterData(output, input []byte, upstreamEndReached b
 		s.decodingStatus = zstdEndOfFrame
 	}
 	return inputPos, outputPos, nil
+}
+
+func createZstdSourceStream(previous SourceStream) *filterSourceStream {
+	return &newZstdSourceStream(previous).filterSourceStream
 }

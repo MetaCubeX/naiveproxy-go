@@ -17,7 +17,7 @@ func detectionResponseTime(rtt time.Duration, sendTime, detectionTime time.Time)
 }
 
 func getMaxRTT(rttStats *rttStats) time.Duration {
-	return maxDelta(alarmGranularity, maxDelta(rttStats.previousSRTT, rttStats.latestRTT))
+	return max(alarmGranularity, max(rttStats.previousSRTT, rttStats.latestRTT))
 }
 
 // The ORIG client retains GeneralLossAlgorithm's default time threshold
@@ -126,13 +126,13 @@ func (a *generalLossAlgorithm) spuriousLossDetected(unackedPackets *unackedPacke
 	ackReceiveTime time.Time, packetNumber, previousLargestAcked uint64) {
 	if a.useAdaptiveTimeThreshold && a.reorderingShift > 0 {
 		timeNeeded := ackReceiveTime.Sub(unackedPackets.getTransmissionInfo(packetNumber).sentTime)
-		maxRTT := maxDelta(rtt.previousSRTT, rtt.latestRTT)
+		maxRTT := max(rtt.previousSRTT, rtt.latestRTT)
 		for maxRTT+microseconds(maxRTT.Microseconds()>>a.reorderingShift) < timeNeeded && a.reorderingShift > 0 {
 			a.reorderingShift--
 		}
 	}
 	if a.useAdaptiveReorderingThreshold {
-		a.reorderingThreshold = maxBytes(a.reorderingThreshold, previousLargestAcked-packetNumber+1)
+		a.reorderingThreshold = max(a.reorderingThreshold, previousLargestAcked-packetNumber+1)
 	}
 }
 

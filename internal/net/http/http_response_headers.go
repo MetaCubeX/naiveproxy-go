@@ -87,7 +87,7 @@ func (h *ResponseHeaders) mergeWithHeaders(rawHeaders string, headersToRemove ma
 			k++
 		}
 		k--
-		name := base.LowerASCII(h.headerName(h.parsed[i]))
+		name := base.ToLowerASCII(h.headerName(h.parsed[i]))
 		if _, remove := headersToRemove[name]; !remove {
 			merged.WriteString(h.subrange(h.parsed[i].nameBegin, h.parsed[k].valueEnd))
 			merged.WriteByte(0)
@@ -104,7 +104,7 @@ func (h *ResponseHeaders) removeHeaders(headerNames []string) {
 	newRawHeaders := h.StatusLine + "\x00"
 	toRemove := make(map[string]struct{}, len(headerNames))
 	for _, headerName := range headerNames {
-		toRemove[base.LowerASCII(headerName)] = struct{}{}
+		toRemove[base.ToLowerASCII(headerName)] = struct{}{}
 	}
 	h.mergeWithHeaders(newRawHeaders, toRemove)
 }
@@ -221,7 +221,7 @@ func (h *ResponseHeaders) HasHeader(name string) bool {
 
 func parseVersion(line string) Version {
 	p := 0
-	if !base.StartsWithCaseInsensitiveASCII(line, "http") {
+	if !base.StartsWith(line, "http", base.InsensitiveASCII) {
 		return 0
 	}
 	p += 4

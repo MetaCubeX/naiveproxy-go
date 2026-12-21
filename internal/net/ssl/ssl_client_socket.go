@@ -18,6 +18,7 @@ type ClientSocket interface {
 	ReadIfReady(p []byte, ready func(error)) (int, error)
 	CancelReadIfReady() error
 	IsConnected() bool
+	IsConnectedAndIdle() bool
 	NegotiatedProtocol() string
 	PeerApplicationSettings() []byte
 	GetSSLInfo(*Info) bool

@@ -20,7 +20,7 @@ type message struct {
 	raw  []byte
 }
 
-func (c *connection) addRecordToFlight(typ byte, in []byte) error {
+func (c *Conn) addRecordToFlight(typ byte, in []byte) error {
 	maxOut := len(in) + c.maxSealOverhead()
 	newCap := len(c.pendingFlight) + maxOut
 	if maxOut < len(in) || newCap < maxOut {
@@ -46,15 +46,11 @@ func initMessage(cbb, body *bs.CBB, typ byte) bool {
 	return true
 }
 
-func (c *connection) finishAndAddMessage(cbb *bs.CBB) error {
-	var msg []byte
-	if !cbb.FinishArray(&msg) {
-		return errors.New("TLS: could not finish TLS message")
-	}
-	return c.addMessage(msg)
+func finishMessage(cbb *bs.CBB, outMsg *[]byte) bool {
+	return cbb.FinishArray(outMsg)
 }
 
-func (c *connection) addMessage(msg []byte) error {
+func (c *Conn) addMessage(msg []byte) error {
 	rest := msg
 	if !c.isQUIC() && c.writeAEAD.isNull() {
 		for len(rest) > 0 {
@@ -92,22 +88,22 @@ func (c *connection) addMessage(msg []byte) error {
 	return nil
 }
 
-func (c *connection) flushPendingHSData() error {
+func (c *Conn) flushPendingHSData() error {
 	if len(c.pendingHSData) == 0 {
 		return nil
 	}
 	data := c.pendingHSData
 	c.pendingHSData = nil
 	if c.isQUIC() {
-		if err := c.quic.AddHandshakeData(c.writeLevel, data); err != nil {
-			return errors.Join(err, SSL_R_QUIC_INTERNAL_ERROR)
+		if !c.quicMethod.AddHandshakeData(c, c.writeLevel, data) {
+			return SSL_R_QUIC_INTERNAL_ERROR
 		}
 		return nil
 	}
 	return c.addRecordToFlight(recordHandshake, data)
 }
 
-func (c *connection) addChangeCipherSpec() error {
+func (c *Conn) addChangeCipherSpec() error {
 	if c.isQUIC() {
 		return nil
 	}
@@ -117,7 +113,7 @@ func (c *connection) addChangeCipherSpec() error {
 	return c.addRecordToFlight(recordChangeCipherSpec, []byte{1})
 }
 
-func (c *connection) flush() error {
+func (c *Conn) flush() error {
 	if err := c.flushPendingHSData(); err != nil {
 		return err
 	}
@@ -125,8 +121,8 @@ func (c *connection) flush() error {
 		if c.writeShutdown != shutdownNone {
 			return SSL_R_PROTOCOL_IS_SHUTDOWN
 		}
-		if err := c.quic.FlushFlight(); err != nil {
-			return errors.Join(err, SSL_R_QUIC_INTERNAL_ERROR)
+		if !c.quicMethod.FlushFlight(c) {
+			return SSL_R_QUIC_INTERNAL_ERROR
 		}
 	}
 	if c.pendingFlight == nil {
@@ -164,7 +160,7 @@ func (c *connection) flush() error {
 	return nil
 }
 
-func (c *connection) parseMessage() (m message, needed int, ok bool) {
+func (c *Conn) parseMessage() (m message, needed int, ok bool) {
 	var cbs bs.CBS
 	cbs.Init(c.hsBuf)
 	var n uint32
@@ -178,7 +174,7 @@ func (c *connection) parseMessage() (m message, needed int, ok bool) {
 	return m, len(m.raw), true
 }
 
-func (c *connection) getMessage() (message, bool) {
+func (c *Conn) getMessage() (message, bool) {
 	msg, _, ok := c.parseMessage()
 	if !ok {
 		return msg, false
@@ -189,7 +185,7 @@ func (c *connection) getMessage() (message, bool) {
 	return msg, true
 }
 
-func (c *connection) canAcceptHandshakeData(outAlert *byte) error {
+func (c *Conn) canAcceptHandshakeData(outAlert *byte) error {
 	_, needed, ok := c.parseMessage()
 	if ok {
 		*outAlert = SSL_AD_INTERNAL_ERROR
@@ -202,7 +198,7 @@ func (c *connection) canAcceptHandshakeData(outAlert *byte) error {
 	return nil
 }
 
-func (c *connection) hasUnprocessedHandshakeData() bool {
+func (c *Conn) hasUnprocessedHandshakeData() bool {
 	msgLen := 0
 	if c.hasMessage {
 		if msg, _, ok := c.parseMessage(); ok {
@@ -212,11 +208,11 @@ func (c *connection) hasUnprocessedHandshakeData() bool {
 	return len(c.hsBuf) > msgLen
 }
 
-func (c *connection) appendHandshakeData(data []byte) bool {
+func (c *Conn) appendHandshakeData(data []byte) bool {
 	return buf.Append(&c.hsBuf, data)
 }
 
-func (c *connection) openHandshake(outAlert *byte, in []byte) (int, openRecordResult, error) {
+func (c *Conn) openHandshake(outAlert *byte, in []byte) (int, openRecordResult, error) {
 	typ, body, consumed, ret, err := c.openRecord(outAlert, in)
 	if ret != openRecordSuccess {
 		return consumed, ret, err
@@ -232,7 +228,7 @@ func (c *connection) openHandshake(outAlert *byte, in []byte) (int, openRecordRe
 	return consumed, openRecordSuccess, nil
 }
 
-func (c *connection) nextMessage() {
+func (c *Conn) nextMessage() {
 	msg, ok := c.getMessage()
 	if !ok {
 		panic("TLS: nextMessage without a complete message")

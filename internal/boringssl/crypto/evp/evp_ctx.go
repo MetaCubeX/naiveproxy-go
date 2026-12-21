@@ -15,7 +15,7 @@ type pkeyMethod struct {
 	init          func(*PKeyContext) bool
 	verify        func(*PKeyContext, []byte, []byte) bool
 	verifyMessage func(*PKeyContext, []byte, []byte) bool
-	ctrl          func(*PKeyContext, pkeyControl, int, digest.NID) bool
+	ctrl          func(*PKeyContext, pkeyControl, int, *digest.MD) bool
 }
 
 // crypto/evp/internal.h. In the verifier the only pointer-valued
@@ -46,7 +46,7 @@ type PKeyContext struct {
 	key        *PKey
 	operation  pkeyOperation
 	padding    rsa.Padding
-	md, mgf1MD digest.NID
+	md, mgf1MD *digest.MD
 	saltLen    int
 }
 
@@ -90,7 +90,7 @@ func (p *PKeyContext) verify(sig, md []byte) bool {
 	return p.pmeth.verify(p, sig, md)
 }
 
-func (p *PKeyContext) ctrl(keyType KeyID, opType pkeyOperation, cmd pkeyControl, p1 int, p2 digest.NID) bool {
+func (p *PKeyContext) ctrl(keyType KeyID, opType pkeyOperation, cmd pkeyControl, p1 int, p2 *digest.MD) bool {
 	if p == nil || p.pmeth == nil || p.pmeth.ctrl == nil {
 		return false
 	}
@@ -106,6 +106,6 @@ func (p *PKeyContext) ctrl(keyType KeyID, opType pkeyOperation, cmd pkeyControl,
 	return p.pmeth.ctrl(p, cmd, p1, p2)
 }
 
-func (p *PKeyContext) setSignatureMD(md digest.NID) bool {
+func (p *PKeyContext) setSignatureMD(md *digest.MD) bool {
 	return p.ctrl(-1, opTypeSig, ctrlMD, 0, md)
 }

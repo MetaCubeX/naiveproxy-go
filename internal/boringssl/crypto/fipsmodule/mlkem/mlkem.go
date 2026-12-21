@@ -45,7 +45,7 @@ func marshalPublicKey(out *bs.CBB, pub *publicKey) bool {
 	if !out.AddSpace(&v, encodedVectorSize) {
 		return false
 	}
-	vectorEncode12(v, &pub.t)
+	vectorEncode(v, &pub.t, 12)
 	return out.AddBytes(pub.rho[:])
 }
 
@@ -100,7 +100,7 @@ func encryptCPA(out *[CiphertextBytes]byte, pub *publicKey, message, randomness 
 	scalarDecompress(&expandedMessage, 1)
 	scalarAdd(&v, &expandedMessage)
 	vectorCompress(&u, du)
-	vectorEncode10(out[:], &u)
+	vectorEncode(out[:], &u, 10)
 	scalarCompress(&v, dv)
 	scalarEncode4(out[compressedVectorSize:], &v)
 }

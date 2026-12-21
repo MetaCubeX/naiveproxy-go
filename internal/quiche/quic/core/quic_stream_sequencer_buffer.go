@@ -70,64 +70,64 @@ func (b *streamSequencerBuffer) maybeAddMoreBlocks(nextExpectedByte uint64) {
 	lastByte := nextExpectedByte - 1
 	numOfBlocksNeeded := b.maxBlocksCount
 	if lastByte < b.maxBufferCapacityBytes {
-		numOfBlocksNeeded = maxBytes(b.getBlockIndex(lastByte)+1, initialBlockCount)
+		numOfBlocksNeeded = max(b.getBlockIndex(lastByte)+1, initialBlockCount)
 	}
 	if currentBlocksCount >= numOfBlocksNeeded {
 		return
 	}
 	newBlockCount := blocksGrowthFactor * currentBlocksCount
-	newBlockCount = minBytes(maxBytes(newBlockCount, numOfBlocksNeeded), b.maxBlocksCount)
+	newBlockCount = min(max(newBlockCount, numOfBlocksNeeded), b.maxBlocksCount)
 	newBlocks := make([]*bufferBlock, newBlockCount)
 	copy(newBlocks, b.blocks)
 	b.blocks = newBlocks
 }
 
-func (b *streamSequencerBuffer) onStreamData(startingOffset uint64, data []byte) (uint64, *ConnectionError) {
+func (b *streamSequencerBuffer) onStreamData(startingOffset uint64, data []byte) (uint64, QuicErrorCode, string) {
 	size := uint64(len(data))
 	if size == 0 {
-		return 0, newConnectionCloseFrame(qEmptyStreamFrameNoFin, 0, "Received empty stream frame without FIN.", fStream)
+		return 0, qEmptyStreamFrameNoFin, "Received empty stream frame without FIN."
 	}
 	end := startingOffset + size
 	if end > b.totalBytesRead+b.maxBufferCapacityBytes || end < startingOffset {
-		return 0, newConnectionCloseFrame(qInternalError, 0, "Received data beyond available range.", fStream)
+		return 0, qInternalError, "Received data beyond available range."
 	}
 	if len(b.bytesReceived) == 0 || startingOffset >= b.bytesReceived[len(b.bytesReceived)-1].hi || b.bytesReceived.isDisjoint(interval{startingOffset, end}) {
 		b.bytesReceived.addOptimizedForAppend(startingOffset, end)
 		if len(b.bytesReceived) >= maxNumDataIntervalsAllowed {
-			return 0, newConnectionCloseFrame(qTooManyStreamDataIntervals, 0, "Too many data intervals received for this stream.", fStream)
+			return 0, qTooManyStreamDataIntervals, "Too many data intervals received for this stream."
 		}
 		b.maybeAddMoreBlocks(end)
-		bytesCopy, err := b.copyStreamData(startingOffset, data)
-		if err != nil {
-			return 0, err
+		bytesCopy, errorDetails, ok := b.copyStreamData(startingOffset, data)
+		if !ok {
+			return 0, qStreamSequencerInvalidState, errorDetails
 		}
 		b.numBytesBuffered += bytesCopy
-		return bytesCopy, nil
+		return bytesCopy, qNoError, ""
 	}
 	newlyReceived := intervalSet{{startingOffset, end}}
 	newlyReceived.differenceSet(b.bytesReceived)
 	if len(newlyReceived) == 0 {
-		return 0, nil
+		return 0, qNoError, ""
 	}
 	b.bytesReceived.add(startingOffset, end)
 	if len(b.bytesReceived) >= maxNumDataIntervalsAllowed {
-		return 0, newConnectionCloseFrame(qTooManyStreamDataIntervals, 0, "Too many data intervals received for this stream.", fStream)
+		return 0, qTooManyStreamDataIntervals, "Too many data intervals received for this stream."
 	}
 	b.maybeAddMoreBlocks(end)
 	var bytesBuffered uint64
 	for _, i := range newlyReceived {
 		copyOffset := i.lo
-		bytesCopy, err := b.copyStreamData(copyOffset, data[copyOffset-startingOffset:i.hi-startingOffset])
-		if err != nil {
-			return bytesBuffered, err
+		bytesCopy, errorDetails, ok := b.copyStreamData(copyOffset, data[copyOffset-startingOffset:i.hi-startingOffset])
+		if !ok {
+			return bytesBuffered, qStreamSequencerInvalidState, errorDetails
 		}
 		bytesBuffered += bytesCopy
 	}
 	b.numBytesBuffered += bytesBuffered
-	return bytesBuffered, nil
+	return bytesBuffered, qNoError, ""
 }
 
-func (b *streamSequencerBuffer) copyStreamData(offset uint64, data []byte) (uint64, *ConnectionError) {
+func (b *streamSequencerBuffer) copyStreamData(offset uint64, data []byte) (uint64, string, bool) {
 	var bytesCopy uint64
 	for len(data) > 0 {
 		writeBlockNum := b.getBlockIndex(offset)
@@ -138,22 +138,22 @@ func (b *streamSequencerBuffer) copyStreamData(offset uint64, data []byte) (uint
 			bytesAvail = b.totalBytesRead + b.maxBufferCapacityBytes - offset
 		}
 		if writeBlockNum >= currentBlocksCount {
-			return bytesCopy, newConnectionCloseFrame(qStreamSequencerInvalidState, 0, fmt.Sprintf(
-				"QuicStreamSequencerBuffer error: OnStreamData() exceed array bounds.write offset = %d write_block_num = %d current_blocks_count_ = %d", offset, writeBlockNum, currentBlocksCount), fStream)
+			return bytesCopy, fmt.Sprintf(
+				"QuicStreamSequencerBuffer error: OnStreamData() exceed array bounds.write offset = %d write_block_num = %d current_blocks_count_ = %d", offset, writeBlockNum, currentBlocksCount), false
 		}
 		if b.blocks[writeBlockNum] == nil {
 			b.blocks[writeBlockNum] = new(bufferBlock)
 		}
-		bytesToCopy := minBytes(bytesAvail, uint64(len(data)))
+		bytesToCopy := min(bytesAvail, uint64(len(data)))
 		copy(b.blocks[writeBlockNum][writeBlockOffset:], data[:bytesToCopy])
 		data = data[bytesToCopy:]
 		offset += bytesToCopy
 		bytesCopy += bytesToCopy
 	}
-	return bytesCopy, nil
+	return bytesCopy, "", true
 }
 
-func (b *streamSequencerBuffer) readv(destIov ...[]byte) (int, *ConnectionError) {
+func (b *streamSequencerBuffer) readv(destIov ...[]byte) (int, QuicErrorCode, string) {
 	bytesRead := 0
 	for _, dest := range destIov {
 		if !b.hasBytesToRead() {
@@ -163,11 +163,11 @@ func (b *streamSequencerBuffer) readv(destIov ...[]byte) (int, *ConnectionError)
 			blockIdx := b.nextBlockToRead()
 			startOffsetInBlock := b.readOffset()
 			blockCapacity := b.getBlockCapacity(blockIdx)
-			bytesAvailableInBlock := minBytes(b.readableBytes(), blockCapacity-startOffsetInBlock)
-			bytesToCopy := minBytes(bytesAvailableInBlock, uint64(len(dest)))
+			bytesAvailableInBlock := min(b.readableBytes(), blockCapacity-startOffsetInBlock)
+			bytesToCopy := min(bytesAvailableInBlock, uint64(len(dest)))
 			if blockIdx >= uint64(len(b.blocks)) || b.blocks[blockIdx] == nil {
-				return bytesRead, newConnectionCloseFrame(qStreamSequencerInvalidState, 0, fmt.Sprintf(
-					"QuicStreamSequencerBuffer error: Readv() dest == nullptr: 0 blocks_[%d] == nullptr: 1 Received frames: %s total_bytes_read_ = %d", blockIdx, b.receivedFramesDebugString(), b.totalBytesRead), fStream)
+				return bytesRead, qStreamSequencerInvalidState, fmt.Sprintf(
+					"QuicStreamSequencerBuffer error: Readv() dest == nullptr: 0 blocks_[%d] == nullptr: 1 Received frames: %s total_bytes_read_ = %d", blockIdx, b.receivedFramesDebugString(), b.totalBytesRead)
 			}
 			copy(dest[:bytesToCopy], b.blocks[blockIdx][startOffsetInBlock:])
 			dest = dest[bytesToCopy:]
@@ -175,12 +175,12 @@ func (b *streamSequencerBuffer) readv(destIov ...[]byte) (int, *ConnectionError)
 			b.totalBytesRead += bytesToCopy
 			bytesRead += int(bytesToCopy)
 			if bytesToCopy == bytesAvailableInBlock && !b.retireBlockIfEmpty(blockIdx) {
-				return bytesRead, newConnectionCloseFrame(qStreamSequencerInvalidState, 0, fmt.Sprintf(
-					"QuicStreamSequencerBuffer error: fail to retire block %d as the block is already released, total_bytes_read_ = %d Received frames: %s", blockIdx, b.totalBytesRead, b.receivedFramesDebugString()), fStream)
+				return bytesRead, qStreamSequencerInvalidState, fmt.Sprintf(
+					"QuicStreamSequencerBuffer error: fail to retire block %d as the block is already released, total_bytes_read_ = %d Received frames: %s", blockIdx, b.totalBytesRead, b.receivedFramesDebugString())
 			}
 		}
 	}
-	return bytesRead, nil
+	return bytesRead, qNoError, ""
 }
 
 func (b *streamSequencerBuffer) getReadableRegions(iov [][]byte) int {
@@ -225,15 +225,20 @@ func (b *streamSequencerBuffer) getReadableRegion() []byte {
 }
 
 func (b *streamSequencerBuffer) peekRegion(offset uint64) []byte {
-	if offset < b.totalBytesRead || offset >= b.firstMissingByte() {
+	if offset < b.totalBytesRead {
+		return nil
+	}
+	if offset >= b.firstMissingByte() {
 		return nil
 	}
 	blockIdx := b.getBlockIndex(offset)
 	blockOffset := b.getInBlockOffset(offset)
 	endBlockIdx := b.getBlockIndex(b.firstMissingByte())
-	end := b.getBlockCapacity(blockIdx)
+	var end uint64
 	if blockIdx == endBlockIdx && blockOffset < b.getInBlockOffset(b.firstMissingByte()) {
 		end = b.getInBlockOffset(b.firstMissingByte())
+	} else {
+		end = b.getBlockCapacity(blockIdx)
 	}
 	return b.blocks[blockIdx][blockOffset:end:end]
 }
@@ -246,8 +251,8 @@ func (b *streamSequencerBuffer) markConsumed(bytesConsumed uint64) bool {
 	for bytesToConsume > 0 {
 		blockIdx := b.nextBlockToRead()
 		offsetInBlock := b.readOffset()
-		bytesAvailable := minBytes(b.readableBytes(), b.getBlockCapacity(blockIdx)-offsetInBlock)
-		bytesRead := minBytes(bytesToConsume, bytesAvailable)
+		bytesAvailable := min(b.readableBytes(), b.getBlockCapacity(blockIdx)-offsetInBlock)
+		bytesRead := min(bytesToConsume, bytesAvailable)
 		b.totalBytesRead += bytesRead
 		b.numBytesBuffered -= bytesRead
 		bytesToConsume -= bytesRead

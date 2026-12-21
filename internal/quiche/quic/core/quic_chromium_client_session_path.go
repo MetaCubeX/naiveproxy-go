@@ -8,7 +8,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"reflect"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -22,7 +21,6 @@ type pathValidationContext struct {
 	self            netip.AddrPort
 	preferred       bool
 	validated       bool
-	responsePacket  uint64
 	wroteChallenge  bool
 	pendingResponse []byte
 }
@@ -32,35 +30,28 @@ func (p *pathValidationContext) challengeWritePending() bool {
 }
 
 type clientMigration struct {
-	peer   netip.AddrPort
-	redial func(context.Context) (net.Conn, error)
+	peer netip.AddrPort
 
-	cancelDial               context.CancelFunc
-	preferred                bool
-	validator                pathValidator
-	alternative              connectionIDData
-	receiving                *chromiumPacketReader
-	original                 *pathValidationContext
-	paths                    []*pathValidationContext
+	cancelDial context.CancelFunc
+	preferred  bool
+	// One entry per registered reader, including the initial socket.
+	// The writer stays with its socket until the host has drained it.
+	packetReaders            []*pathValidationContext
 	sendPacketAfterMigration bool
 	nextReader               int
 }
 
-// SetPortMigrationDialer is called once before StartReading. The host binds
-// redial to the proxy address returned by its own resolver. No address from
-// a packet, transport parameter or session ticket can reach that callback.
-func (s *Session) SetPortMigrationDialer(endpoint netip.AddrPort, redial func(context.Context) (net.Conn, error)) {
-	if s.pool == nil || !s.sessionKey.ProxyChain.IsDirect() || s.err != nil || s.reader.completed != nil || s.cancel != nil || s.migration != nil ||
-		redial == nil || !endpoint.IsValid() || endpoint.Port() == 0 || socketAddress(s.remote) != endpoint ||
-		socketAddress(s.local).Port() == 0 {
+// EnablePortMigration pins all probes to the resolved proxy endpoint.
+// A packet, transport parameter or ticket cannot nominate a new peer.
+func (s *Session) EnablePortMigration(endpoint netip.AddrPort) {
+	if s.pool == nil || s.pool.Dial == nil || !s.sessionKey.ProxyChain.IsDirect() ||
+		s.err != nil || s.reader.completed != nil || s.cancel != nil || s.migration != nil {
 		return
 	}
-	s.migration = &clientMigration{
-		peer:   endpoint,
-		redial: redial,
-
-		validator: newPathValidator(&s.quicConnection),
+	if !endpoint.IsValid() || endpoint.Port() == 0 || socketAddress(s.remote) != endpoint || socketAddress(s.local).Port() == 0 {
+		return
 	}
+	s.migration = &clientMigration{peer: endpoint}
 }
 
 func (s *Session) onServerPreferredAddressAvailable(address netip.AddrPort) {
@@ -73,7 +64,21 @@ func (s *Session) onServerPreferredAddressAvailable(address netip.AddrPort) {
 }
 
 func (s *Session) onPathDegrading() {
-	if s.migration == nil || !s.isHandshakeConfirmed() || s.connectionMigrationDisabled {
+	if !s.sessionKey.ProxyChain.IsDirect() {
+		return
+	}
+	if s.pool == nil || s.migration == nil {
+		return
+	}
+	// No network-change migration or multipath probes on a host net.Conn.
+	s.maybeMigrateToDifferentPortOnPathDegrading()
+}
+
+func (s *Session) maybeMigrateToDifferentPortOnPathDegrading() {
+	if !s.isHandshakeConfirmed() {
+		return
+	}
+	if s.connectionMigrationDisabled {
 		return
 	}
 	s.startProbing(false)
@@ -81,215 +86,140 @@ func (s *Session) onPathDegrading() {
 
 func (s *Session) startProbing(preferred bool) {
 	m := s.migration
-	if s.err != nil || m.cancelDial != nil || m.validator.path != nil {
+	if s.err != nil || m.cancelDial != nil || s.pathValidator.hasPendingPathValidation() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelDial, m.preferred = cancel, preferred
-	redial, current, runner := m.redial, s.reader.socket, s.pool.Runner
-	go func() {
-		wire, err := redial(ctx)
-		// A dialer must return a fresh socket. Never tear down the current
-		// session if a host inadvertently returns the same connection.
-		if wire != nil && reflect.ValueOf(wire).Comparable() && wire == current {
-			wire = nil
-		}
-		if err != nil && wire != nil {
-			wire.Close()
-			wire = nil
-		}
-		// FinishStartProbing runs on the session sequence. Cancellation
-		// can win before delivery or after the executor stops accepting work.
-		if !runner.PostTask(func() {
-			if ctx.Err() != nil {
-				if wire != nil {
-					s.pool.closeSocket(wire)
-				}
-				return
+	configureCallback := func(wire net.Conn, rv error) {
+		if ctx.Err() != nil {
+			if wire != nil {
+				s.pool.closeSocket(wire)
 			}
-			s.finishStartProbing(wire, time.Now())
-			s.resumeIO()
-		}) && wire != nil {
-			_ = wire.Close()
+			return
 		}
-	}()
+		s.finishStartProbing(wire, rv, time.Now())
+		s.resumeIO()
+	}
+	s.pool.ConnectAndConfigureSocket(ctx, configureCallback, m.peer, s.reader.socket)
 }
 
-func (s *Session) finishStartProbing(wire net.Conn, now time.Time) {
+func (s *Session) finishStartProbing(wire net.Conn, rv error, now time.Time) {
 	m := s.migration
 	m.cancelDial()
 	m.cancelDial = nil
-	if wire == nil {
+	if rv != nil || wire == nil {
 		return
 	}
 	self := socketAddress(wire.LocalAddr())
 	if s.err != nil || socketAddress(wire.RemoteAddr()) != m.peer || !self.IsValid() || self.Port() == 0 ||
-		self.Addr() != s.selfAddress.Addr() || self.Port() == s.selfAddress.Port() {
+		self.Addr() != s.defaultPath.selfAddress.Addr() || self.Port() == s.defaultPath.selfAddress.Port() {
 		s.pool.closeSocket(wire)
 		return
 	}
 	path := &pathValidationContext{self: self, preferred: m.preferred}
 	path.writer = newChromiumPacketWriter(wire, s.alarmFactory.taskRunner, s.signal)
+	path.writer.delegate = &chromiumPathValidationWriterDelegate{session: s, path: path}
 	path.reader = newChromiumPacketReader(wire)
 	path.reader.startReadLoop(s.signal)
 	s.validatePath(path, now)
 }
 
 func (s *Session) onPathValidationSuccess(path *pathValidationContext, now time.Time) {
-	m := s.migration
-	m.validator.resetPathValidation()
 	if path.preferred {
-		s.stats.serverPreferredAddressValidated = true
-	} else if s.getNumActiveStreams()+s.numDrainingStreams == 0 {
-		s.onPathValidationFailureAtClient(path)
+		s.onServerPreferredAddressProbeSucceeded(path, now)
+	} else {
+		s.onPortMigrationProbeSucceeded(path, now)
+	}
+}
+
+func (s *Session) onPortMigrationProbeSucceeded(path *pathValidationContext, now time.Time) {
+	if !s.hasActiveRequestStreams() {
+		s.onPathValidationFailure(path)
 		e := newConnectionCloseFrame(qConnectionMigrationNoMigratableStreams, 0, base.ERR_NETWORK_CHANGED.Error(), 0)
 		e.cause = base.ERR_NETWORK_CHANGED
-		s.fail(e, false)
+		s.closeWithError(e, sendConnectionClosePacket)
 		return
 	}
-	s.migrateToSocket(path, now)
-}
-
-func (s *Session) migrateToSocket(path *pathValidationContext, now time.Time) {
-	m := s.migration
-	if len(m.paths)+1 >= maxReadersPerQuicSession || s.err != nil {
-		s.onPathValidationFailureAtClient(path)
-		return
-	}
-	// v154 would promote an empty CID when both IDs were retired
-	// and only the default path got a replacement. Keep that path.
-	if s.peerIssuedCIDManager.activeConnectionIDLimit != 0 && m.alternative.connectionID.isEmpty() {
-		s.onPathValidationFailureAtClient(path)
-		return
-	}
-	oldWriter := s.writer
-	path.writer.forceWriteBlocked = true
-	if err := s.migratePath(path, now); err != nil {
-		s.onPathValidationFailureAtClient(path)
-		s.fail(err, false)
-		return
-	}
-	if oldWriter != nil {
-		oldWriter.retryTimer.Stop()
-	}
-	if m.original == nil {
-		m.original = &pathValidationContext{reader: s.reader, writer: oldWriter}
-	}
-	m.paths = append(m.paths, path)
-	s.reader = path.reader
-	local := s.reader.socket.LocalAddr()
-	s.localAddrMu.Lock()
-	s.local = local
-	s.localAddrMu.Unlock()
-}
-
-func (s *Session) writeToNewSocket(now time.Time) {
-	path := s.migration.paths[len(s.migration.paths)-1]
-	if path.writer != s.writer {
-		path.pendingResponse = nil
-		return
-	}
-	s.migration.sendPacketAfterMigration = true
-	s.writer.forceWriteBlocked = false
-	// Only the just-promoted socket may answer the deferred challenge.
-	if data := path.pendingResponse; data != nil {
-		path.pendingResponse = nil
-		if s.err == nil && !s.writer.isWriteBlocked() {
-			f := s.scopedPacketFlusher(nil, now)
-			s.sendPathResponse(data)
-			s.fail(f.submit(), false)
-		}
-	}
-	if !s.writer.isWriteBlocked() && s.err == nil {
-		s.onWriteUnblocked(now)
+	path.writer.delegate = s
+	if !s.migrateToSocket(path, now) {
+		s.onPathValidationFailure(path)
 	}
 }
 
-func (s *Session) onProbeEvents(now time.Time) {
-	m := s.migration
-	path := m.validator.path
-	if path == nil {
-		return
-	}
-	if path.pendingResponse != nil && !path.writer.isWriteBlocked() {
-		s.writePathProbe(path, fPathResponse, path.pendingResponse, now)
-		path.pendingResponse = nil
-	}
-	if path.validated && !path.challengeWritePending() {
-		s.onPathValidationSuccess(path, now)
-		return
+func (s *Session) onServerPreferredAddressProbeSucceeded(path *pathValidationContext, now time.Time) {
+	s.stats.serverPreferredAddressValidated = true
+	path.writer.delegate = s
+	if !s.migrateToSocket(path, now) {
+		s.onPathValidationFailure(path)
 	}
 }
 
-func (m *clientMigration) readIfReady(now time.Time, initial *chromiumPacketReader) (*chromiumPacketReader, datagramRead, bool) {
-	count := 1 + len(m.paths)
-	probe := m.validator.path
-	// Dispatch each socket independently. A later ACK on the default path
-	// can advance the receive window past a reply already read here.
-	if probe != nil {
-		count++
-	}
-	// StartReading can dispatch a burst synchronously. On a pending read
-	// or a yield, give the other sockets' posted callbacks a turn.
-	for i := 0; i < count; i++ {
-		if m.nextReader >= count {
-			m.nextReader = 0
-		}
-		reader := initial
-		if m.nextReader > len(m.paths) {
-			reader = probe.reader
-		} else if m.nextReader != 0 {
-			reader = m.paths[m.nextReader-1].reader
-		}
-		data, ready := reader.readIfReady(now)
-		if !ready || reader.numPacketsRead == 0 {
-			m.nextReader++
-		}
-		if ready {
-			return reader, data, true
-		}
-	}
-	return nil, datagramRead{}, false
-}
-
-func (p *pathValidationContext) close() {
-	p.reader.closeSocket()
-	p.writer.onSocketClosed()
-	p.reader.join()
-}
-
-func (m *clientMigration) close() {
-	if m == nil {
-		return
-	}
-	if m.validator.path != nil {
-		m.validator.path.close()
-	}
-	if m.original == nil {
-		return
-	}
-	// Close readers in registration order. The session owns the final
-	// reader and its active writer, even if no migration took place.
-	m.original.close()
-	for _, path := range m.paths[:len(m.paths)-1] {
+func (s *Session) onPathValidationFailure(path *pathValidationContext) {
+	s.onPathValidationFailureAtClient()
+	path.writer.delegate = nil
+	path.writer.retryTimer.Stop()
+	// A failed probe can be inside a read callback. Retire the reader now
+	// and perform the blocking socket close and worker joins off sequence.
+	if events := s.events.Load(); events != nil {
+		path.reader.stopped = true
+		events.runner.RunBlocking(path.close)
+	} else {
 		path.close()
 	}
 }
 
-// A failed probe write affects only the path being validated.
-func (v *pathValidator) onProbeWriteComplete(result datagramWrite) {
-	if err := v.path.writer.onWriteComplete(result); err != nil {
-		v.cancelPathValidation()
+func (s *Session) migrateToSocket(path *pathValidationContext, now time.Time) bool {
+	m := s.migration
+	if len(m.packetReaders) >= maxReadersPerQuicSession {
+		return false
 	}
+	m.packetReaders = append(m.packetReaders, path)
+	path.writer.setForceWriteBlocked(true, now)
+	if !s.migratePath(path, now) {
+		// The failed probe still owns its reader and will close it.
+		last := len(m.packetReaders) - 1
+		m.packetReaders[last] = nil
+		m.packetReaders = m.packetReaders[:last]
+		return false
+	}
+	s.reader = path.reader
+	s.setLocalAddr(s.reader.socket.LocalAddr())
+	if s.framer.isProcessingPacket {
+		// A later frame in this packet can challenge the promoted path.
+		s.lastReceivedPacketInfo.validatedPath = path
+	}
+	if io := s.events.Load(); io != nil {
+		io.runner.PostTask(func() {
+			s.writeToNewSocket(path, time.Now())
+		})
+	}
+	return true
 }
 
-// WriteToNewSocket runs after the packet callback, even when a later
-// frame in the same packet has already closed the migrated connection.
-func (s *Session) finishMigrationEvents(now time.Time) {
-	if s.err == nil {
-		s.onProbeEvents(now)
+func (s *Session) writeToNewSocket(path *pathValidationContext, now time.Time) {
+	// A close or another migration invalidates the posted write.
+	if s.err != nil || path.writer != s.writer {
+		path.pendingResponse = nil
+		return
 	}
-	if s.writer.forceWriteBlocked {
-		s.writeToNewSocket(now)
+	s.migration.sendPacketAfterMigration = true
+	s.writer.setForceWriteBlocked(false, now)
+}
+
+// The host dialer pins every probe to the same peer. The path object
+// distinguishes successive attempts even if the local port is reused.
+type chromiumPathValidationWriterDelegate struct {
+	session *Session
+	path    *pathValidationContext
+}
+
+func (d *chromiumPathValidationWriterDelegate) onWriteError(error) {
+	d.session.onProbeFailed(d.path)
+}
+
+func (s *Session) onProbeFailed(path *pathValidationContext) {
+	if s.pathValidator.path == path {
+		s.pathValidator.cancelPathValidation()
 	}
 }

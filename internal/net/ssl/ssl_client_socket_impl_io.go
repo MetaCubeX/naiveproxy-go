@@ -62,7 +62,8 @@ func (c *Conn) cancelConnectCallback() {
 // Give it one second to drain without delaying a peer alert or timeout.
 func (c *Conn) finishHandshake(rv error) error {
 	c.connectErr = rv
-	if alert, ok := rv.(*bssl.AlertError); ok && !alert.Remote && c.bio.writing {
+	var alert *bssl.AlertError
+	if rv != nil && errors.As(rv, &alert) && !alert.Remote && c.bio.writeErr == base.ERR_IO_PENDING {
 		if _, async := c.streamSocket.(asyncWriteSocket); !async {
 			c.alertPending = true
 			c.alertTimer = c.context.Runner.PostCancelableDelayedTask(func() {
@@ -110,13 +111,26 @@ func (c *Conn) flushCloseWrite() (int, error) {
 	if err := c.tls.CloseWrite(); err != nil {
 		return 0, mapPayloadError(err)
 	}
-	if c.bio.writeErr != nil {
+	if c.bio.writeErr != nil && c.bio.writeErr != base.ERR_IO_PENDING {
 		return 0, mapPayloadError(c.bio.writeErr)
 	}
 	if c.bio.writeUsed != 0 {
 		return 0, base.ERR_IO_PENDING
 	}
 	return 0, nil
+}
+
+// A blocking host may still own a fatal alert or close_notify after
+// BoringSSL has handed it to the BIO. A drained ring completes that wait
+// without waking a pending read. OnWriteReady already retried full rings.
+func (c *Conn) onWriteDrained() {
+	if c.alertPending {
+		c.doConnectCallback(c.connectErr)
+	} else if c.closeWrite {
+		if n, err := c.flushCloseWrite(); err != base.ERR_IO_PENDING {
+			c.doWriteCallback(n, err)
+		}
+	}
 }
 
 // A retry must release its old connection before starting another attempt.
@@ -164,21 +178,10 @@ func (c *Conn) ObserveIdleTransport() {
 // leaves its byte in the BIO, where only SSL_read can consume it.
 func (c *Conn) probeIdleTransport() {
 	a := c.bio
-	if c.observeIdle && c.peekComplete && !a.reading && !a.hasPendingReadData() && a.readErr == nil && a.writeErr == nil {
+	if c.observeIdle && c.peekComplete && a.readResult == 0 && a.readErr == nil && (a.writeErr == nil || a.writeErr == base.ERR_IO_PENDING) {
 		// A zero-length destination leaves the probe byte in the BIO.
 		_, _ = a.bioRead(nil, 1)
 	}
-}
-
-// MapHandshakeError maps the initial HTTPS proxy handshake for SSLConnectJob.
-func MapHandshakeError(err error) base.NetError {
-	if errors.Is(err, bssl.ErrWantX509Lookup) {
-		return base.ERR_SSL_CLIENT_AUTH_CERT_NEEDED
-	}
-	if err == bssl.ErrWantCertificateVerify {
-		return base.ERR_IO_PENDING
-	}
-	return mapLastOpenSSLError(err)
 }
 
 // DoPayloadRead and DoPayloadWrite report socket-level waits to their

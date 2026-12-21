@@ -13,7 +13,7 @@ import (
 const numRTOsForBlackholeDetection = 5
 
 // The session owns liveness_testing_in_progress_. The connection only
-// decides whether to probe and queues the packet for the socket writer.
+// decides when to test the current path.
 func (conn *quicConnection) maybeTestLiveness(now time.Time) bool {
 	if conn.encryptionLevel != application {
 		return false
@@ -33,36 +33,35 @@ func (conn *quicConnection) maybeTestLiveness(now time.Time) bool {
 	if !conn.sentPacketManager.isLessThanThreePTOs(timeout) {
 		return false
 	}
-	conn.probePending = true
-	conn.visitor.signal()
+	conn.sendConnectivityProbingPacket(conn.writer, now)
 	return true
 }
 
-func (conn *quicConnection) onSendAlarm(now time.Time) error {
-	return conn.writeIfNotBlocked(now)
+func (conn *quicConnection) onSendAlarm(now time.Time) {
+	conn.writeIfNotBlocked(now)
 }
 
-func (conn *quicConnection) onIdleDetectorAlarm(now time.Time) error {
-	return conn.idleNetworkDetector.onAlarm(now)
+func (conn *quicConnection) onIdleDetectorAlarm(now time.Time) {
+	conn.idleNetworkDetector.onAlarm(now)
 }
 
-func (conn *quicConnection) onPingAlarm(now time.Time) error {
-	return conn.pingManager.onAlarm(now)
+func (conn *quicConnection) onPingAlarm(now time.Time) {
+	conn.pingManager.onAlarm(now)
 }
 
-func (conn *quicConnection) onNetworkBlackholeDetectorAlarm() error {
-	return conn.blackholeDetector.onAlarm()
+func (conn *quicConnection) onNetworkBlackholeDetectorAlarm() {
+	conn.blackholeDetector.onAlarm()
 }
 
-func (conn *quicConnection) onRetransmissionAlarm(now time.Time) error {
+func (conn *quicConnection) onRetransmissionAlarm(now time.Time) {
 	// ScopedRetransmissionTimeoutIndicator covers loss and PTO callbacks,
 	// including the path where the socket cannot accept another write.
 	conn.inProbeTimeOut = true
 	defer func() { conn.inProbeTimeOut = false }()
 	if conn.err != nil {
-		return nil
+		return
 	}
-	previousCreatedPacketNumber := conn.packetCreator.packetNumber
+	previousCreatedPacketNumber := conn.packetCreator.packet.packetNumber
 	retransmissionMode := conn.sentPacketManager.onRetransmissionTimeout(now)
 	if retransmissionMode == ptoMode {
 		const numPacketNumbersToSkip = 1
@@ -74,39 +73,32 @@ func (conn *quicConnection) onRetransmissionAlarm(now time.Time) error {
 	if !conn.sentPacketManager.unackedPackets.hasInFlightPackets() && conn.blackholeDetector.isDetectionInProgress() {
 		conn.blackholeDetector.stopDetection(false)
 	}
-	if err := conn.writeIfNotBlocked(now); err != nil {
-		return err
-	}
+	conn.writeIfNotBlocked(now)
 	if conn.err != nil {
-		return conn.err
+		return
 	}
 
 	// New data sent above consumes the pending timer transmission first.
 	if conn.writer != nil {
 		conn.sentPacketManager.maybeSendProbePacket(now)
 		if conn.err != nil {
-			return conn.err
+			return
 		}
-		if conn.packetCreator.packetNumber == previousCreatedPacketNumber &&
+		if conn.packetCreator.packet.packetNumber == previousCreatedPacketNumber &&
 			retransmissionMode == ptoMode && !conn.visitor.willingAndAbleToWrite() {
 			space, earliest := conn.sentPacketManager.getEarliestPacketSentTimeForPTO()
-			var err error
 			if !earliest.IsZero() {
-				err = conn.sendPingAtLevel(conn.getEncryptionLevelToSendPingForSpace(space), now)
+				conn.sendPingAtLevel(conn.getEncryptionLevelToSendPingForSpace(space), now)
 			} else if conn.framer.encrypter[handshake] != nil {
-				err = conn.sendPingAtLevel(handshake, now)
+				conn.sendPingAtLevel(handshake, now)
 			} else if conn.framer.encrypter[initial] != nil {
-				err = conn.sendPingAtLevel(initial, now)
-			}
-			if err != nil {
-				return err
+				conn.sendPingAtLevel(initial, now)
 			}
 		}
 	}
 	if !conn.hasQueuedData() && !conn.retransmissionAlarm().isSet() {
 		conn.setRetransmissionAlarm(now)
 	}
-	return nil
 }
 
 func (conn *quicConnection) getPathMTUReductionDeadline(now time.Time) time.Time {
@@ -124,7 +116,7 @@ func (conn *quicConnection) maybeRevertToPreviousMTU() bool {
 	if conn.previousValidatedMTU == 0 {
 		return false
 	}
-	conn.setMaxPacketLength(uint64(conn.previousValidatedMTU))
+	conn.SetMaxPacketLength(uint64(conn.previousValidatedMTU))
 	// This client's MTU discoverer and its alarm are already disabled.
 	conn.previousValidatedMTU = 0
 	return true
@@ -137,7 +129,7 @@ func (conn *quicConnection) setNetworkTimeouts(handshakeTimeout, idleTimeout tim
 	conn.idleNetworkDetector.setTimeouts(handshakeTimeout, idleTimeout)
 }
 
-func (conn *quicConnection) setKeepAlivePingTimeout(keepAlivePingTimeout time.Duration) {
+func (conn *quicConnection) SetKeepAlivePingTimeout(keepAlivePingTimeout time.Duration) {
 	conn.pingManager.setKeepAliveTimeout(keepAlivePingTimeout)
 }
 
@@ -190,25 +182,25 @@ func (conn *quicConnection) onPathDegradingDetected() {
 	conn.stats.numPathDegrading++
 }
 
-func (conn *quicConnection) onBlackholeDetected() error {
+func (conn *quicConnection) onBlackholeDetected() {
 	if !conn.sentPacketManager.unackedPackets.hasInFlightPackets() {
-		return nil
+		return
 	}
-	return newConnectionCloseFrame(qTooManyRTOS, 0, "Network blackhole detected", 0)
+	conn.closeConnection(qTooManyRTOS, "Network blackhole detected", sendConnectionClosePacket)
 }
 
 func (conn *quicConnection) onPathMTUReductionDetected() {
 	conn.maybeRevertToPreviousMTU()
 }
 
-func (conn *quicConnection) onHandshakeTimeout(now time.Time) error {
+func (conn *quicConnection) onHandshakeTimeout(now time.Time) {
 	duration := now.Sub(conn.stats.start)
 	errorDetails := fmt.Sprintf("Handshake timeout expired after %s. Timeout:%s", deltaDebuggingValue(duration), deltaDebuggingValue(conn.idleNetworkDetector.handshakeTimeout))
 	errorDetails += " " + conn.undecryptablePacketsInfo()
-	return newConnectionCloseFrame(qHandshakeTimeout, 0, errorDetails, 0)
+	conn.closeConnection(qHandshakeTimeout, errorDetails, sendConnectionClosePacket)
 }
 
-func (conn *quicConnection) onIdleNetworkDetected(now time.Time) error {
+func (conn *quicConnection) onIdleNetworkDetected(now time.Time) {
 	duration := now.Sub(conn.idleNetworkDetector.lastNetworkActivityTime())
 	errorDetails := fmt.Sprintf("No recent network activity after %s. Timeout:%s", deltaDebuggingValue(duration), deltaDebuggingValue(conn.idleNetworkDetector.idleNetworkTimeout))
 	if !conn.isHandshakeComplete() {
@@ -219,18 +211,17 @@ func (conn *quicConnection) onIdleNetworkDetected(now time.Time) error {
 		if !hasConsecutivePTO {
 			errorDetails += ", " + conn.visitor.getStreamsInfoForLogging(now)
 		}
-		conn.silent = false
-		return newConnectionCloseFrame(qNetworkIdleTimeout, 0, errorDetails, 0)
+		conn.closeConnection(qNetworkIdleTimeout, errorDetails, sendConnectionClosePacket)
+		return
 	}
-	conn.silent = conn.silentIdleTimeout
-	return newConnectionCloseFrame(qNetworkIdleTimeout, 0, errorDetails, 0)
+	conn.closeConnection(qNetworkIdleTimeout, errorDetails, conn.silentIdleTimeout)
 }
 
-func (conn *quicConnection) onKeepAliveTimeout(now time.Time) error {
+func (conn *quicConnection) onKeepAliveTimeout(now time.Time) {
 	if conn.retransmissionAlarm().isSet() || !conn.visitor.shouldKeepConnectionAlive() {
-		return nil
+		return
 	}
-	return conn.sendPingAtLevel(conn.framer.getEncryptionLevelToSendApplicationData(), now)
+	conn.sendPingAtLevel(conn.framer.getEncryptionLevelToSendApplicationData(), now)
 }
 
 func (conn *quicConnection) getPathDegradingDeadline(now time.Time) time.Time {
@@ -261,7 +252,7 @@ func (conn *quicConnection) getNetworkBlackholeDeadline(now time.Time) time.Time
 
 func calculateNetworkBlackholeDelay(blackholeDelay, pathDegradingDelay, ptoDelay time.Duration) time.Duration {
 	minDelay := pathDegradingDelay + 2*ptoDelay
-	return maxDelta(minDelay, blackholeDelay)
+	return max(minDelay, blackholeDelay)
 }
 
 func (conn *quicConnection) shouldDetectBlackhole() bool {

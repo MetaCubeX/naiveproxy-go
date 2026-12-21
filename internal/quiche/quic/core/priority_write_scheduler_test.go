@@ -1,7 +1,6 @@
 package core
 
 import (
-	"errors"
 	"testing"
 )
 
@@ -79,15 +78,16 @@ func TestStreamPriorityChangeOrder(t *testing.T) {
 	scheduler := &s.writeBlockedStreams.priorityWriteScheduler
 
 	next := HttpStreamPriority{1, true}
-	writeErr := errors.New("control stream closed")
-	err := st.SetPriority(next, func(p HttpStreamPriority) error {
-		if p != next || st.priority != next || scheduler.streamInfos[st.id].priority != oldPriority {
+	updated := false
+	st.SetClientStream(&testClientStream{Stream: st, priorityUpdate: func() {
+		if st.priority != next || scheduler.streamInfos[st.id].priority != oldPriority {
 			t.Fatal("PRIORITY_UPDATE must follow the stream change and precede the scheduler change")
 		}
-		return writeErr
-	})
-	if err != writeErr {
-		t.Fatalf("priority write error = %v", err)
+		updated = true
+	}})
+	st.SetPriority(next)
+	if !updated {
+		t.Fatal("priority update was not sent")
 	}
 	id, p := scheduler.popNextReadyStreamAndPriority()
 	if id != st.id || p != next {

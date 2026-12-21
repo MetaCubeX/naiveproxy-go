@@ -38,7 +38,8 @@ func (p *Pool) cleanupIdleSocketsInGroup(force bool, g *group, now time.Time) {
 			shouldCleanUp = true
 		}
 		if shouldCleanUp {
-			it = p.closeIdleSocket(g, it)
+			it = g.eraseIdleSocket(it)
+			p.idleSocketCount--
 			p.updateExpandabilityAfterRelease()
 		} else {
 			it = it.Next()
@@ -60,7 +61,8 @@ func (p *Pool) closeOneIdleSocketExceptInGroup(exceptionGroup *group) bool {
 			continue
 		}
 		if g.idleSockets.Len() > 0 {
-			p.closeIdleSocket(g, g.idleSockets.Front())
+			g.eraseIdleSocket(g.idleSockets.Front())
+			p.idleSocketCount--
 			if g.isEmpty() {
 				p.removeGroupAt(i)
 			}
@@ -71,12 +73,12 @@ func (p *Pool) closeOneIdleSocketExceptInGroup(exceptionGroup *group) bool {
 	return false
 }
 
-// list::erase returns the successor. The socket is closed outside the pool
-// operation so transport callbacks cannot reenter a partly updated group.
-func (p *Pool) closeIdleSocket(g *group, it *list.Element) *list.Element {
+// Erasing a list entry destroys the socket at this point in Chromium.
+// Protocol sockets detach callbacks before closing. HostStream dispatches
+// the potentially blocking transport close off the network sequence.
+func (g *group) eraseIdleSocket(it *list.Element) *list.Element {
 	next := it.Next()
-	p.toClose = append(p.toClose, it.Value.(*idleSocket).socket)
-	g.idleSockets.Remove(it)
-	p.idleSocketCount--
+	socket := g.idleSockets.Remove(it).(*idleSocket).socket
+	_ = socket.Close()
 	return next
 }

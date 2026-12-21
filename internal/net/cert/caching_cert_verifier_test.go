@@ -1,11 +1,26 @@
 package cert
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
+
+// At the verifier's microsecond precision these two hits require the
+// cache lifetime to start at exactly the specified time.
+func cachedForPeriod(t *testing.T, v *Verifier, key requestKey, start time.Time) *cachedResult {
+	t.Helper()
+	entry := v.cache.Get(key, newCacheValidityPeriod(start))
+	last := start.Add(verificationTTL - time.Microsecond)
+	if entry == nil || v.cache.Get(key, newCacheValidityPeriod(last)) != entry {
+		t.Fatalf("expected a cached result from %v through %v", start, last)
+	}
+	return entry
+}
 
 func TestVerificationClock(t *testing.T) {
 	runner := verifierRunner(t)
@@ -47,7 +62,7 @@ func TestVerificationClock(t *testing.T) {
 			}
 			verify := func() (bool, error) {
 				done := make(chan error, 1)
-				params := NewRequestParams(peer, "proxy.example", tc.ocsp, nil)
+				params := NewRequestParams(peer, "proxy.example", VerifyDisableNetworkFetches, tc.ocsp, nil)
 				_, result := v.startVerification(runner, params, new(CertVerifyResult), func(err error) { done <- err }, now)
 				if result == base.ERR_IO_PENDING {
 					return false, <-done
@@ -93,7 +108,7 @@ func TestJoinedVerificationClock(t *testing.T) {
 		}
 		return time.Unix(peer.ValidStart+1, 0)
 	}
-	params := NewRequestParams(peer, "proxy.example", nil, nil)
+	params := NewRequestParams(peer, "proxy.example", VerifyDisableNetworkFetches, nil, nil)
 	first, err := v.startVerification(runner, params, new(CertVerifyResult),
 		func(error) { t.Error("canceled request ran its callback") }, now)
 	if err != base.ERR_IO_PENDING {
@@ -122,7 +137,48 @@ func TestJoinedVerificationClock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancellation interrupted the other request")
 	}
-	if entry := v.cache.entries[params.key]; !entry.verificationTime.Equal(expired) {
-		t.Fatalf("cache entry starts at %v, want %v", entry.verificationTime, expired)
+	cachedForPeriod(t, v, params.key, expired)
+}
+
+func TestConcurrentVerificationCache(t *testing.T) {
+	runner := verifierRunner(t)
+	roots, leaf := testCertificate(t, "proxy")
+	verifier, err := NewVerifier(roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := verifier.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{leaf}), "proxy.example", nil, nil, now); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := verifier.cache.Size(); n != 1 {
+		t.Fatal(n)
+	}
+	params := NewRequestParams(CreateFromDERCertChain([][]byte{leaf}), "proxy.example", VerifyDisableNetworkFetches, nil, nil)
+	for _, at := range []time.Time{now.Add(-time.Second), now.Add(verificationTTL)} {
+		if _, err := verifier.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{leaf}), "proxy.example", nil, nil, at); err != nil {
+			t.Fatal(err)
+		}
+		cachedForPeriod(t, verifier, params.key, at)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := verifier.VerifyCachedCertificate(canceled, runner, CreateFromDERCertChain([][]byte{leaf}), "proxy.example", nil, nil, now); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := verifier.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{leaf}), "proxy.example", []byte{1}, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if verifier.cache.Size() != 2 {
+		t.Fatal("OCSP not in cache key")
 	}
 }

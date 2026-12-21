@@ -6,6 +6,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
@@ -43,43 +44,71 @@ func boringEncryptionLevel(level encryptionLevel) ssl.EncryptionLevel {
 }
 
 type tlsConnection struct {
-	delegate *TLSClientHandshaker
-	*ssl.QUICConn
+	delegate  *TLSClientHandshaker
+	SSL       *ssl.Conn
 	sslConfig qcrypto.SSLConfig
 }
 
-func (c *tlsConnection) construct(ctx *ssl.Context, delegate *TLSClientHandshaker, callbacks ssl.QUICMethod, sslConfig qcrypto.SSLConfig) (*ssl.Config, error) {
+func (c *tlsConnection) construct(ctx *ssl.Context, delegate *TLSClientHandshaker, sslConfig qcrypto.SSLConfig) (*ssl.Config, error) {
 	c.delegate = delegate
-	conn, config, err := ssl.NewQUICClient(ctx, callbacks)
+	conn, config, err := ssl.NewSSL(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c.QUICConn = conn
+	c.SSL = conn
 	c.sslConfig = sslConfig
 	c.sslConfig.ECHConfigList = bytes.Clone(sslConfig.ECHConfigList)
 	c.sslConfig.TrustAnchorIDs = bytes.Clone(sslConfig.TrustAnchorIDs)
 	conn.SetShedHandshakeConfig(true)
+	conn.SetExData(c)
 	return config, nil
 }
 
-// SSL_QUIC_METHOD callbacks use the connection's delegate directly. The
-// callback receiver takes the place of TlsConnection::ConnectionFromSsl.
-func (c *tlsConnection) SetReadSecret(level ssl.EncryptionLevel, suite uint16, secret []byte) error {
-	return c.delegate.setReadSecret(QuicEncryptionLevel(level), suite, secret)
+func createQUICSSLCtx(noAESHardware bool) *ssl.Context {
+	config, err := ssl.NewContext(noAESHardware)
+	if err != nil {
+		return nil
+	}
+	config.SetMinProtoVersion(ssl.TLS13)
+	config.SetMaxProtoVersion(ssl.TLS13)
+	config.SetQUICMethod(sslQUICMethod{})
+	return config
 }
 
-func (c *tlsConnection) SetWriteSecret(level ssl.EncryptionLevel, suite uint16, secret []byte) error {
-	return c.delegate.setWriteSecret(QuicEncryptionLevel(level), suite, secret)
+func connectionFromSSL(conn *ssl.Conn) *tlsConnection {
+	return conn.GetExData().(*tlsConnection)
 }
 
-func (c *tlsConnection) AddHandshakeData(level ssl.EncryptionLevel, data []byte) error {
-	return c.delegate.writeMessage(QuicEncryptionLevel(level), data)
+func verifyCallback(ctx context.Context, conn *ssl.Conn, outAlert *byte) error {
+	return connectionFromSSL(conn).delegate.verifyCert(ctx, outAlert)
 }
 
-// TlsHandshaker::FlushFlight has no work to do.
-func (c *tlsConnection) FlushFlight() error { return nil }
+// TlsConnection::kSslQuicMethod has no per-connection state. Each
+// callback obtains the owning TlsConnection from the SSL ex_data slot.
+type sslQUICMethod struct{}
 
-func (c *tlsConnection) SendAlert(level ssl.EncryptionLevel, desc uint8) error {
-	c.delegate.sendAlert(QuicEncryptionLevel(level), desc)
-	return nil
+func (sslQUICMethod) SetReadSecret(conn *ssl.Conn, level ssl.EncryptionLevel, cipher *ssl.Cipher, secret []byte) bool {
+	delegate := connectionFromSSL(conn).delegate
+	return delegate.setReadSecret(QuicEncryptionLevel(level), cipher, secret)
+}
+
+func (sslQUICMethod) SetWriteSecret(conn *ssl.Conn, level ssl.EncryptionLevel, cipher *ssl.Cipher, secret []byte) bool {
+	delegate := connectionFromSSL(conn).delegate
+	delegate.setWriteSecret(QuicEncryptionLevel(level), cipher, secret)
+	return true
+}
+
+func (sslQUICMethod) AddHandshakeData(conn *ssl.Conn, level ssl.EncryptionLevel, data []byte) bool {
+	connectionFromSSL(conn).delegate.writeMessage(QuicEncryptionLevel(level), data)
+	return true
+}
+
+func (sslQUICMethod) FlushFlight(conn *ssl.Conn) bool {
+	connectionFromSSL(conn).delegate.flushFlight()
+	return true
+}
+
+func (sslQUICMethod) SendAlert(conn *ssl.Conn, level ssl.EncryptionLevel, desc uint8) bool {
+	connectionFromSSL(conn).delegate.sendAlert(QuicEncryptionLevel(level), desc)
+	return true
 }

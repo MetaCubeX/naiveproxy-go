@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+
+	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 )
 
 func TestTransportParameters(t *testing.T) {
 	var rc referenceCases
 	add := func(data []byte) {
-		for _, server := range []bool{true, false} {
-			_, err := ParseTransportParameters(data, server)
-			rc.check(fmt.Sprint("P ", bit(server), " ", hexStr(data)), bit(err == nil))
+		for _, perspective := range []Perspective{IsServer, IsClient} {
+			_, err := ParseTransportParameters(perspective, data)
+			rc.check(fmt.Sprint("P ", bit(perspective == IsServer), " ", hexStr(data)), bit(err == nil))
 		}
 	}
 	rng := rand.New(rand.NewSource(20365))
@@ -34,30 +36,30 @@ func TestTransportParameters(t *testing.T) {
 			if size >= 41 {
 				value[24] = byte(size - 41)
 			}
-			b := WriteVarInt(nil, id)
+			b := WriteVarInt(nil, uint64(id))
 			b = append(WriteVarInt(b, uint64(len(value))), value...)
 			add(b)
 			add(bytes.Repeat(b, 2))
 		}
 	}
-	q, err := newQuicheRandom(rng)
+	q, err := NewQuicheRandom(rng)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 40; i++ {
-		p := newTransportParameters(i%2 == 0)
+		p := newTransportParameters([]Perspective{IsServer, IsClient}[i%2])
 		cid := connectionID("abcdefgh")
 		p.initialSourceConnectionID = &cid
 		p.disableActiveMigration = i%3 == 0
 		p.reliableStreamReset = i%5 == 0
-		p.customParameters = map[uint64][]byte{0x7fff: []byte("abc")}
+		p.customParameters = parameterMap{0x7fff: []byte("abc")}
 		p.versionInformation = &versionInformation{1, []uint32{1, 7, 9}}
 		p.googleConnectionOptions = []uint32{112, 198}
 		p.initialMaxStreamsBidi.value = 321
 		p.initialMaxStreamDataUni.value = 1234
 		p.discardLength = int32(i)
 		p.sconeSupported = true
-		if p.server {
+		if p.perspective == IsServer {
 			p.originalDestinationConnectionID = &cid
 			p.retrySourceConnectionID = &cid
 			p.statelessResetToken = bytes.Repeat([]byte{0x56}, 16)
@@ -66,11 +68,14 @@ func TestTransportParameters(t *testing.T) {
 			p.debuggingSNI = []byte("example.test")
 			p.googleHandshakeMessage = []byte("hello")
 		}
+		if !p.Equal(p.Clone()) {
+			t.Fatal("copy changed populated transport parameters", i)
+		}
 		long, err := serializeTransportParameters(p, q)
 		if err != nil {
 			t.Fatal(err)
 		}
-		back, err := ParseTransportParameters(long, p.server)
+		back, err := ParseTransportParameters(p.perspective, long)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,12 +100,12 @@ func TestProxyTransportParameters(t *testing.T) {
 	// ClientHello transport_parameters from the pinned AArch64 Naive binary
 	// using "quic://" with a fresh cache. Ignore both GREASE placeholders.
 	captured := unhex(t, "060480600000200480010000030245c00f000104800075300504806000007128044f524947070480600000040480f0000008024064d5169d8238ad9d8909cb48952b94eb09002f09024067110c000000017a4ada8a00000001")
-	want, err := ParseTransportParameters(captured, false)
+	want, err := ParseTransportParameters(IsClient, captured)
 	if err != nil {
 		t.Fatal(err)
 	}
 	degreaseTransportParameters(want)
-	q, err := newQuicheRandom(rand.New(rand.NewSource(49)))
+	q, err := NewQuicheRandom(rand.New(rand.NewSource(49)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,15 +113,15 @@ func TestProxyTransportParameters(t *testing.T) {
 		s := &Session{}
 		s.framer = newQuicFramer()
 		s.packetCreator.random = q
-		config := quicSessionPoolConfig
-		s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, &config, false)
+		config := initializeQuicConfig()
+		config.AddConnectionOptionsToSend([]uint32{MakeQuicTag('O', 'R', 'I', 'G')})
 		s.constructSession(&config, expectedUnidirectionalStaticStreams)
 		s.cryptoStream.session = s
-		b, err := s.cryptoStream.setTransportParameters()
-		if err != nil {
-			t.Fatal(err)
+		b, ok := s.cryptoStream.setTransportParameters(new(bssl.Config))
+		if !ok {
+			t.Fatal("failed to set transport parameters")
 		}
-		p, err := ParseTransportParameters(b, false)
+		p, err := ParseTransportParameters(IsClient, b)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,31 +147,33 @@ func TestValidateConnectionIDs(t *testing.T) {
 	server, orig, retry := connectionID("server"), connectionID("origin"), connectionID("retry")
 	c.receivedInitialSourceConnectionID = &server
 	c.receivedOriginalDestinationConnectionID = &orig
-	conn := quicConnection{originalDestinationConnectionID: &orig}
-	conn.packetCreator.serverConnectionID = server
-	if err := conn.validateConfigConnectionIDs(&c); err != nil {
-		t.Fatal(err)
+	conn := quicConnection{framer: newQuicFramer(), originalDestinationConnectionID: &orig}
+	conn.defaultPath.serverConnectionID = server
+	if !conn.validateConfigConnectionIDs(&c) {
+		t.Fatal(conn.err)
 	}
 	conn.retrySourceConnectionID = &retry
-	if err := conn.validateConfigConnectionIDs(&c); err == nil {
+	if conn.validateConfigConnectionIDs(&c) || conn.err == nil {
 		t.Fatal("missing retry not detected")
 	}
+	conn.err = nil
 	c.receivedRetrySourceConnectionID = &retry
-	if err := conn.validateConfigConnectionIDs(&c); err != nil {
-		t.Fatal(err)
+	if !conn.validateConfigConnectionIDs(&c) {
+		t.Fatal(conn.err)
 	}
 	conn.retrySourceConnectionID = nil
-	if err := conn.validateConfigConnectionIDs(&c); err == nil {
+	if conn.validateConfigConnectionIDs(&c) || conn.err == nil {
 		t.Fatal("unexpected retry not detected")
 	}
+	conn.err = nil
 	conn.originalDestinationConnectionID, conn.retrySourceConnectionID = &retry, &retry
-	if err := conn.validateConfigConnectionIDs(&c); err == nil {
+	if conn.validateConfigConnectionIDs(&c) || conn.err == nil {
 		t.Fatal("wrong original destination not detected")
 	}
 }
 
 func TestTransportParametersCopy(t *testing.T) {
-	p := newTransportParameters(true)
+	p := newTransportParameters(IsServer)
 	p.versionInformation = &versionInformation{1, []uint32{1, 2}}
 	dest, src, retry, delay := connectionID("dest"), connectionID("src"), connectionID("retry"), uint64(1)
 	p.originalDestinationConnectionID = &dest
@@ -178,7 +185,7 @@ func TestTransportParametersCopy(t *testing.T) {
 	p.googleHandshakeMessage = []byte{}
 	p.debuggingSNI = []byte{'a'}
 	p.googleConnectionOptions = []uint32{4}
-	p.customParameters = map[uint64][]byte{88: {7}}
+	p.customParameters = parameterMap{88: {7}}
 	q := p.Clone().(*transportParameters)
 	if !p.Equal(q) || q.googleHandshakeMessage == nil {
 		t.Fatal("copy changed transport parameters")
@@ -211,17 +218,17 @@ func TestTransportParametersCopy(t *testing.T) {
 func TestTransportParametersEqual(t *testing.T) {
 	var rc referenceCases
 	test := func(a, b []byte) {
-		x, ex := ParseTransportParameters(a, true)
-		y, ey := ParseTransportParameters(b, true)
+		x, ex := ParseTransportParameters(IsServer, a)
+		y, ey := ParseTransportParameters(IsServer, b)
 		rc.check("E "+hexStr(a)+" "+hexStr(b), bit(ex == nil && ey == nil && x.Equal(y)))
 	}
 	rng := rand.New(rand.NewSource(125))
-	q, err := newQuicheRandom(rng)
+	q, err := NewQuicheRandom(rng)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range knownParameterIDs {
-		x := newTransportParameters(true).integer(id)
+		x := newTransportParameters(IsServer).integer(id)
 		if x == nil {
 			continue
 		}
@@ -233,7 +240,7 @@ func TestTransportParametersEqual(t *testing.T) {
 		test(w.Data(), nil)
 	}
 	for i := 0; i < 240; i++ {
-		a := newTransportParameters(true)
+		a := newTransportParameters(IsServer)
 		a.initialMaxStreamsUni.value = uint64(1 + i)
 		a.versionInformation = &versionInformation{1, []uint32{1, 3, 7}}
 		a.googleConnectionOptions = []uint32{42, 522}
@@ -270,28 +277,28 @@ func TestTransportParameterDiagnostics(t *testing.T) {
 	// ParseTransportParameters and TransportParameters::ToString from
 	// the pinned QUICHE revision, with default values and invalid fields.
 	for _, tc := range []struct {
-		server     bool
-		wire, want string
+		perspective Perspective
+		wire, want  string
 	}{
-		{true, "", "[Server]"},
-		{false, "", "[Client]"},
-		{true, "030101", "Invalid transport parameters [Server max_udp_payload_size 1 (Invalid)]"},
-		{true, "0a0115", "Invalid transport parameters [Server ack_delay_exponent 21 (Invalid)]"},
-		{true, "0b0480004000", "Invalid transport parameters [Server max_ack_delay 16384 (Invalid)]"},
-		{true, "0e0101", "Invalid transport parameters [Server active_connection_id_limit 1 (Invalid)]"},
-		{true, "01010a0002aabb0301010f000c00", "Invalid transport parameters [Server original_destination_connection_id aabb max_idle_timeout 10 max_udp_payload_size 1 (Invalid) disable_active_migration initial_source_connection_id 0]"},
-		{true, "0d29c000020101bb20010db800000000000000000000000101bb0011223344556677889900aabbccddeeff030101", "Invalid transport parameters [Server max_udp_payload_size 1 (Invalid) preferred_address [192.0.2.1:443 [2001:db8::1]:443 connection_id 0 stateless_reset_token 11223344556677889900aabbccddeeff]]"},
-		{true, "0d3e00000000000000000000000000000000000000000000000015aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Received invalid preferred_address connection ID [0.0.0.0:0 [::]:0 connection_id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa stateless_reset_token bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]"},
-		{true, "c0000000ff04de1b0101c0000000ff04de1b0101", "Received a second min_ack_delay_us_draft10"},
-		{true, "110c0000000100000001513034367128084f524947123456780a0115", "Invalid transport parameters [Server [chosen_version 00000001 other_versions 00000001,Q046] ack_delay_exponent 21 (Invalid) google_connection_options ORIG,12345678]"},
-		{true, "110c00000001414243004a4a4a4a", "[Server [chosen_version 00000001 other_versions ABC ,JJJJ]]"},
-		{true, "3e21fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe030101", "Invalid transport parameters [Server max_udp_payload_size 1 (Invalid) 0x3e=fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe...(length 33)]"},
-		{true, "712800", "[Server google_connection_options ]"},
-		{true, "0d00", "Failed to read preferred_address"},
-		{false, "11080000000100000002", "Client chosen version not in other versions"},
-		{true, "0e01010f001000", "Invalid transport parameters [Server active_connection_id_limit 1 (Invalid) initial_source_connection_id 0 retry_source_connection_id 0]"},
+		{IsServer, "", "[Server]"},
+		{IsClient, "", "[Client]"},
+		{IsServer, "030101", "Invalid transport parameters [Server max_udp_payload_size 1 (Invalid)]"},
+		{IsServer, "0a0115", "Invalid transport parameters [Server ack_delay_exponent 21 (Invalid)]"},
+		{IsServer, "0b0480004000", "Invalid transport parameters [Server max_ack_delay 16384 (Invalid)]"},
+		{IsServer, "0e0101", "Invalid transport parameters [Server active_connection_id_limit 1 (Invalid)]"},
+		{IsServer, "01010a0002aabb0301010f000c00", "Invalid transport parameters [Server original_destination_connection_id aabb max_idle_timeout 10 max_udp_payload_size 1 (Invalid) disable_active_migration initial_source_connection_id 0]"},
+		{IsServer, "0d29c000020101bb20010db800000000000000000000000101bb0011223344556677889900aabbccddeeff030101", "Invalid transport parameters [Server max_udp_payload_size 1 (Invalid) preferred_address [192.0.2.1:443 [2001:db8::1]:443 connection_id 0 stateless_reset_token 11223344556677889900aabbccddeeff]]"},
+		{IsServer, "0d3e00000000000000000000000000000000000000000000000015aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Received invalid preferred_address connection ID [0.0.0.0:0 [::]:0 connection_id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa stateless_reset_token bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]"},
+		{IsServer, "c0000000ff04de1b0101c0000000ff04de1b0101", "Received a second min_ack_delay_us_draft10"},
+		{IsServer, "110c0000000100000001513034367128084f524947123456780a0115", "Invalid transport parameters [Server [chosen_version 00000001 other_versions 00000001,Q046] ack_delay_exponent 21 (Invalid) google_connection_options ORIG,12345678]"},
+		{IsServer, "110c00000001414243004a4a4a4a", "[Server [chosen_version 00000001 other_versions ABC ,JJJJ]]"},
+		{IsServer, "3e21fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe030101", "Invalid transport parameters [Server max_udp_payload_size 1 (Invalid) 0x3e=fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe...(length 33)]"},
+		{IsServer, "712800", "[Server google_connection_options ]"},
+		{IsServer, "0d00", "Failed to read preferred_address"},
+		{IsClient, "11080000000100000002", "Client chosen version not in other versions"},
+		{IsServer, "0e01010f001000", "Invalid transport parameters [Server active_connection_id_limit 1 (Invalid) initial_source_connection_id 0 retry_source_connection_id 0]"},
 	} {
-		p, err := ParseTransportParameters(unhex(t, tc.wire), tc.server)
+		p, err := ParseTransportParameters(tc.perspective, unhex(t, tc.wire))
 		var got string
 		if err != nil {
 			got = err.Error()
@@ -304,42 +311,42 @@ func TestTransportParameterDiagnostics(t *testing.T) {
 	}
 }
 
-func (p *transportParameters) integer(id uint64) *integerParameter {
+func (p *transportParameters) integer(id transportParameterID) *integerParameter {
 	switch id {
-	case tpMaxIdleTimeout:
+	case kMaxIdleTimeout:
 		return &p.maxIdleTimeoutMS
-	case tpMaxPacketSize:
+	case kMaxPacketSize:
 		return &p.maxUDPPayloadSize
-	case tpInitialMaxData:
+	case kInitialMaxData:
 		return &p.initialMaxData
-	case tpInitialMaxStreamDataBidiLocal:
+	case kInitialMaxStreamDataBidiLocal:
 		return &p.initialMaxStreamDataBidiLocal
-	case tpInitialMaxStreamDataBidiRemote:
+	case kInitialMaxStreamDataBidiRemote:
 		return &p.initialMaxStreamDataBidiRemote
-	case tpInitialMaxStreamDataUni:
+	case kInitialMaxStreamDataUni:
 		return &p.initialMaxStreamDataUni
-	case tpInitialMaxStreamsBidi:
+	case kInitialMaxStreamsBidi:
 		return &p.initialMaxStreamsBidi
-	case tpInitialMaxStreamsUni:
+	case kInitialMaxStreamsUni:
 		return &p.initialMaxStreamsUni
-	case tpAckDelayExponent:
+	case kAckDelayExponent:
 		return &p.ackDelayExponent
-	case tpMaxAckDelay:
+	case kMaxAckDelay:
 		return &p.maxAckDelay
-	case tpActiveConnectionIDLimit:
+	case kActiveConnectionIDLimit:
 		return &p.activeConnectionIDLimit
-	case tpMaxDatagramFrameSize:
+	case kMaxDatagramFrameSize:
 		return &p.maxDatagramFrameSize
-	case tpInitialRoundTripTime:
+	case kInitialRoundTripTime:
 		return &p.initialRoundTripTimeUS
 	}
 	return nil
 }
 
 func TestTransportParametersOptionalValues(t *testing.T) {
-	base := newTransportParameters(true)
+	base := newTransportParameters(IsServer)
 	base.preferredAddress = &preferredAddress{connectionID: "alternate"}
-	base.customParameters = map[uint64][]byte{0xff01: {1}, 0xff02: nil}
+	base.customParameters = parameterMap{0xff01: {1}, 0xff02: nil}
 	for _, change := range []func(*transportParameters){
 		func(p *transportParameters) { p.preferredAddress = nil },
 		func(p *transportParameters) { p.preferredAddress.ipv4Address[3]++ },
@@ -369,7 +376,7 @@ func TestTransportParametersOptionalValues(t *testing.T) {
 	if !base.Equal(other) || !other.Equal(base) {
 		t.Fatal("zero-length parameter values differ")
 	}
-	base.customParameters, other.customParameters = nil, map[uint64][]byte{}
+	base.customParameters, other.customParameters = nil, parameterMap{}
 	if !base.Equal(other) || !other.Equal(base) {
 		t.Fatal("empty custom parameter maps differ")
 	}

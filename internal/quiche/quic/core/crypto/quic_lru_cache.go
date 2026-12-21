@@ -6,8 +6,7 @@ package crypto
 
 import "container/list"
 
-// QuicLRUCache specialized for the client ticket cache. Its owner holds
-// the mutex through the last use of any element returned by lookup.
+// The ticket cache accesses QuicLRUCache on its network sequence.
 type quicLRUCache struct {
 	order   list.List
 	entries map[string]*list.Element

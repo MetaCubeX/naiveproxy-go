@@ -29,7 +29,9 @@ func (s *intervalSet) add(lo, hi uint64) {
 		return
 	}
 	a := *s
-	it := a.lowerBound(item.lo)
+	// intervals_.lower_bound compares starts. QuicIntervalSet::LowerBound
+	// also considers an interval containing the point.
+	it := sort.Search(len(a), func(i int) bool { return a[i].lo >= item.lo })
 	union := item
 	if it > 0 {
 		it--
@@ -92,10 +94,6 @@ func (s *intervalSet) trimLessThan(value uint64) bool {
 		break
 	}
 	return trimmed != 0
-}
-
-func (s intervalSet) lowerBound(value uint64) int {
-	return sort.Search(len(s), func(i int) bool { return s[i].lo >= value })
 }
 
 func (s intervalSet) upperBound(value uint64) int {

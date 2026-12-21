@@ -28,7 +28,7 @@ func truncatedErrorStringSize(errorString string) int {
 	return maxErrorStringLength
 }
 
-func generateErrorString(initialErrorString string, errorCode quicErrorCode) string {
+func generateErrorString(initialErrorString string, errorCode QuicErrorCode) string {
 	if errorCode == qIETFGQUICErrorMissing {
 		return initialErrorString
 	}
@@ -50,5 +50,5 @@ func maybeExtractQuicErrorCode(frame *ConnectionError) {
 		return
 	}
 	frame.Reason = phrase
-	frame.internal = quicErrorCode(extractedErrorCode)
+	frame.internal = QuicErrorCode(extractedErrorCode)
 }

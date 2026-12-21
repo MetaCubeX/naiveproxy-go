@@ -14,6 +14,22 @@ import (
 const maxCacheEntries = 256
 const verificationTTL = 1800 * time.Second
 
+// Verifier is Chromium's CachingCertVerifier. Its cache and the
+// underlying coalescing verifier live on the client's network sequence.
+type Verifier struct {
+	verifier coalescingCertVerifier
+	cache    certVerificationCache
+}
+
+type certVerificationCache = base.ExpiringCache[requestKey, cachedResult, cacheValidityPeriod]
+
+func newCachingCertVerifier(verifier coalescingCertVerifier) *Verifier {
+	return &Verifier{
+		verifier: verifier,
+		cache:    base.NewExpiringCache[requestKey, cachedResult](maxCacheEntries, cacheExpirationFunctor),
+	}
+}
+
 // Verify and Request.Cancel run on the client's network sequence. Only
 // ERR_IO_PENDING transfers the result slot and callback to a live request.
 // The optional clock is also sampled on the verification worker.
@@ -29,7 +45,7 @@ func (v *Verifier) Verify(runner *chromium.SingleThreadTaskRunner, params Reques
 	if now == nil {
 		now = chromium.TimeNow
 	}
-	if cachedEntry, ok := v.cache.get(params.key, now().Truncate(time.Microsecond)); ok {
+	if cachedEntry := v.cache.Get(params.key, newCacheValidityPeriod(now().Truncate(time.Microsecond))); cachedEntry != nil {
 		*result = cachedEntry.result.clone()
 		return nil, cachedEntry.err
 	}
@@ -39,7 +55,7 @@ func (v *Verifier) Verify(runner *chromium.SingleThreadTaskRunner, params Reques
 	cachingCallback := func(err error) {
 		v.onRequestFinished(key, startTime, callback, result, err)
 	}
-	request, err := v.verifyCoalesced(runner, params, result, cachingCallback, now)
+	request, err := v.verifier.verify(runner, params, result, cachingCallback, now)
 	if err != base.ERR_IO_PENDING {
 		v.addResultToCache(key, startTime, *result, err)
 	}
@@ -55,11 +71,16 @@ type cacheValidityPeriod struct {
 	verificationTime, expirationTime time.Time
 }
 
-func (p cacheValidityPeriod) valid(now time.Time) bool {
-	return !now.Before(p.verificationTime) && now.Before(p.expirationTime)
+func newCacheValidityPeriod(now time.Time) cacheValidityPeriod {
+	return cacheValidityPeriod{now, now}
 }
 
-func (v *Verifier) onRequestFinished(key [32]byte, startTime time.Time,
+func cacheExpirationFunctor(now, expiration cacheValidityPeriod) bool {
+	return !now.verificationTime.Before(expiration.verificationTime) &&
+		now.verificationTime.Before(expiration.expirationTime)
+}
+
+func (v *Verifier) onRequestFinished(key requestKey, startTime time.Time,
 	callback func(error), result *CertVerifyResult, err error) {
 	v.addResultToCache(key, startTime, *result, err)
 	// The callback can synchronously use the cached entry or cancel a
@@ -67,8 +88,8 @@ func (v *Verifier) onRequestFinished(key [32]byte, startTime time.Time,
 	callback(err)
 }
 
-func (v *Verifier) addResultToCache(key [32]byte, startTime time.Time, verifyResult CertVerifyResult, err error) {
+func (v *Verifier) addResultToCache(key requestKey, startTime time.Time, verifyResult CertVerifyResult, err error) {
 	// kCacheCertVerification is enabled. Neither config nor roots can change.
 	cached := cachedResult{err: err, result: verifyResult.clone()}
-	v.cache.put(key, cached, startTime, cacheValidityPeriod{startTime, startTime.Add(verificationTTL)})
+	v.cache.Put(key, cached, newCacheValidityPeriod(startTime), cacheValidityPeriod{startTime, startTime.Add(verificationTTL)})
 }

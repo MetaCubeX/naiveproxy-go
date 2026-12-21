@@ -28,9 +28,9 @@ type params struct {
 }
 
 var (
-	params44 = params{4, 4, SignatureBytes44, 39, 16, 17, 6, 88, 78, 80}
-	params65 = params{6, 5, SignatureBytes65, 49, 24, 19, 4, 32, 196, 55}
-	params87 = params{8, 7, SignatureBytes87, 60, 32, 19, 4, 32, 120, 75}
+	MLDSA44 = params{4, 4, SignatureBytes44, 39, 16, 17, 6, 88, 78, 80}
+	MLDSA65 = params{6, 5, SignatureBytes65, 49, 24, 19, 4, 32, 196, 55}
+	MLDSA87 = params{8, 7, SignatureBytes87, 60, 32, 19, 4, 32, 120, 75}
 )
 
 func reduceOnce(x uint32) uint32 {
@@ -89,37 +89,58 @@ func scalarMultMontgomery(out, lhs, rhs *scalar) {
 }
 
 func scalarNTT(s *scalar) {
-	for step, offset := 1, 128; step <= 128; step, offset = step*2, offset/2 {
+	iter := func(step, offset int) {
 		k := 0
 		for i := 0; i < step; i++ {
-			root := nttRootsMontgomery[step+i]
+			stepRoot := nttRootsMontgomery[step+i]
 			for j := k; j < k+offset; j++ {
 				even := s[j]
-				odd := reduceMontgomeryPartial(uint64(root) * uint64(s[j+offset]))
+				odd := reduceMontgomeryPartial(uint64(stepRoot) * uint64(s[j+offset]))
 				s[j] = even + odd
 				s[j+offset] = even + 2*prime - odd
 			}
 			k += 2 * offset
 		}
 	}
+
+	iter(1, 128)
+	iter(2, 64)
+	iter(4, 32)
+	iter(8, 16)
+	iter(16, 8)
+	iter(32, 4)
+	iter(64, 2)
+	iter(128, 1)
+
 	for i := range s {
 		s[i] = reduceFromU32(s[i])
 	}
 }
 
 func scalarInverseNTTMontgomery(s *scalar) {
-	for step, offset := 128, 1; step > 0; step, offset = step/2, offset*2 {
+	iter := func(step, offset int) {
 		k := 0
 		for i := 0; i < step; i++ {
-			root := prime - nttRootsMontgomery[step+(step-1-i)]
+			stepRoot := prime - nttRootsMontgomery[step+(step-1-i)]
 			for j := k; j < k+offset; j++ {
-				even, odd := s[j], s[j+offset]
+				even := s[j]
+				odd := s[j+offset]
 				s[j] = odd + even
-				s[j+offset] = reduceMontgomeryPartial(uint64(root) * uint64(128*prime+even-odd))
+				s[j+offset] = reduceMontgomeryPartial(uint64(stepRoot) * uint64(128*prime+even-odd))
 			}
 			k += 2 * offset
 		}
 	}
+
+	iter(128, 1)
+	iter(64, 2)
+	iter(32, 4)
+	iter(16, 8)
+	iter(8, 16)
+	iter(4, 32)
+	iter(2, 64)
+	iter(1, 128)
+
 	for i := range s {
 		s[i] = reduceMontgomery(uint64(s[i]) * inverseDegreeDoubleMontgomery)
 	}

@@ -90,7 +90,7 @@ func verifyMTC(cert *ParsedCertificate, mtcAnchor *MTCAnchor, delegate VerifyCer
 	}
 
 	var entryHashCtx digest.Context
-	if !entryHashCtx.Init(digest.SHA256) {
+	if !entryHashCtx.Init(digest.SHA256()) {
 		return false
 	}
 	domainSeparator := [...]byte{0}

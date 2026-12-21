@@ -6,7 +6,10 @@
 
 package ssl
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 func errPack(lib, reason uint32) uint32 {
 	return (lib&0xff)<<24 | reason&0xfff
@@ -38,25 +41,19 @@ func errStringLookup(lib, key uint32, values []uint32, data string) string {
 		return ""
 	}
 	searchKey := lib<<26 | key<<15
-	low, high := 0, len(values)
-	for low < high {
-		mid := low + (high-low)/2
-		switch errStringCmp(searchKey, values[mid]) {
-		case -1:
-			high = mid
-		case 1:
-			low = mid + 1
-		default:
-			s := data[values[mid]&0x7fff:]
-			return s[:strings.IndexByte(s, 0)]
-		}
+	i, found := sort.Find(len(values), func(i int) int {
+		return errStringCmp(searchKey, values[i])
+	})
+	if !found {
+		return ""
 	}
-	return ""
+	s := data[values[i]&0x7fff:]
+	return s[:strings.IndexByte(s, 0)]
 }
 
-// ERR_reason_symbol_name calls err_reason_error_string with symbol set.
+// errReasonErrorString implements err_reason_error_string with symbol set.
 // This client only links the library-specific reasons for SSL.
-func errReasonSymbolName(packed uint32) string {
+func errReasonErrorString(packed uint32) string {
 	lib := errGetLib(packed)
 	reason := errGetReason(packed)
 	if lib == ERR_LIB_SYS {
@@ -82,6 +79,10 @@ func errReasonSymbolName(packed uint32) string {
 		}
 	}
 	return errStringLookup(lib, uint32(reason), sslReasonValues[:], sslReasonStringData)
+}
+
+func errReasonSymbolName(packed uint32) string {
+	return errReasonErrorString(packed)
 }
 
 func (reason Reason) Error() string {

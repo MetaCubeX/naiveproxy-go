@@ -6,66 +6,68 @@ package socket
 
 import (
 	"context"
-	"io"
-	"net"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-// The backup timer and nested job observe the same network sequence.
-type ConnectState struct {
-	loadState                base.LoadState
-	hasEstablishedConnection bool
+// ConnectJobImpl supplies the virtual operations of a TCP, SSL or proxy job.
+type ConnectJobImpl interface {
+	ConnectInternal() error
+	GetLoadState() base.LoadState
+	HasEstablishedConnection() bool
 }
 
-func (s *ConnectState) set(state base.LoadState, established bool) {
-	if s != nil {
-		s.loadState = state
-		s.hasEstablishedConnection = established
-	}
-}
-
-func (s *ConnectState) snapshot() (base.LoadState, bool) {
-	return s.loadState, s.hasEstablishedConnection
-}
-
-func (s *ConnectState) EstablishingProxyTunnel() {
-	s.set(base.LoadStateEstablishingProxyTunnel, true)
-}
-
-// ConnectJob drives one ConnectInternal. Context follows the
-// current stage. Stopping its timer restores the caller's own deadline.
-type ConnectJob[S interface {
-	io.Closer
-	comparable
-}] struct {
+// ConnectJob drives one ConnectInternal. The stage timer restores the
+// parent context when it stops. Only a top-level job owns cancelJob.
+type ConnectJob struct {
+	ConnectJobImpl
+	priority        base.RequestPriority
 	timeoutDuration time.Duration
 	timer           chromium.OneShotTimer
 	Delegate        func(error)
-	socket          S
+	socket          StreamSocket
 
-	Runner  *chromium.SingleThreadTaskRunner
-	Context context.Context
-	parent  context.Context
-	cancel  context.CancelCauseFunc
+	Runner    *chromium.SingleThreadTaskRunner
+	Context   context.Context
+	parent    context.Context
+	cancel    context.CancelCauseFunc
+	cancelJob context.CancelFunc
 }
+
+// Close releases the nested job and any unclaimed socket. Like ~ConnectJob,
+// it also disarms the timer when the parent abandons a pending attempt.
+func (j *ConnectJob) Close() {
+	if owner, ok := j.ConnectJobImpl.(interface{ CloseInternal() }); ok {
+		owner.CloseInternal()
+	}
+	if j.Delegate != nil {
+		j.stopTimerAndLogConnectCompletion(base.ERR_ABORTED)
+		j.Delegate = nil
+	}
+	j.SetSocket(nil)
+	if j.cancelJob != nil {
+		j.cancelJob()
+		j.cancelJob = nil
+	}
+}
+
+func (j *ConnectJob) Socket() StreamSocket { return j.socket }
 
 // PassSocket moves the successful job's socket to its caller. A second
 // call returns nil, as does a job that failed before SetSocket.
-func (j *ConnectJob[S]) PassSocket() S {
+func (j *ConnectJob) PassSocket() StreamSocket {
 	socket := j.socket
-	var empty S
-	j.socket = empty
+	j.socket = nil
 	return socket
 }
 
-func (j *ConnectJob[S]) Connect(connectInternal func() error) error {
+func (j *ConnectJob) Connect() error {
 	if j.timeoutDuration != 0 {
 		j.startTimer(j.timeoutDuration)
 	}
-	rv := connectInternal()
+	rv := j.ConnectInternal()
 	if rv != base.ERR_IO_PENDING {
 		j.stopTimerAndLogConnectCompletion(rv)
 		j.Delegate = nil
@@ -74,7 +76,7 @@ func (j *ConnectJob[S]) Connect(connectInternal func() error) error {
 }
 
 // Clear the delegate before invoking it. The callback may destroy the job.
-func (j *ConnectJob[S]) NotifyDelegateOfCompletion(rv error) {
+func (j *ConnectJob) NotifyDelegateOfCompletion(rv error) {
 	delegate := j.Delegate
 	j.Delegate = nil
 	j.stopTimerAndLogConnectCompletion(rv)
@@ -82,20 +84,20 @@ func (j *ConnectJob[S]) NotifyDelegateOfCompletion(rv error) {
 }
 
 // The host resolver supplies a single address and no DNS aliases.
-func (j *ConnectJob[S]) SetSocket(socket S) {
+func (j *ConnectJob) SetSocket(socket StreamSocket) {
 	old := j.socket
 	j.socket = socket
-	var empty S
-	if old != empty {
-		if transport, ok := any(old).(net.Conn); ok {
-			base.CloseHost(j.Runner, transport, nil)
-		} else {
-			_ = old.Close()
-		}
+	if old != nil {
+		_ = old.Close()
 	}
 }
 
-func (j *ConnectJob[S]) ResetTimer(remainingTime time.Duration) {
+// Host name resolution and the priority of an HTTP CONNECT stream are fixed.
+func (j *ConnectJob) changePriority(priority base.RequestPriority) {
+	j.priority = priority
+}
+
+func (j *ConnectJob) ResetTimer(remainingTime time.Duration) {
 	j.timer.Stop()
 	j.cancelStage(nil)
 	if remainingTime != 0 {
@@ -103,19 +105,18 @@ func (j *ConnectJob[S]) ResetTimer(remainingTime time.Duration) {
 	}
 }
 
-func (j *ConnectJob[S]) TimerIsRunning() bool {
+func (j *ConnectJob) TimerIsRunning() bool {
 	return j.timer.IsRunning()
 }
 
 // The host owns logging. Completion disarms both the timer and the
 // cancellation signal seen by a pending host operation.
-func (j *ConnectJob[S]) stopTimerAndLogConnectCompletion(rv error) {
+func (j *ConnectJob) stopTimerAndLogConnectCompletion(rv error) {
 	j.timer.Stop()
 	j.cancelStage(rv)
 }
 
-func (j *ConnectJob[S]) onTimeout() {
-	var empty S
-	j.SetSocket(empty)
+func (j *ConnectJob) onTimeout() {
+	j.SetSocket(nil)
 	j.NotifyDelegateOfCompletion(base.ERR_TIMED_OUT)
 }

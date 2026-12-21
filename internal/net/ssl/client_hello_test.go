@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -65,17 +67,17 @@ func firstTCPFlight(t *testing.T, client *ClientContext, name string, http11, no
 
 func firstQUICFlight(t *testing.T, client *ClientContext, name string, noAES, permute bool, echList []byte) []byte {
 	t.Helper()
-	cfg := client.NewQUICCryptoConfig(map[string]struct{}{name: {}}).ForEndpoint(name, 443, echList)
+	cfg := client.testQUICConfig(map[string]struct{}{name: {}})
 	if cfg.TLS.NoAESHardware != noAES {
 		// The upstream test harness overrides the hardware choice before
 		// SSL_CTX_new, so rebuild both cipher lists on the alternate path.
-		cfg.TLS = createClientSSLCtx(noAES)
-		configureCertificateCompression(cfg.TLS)
+		cfg.TLS = core.CreateClientSSLCtx(noAES)
+		ConfigureCertificateCompression(cfg.TLS)
 	}
 	rec := new(quicRecording)
 	h := new(core.TLSClientHandshaker)
 	defer h.Close()
-	options, _, err := initQUICHandshake(h, cfg, []byte{4, 2, 0x40, 64}, rec)
+	options, _, err := initQUICHandshake(h, cfg, name, client.GetQUICSSLConfig(name, echList), []byte{4, 2, 0x40, 64}, rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +85,8 @@ func firstQUICFlight(t *testing.T, client *ClientContext, name string, noAES, pe
 		t.Fatal("QUICHE did not enable extension permutation")
 	}
 	options.PermuteExtensions = permute
-	if err := h.Start(context.Background()); err != nil {
+	h.AdvanceHandshake()
+	if err := h.Err(); err != nil {
 		t.Fatal(err)
 	}
 	return rec.flight[bssl.EncryptionInitial]
@@ -229,10 +232,10 @@ func TestNaiveClientHello(t *testing.T) {
 				switch {
 				case tc.quic:
 					flight = firstQUICFlight(t, client, "proxy.example", false, true, nil)
-				case defaultAESHardware():
+				case aead.HasAESHardware():
 					raw := new(helloSocket)
 					_, err := client.Connect(context.Background(), raw, "proxy.example", 443)
-					if err != io.ErrUnexpectedEOF {
+					if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, base.ERR_CONNECTION_CLOSED) {
 						t.Fatalf("server closed before ServerHello: %v", err)
 					}
 					flight = raw.output.Bytes()
@@ -352,11 +355,11 @@ func requiredHTTP11Digest(hasAES bool) string {
 }
 
 func TestHTTP11RequiredClientHello(t *testing.T) {
-	want := requiredHTTP11Digest(defaultAESHardware())
+	want := requiredHTTP11Digest(aead.HasAESHardware())
 	client := NewClientContext(NewNaiveConfigService(), nil)
 	raw := new(helloSocket)
 	_, err := client.ConnectWithHTTP11(context.Background(), raw, "proxy.example", 443, true)
-	if err != io.ErrUnexpectedEOF {
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, base.ERR_CONNECTION_CLOSED) {
 		t.Fatalf("server closed before ServerHello: %v", err)
 	}
 	hello := normalizedHello(t, raw.output.Bytes(), false, true, false)

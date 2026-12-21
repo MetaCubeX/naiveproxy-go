@@ -17,41 +17,6 @@ func scaleDelta(lhs time.Duration, rhs float64) time.Duration {
 	return microseconds(int64(math.Round(float64(lhs.Microseconds()) * rhs)))
 }
 
-func minDelta(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxDelta(a, b time.Duration) time.Duration {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func minBytes(a, b uint64) uint64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxBytes(a, b uint64) uint64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func earlier(a, b time.Time) time.Time {
 	if a.IsZero() || !b.IsZero() && b.Before(a) {
 		return b
@@ -66,8 +31,7 @@ func later(a, b time.Time) time.Time {
 	return a
 }
 
-// QuicAlarmMultiplexer::FireAlarms. The same deadline test applies to
-// the read and write deadlines exposed by the Go stream interface.
+// QuicAlarmMultiplexer::FireAlarms checks both initialization and expiry.
 func expired(deadline, timeNow time.Time) bool {
 	return !deadline.IsZero() && !timeNow.Before(deadline)
 }

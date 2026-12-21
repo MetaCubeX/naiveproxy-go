@@ -105,7 +105,7 @@ func (c *cubicBytes) congestionWindowAfterAck(ackedBytes, currentCongestionWindo
 	} else {
 		targetCongestionWindow = c.originPointCongestionWindow - deltaCongestionWindow
 	}
-	targetCongestionWindow = minBytes(targetCongestionWindow, currentCongestionWindow+c.ackedBytesCount/2)
+	targetCongestionWindow = min(targetCongestionWindow, currentCongestionWindow+c.ackedBytesCount/2)
 
 	// The C++ compound assignment rounds the entire sum to float before
 	// converting back to a byte count.

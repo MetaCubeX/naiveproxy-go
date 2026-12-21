@@ -94,7 +94,7 @@ func createSpdyHeadersFromHttpRequest(info *requestInfo, requestHeaders RequestH
 
 	it := newRequestHeadersIterator(requestHeaders)
 	for it.getNext() {
-		name := base.LowerASCII(it.name())
+		name := base.ToLowerASCII(it.name())
 		if name == "" || name[0] == ':' || name == "connection" ||
 			name == "proxy-connection" || name == "transfer-encoding" ||
 			name == "host" {

@@ -23,34 +23,39 @@ func obfuscateSNI(input []byte) []byte {
 	return output
 }
 
+// TransportParameterId and ParameterMap from transport_parameters.h.
+// Keep the k-prefixed wire IDs distinct from QuicConfig defaults.
+type transportParameterID uint64
+type parameterMap map[transportParameterID][]byte
+
 const (
-	tpOriginalDestinationConnectionID = 0
-	tpMaxIdleTimeout                  = 1
-	tpStatelessResetToken             = 2
-	tpMaxPacketSize                   = 3
-	tpInitialMaxData                  = 4
-	tpInitialMaxStreamDataBidiLocal   = 5
-	tpInitialMaxStreamDataBidiRemote  = 6
-	tpInitialMaxStreamDataUni         = 7
-	tpInitialMaxStreamsBidi           = 8
-	tpInitialMaxStreamsUni            = 9
-	tpAckDelayExponent                = 0xa
-	tpMaxAckDelay                     = 0xb
-	tpDisableActiveMigration          = 0xc
-	tpPreferredAddress                = 0xd
-	tpActiveConnectionIDLimit         = 0xe
-	tpInitialSourceConnectionID       = 0xf
-	tpRetrySourceConnectionID         = 0x10
-	tpMaxDatagramFrameSize            = 0x20
-	tpDiscard                         = 0x173e
-	tpSconeSupported                  = 0x219e
-	tpGoogleHandshakeMessage          = 0x26ab
-	tpDebuggingSNI                    = 0x219bbcd0
-	tpInitialRoundTripTime            = 0x3127
-	tpGoogleConnectionOptions         = 0x3128
-	tpMinAckDelayDraft10              = 0xff04de1b
-	tpVersionInformation              = 0x11
-	tpReliableStreamReset             = 0x17f7586d2cb571
+	kOriginalDestinationConnectionID transportParameterID = 0
+	kMaxIdleTimeout                  transportParameterID = 1
+	kStatelessResetToken             transportParameterID = 2
+	kMaxPacketSize                   transportParameterID = 3
+	kInitialMaxData                  transportParameterID = 4
+	kInitialMaxStreamDataBidiLocal   transportParameterID = 5
+	kInitialMaxStreamDataBidiRemote  transportParameterID = 6
+	kInitialMaxStreamDataUni         transportParameterID = 7
+	kInitialMaxStreamsBidi           transportParameterID = 8
+	kInitialMaxStreamsUni            transportParameterID = 9
+	kAckDelayExponent                transportParameterID = 0xa
+	kMaxAckDelay                     transportParameterID = 0xb
+	kDisableActiveMigration          transportParameterID = 0xc
+	kPreferredAddress                transportParameterID = 0xd
+	kActiveConnectionIDLimit         transportParameterID = 0xe
+	kInitialSourceConnectionID       transportParameterID = 0xf
+	kRetrySourceConnectionID         transportParameterID = 0x10
+	kMaxDatagramFrameSize            transportParameterID = 0x20
+	kDiscard                         transportParameterID = 0x173e
+	kSconeSupported                  transportParameterID = 0x219e
+	kGoogleHandshakeMessage          transportParameterID = 0x26ab
+	kDebuggingSNI                    transportParameterID = 0x219bbcd0
+	kInitialRoundTripTime            transportParameterID = 0x3127
+	kGoogleConnectionOptions         transportParameterID = 0x3128
+	kMinAckDelayDraft10              transportParameterID = 0xff04de1b
+	kVersionInformation              transportParameterID = 0x11
+	kReliableStreamReset             transportParameterID = 0x17f7586d2cb571
 )
 
 const (
@@ -65,68 +70,68 @@ const (
 	defaultActiveConnectionIDLimitTransportParam = 2
 )
 
-func transportParameterIDToString(paramID uint64) string {
+func transportParameterIDToString(paramID transportParameterID) string {
 	switch paramID {
-	case tpOriginalDestinationConnectionID:
+	case kOriginalDestinationConnectionID:
 		return "original_destination_connection_id"
-	case tpMaxIdleTimeout:
+	case kMaxIdleTimeout:
 		return "max_idle_timeout"
-	case tpStatelessResetToken:
+	case kStatelessResetToken:
 		return "stateless_reset_token"
-	case tpMaxPacketSize:
+	case kMaxPacketSize:
 		return "max_udp_payload_size"
-	case tpInitialMaxData:
+	case kInitialMaxData:
 		return "initial_max_data"
-	case tpInitialMaxStreamDataBidiLocal:
+	case kInitialMaxStreamDataBidiLocal:
 		return "initial_max_stream_data_bidi_local"
-	case tpInitialMaxStreamDataBidiRemote:
+	case kInitialMaxStreamDataBidiRemote:
 		return "initial_max_stream_data_bidi_remote"
-	case tpInitialMaxStreamDataUni:
+	case kInitialMaxStreamDataUni:
 		return "initial_max_stream_data_uni"
-	case tpInitialMaxStreamsBidi:
+	case kInitialMaxStreamsBidi:
 		return "initial_max_streams_bidi"
-	case tpInitialMaxStreamsUni:
+	case kInitialMaxStreamsUni:
 		return "initial_max_streams_uni"
-	case tpAckDelayExponent:
+	case kAckDelayExponent:
 		return "ack_delay_exponent"
-	case tpMaxAckDelay:
+	case kMaxAckDelay:
 		return "max_ack_delay"
-	case tpDisableActiveMigration:
+	case kDisableActiveMigration:
 		return "disable_active_migration"
-	case tpPreferredAddress:
+	case kPreferredAddress:
 		return "preferred_address"
-	case tpActiveConnectionIDLimit:
+	case kActiveConnectionIDLimit:
 		return "active_connection_id_limit"
-	case tpInitialSourceConnectionID:
+	case kInitialSourceConnectionID:
 		return "initial_source_connection_id"
-	case tpRetrySourceConnectionID:
+	case kRetrySourceConnectionID:
 		return "retry_source_connection_id"
-	case tpMaxDatagramFrameSize:
+	case kMaxDatagramFrameSize:
 		return "max_datagram_frame_size"
-	case tpDiscard:
+	case kDiscard:
 		return "discard"
-	case tpSconeSupported:
+	case kSconeSupported:
 		return "scone_supported"
-	case tpGoogleHandshakeMessage:
+	case kGoogleHandshakeMessage:
 		return "google_handshake_message"
-	case tpDebuggingSNI:
+	case kDebuggingSNI:
 		return "debugging_sni"
-	case tpInitialRoundTripTime:
+	case kInitialRoundTripTime:
 		return "initial_round_trip_time"
-	case tpGoogleConnectionOptions:
+	case kGoogleConnectionOptions:
 		return "google_connection_options"
-	case tpMinAckDelayDraft10:
+	case kMinAckDelayDraft10:
 		return "min_ack_delay_us"
-	case tpVersionInformation:
+	case kVersionInformation:
 		return "version_information"
-	case tpReliableStreamReset:
+	case kReliableStreamReset:
 		return "reliable_stream_reset"
 	}
 	return fmt.Sprintf("Unknown(%d)", paramID)
 }
 
-func writeIntegerTLV(writer *dataWriter, paramID, value uint64) bool {
-	if !writer.WriteVarInt62(paramID) {
+func writeIntegerTLV(writer *dataWriter, id transportParameterID, value uint64) bool {
+	if !writer.WriteVarInt62(uint64(id)) {
 		return false
 	}
 	valueLength := common.GetVarInt62Len(value)
@@ -139,7 +144,7 @@ func writeIntegerTLV(writer *dataWriter, paramID, value uint64) bool {
 	return true
 }
 
-func readIntegerValue(reader *dataReader, paramID uint64, value *uint64) error {
+func readIntegerValue(reader *dataReader, paramID transportParameterID, value *uint64) error {
 	if !reader.ReadVarInt62(value) {
 		return fmt.Errorf("Failed to parse value %s", transportParameterIDToString(paramID))
 	}
@@ -149,22 +154,22 @@ func readIntegerValue(reader *dataReader, paramID uint64, value *uint64) error {
 	return nil
 }
 
-func transportParameterIDIsKnown(paramID uint64) bool {
+func transportParameterIDIsKnown(paramID transportParameterID) bool {
 	switch paramID {
-	case tpOriginalDestinationConnectionID, tpMaxIdleTimeout, tpStatelessResetToken, tpMaxPacketSize,
-		tpInitialMaxData, tpInitialMaxStreamDataBidiLocal, tpInitialMaxStreamDataBidiRemote,
-		tpInitialMaxStreamDataUni, tpInitialMaxStreamsBidi, tpInitialMaxStreamsUni, tpAckDelayExponent,
-		tpMaxAckDelay, tpDisableActiveMigration, tpPreferredAddress, tpActiveConnectionIDLimit,
-		tpInitialSourceConnectionID, tpRetrySourceConnectionID, tpMaxDatagramFrameSize, tpDiscard,
-		tpSconeSupported, tpGoogleHandshakeMessage, tpDebuggingSNI, tpInitialRoundTripTime,
-		tpGoogleConnectionOptions, tpMinAckDelayDraft10, tpReliableStreamReset, tpVersionInformation:
+	case kOriginalDestinationConnectionID, kMaxIdleTimeout, kStatelessResetToken, kMaxPacketSize,
+		kInitialMaxData, kInitialMaxStreamDataBidiLocal, kInitialMaxStreamDataBidiRemote,
+		kInitialMaxStreamDataUni, kInitialMaxStreamsBidi, kInitialMaxStreamsUni, kAckDelayExponent,
+		kMaxAckDelay, kDisableActiveMigration, kPreferredAddress, kActiveConnectionIDLimit,
+		kInitialSourceConnectionID, kRetrySourceConnectionID, kMaxDatagramFrameSize, kDiscard,
+		kSconeSupported, kGoogleHandshakeMessage, kDebuggingSNI, kInitialRoundTripTime,
+		kGoogleConnectionOptions, kMinAckDelayDraft10, kReliableStreamReset, kVersionInformation:
 		return true
 	}
 	return false
 }
 
 type integerParameter struct {
-	paramID      uint64
+	paramID      transportParameterID
 	value        uint64
 	defaultValue uint64
 	minValue     uint64
@@ -172,7 +177,7 @@ type integerParameter struct {
 	hasBeenRead  bool
 }
 
-func newBoundedIntegerParameter(paramID, defaultValue, minValue, maxValue uint64) integerParameter {
+func newBoundedIntegerParameter(paramID transportParameterID, defaultValue, minValue, maxValue uint64) integerParameter {
 	return integerParameter{
 		paramID:      paramID,
 		value:        defaultValue,
@@ -182,7 +187,7 @@ func newBoundedIntegerParameter(paramID, defaultValue, minValue, maxValue uint64
 	}
 }
 
-func newIntegerParameter(paramID uint64) integerParameter {
+func newIntegerParameter(paramID transportParameterID) integerParameter {
 	return newBoundedIntegerParameter(paramID, 0, 0, maxVarInt)
 }
 
@@ -255,67 +260,79 @@ type transportParameters struct {
 	initialRoundTripTimeUS          integerParameter
 	googleHandshakeMessage          []byte
 	discardLength                   int32
-	server                          bool
+	perspective                     Perspective
 	disableActiveMigration          bool
 	reliableStreamReset             bool
 	debuggingSNI                    []byte
 	googleConnectionOptions         []uint32
-	customParameters                map[uint64][]byte
+	customParameters                parameterMap
 }
 
-func newTransportParameters(server bool) *transportParameters {
+func newTransportParameters(perspective Perspective) *transportParameters {
 	return &transportParameters{
-		server:                         server,
-		maxIdleTimeoutMS:               newIntegerParameter(tpMaxIdleTimeout),
-		maxUDPPayloadSize:              newBoundedIntegerParameter(tpMaxPacketSize, defaultMaxPacketSizeTransportParam, minMaxPacketSizeTransportParam, maxVarInt),
-		initialMaxData:                 newIntegerParameter(tpInitialMaxData),
-		initialMaxStreamDataBidiLocal:  newIntegerParameter(tpInitialMaxStreamDataBidiLocal),
-		initialMaxStreamDataBidiRemote: newIntegerParameter(tpInitialMaxStreamDataBidiRemote),
-		initialMaxStreamDataUni:        newIntegerParameter(tpInitialMaxStreamDataUni),
-		initialMaxStreamsBidi:          newIntegerParameter(tpInitialMaxStreamsBidi),
-		initialMaxStreamsUni:           newIntegerParameter(tpInitialMaxStreamsUni),
-		ackDelayExponent:               newBoundedIntegerParameter(tpAckDelayExponent, defaultAckDelayExponentTransportParam, 0, maxAckDelayExponentTransportParam),
-		maxAckDelay:                    newBoundedIntegerParameter(tpMaxAckDelay, defaultMaxAckDelayTransportParam, 0, maxMaxAckDelayTransportParam),
-		activeConnectionIDLimit:        newBoundedIntegerParameter(tpActiveConnectionIDLimit, defaultActiveConnectionIDLimitTransportParam, minActiveConnectionIDLimitTransportParam, maxVarInt),
-		maxDatagramFrameSize:           newIntegerParameter(tpMaxDatagramFrameSize),
-		initialRoundTripTimeUS:         newIntegerParameter(tpInitialRoundTripTime),
+		perspective:                    perspective,
+		maxIdleTimeoutMS:               newIntegerParameter(kMaxIdleTimeout),
+		maxUDPPayloadSize:              newBoundedIntegerParameter(kMaxPacketSize, defaultMaxPacketSizeTransportParam, minMaxPacketSizeTransportParam, maxVarInt),
+		initialMaxData:                 newIntegerParameter(kInitialMaxData),
+		initialMaxStreamDataBidiLocal:  newIntegerParameter(kInitialMaxStreamDataBidiLocal),
+		initialMaxStreamDataBidiRemote: newIntegerParameter(kInitialMaxStreamDataBidiRemote),
+		initialMaxStreamDataUni:        newIntegerParameter(kInitialMaxStreamDataUni),
+		initialMaxStreamsBidi:          newIntegerParameter(kInitialMaxStreamsBidi),
+		initialMaxStreamsUni:           newIntegerParameter(kInitialMaxStreamsUni),
+		ackDelayExponent:               newBoundedIntegerParameter(kAckDelayExponent, defaultAckDelayExponentTransportParam, 0, maxAckDelayExponentTransportParam),
+		maxAckDelay:                    newBoundedIntegerParameter(kMaxAckDelay, defaultMaxAckDelayTransportParam, 0, maxMaxAckDelayTransportParam),
+		activeConnectionIDLimit:        newBoundedIntegerParameter(kActiveConnectionIDLimit, defaultActiveConnectionIDLimitTransportParam, minActiveConnectionIDLimitTransportParam, maxVarInt),
+		maxDatagramFrameSize:           newIntegerParameter(kMaxDatagramFrameSize),
+		initialRoundTripTimeUS:         newIntegerParameter(kInitialRoundTripTime),
 		discardLength:                  -1,
 	}
-}
-
-func cloneOptional[T any](src *T) *T {
-	if src == nil {
-		return nil
-	}
-	v := *src
-	return &v
 }
 
 // Clone mirrors TransportParameters' copy constructor. The session cache
 // owns the parameters independently of both the connection and its caller.
 func (p *transportParameters) Clone() qcrypto.TransportParameters {
-	out := *p
-	if v := p.versionInformation; v != nil {
-		out.versionInformation = &versionInformation{chosenVersion: v.chosenVersion, otherVersions: append([]uint32(nil), v.otherVersions...)}
+	out := &transportParameters{
+		versionInformation:              cloneOptional(p.versionInformation),
+		originalDestinationConnectionID: cloneOptional(p.originalDestinationConnectionID),
+		maxIdleTimeoutMS:                p.maxIdleTimeoutMS,
+		statelessResetToken:             bytes.Clone(p.statelessResetToken),
+		maxUDPPayloadSize:               p.maxUDPPayloadSize,
+		initialMaxData:                  p.initialMaxData,
+		initialMaxStreamDataBidiLocal:   p.initialMaxStreamDataBidiLocal,
+		initialMaxStreamDataBidiRemote:  p.initialMaxStreamDataBidiRemote,
+		initialMaxStreamDataUni:         p.initialMaxStreamDataUni,
+		initialMaxStreamsBidi:           p.initialMaxStreamsBidi,
+		initialMaxStreamsUni:            p.initialMaxStreamsUni,
+		ackDelayExponent:                p.ackDelayExponent,
+		maxAckDelay:                     p.maxAckDelay,
+		minAckDelayUSDraft10:            cloneOptional(p.minAckDelayUSDraft10),
+		activeConnectionIDLimit:         p.activeConnectionIDLimit,
+		initialSourceConnectionID:       cloneOptional(p.initialSourceConnectionID),
+		retrySourceConnectionID:         cloneOptional(p.retrySourceConnectionID),
+		maxDatagramFrameSize:            p.maxDatagramFrameSize,
+		sconeSupported:                  p.sconeSupported,
+		initialRoundTripTimeUS:          p.initialRoundTripTimeUS,
+		googleHandshakeMessage:          bytes.Clone(p.googleHandshakeMessage),
+		discardLength:                   p.discardLength,
+		perspective:                     p.perspective,
+		disableActiveMigration:          p.disableActiveMigration,
+		reliableStreamReset:             p.reliableStreamReset,
+		debuggingSNI:                    bytes.Clone(p.debuggingSNI),
 	}
-	out.originalDestinationConnectionID = cloneOptional(p.originalDestinationConnectionID)
-	out.statelessResetToken = bytes.Clone(p.statelessResetToken)
-	out.minAckDelayUSDraft10 = cloneOptional(p.minAckDelayUSDraft10)
-	out.initialSourceConnectionID = cloneOptional(p.initialSourceConnectionID)
-	out.retrySourceConnectionID = cloneOptional(p.retrySourceConnectionID)
-	out.googleHandshakeMessage = bytes.Clone(p.googleHandshakeMessage)
-	out.debuggingSNI = bytes.Clone(p.debuggingSNI)
+	if v := out.versionInformation; v != nil {
+		v.otherVersions = append([]uint32(nil), v.otherVersions...)
+	}
 	if p.googleConnectionOptions != nil {
 		out.googleConnectionOptions = append([]uint32{}, p.googleConnectionOptions...)
 	}
 	if p.customParameters != nil {
-		out.customParameters = make(map[uint64][]byte, len(p.customParameters))
+		out.customParameters = make(parameterMap, len(p.customParameters))
 		for id, value := range p.customParameters {
 			out.customParameters[id] = bytes.Clone(value)
 		}
 	}
 	out.preferredAddress = cloneOptional(p.preferredAddress)
-	return &out
+	return out
 }
 
 // Equal compares decoded parameter values, including implicit defaults,
@@ -325,7 +342,7 @@ func (p *transportParameters) Equal(other qcrypto.TransportParameters) bool {
 	if !ok || rhs == nil {
 		return false
 	}
-	if !(p.server == rhs.server && p.versionInformation.equal(rhs.versionInformation) &&
+	if !(p.perspective == rhs.perspective && p.versionInformation.equal(rhs.versionInformation) &&
 		equalOptional(p.originalDestinationConnectionID, rhs.originalDestinationConnectionID) &&
 		p.maxIdleTimeoutMS.value == rhs.maxIdleTimeoutMS.value &&
 		bytes.Equal(p.statelessResetToken, rhs.statelessResetToken) &&
@@ -364,32 +381,20 @@ func (p *transportParameters) Equal(other qcrypto.TransportParameters) bool {
 	return true
 }
 
-func equalCustomParameters(a, b map[uint64][]byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for id, value := range a {
-		if other, ok := b[id]; !ok || !bytes.Equal(value, other) {
-			return false
-		}
-	}
-	return true
-}
-
 func (p *transportParameters) areValid() error {
-	if !p.server && len(p.statelessResetToken) != 0 {
+	if p.perspective == IsClient && len(p.statelessResetToken) != 0 {
 		return errors.New("Client cannot send stateless reset token")
 	}
-	if !p.server && p.originalDestinationConnectionID != nil {
+	if p.perspective == IsClient && p.originalDestinationConnectionID != nil {
 		return errors.New("Client cannot send original_destination_connection_id")
 	}
 	if n := len(p.statelessResetToken); n != 0 && n != statelessResetTokenLength {
 		return fmt.Errorf("Stateless reset token has bad length %d", n)
 	}
-	if !p.server && p.preferredAddress != nil {
+	if p.perspective == IsClient && p.preferredAddress != nil {
 		return errors.New("Client cannot send preferred address")
 	}
-	if !p.server && p.retrySourceConnectionID != nil {
+	if p.perspective == IsClient && p.retrySourceConnectionID != nil {
 		return errors.New("Client cannot send retry_source_connection_id")
 	}
 	for id := range p.customParameters {
@@ -397,13 +402,13 @@ func (p *transportParameters) areValid() error {
 			return fmt.Errorf("Using custom_parameters with known ID %s is not allowed", transportParameterIDToString(id))
 		}
 	}
-	if p.server && p.googleHandshakeMessage != nil {
+	if p.perspective == IsServer && p.googleHandshakeMessage != nil {
 		return errors.New("Server cannot send google_handshake_message")
 	}
-	if p.server && p.debuggingSNI != nil {
+	if p.perspective == IsServer && p.debuggingSNI != nil {
 		return errors.New("Server cannot send debugging_sni")
 	}
-	if p.server && p.initialRoundTripTimeUS.value > 0 {
+	if p.perspective == IsServer && p.initialRoundTripTimeUS.value > 0 {
 		return errors.New("Server cannot send initial round trip time")
 	}
 	if p.minAckDelayUSDraft10 != nil && *p.minAckDelayUSDraft10 > p.maxAckDelay.value*numMicrosPerMilli {
@@ -415,7 +420,7 @@ func (p *transportParameters) areValid() error {
 		if chosenVersion == 0 {
 			return errors.New("Invalid chosen version")
 		}
-		if !p.server {
+		if p.perspective == IsClient {
 			found := false
 			for _, other := range otherVersions {
 				if other == chosenVersion {
@@ -439,34 +444,34 @@ func (p *transportParameters) areValid() error {
 	return nil
 }
 
-var knownParameterIDs = [...]uint64{
-	tpOriginalDestinationConnectionID,
-	tpMaxIdleTimeout,
-	tpStatelessResetToken,
-	tpMaxPacketSize,
-	tpInitialMaxData,
-	tpInitialMaxStreamDataBidiLocal,
-	tpInitialMaxStreamDataBidiRemote,
-	tpInitialMaxStreamDataUni,
-	tpInitialMaxStreamsBidi,
-	tpInitialMaxStreamsUni,
-	tpAckDelayExponent,
-	tpMaxAckDelay,
-	tpMinAckDelayDraft10,
-	tpActiveConnectionIDLimit,
-	tpMaxDatagramFrameSize,
-	tpReliableStreamReset,
-	tpDiscard,
-	tpSconeSupported,
-	tpGoogleHandshakeMessage,
-	tpDebuggingSNI,
-	tpInitialRoundTripTime,
-	tpDisableActiveMigration,
-	tpPreferredAddress,
-	tpInitialSourceConnectionID,
-	tpRetrySourceConnectionID,
-	tpGoogleConnectionOptions,
-	tpVersionInformation,
+var knownParameterIDs = [...]transportParameterID{
+	kOriginalDestinationConnectionID,
+	kMaxIdleTimeout,
+	kStatelessResetToken,
+	kMaxPacketSize,
+	kInitialMaxData,
+	kInitialMaxStreamDataBidiLocal,
+	kInitialMaxStreamDataBidiRemote,
+	kInitialMaxStreamDataUni,
+	kInitialMaxStreamsBidi,
+	kInitialMaxStreamsUni,
+	kAckDelayExponent,
+	kMaxAckDelay,
+	kMinAckDelayDraft10,
+	kActiveConnectionIDLimit,
+	kMaxDatagramFrameSize,
+	kReliableStreamReset,
+	kDiscard,
+	kSconeSupported,
+	kGoogleHandshakeMessage,
+	kDebuggingSNI,
+	kInitialRoundTripTime,
+	kDisableActiveMigration,
+	kPreferredAddress,
+	kInitialSourceConnectionID,
+	kRetrySourceConnectionID,
+	kGoogleConnectionOptions,
+	kVersionInformation,
 }
 
 func serializeTransportParameters(in *transportParameters, random *quicheRandom) ([]byte, error) {
@@ -474,7 +479,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		return nil, err
 	}
 
-	customParameters := make(map[uint64][]byte, len(in.customParameters)+1)
+	customParameters := make(parameterMap, len(in.customParameters)+1)
 	for id, value := range in.customParameters {
 		if id%31 == 27 {
 			return nil, errors.New("quic: custom_parameters cannot contain a GREASE ID")
@@ -521,7 +526,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			typeAndValueLength + // google_connection_options
 			typeAndValueLength // version_information
 	)
-	parameterIDs := make([]uint64, len(knownParameterIDs), len(knownParameterIDs)+len(customParameters)+1)
+	parameterIDs := make([]transportParameterID, len(knownParameterIDs), len(knownParameterIDs)+len(customParameters)+1)
 	copy(parameterIDs, knownParameterIDs[:])
 
 	maxTransportParamLength := knownTransportParamLength
@@ -546,7 +551,8 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		return nil, err
 	}
 	greaseID64 %= (1 << 62) - 31
-	greaseID := (greaseID64/31)*31 + 27
+	greaseID64 = (greaseID64/31)*31 + 27
+	greaseID := transportParameterID(greaseID64)
 	greaseLength, err := random.randUint64()
 	if err != nil {
 		return nil, err
@@ -579,125 +585,125 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			return fmt.Errorf("quic: failed to write %s", transportParameterIDToString(parameterID))
 		}
 		switch parameterID {
-		case tpOriginalDestinationConnectionID:
+		case kOriginalDestinationConnectionID:
 			if in.originalDestinationConnectionID != nil {
 				originalDestinationConnectionID := *in.originalDestinationConnectionID
-				if !writer.WriteVarInt62(tpOriginalDestinationConnectionID) ||
+				if !writer.WriteVarInt62(uint64(kOriginalDestinationConnectionID)) ||
 					!writer.WriteStringPieceVarInt62([]byte(originalDestinationConnectionID)) {
 					return nil, writeError()
 				}
 			}
-		case tpMaxIdleTimeout:
+		case kMaxIdleTimeout:
 			if !in.maxIdleTimeoutMS.write(&writer) {
 				return nil, writeError()
 			}
-		case tpStatelessResetToken:
+		case kStatelessResetToken:
 			if len(in.statelessResetToken) != 0 {
-				if !writer.WriteVarInt62(tpStatelessResetToken) ||
+				if !writer.WriteVarInt62(uint64(kStatelessResetToken)) ||
 					!writer.WriteStringPieceVarInt62(in.statelessResetToken) {
 					return nil, writeError()
 				}
 			}
-		case tpMaxPacketSize:
+		case kMaxPacketSize:
 			if !in.maxUDPPayloadSize.write(&writer) {
 				return nil, writeError()
 			}
-		case tpInitialMaxData:
+		case kInitialMaxData:
 			if !in.initialMaxData.write(&writer) {
 				return nil, writeError()
 			}
-		case tpInitialMaxStreamDataBidiLocal:
+		case kInitialMaxStreamDataBidiLocal:
 			if !in.initialMaxStreamDataBidiLocal.write(&writer) {
 				return nil, writeError()
 			}
-		case tpInitialMaxStreamDataBidiRemote:
+		case kInitialMaxStreamDataBidiRemote:
 			if !in.initialMaxStreamDataBidiRemote.write(&writer) {
 				return nil, writeError()
 			}
-		case tpInitialMaxStreamDataUni:
+		case kInitialMaxStreamDataUni:
 			if !in.initialMaxStreamDataUni.write(&writer) {
 				return nil, writeError()
 			}
-		case tpInitialMaxStreamsBidi:
+		case kInitialMaxStreamsBidi:
 			if !in.initialMaxStreamsBidi.write(&writer) {
 				return nil, writeError()
 			}
-		case tpInitialMaxStreamsUni:
+		case kInitialMaxStreamsUni:
 			if !in.initialMaxStreamsUni.write(&writer) {
 				return nil, writeError()
 			}
-		case tpAckDelayExponent:
+		case kAckDelayExponent:
 			if !in.ackDelayExponent.write(&writer) {
 				return nil, writeError()
 			}
-		case tpMaxAckDelay:
+		case kMaxAckDelay:
 			if !in.maxAckDelay.write(&writer) {
 				return nil, writeError()
 			}
-		case tpMinAckDelayDraft10:
+		case kMinAckDelayDraft10:
 			if in.minAckDelayUSDraft10 == nil {
 				break
 			}
 			if !writeIntegerTLV(&writer, parameterID, *in.minAckDelayUSDraft10) {
 				return nil, writeError()
 			}
-		case tpActiveConnectionIDLimit:
+		case kActiveConnectionIDLimit:
 			if !in.activeConnectionIDLimit.write(&writer) {
 				return nil, writeError()
 			}
-		case tpMaxDatagramFrameSize:
+		case kMaxDatagramFrameSize:
 			if !in.maxDatagramFrameSize.write(&writer) {
 				return nil, writeError()
 			}
-		case tpDiscard:
+		case kDiscard:
 			if in.discardLength >= 0 {
 				discardData := make([]byte, in.discardLength)
-				if !writer.WriteVarInt62(tpDiscard) ||
+				if !writer.WriteVarInt62(uint64(kDiscard)) ||
 					!writer.WriteStringPieceVarInt62(discardData) {
 					return nil, writeError()
 				}
 			}
-		case tpGoogleHandshakeMessage:
+		case kGoogleHandshakeMessage:
 			if in.googleHandshakeMessage != nil {
-				if !writer.WriteVarInt62(tpGoogleHandshakeMessage) ||
+				if !writer.WriteVarInt62(uint64(kGoogleHandshakeMessage)) ||
 					!writer.WriteStringPieceVarInt62(in.googleHandshakeMessage) {
 					return nil, writeError()
 				}
 			}
-		case tpDebuggingSNI:
+		case kDebuggingSNI:
 			if in.debuggingSNI != nil {
 				obfuscatedSNI := obfuscateSNI(in.debuggingSNI)
-				if !writer.WriteVarInt62(tpDebuggingSNI) ||
+				if !writer.WriteVarInt62(uint64(kDebuggingSNI)) ||
 					!writer.WriteStringPieceVarInt62(obfuscatedSNI) {
 					return nil, writeError()
 				}
 			}
-		case tpInitialRoundTripTime:
+		case kInitialRoundTripTime:
 			if !in.initialRoundTripTimeUS.write(&writer) {
 				return nil, writeError()
 			}
-		case tpDisableActiveMigration:
+		case kDisableActiveMigration:
 			if in.disableActiveMigration {
-				if !writer.WriteVarInt62(tpDisableActiveMigration) ||
+				if !writer.WriteVarInt62(uint64(kDisableActiveMigration)) ||
 					!writer.WriteVarInt62(0) {
 					return nil, writeError()
 				}
 			}
-		case tpReliableStreamReset:
+		case kReliableStreamReset:
 			if in.reliableStreamReset {
-				if !writer.WriteVarInt62(tpReliableStreamReset) ||
+				if !writer.WriteVarInt62(uint64(kReliableStreamReset)) ||
 					!writer.WriteVarInt62(0) {
 					return nil, writeError()
 				}
 			}
-		case tpSconeSupported:
+		case kSconeSupported:
 			if in.sconeSupported {
-				if !writer.WriteVarInt62(tpSconeSupported) ||
+				if !writer.WriteVarInt62(uint64(kSconeSupported)) ||
 					!writer.WriteVarInt62(0) {
 					return nil, writeError()
 				}
 			}
-		case tpPreferredAddress:
+		case kPreferredAddress:
 			if in.preferredAddress != nil {
 				v4AddressBytes := in.preferredAddress.ipv4Address[:]
 				v6AddressBytes := in.preferredAddress.ipv6Address[:]
@@ -706,7 +712,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 					1 + // connection ID length
 					len(in.preferredAddress.connectionID) +
 					len(in.preferredAddress.statelessResetToken))
-				if !writer.WriteVarInt62(tpPreferredAddress) ||
+				if !writer.WriteVarInt62(uint64(kPreferredAddress)) ||
 					!writer.WriteVarInt62(preferredAddressLength) ||
 					!writer.WriteBytes(v4AddressBytes) ||
 					!writer.WriteUInt16(in.preferredAddress.ipv4Port) ||
@@ -717,26 +723,26 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 					return nil, writeError()
 				}
 			}
-		case tpInitialSourceConnectionID:
+		case kInitialSourceConnectionID:
 			if in.initialSourceConnectionID != nil {
 				initialSourceConnectionID := *in.initialSourceConnectionID
-				if !writer.WriteVarInt62(tpInitialSourceConnectionID) ||
+				if !writer.WriteVarInt62(uint64(kInitialSourceConnectionID)) ||
 					!writer.WriteStringPieceVarInt62([]byte(initialSourceConnectionID)) {
 					return nil, writeError()
 				}
 			}
-		case tpRetrySourceConnectionID:
+		case kRetrySourceConnectionID:
 			if in.retrySourceConnectionID != nil {
 				retrySourceConnectionID := *in.retrySourceConnectionID
-				if !writer.WriteVarInt62(tpRetrySourceConnectionID) ||
+				if !writer.WriteVarInt62(uint64(kRetrySourceConnectionID)) ||
 					!writer.WriteStringPieceVarInt62([]byte(retrySourceConnectionID)) {
 					return nil, writeError()
 				}
 			}
-		case tpGoogleConnectionOptions:
+		case kGoogleConnectionOptions:
 			if in.googleConnectionOptions != nil {
 				connectionOptionsLength := uint64(len(in.googleConnectionOptions)) * 4
-				if !writer.WriteVarInt62(tpGoogleConnectionOptions) ||
+				if !writer.WriteVarInt62(uint64(kGoogleConnectionOptions)) ||
 					!writer.WriteVarInt62(connectionOptionsLength) {
 					return nil, writeError()
 				}
@@ -746,7 +752,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 					}
 				}
 			}
-		case tpVersionInformation:
+		case kVersionInformation:
 			if in.versionInformation == nil {
 				break
 			}
@@ -761,7 +767,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			copy(otherVersions[greaseIndex+1:], otherVersions[greaseIndex:])
 			otherVersions[greaseIndex] = versionLabel
 			versionInformationLength := 4 + 4*uint64(len(otherVersions))
-			if !writer.WriteVarInt62(tpVersionInformation) ||
+			if !writer.WriteVarInt62(uint64(kVersionInformation)) ||
 				!writer.WriteVarInt62(versionInformationLength) ||
 				!writer.WriteUInt32(in.versionInformation.chosenVersion) {
 				return nil, writeError()
@@ -776,7 +782,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			if !ok {
 				return nil, fmt.Errorf("quic: unknown parameter %d", parameterID)
 			}
-			if !writer.WriteVarInt62(parameterID) || !writer.WriteStringPieceVarInt62(value) {
+			if !writer.WriteVarInt62(uint64(parameterID)) || !writer.WriteStringPieceVarInt62(value) {
 				return nil, writeError()
 			}
 		}
@@ -785,14 +791,15 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 }
 
 // ParseTransportParameters decodes a wire image sent by the specified peer.
-func ParseTransportParameters(in []byte, server bool) (*transportParameters, error) {
-	out := newTransportParameters(server)
+func ParseTransportParameters(perspective Perspective, in []byte) (*transportParameters, error) {
+	out := newTransportParameters(perspective)
 	reader := newReader(in)
 	for !reader.IsDoneReading() {
-		var paramID uint64
-		if !reader.ReadVarInt62(&paramID) {
+		var paramID64 uint64
+		if !reader.ReadVarInt62(&paramID64) {
 			return nil, errors.New("Failed to parse transport parameter ID")
 		}
+		paramID := transportParameterID(paramID64)
 		var value []byte
 		if !reader.ReadStringPieceVarInt62(&value) {
 			return nil, fmt.Errorf("Failed to read length and value of transport parameter %s", transportParameterIDToString(paramID))
@@ -800,7 +807,7 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 		valueReader := newReader(value)
 		var parseErr error
 		switch paramID {
-		case tpOriginalDestinationConnectionID:
+		case kOriginalDestinationConnectionID:
 			if out.originalDestinationConnectionID != nil {
 				return nil, errors.New("Received a second original_destination_connection_id")
 			}
@@ -813,9 +820,9 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				return nil, errors.New("Failed to read original_destination_connection_id")
 			}
 			out.originalDestinationConnectionID = &originalDestinationConnectionID
-		case tpMaxIdleTimeout:
+		case kMaxIdleTimeout:
 			parseErr = out.maxIdleTimeoutMS.read(&valueReader)
-		case tpStatelessResetToken:
+		case kStatelessResetToken:
 			if len(out.statelessResetToken) != 0 {
 				return nil, errors.New("Received a second stateless_reset_token")
 			}
@@ -824,30 +831,30 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				return nil, fmt.Errorf("Received stateless_reset_token of invalid length %d", len(statelessResetToken))
 			}
 			out.statelessResetToken = bytes.Clone(statelessResetToken)
-		case tpMaxPacketSize:
+		case kMaxPacketSize:
 			parseErr = out.maxUDPPayloadSize.read(&valueReader)
-		case tpInitialMaxData:
+		case kInitialMaxData:
 			parseErr = out.initialMaxData.read(&valueReader)
-		case tpInitialMaxStreamDataBidiLocal:
+		case kInitialMaxStreamDataBidiLocal:
 			parseErr = out.initialMaxStreamDataBidiLocal.read(&valueReader)
-		case tpInitialMaxStreamDataBidiRemote:
+		case kInitialMaxStreamDataBidiRemote:
 			parseErr = out.initialMaxStreamDataBidiRemote.read(&valueReader)
-		case tpInitialMaxStreamDataUni:
+		case kInitialMaxStreamDataUni:
 			parseErr = out.initialMaxStreamDataUni.read(&valueReader)
-		case tpInitialMaxStreamsBidi:
+		case kInitialMaxStreamsBidi:
 			parseErr = out.initialMaxStreamsBidi.read(&valueReader)
-		case tpInitialMaxStreamsUni:
+		case kInitialMaxStreamsUni:
 			parseErr = out.initialMaxStreamsUni.read(&valueReader)
-		case tpAckDelayExponent:
+		case kAckDelayExponent:
 			parseErr = out.ackDelayExponent.read(&valueReader)
-		case tpMaxAckDelay:
+		case kMaxAckDelay:
 			parseErr = out.maxAckDelay.read(&valueReader)
-		case tpDisableActiveMigration:
+		case kDisableActiveMigration:
 			if out.disableActiveMigration {
 				return nil, errors.New("Received a second disable_active_migration")
 			}
 			out.disableActiveMigration = true
-		case tpPreferredAddress:
+		case kPreferredAddress:
 			var preferredAddress preferredAddress
 			if !valueReader.ReadBytes(preferredAddress.ipv4Address[:]) ||
 				!valueReader.ReadUInt16(&preferredAddress.ipv4Port) ||
@@ -861,9 +868,9 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				return nil, errors.New("Received invalid preferred_address connection ID " + preferredAddress.String())
 			}
 			out.preferredAddress = &preferredAddress
-		case tpActiveConnectionIDLimit:
+		case kActiveConnectionIDLimit:
 			parseErr = out.activeConnectionIDLimit.read(&valueReader)
-		case tpInitialSourceConnectionID:
+		case kInitialSourceConnectionID:
 			if out.initialSourceConnectionID != nil {
 				return nil, errors.New("Received a second initial_source_connection_id")
 			}
@@ -876,7 +883,7 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				return nil, errors.New("Failed to read initial_source_connection_id")
 			}
 			out.initialSourceConnectionID = &initialSourceConnectionID
-		case tpRetrySourceConnectionID:
+		case kRetrySourceConnectionID:
 			if out.retrySourceConnectionID != nil {
 				return nil, errors.New("Received a second retry_source_connection_id")
 			}
@@ -889,33 +896,33 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				return nil, errors.New("Failed to read retry_source_connection_id")
 			}
 			out.retrySourceConnectionID = &retrySourceConnectionID
-		case tpMaxDatagramFrameSize:
+		case kMaxDatagramFrameSize:
 			parseErr = out.maxDatagramFrameSize.read(&valueReader)
-		case tpDiscard:
+		case kDiscard:
 			out.discardLength = int32(len(valueReader.ReadRemainingPayload()))
-		case tpGoogleHandshakeMessage:
+		case kGoogleHandshakeMessage:
 			if out.googleHandshakeMessage != nil {
 				return nil, errors.New("Received a second google_handshake_message")
 			}
 			out.googleHandshakeMessage = bytes.Clone(valueReader.ReadRemainingPayload())
-		case tpDebuggingSNI:
+		case kDebuggingSNI:
 			if out.debuggingSNI != nil {
 				return nil, errors.New("Received a second debugging_sni")
 			}
 			out.debuggingSNI = obfuscateSNI(valueReader.ReadRemainingPayload())
-		case tpInitialRoundTripTime:
+		case kInitialRoundTripTime:
 			parseErr = out.initialRoundTripTimeUS.read(&valueReader)
-		case tpReliableStreamReset:
+		case kReliableStreamReset:
 			if out.reliableStreamReset {
 				return nil, errors.New("Received a second reliable_stream_reset")
 			}
 			out.reliableStreamReset = true
-		case tpSconeSupported:
+		case kSconeSupported:
 			if out.sconeSupported {
 				return nil, errors.New("Received a second scone_supported")
 			}
 			out.sconeSupported = true
-		case tpGoogleConnectionOptions:
+		case kGoogleConnectionOptions:
 			if out.googleConnectionOptions != nil {
 				return nil, errors.New("Received a second google_connection_options")
 			}
@@ -927,7 +934,7 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				}
 				out.googleConnectionOptions = append(out.googleConnectionOptions, connectionOption)
 			}
-		case tpVersionInformation:
+		case kVersionInformation:
 			if out.versionInformation != nil {
 				return nil, errors.New("Received a second version_information")
 			}
@@ -942,12 +949,12 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				}
 				out.versionInformation.otherVersions = append(out.versionInformation.otherVersions, otherVersion)
 			}
-		case tpMinAckDelayDraft10:
+		case kMinAckDelayDraft10:
 			if out.minAckDelayUSDraft10 != nil {
 				return nil, errors.New("Received a second min_ack_delay_us_draft10")
 			}
 			var delayValue uint64
-			parseErr = readIntegerValue(&valueReader, tpMinAckDelayDraft10, &delayValue)
+			parseErr = readIntegerValue(&valueReader, kMinAckDelayDraft10, &delayValue)
 			if parseErr != nil {
 				return nil, parseErr
 			}
@@ -957,7 +964,7 @@ func ParseTransportParameters(in []byte, server bool) (*transportParameters, err
 				return nil, fmt.Errorf("Received a second unknown parameter%s", transportParameterIDToString(paramID))
 			}
 			if out.customParameters == nil {
-				out.customParameters = make(map[uint64][]byte)
+				out.customParameters = make(parameterMap)
 			}
 			out.customParameters[paramID] = bytes.Clone(valueReader.ReadRemainingPayload())
 		}
@@ -991,6 +998,17 @@ func degreaseTransportParameters(parameters *transportParameters) {
 	}
 }
 
+// Go pointers, slices and maps model the value semantics of std::optional,
+// std::vector and the custom parameter map. A present, empty optional
+// must remain distinguishable from an absent parameter.
+func cloneOptional[T any](src *T) *T {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	return &v
+}
+
 func equalOptional[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }
 
 func equalList[T comparable](a, b []T) bool {
@@ -1007,4 +1025,16 @@ func equalList[T comparable](a, b []T) bool {
 
 func equalOptionalList[T comparable](a, b []T) bool {
 	return (a == nil) == (b == nil) && equalList(a, b)
+}
+
+func equalCustomParameters(a, b parameterMap) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, value := range a {
+		if other, ok := b[id]; !ok || !bytes.Equal(value, other) {
+			return false
+		}
+	}
+	return true
 }

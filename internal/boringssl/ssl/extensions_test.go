@@ -15,6 +15,7 @@ import (
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hpke"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 )
 
@@ -133,7 +134,7 @@ func TestServerHelloExtensions(t *testing.T) {
 		t.Fatal("lost TLS 1.2 settings")
 	}
 	h = extHandshake(TLS12)
-	h.ssl.LegacyServerConnect = false
+	h.ssl.ClearOptions(SSL_OP_LEGACY_SERVER_CONNECT)
 	expectAlert(t, h.parseServerHelloExtensions(cbsForTest(nil)), SSL_AD_HANDSHAKE_FAILURE)
 }
 
@@ -206,10 +207,12 @@ func TestECHCipherSuiteSelection(t *testing.T) {
 		{suites[:8], true, 0},
 		{suites[:15], false, 0},
 	} {
-		aead := uint16(0xffff)
-		ok := selectECHCipherSuite(&aead, tc.list, tc.noAES)
-		if ok != (tc.want != 0) || ok && aead != tc.want || !ok && aead != 0xffff {
-			t.Fatalf("suites=%x noAES=%v: ok=%v aead=%d", tc.list, tc.noAES, ok, aead)
+		var kdf *hpke.KDF
+		var aead *hpke.AEAD
+		ok := selectECHCipherSuite(&kdf, &aead, tc.list, tc.noAES)
+		if ok != (tc.want != 0) || ok && (kdf != hpke.HKDFSHA256() || aead == nil || aead.ID() != tc.want) ||
+			!ok && (kdf != nil || aead != nil) {
+			t.Fatalf("suites=%x noAES=%v: ok=%v kdf=%v aead=%v", tc.list, tc.noAES, ok, kdf, aead)
 		}
 	}
 }
@@ -398,7 +401,8 @@ func TestVerifyPeerAndReverify(t *testing.T) {
 	}
 	rejected := errors.New("certificate expired")
 	calls := 0
-	h.config.VerifyPeer = func(ctx context.Context, chain [][]byte, ocsp, sct []byte) error {
+	h.config.CustomVerifyCallback = func(ctx context.Context, conn *Conn, _ *byte) error {
+		chain, ocsp, sct := conn.Get0PeerCertificates(), conn.Get0OCSPResponse(), conn.Get0SignedCertTimestampList()
 		calls++
 		if ctx != h.ctx || len(chain) != 1 || chain[0][0] != 42 || ocsp[0] != 11 || sct[0] != 12 {
 			t.Fatal("wrong verification inputs")
@@ -445,7 +449,7 @@ func TestApplicationProtocolRegistrations(t *testing.T) {
 	}
 	config := &Config{UseNewALPSCodepoint: true}
 	protos := []byte("\x02h2\x08http/1.1")
-	if config.SetALPNProtos(protos) != 0 || config.SetALPNProtos([]byte{1}) == 0 {
+	if config.SetALPNProtos(protos) != nil || config.SetALPNProtos([]byte{1}) != SSL_R_INVALID_ALPN_PROTOCOL_LIST {
 		t.Fatal("ALPN registration result")
 	}
 	protos[0] = 0
@@ -479,13 +483,13 @@ func TestApplicationProtocolRegistrations(t *testing.T) {
 func TestTranscriptRetryAndPSK(t *testing.T) {
 	var tr transcript
 	tr.init()
-	if tr.digest() != digest.Undef || tr.initHash(&cipherSuite{}) {
+	if tr.digest() != nil || tr.initHash(&Cipher{}) {
 		t.Fatal("uninitialized handshake digest")
 	}
 	first := handshakeMessage(mtClientHello, bytes.Repeat([]byte{1}, 249))
 	session := testPSK()
 	hash256 := sha256.Sum256(first)
-	if !tr.update(first) || !tr.initHash(session.suite) || !bytes.Equal(tr.getHash(), hash256[:]) {
+	if !tr.update(first) || !tr.initHash(session.cipher) || !bytes.Equal(tr.getHash(), hash256[:]) {
 		t.Fatal("ClientHello digest for early data")
 	}
 
@@ -496,7 +500,7 @@ func TestTranscriptRetryAndPSK(t *testing.T) {
 	}
 	var ctx digest.Context
 	var out [digest.MaxMDSize]byte
-	if !tr.copyToHashContext(&ctx, digest.SHA256) || !ctx.FinalEx(out[:], nil) ||
+	if !tr.copyToHashContext(&ctx, digest.SHA256()) || !ctx.FinalEx(out[:], nil) ||
 		!bytes.Equal(out[:len(hash256)], hash256[:]) || !bytes.Equal(tr.getHash(), hash384[:]) {
 		t.Fatal("PSK with a different hash changed the rolling digest")
 	}
@@ -511,7 +515,7 @@ func TestTranscriptRetryAndPSK(t *testing.T) {
 		t.Fatal("wrong message_hash transcript")
 	}
 	tr.freeBuffer()
-	if tr.copyToHashContext(&ctx, digest.SHA384) {
+	if tr.copyToHashContext(&ctx, digest.SHA384()) {
 		t.Fatal("recomputed SHA-384 without a buffer")
 	}
 	second := bytes.Repeat([]byte{3}, 287)
@@ -525,7 +529,7 @@ func TestTranscriptRetryAndPSK(t *testing.T) {
 		t.Fatal("rolling digest after the second ClientHello")
 	}
 	tr.init()
-	if tr.buffer == nil || len(tr.buffer) != 0 || tr.digest() != digest.Undef {
+	if tr.buffer == nil || len(tr.buffer) != 0 || tr.digest() != nil {
 		t.Fatal("Init retained transcript state")
 	}
 }
@@ -534,7 +538,7 @@ func TestMultiplePSKBinders(t *testing.T) {
 	h := testClientConnection(earlyConfig(), nil, nil).hs
 	h.maxVersion = TLS13
 	first, second := testPSK(), testPSK()
-	second.suite = GetCipherByValue(0x1302)
+	second.cipher = GetCipherByValue(0x1302)
 	second.ticket = []byte{5, 6, 7}
 	second.secret = bytes.Repeat([]byte{1}, 48)
 	h.preSharedKeys = []*Session{first, second}
@@ -703,10 +707,10 @@ func TestHandshakeParseAlertOutput(t *testing.T) {
 	_, err = h.parseServerHelloTLS13(&alert, messageForTest(mtServerHello))
 	check(err, SSL_AD_DECODE_ERROR)
 	ev := extForTest(extSupportedVersions, u16(TLS13))
-	versions := wantExtension(extSupportedVersions)
-	check(parseExtensions(cbsForTest(joined(ev, ev)), &alert, false, versions), SSL_AD_ILLEGAL_PARAMETER)
-	check(parseExtensions(cbsForTest(ev), &alert, false), SSL_AD_UNSUPPORTED_EXTENSION)
-	if err := parseExtensions(cbsForTest(ev), &alert, false, versions); err != nil ||
+	versions := newSSLExtension(extSupportedVersions, true)
+	check(parseExtensions(cbsForTest(joined(ev, ev)), &alert, []*sslExtension{&versions}, false), SSL_AD_ILLEGAL_PARAMETER)
+	check(parseExtensions(cbsForTest(ev), &alert, nil, false), SSL_AD_UNSUPPORTED_EXTENSION)
+	if err := parseExtensions(cbsForTest(ev), &alert, []*sslExtension{&versions}, false); err != nil ||
 		alert != 0xff || !versions.present || !versions.data.MemEqual(u16(TLS13)) {
 		t.Fatalf("supported_versions: alert %d, %v", alert, err)
 	}
@@ -772,7 +776,7 @@ func TestServerHelloExtensionAlertOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := extHandshake(TLS13)
 			if tc.quic {
-				h.ssl.quic = &quicTestCallbacks{}
+				h.ssl.quicMethod = &quicTestCallbacks{}
 			}
 			alert := byte(0xff)
 			err := h.scanServerHelloExtensions(cbsForTest(tc.data), &alert)
@@ -797,7 +801,7 @@ func TestServerHelloExtensionDiagnostics(t *testing.T) {
 	if !strings.Contains(err.Error(), "error parsing extension 0") {
 		t.Fatal(err)
 	}
-	h.ssl.quic = &quicTestCallbacks{}
+	h.ssl.quicMethod = &quicTestCallbacks{}
 	err = h.parseServerHelloExtensions(cbsForTest(nil))
 	expectAlert(t, err, SSL_AD_NO_APPLICATION_PROTOCOL)
 	if !strings.Contains(err.Error(), "missing extension 16") {
@@ -817,12 +821,13 @@ func TestQUICTransportParameterLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	callbacks := &quicTestCallbacks{}
-	q, config, err := NewQUICClient(ctx, callbacks)
+	ctx.SetQUICMethod(callbacks)
+	q, config, err := NewSSL(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	q.SetShedHandshakeConfig(true)
-	if q.quic != callbacks || q.config != config || q.ctx != ctx || config == &ctx.Config {
+	if q.quicMethod != callbacks || q.config != config || q.ctx != ctx || config == &ctx.Config {
 		t.Fatal("QUIC callbacks and options must belong to this SSL connection")
 	}
 	if !config.SetQUICTransportParams(input) || (*Config)(nil).SetQUICTransportParams(input) {

@@ -4,6 +4,15 @@
 
 package core
 
+// CreateRandomConnectionID uses the default length for a new client connection.
+func CreateRandomConnectionID(random *quicheRandom) (connectionID, error) {
+	var id [defaultConnectionIDLength]byte
+	if err := random.randBytes(id[:]); err != nil {
+		return "", err
+	}
+	return connectionID(id[:]), nil
+}
+
 func retransmissionTypeToPacketState(typ transmissionType) sentPacketState {
 	switch typ {
 	case allZeroRTTRetransmission:
@@ -27,20 +36,17 @@ func isAckable(state sentPacketState) bool {
 	return state != neverSent && state != packetAcked && state != unackable
 }
 
-// Internal frame types are the on-wire IETF codes. All four ACK wire
-// types represent the same QUICHE ACK_FRAME. STOP_WAITING and legacy
-// MTU_DISCOVERY are not sent on this connection.
-func isRetransmittableFrame(frameType uint64) bool {
+func isRetransmittableFrame(frameType quicFrameType) bool {
 	switch frameType {
-	case fAck, fAckECN, fAckReceiveTimestamps, fAckReceiveTimestampsECN,
-		fPadding, fPathChallenge, fPathResponse, fImmediateAck:
+	case frameAck, framePadding, frameStopWaiting, frameMTUDiscovery,
+		framePathChallenge, framePathResponse, frameImmediateAck:
 		return false
 	default:
 		return true
 	}
 }
 
-func isHandshakeFrame(frame quicFrame) bool { return frame.typ == fCrypto }
+func isHandshakeFrame(frame quicFrame) bool { return frame.typ == frameCrypto }
 
 // Stream IDs below use IETF QUIC from the client's perspective.
 func isClientInitiatedStreamID(id uint32) bool {
@@ -73,6 +79,20 @@ func getStreamType(id uint32, peerInitiated bool) streamType {
 		return readUnidirectional
 	}
 	return writeUnidirectional
+}
+
+func getFirstBidirectionalStreamID(perspective Perspective) uint32 {
+	if perspective == IsClient {
+		return 0
+	}
+	return 1
+}
+
+func getFirstUnidirectionalStreamID(perspective Perspective) uint32 {
+	if perspective == IsClient {
+		return 2
+	}
+	return 3
 }
 
 func isConnectionIDLengthValidForVersion(connectionIDLength int, transportVersion parsedQuicVersion) bool {
@@ -117,4 +137,19 @@ func getEncryptionLevelToSendAckOfSpace(space packetNumberSpace) encryptionLevel
 	default:
 		return levelCount
 	}
+}
+
+// Go 1.20 equivalents of std::min and std::max for QUIC counts and deltas.
+func min[T ~int | ~int64 | ~uint64](a, b T) T {
+	if b < a {
+		return b
+	}
+	return a
+}
+
+func max[T ~int | ~int64 | ~uint64](a, b T) T {
+	if a < b {
+		return b
+	}
+	return a
 }

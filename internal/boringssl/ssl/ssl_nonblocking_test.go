@@ -71,20 +71,30 @@ func TestNonBlockingRetryTimeout(t *testing.T) {
 	input := bytes.Repeat([]byte{19}, 2*maxPlainLength+1)
 	data := bytes.Clone(input)
 	n, err := c.Write(data)
-	if n != 0 || !errors.Is(err, ErrWantWrite) || c.writeSeq != 2 || c.unreportedBytesWritten != maxPlainLength || !c.pendingWriteBorrowed {
+	if n != 0 || !errors.Is(err, ErrWantWrite) || c.writeSeq != 2 || c.unreportedBytesWritten != maxPlainLength ||
+		len(c.pendingWrite) == 0 || &c.pendingWrite[0] != &data[maxPlainLength] {
 		t.Fatal(n, err, c.writeSeq)
 	}
 	bio.err = os.ErrDeadlineExceeded
 	m, err := c.Write(data[n:])
-	if n+m != maxPlainLength || !errors.Is(err, os.ErrDeadlineExceeded) || c.pendingWriteBorrowed {
+	if n+m != maxPlainLength || !errors.Is(err, os.ErrDeadlineExceeded) ||
+		len(c.pendingWrite) == 0 || &c.pendingWrite[0] == &data[n+m] {
 		t.Fatal(m, err)
 	}
 	data[n+m] ^= 0xff
 	bio.err = nil
-	bio.credit = 4 * maxPlainLength
 	if _, err := c.Write(data[n+m:]); err != errBadWriteRetry {
 		t.Fatal(err)
 	}
+	// Timeout returned the original buffer to the caller. Once the new
+	// slice is accepted, WANT_WRITE must pin that slice again.
+	if n, err := c.Write(input[n+m:]); n != 0 || err != ErrWantWrite {
+		t.Fatal(n, err)
+	}
+	if _, err := c.Write(bytes.Clone(input[n+m:])); err != errBadWriteRetry {
+		t.Fatal("accepted a second buffer after WANT_WRITE", err)
+	}
+	bio.credit = 4 * maxPlainLength
 	if n, err := c.Write(input[n+m:]); n != maxPlainLength+1 || err != nil || c.writeSeq != 3 {
 		t.Fatal(n, err, c.writeSeq)
 	}
@@ -118,7 +128,7 @@ func TestNonBlockingWriteOwnership(t *testing.T) {
 			if n := c.Abort(); n != maxPlainLength {
 				t.Fatal(n)
 			}
-			if c.pendingWrite != nil || c.writeBuffer.data != nil || c.writeBuffer.storage != nil || c.pendingWriteBorrowed || c.unreportedBytesWritten != 0 {
+			if c.pendingWrite != nil || c.writeBuffer.data != nil || c.writeBuffer.storage != nil || c.pendingWriteCopied || c.unreportedBytesWritten != 0 {
 				t.Fatal("aborted write retained input")
 			}
 			if _, err := c.Write(data); err != net.ErrClosed {
@@ -133,7 +143,7 @@ func TestNonBlockingWriteOwnership(t *testing.T) {
 			bio.credit = 1024
 			n, err := c.Write(data)
 			if err == nil {
-				if n != len(data) || c.writeSeq != 5 || c.unreportedBytesWritten != 0 || c.pendingWriteBorrowed {
+				if n != len(data) || c.writeSeq != 5 || c.unreportedBytesWritten != 0 || c.pendingWriteCopied {
 					t.Fatal(n, c.writeSeq)
 				}
 				if c.writeBuffer.storage != nil || c.writeBuffer.data != nil {

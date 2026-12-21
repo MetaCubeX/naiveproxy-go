@@ -8,7 +8,6 @@ package ssl
 
 import (
 	"bytes"
-	"runtime"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
@@ -48,15 +47,6 @@ func (c *ClientContext) getEchMode(hostname string) base.EchMode {
 	return base.EchOpportunistic
 }
 
-// EVP_has_aes_hardware in e_aes.cc.inc only tests x86 (AES-NI, PCLMUL,
-// SSSE3) and ARM (AES, PMULL). Go 1.20 has no portable CPU feature API.
-// Assume those features on the four corresponding assembly targets. The
-// NoAESHardware override selects the software ordering and ECH AEAD preference.
-func defaultAESHardware() bool {
-	switch runtime.GOARCH {
-	case "386", "amd64", "arm", "arm64":
-		return true
-	default:
-		return false
-	}
+func (c *ClientContext) IsEchEnabled(hostname string) bool {
+	return c.getEchMode(hostname) != base.EchDisabled
 }

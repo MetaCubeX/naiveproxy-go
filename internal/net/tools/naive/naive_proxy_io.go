@@ -9,7 +9,6 @@ import (
 	"context"
 	"net"
 
-	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -66,7 +65,7 @@ func (p *Proxy) cancelDial(d *dialRequest, err error) {
 		return
 	}
 	if p.accepted == d {
-		getter := p.tunnels[int(p.nextID%uint32(p.concurrency))].urlGetter
+		getter := p.tunnels[p.nextID%uint32(p.concurrency)].urlGetter
 		getter.cancelJob(getter.requests[0], true)
 		p.onIOComplete(err)
 		return
@@ -82,22 +81,14 @@ func (p *Proxy) dialError(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (c *connection) disconnectIdle() {
-	if c.dial != nil {
-		c.proxy.cancelDial(c.dial, base.ERR_TIMED_OUT)
+// A pending DialContext has no Run callback yet. Cancel its socket
+// request and deliver the error to the caller before retiring the handle.
+func (p *Proxy) disconnect(conn *connection, reason error) {
+	if conn.dial != nil {
+		p.cancelDial(conn.dial, reason)
 		return
 	}
-	c.disconnect(base.ERR_TIMED_OUT)
-}
-
-// HttpNetworkSession::CloseIdleConnections covers all partition keys.
-func (p *Proxy) closeIdleConnections() {
-	for _, t := range p.tunnels {
-		if t.urlGetter != nil {
-			t.urlGetter.releaseClosedStreams()
-		}
-	}
-	p.session.CloseIdleConnections()
+	conn.disconnect(reason)
 }
 
 func (p *Proxy) Close() {
@@ -109,11 +100,7 @@ func (p *Proxy) Close() {
 				p.cancelDial(d, net.ErrClosed)
 			}
 			for _, c := range p.connectionByID {
-				if c.dial != nil {
-					p.cancelDial(c.dial, net.ErrClosed)
-				} else {
-					c.disconnect(net.ErrClosed)
-				}
+				p.disconnect(c, net.ErrClosed)
 			}
 			p.destroyTunnels()
 		})

@@ -11,7 +11,8 @@ import (
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
-func (c *ClientContext) getQUICSSLConfig(echMode base.EchMode, echConfigList []byte) qcrypto.SSLConfig {
+func (c *ClientContext) GetQUICSSLConfig(hostname string, echConfigList []byte) qcrypto.SSLConfig {
+	echMode := c.getEchMode(hostname)
 	var config qcrypto.SSLConfig
 	var contextConfig sslContextConfig
 	if c.sslConfigService != nil {

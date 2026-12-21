@@ -11,7 +11,6 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
@@ -27,16 +26,27 @@ func testPool(t *testing.T, limit, group int) *Pool {
 }
 
 type poolSocket struct {
-	idle   atomic.Bool
-	closed atomic.Int32
+	netbase.StreamSocket
+	idle    atomic.Bool
+	closed  atomic.Int32
+	onClose func(*poolSocket)
 }
 
-func (s *poolSocket) Close() error             { s.closed.Add(1); s.idle.Store(false); return nil }
+func (s *poolSocket) IsConnected() bool { return s.closed.Load() == 0 }
+func (s *poolSocket) Close() error {
+	s.closed.Add(1)
+	s.idle.Store(false)
+	if s.onClose != nil {
+		s.onClose(s)
+	}
+	return nil
+}
 func (s *poolSocket) IsConnectedAndIdle() bool { return s.idle.Load() }
 
 type poolRequest struct {
 	ClientSocketHandle
 	runner    *base.SingleThreadTaskRunner
+	jobs      sync.WaitGroup
 	done      chan error
 	stalled   bool
 	immediate bool
@@ -44,13 +54,13 @@ type poolRequest struct {
 
 // Drive handle operations from concurrent test callers through the same
 // network sequence as the real proxy.
-func (r *poolRequest) start(p *Pool, id GroupID, priority spdy.Priority, respectLimits bool, connect blockingConnect) (rv error) {
+func (r *poolRequest) start(p *Pool, id GroupID, priority netbase.RequestPriority, respectLimits bool, connect blockingConnect) (rv error) {
 	r.runner = p.runner
 	r.done = make(chan error, 1)
 	done := r.done
 	p.runner.Call(func() {
 		connecting := p.connectingSocketCount
-		rv = r.Init(context.Background(), p, id, priority, respectLimits, connect.async(p), func(err error) { done <- err })
+		rv = r.Init(context.Background(), p, id, priority, respectLimits, connect.async(p, &r.jobs), func(err error) { done <- err })
 		r.stalled = rv == netbase.ERR_IO_PENDING && p.connectingSocketCount == connecting
 	})
 	return rv
@@ -63,7 +73,7 @@ func (r *poolRequest) CancelRequest(cancelJob bool) (canceled bool) {
 	return canceled
 }
 
-func beginPoolRequest(t *testing.T, p *Pool, id GroupID, priority spdy.Priority, respectLimits bool, connect blockingConnect) *poolRequest {
+func beginPoolRequest(t *testing.T, p *Pool, id GroupID, priority netbase.RequestPriority, respectLimits bool, connect blockingConnect) *poolRequest {
 	t.Helper()
 	r := new(poolRequest)
 	rv := r.start(p, id, priority, respectLimits, connect)
@@ -86,7 +96,9 @@ func (r *poolRequest) wait(t *testing.T, want error) {
 	}
 }
 
-func newSocket(context.Context, *ConnectState) (StreamSocket, error) { return &poolSocket{}, nil }
+func newSocket(context.Context, *testutil.ConnectJob) (StreamSocket, error) {
+	return &poolSocket{}, nil
+}
 func preamble(port int) GroupID {
 	return GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "preamble", Port: uint16(port)}}
 }
@@ -103,11 +115,11 @@ func noPoolSockets(t *testing.T, p *Pool) {
 func TestPendingRequests(t *testing.T) {
 	p := testPool(t, 1, 2040)
 	defer p.Close()
-	a := beginPoolRequest(t, p, preamble(0), spdy.Lowest, true, newSocket)
+	a := beginPoolRequest(t, p, preamble(0), netbase.Lowest, true, newSocket)
 	a.wait(t, nil)
-	b := beginPoolRequest(t, p, GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "target"}}, spdy.MaximumPriority, false, newSocket)
+	b := beginPoolRequest(t, p, GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "target"}}, netbase.MaximumPriority, false, newSocket)
 	b.wait(t, nil)
-	q := beginPoolRequest(t, p, preamble(1), spdy.Highest, true, newSocket)
+	q := beginPoolRequest(t, p, preamble(1), netbase.Highest, true, newSocket)
 	if !q.stalled {
 		t.Fatal("lost soft cap")
 	}
@@ -126,22 +138,22 @@ func TestPendingRequests(t *testing.T) {
 func TestStalledGroupPriorityFIFOAndCancellation(t *testing.T) {
 	p := testPool(t, 1, 2040)
 	defer p.Close()
-	first := beginPoolRequest(t, p, preamble(0), spdy.Lowest, true, newSocket)
+	first := beginPoolRequest(t, p, preamble(0), netbase.Lowest, true, newSocket)
 	first.wait(t, nil)
-	add := func(port int, priority spdy.Priority) *poolRequest {
+	add := func(port int, priority netbase.RequestPriority) *poolRequest {
 		r := beginPoolRequest(t, p, preamble(port), priority, true, newSocket)
 		if !r.stalled {
 			t.Fatal("unexpected immediate slot")
 		}
 		return r
 	}
-	d := add(9, spdy.Highest)
-	e := add(4, spdy.Lowest)
-	a := add(4, spdy.Highest)
-	cancelSame := add(4, spdy.Highest)
-	b := add(4, spdy.Highest)
-	cancelLow := add(4, spdy.Throttled)
-	c := add(7, spdy.Highest)
+	d := add(9, netbase.Highest)
+	e := add(4, netbase.Lowest)
+	a := add(4, netbase.Highest)
+	cancelSame := add(4, netbase.Highest)
+	b := add(4, netbase.Highest)
+	cancelLow := add(4, netbase.Throttled)
+	c := add(7, netbase.Highest)
 	if !cancelSame.CancelRequest(true) || cancelSame.CancelRequest(true) || !cancelLow.CancelRequest(true) {
 		t.Fatal("cancellation")
 	}
@@ -157,9 +169,9 @@ func TestReleaseAndCancelRace(t *testing.T) {
 	p := testPool(t, 1, 2040)
 	defer p.Close()
 	for i := 0; i < 100; i++ {
-		first := beginPoolRequest(t, p, preamble(1), spdy.Lowest, true, newSocket)
+		first := beginPoolRequest(t, p, preamble(1), netbase.Lowest, true, newSocket)
 		first.wait(t, nil)
-		other := beginPoolRequest(t, p, preamble(2), spdy.Highest, true, newSocket)
+		other := beginPoolRequest(t, p, preamble(2), netbase.Highest, true, newSocket)
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() { defer wg.Done(); first.Reset() }()
@@ -190,12 +202,12 @@ func TestSocketPoolAdditionalCapacity(t *testing.T) {
 func TestPreambleGroupIDOrder(t *testing.T) {
 	p := testPool(t, 1, 2040)
 	defer p.Close()
-	first := beginPoolRequest(t, p, preamble(1), spdy.Lowest, true, newSocket)
+	first := beginPoolRequest(t, p, preamble(1), netbase.Lowest, true, newSocket)
 	first.wait(t, nil)
 	add := func(index int, key base.Token) *poolRequest {
 		id := preamble(index)
 		id.networkAnonymizationKey = key
-		return beginPoolRequest(t, p, id, spdy.Lowest, true, newSocket)
+		return beginPoolRequest(t, p, id, netbase.Lowest, true, newSocket)
 	}
 	d := add(3, base.Token{0x100, 0})
 	c := add(3, base.Token{1, 0x100})
@@ -217,14 +229,14 @@ func TestGroupIdleSelectionAndCaps(t *testing.T) {
 	p := testPool(t, 3, 2)
 	defer p.Close()
 	id := GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "one.test", Port: 443}}
-	a := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, newSocket)
-	b := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, newSocket)
+	a := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, newSocket)
+	b := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, newSocket)
 	a.wait(t, nil)
 	b.wait(t, nil)
 	first, last := a.Socket.(*poolSocket), b.Socket.(*poolSocket)
 	first.idle.Store(true)
 	last.idle.Store(true)
-	pending := beginPoolRequest(t, p, id, spdy.Highest, true, newSocket)
+	pending := beginPoolRequest(t, p, id, netbase.Highest, true, newSocket)
 	if !pending.stalled {
 		t.Fatal("per-group cap")
 	}
@@ -240,14 +252,14 @@ func TestGroupIdleSelectionAndCaps(t *testing.T) {
 		{destination: url.SchemeHostPort{Scheme: "http", Host: "one.test", Port: 80}},
 		{destination: url.SchemeHostPort{Scheme: "http", Host: "two.test", Port: 443}},
 	} {
-		fresh := beginPoolRequest(t, p, other, spdy.MaximumPriority, false, newSocket)
+		fresh := beginPoolRequest(t, p, other, netbase.MaximumPriority, false, newSocket)
 		fresh.wait(t, nil)
 		if fresh.immediate {
 			t.Fatal("cross-group reuse")
 		}
 		fresh.Reset()
 	}
-	winner := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, newSocket)
+	winner := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, newSocket)
 	winner.wait(t, nil)
 	if !winner.immediate || winner.Socket != last {
 		t.Fatal("not the last used socket")
@@ -258,7 +270,7 @@ func TestGroupIdleSelectionAndCaps(t *testing.T) {
 		winnerGroup.idleSockets.Front().Value.(*idleSocket).startTime = base.TimeTicksNow().Add(-usedIdleSocketTimeout)
 	})
 	last.idle.Store(false)
-	next := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, newSocket)
+	next := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, newSocket)
 	next.wait(t, nil)
 	if first.closed.Load() != 1 || last.closed.Load() != 1 || next.immediate {
 		t.Fatal("expired or busy idle socket retained")
@@ -270,12 +282,12 @@ func TestGroupIdleSelectionAndCaps(t *testing.T) {
 func TestCloseOneIdleSocketAtCapacity(t *testing.T) {
 	p := testPool(t, 1, 2040)
 	defer p.Close()
-	first := beginPoolRequest(t, p, preamble(0), spdy.Lowest, true, newSocket)
+	first := beginPoolRequest(t, p, preamble(0), netbase.Lowest, true, newSocket)
 	first.wait(t, nil)
 	s := first.Socket.(*poolSocket)
 	s.idle.Store(true)
 	first.Reset()
-	other := beginPoolRequest(t, p, preamble(1), spdy.Lowest, true, newSocket)
+	other := beginPoolRequest(t, p, preamble(1), netbase.Lowest, true, newSocket)
 	other.wait(t, nil)
 	if other.stalled || s.closed.Load() != 1 {
 		t.Fatal("idle socket did not give up slot")
@@ -288,20 +300,23 @@ func TestSynchronousBackupConnect(t *testing.T) {
 	p := testPool(t, 2, 2)
 	defer p.Close()
 	id := GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "example", Port: 443}}
-	var first ConnectCallback
+	var first *ConnectJob
 	winner := new(poolSocket)
-	connect := func(_ context.Context, state *ConnectState, done ConnectCallback) (StreamSocket, error) {
-		if first == nil {
-			first = done
-			state.set(netbase.LoadStateConnecting, false)
-			return nil, netbase.ERR_IO_PENDING
-		}
-		return winner, nil
+	connect := func(ctx context.Context) *ConnectJob {
+		return testPoolJob(ctx, func(job *ConnectJob) error {
+			if first == nil {
+				first = job
+				job.ConnectJobImpl.(*testutil.ConnectJob).LoadState = netbase.LoadStateConnecting
+				return netbase.ERR_IO_PENDING
+			}
+			job.SetSocket(winner)
+			return nil
+		})
 	}
 	var h ClientSocketHandle
 	calls := 0
 	p.runner.Call(func() {
-		rv := h.Init(context.Background(), p, id, spdy.Highest, true, connect, func(rv error) {
+		rv := h.Init(context.Background(), p, id, netbase.Highest, true, connect, func(rv error) {
 			calls++
 			if rv != nil || h.Socket != winner || !h.initialized {
 				t.Errorf("backup returned %v, socket %v", rv, h.Socket)
@@ -312,12 +327,12 @@ func TestSynchronousBackupConnect(t *testing.T) {
 			t.Errorf("first connect returned %v", rv)
 			return
 		}
-		h.group.stopBackupJobTimer()
+		h.group.backupJobTimer.Stop()
 		h.group.onBackupJobTimerFired()
 		if calls != 0 || h.Socket != winner || p.connectingSocketCount != 1 {
 			t.Error("backup must assign the socket inline and post the callback")
 		}
-		first(nil, netbase.ERR_CONNECTION_FAILED)
+		first.NotifyDelegateOfCompletion(netbase.ERR_CONNECTION_FAILED)
 	})
 	noPoolSockets(t, p)
 	if calls != 1 || winner.closed.Load() != 1 {
@@ -333,7 +348,7 @@ func TestBackupJobTimer(t *testing.T) {
 	unblock := make(chan struct{})
 	started := make(chan struct{})
 	second := make(chan struct{})
-	r := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, func(ctx context.Context, state *ConnectState) (StreamSocket, error) {
+	r := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, func(ctx context.Context, state *testutil.ConnectJob) (StreamSocket, error) {
 		s := &poolSocket{}
 		if n.Add(1) == 1 {
 			close(started)
@@ -352,14 +367,14 @@ func TestBackupJobTimer(t *testing.T) {
 	p.runner.Call(func() {
 		g := r.group
 		fire := func() {
-			g.stopBackupJobTimer()
+			g.backupJobTimer.Stop()
 			g.onBackupJobTimerFired()
 		}
 		fire()
 		if g.jobs.Len() != 1 || !g.backupJobTimerIsRunning() {
 			t.Error("backup during DNS")
 		}
-		g.jobs.Front().Value.(*poolConnectJob).state.set(netbase.LoadStateConnecting, false)
+		g.jobs.Front().Value.(*ConnectJob).ConnectJobImpl.(*testutil.ConnectJob).LoadState = netbase.LoadStateConnecting
 		p.socketSoftCap = 1
 		p.updateExpandabilityBeforeAllocation()
 		fire()
@@ -379,8 +394,8 @@ func TestBackupJobTimer(t *testing.T) {
 	r.wait(t, nil)
 	<-second
 	close(unblock)
-	p.jobs.Wait()
-	reused := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, newSocket)
+	r.jobs.Wait()
+	reused := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, newSocket)
 	reused.wait(t, nil)
 	if !reused.immediate || reused.Socket == r.Socket {
 		t.Fatal("late success was not reusable")
@@ -396,19 +411,19 @@ func TestBackupJobTimer(t *testing.T) {
 func TestBackupJobAfterLastSlot(t *testing.T) {
 	p := testPool(t, 2, 2)
 	defer p.Close()
-	pending := func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+	pending := func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	first := beginPoolRequest(t, p, preamble(1), spdy.Highest, true, pending)
+	first := beginPoolRequest(t, p, preamble(1), netbase.Highest, true, pending)
 	id := GroupID{destination: url.SchemeHostPort{Scheme: "http", Host: "example"}}
-	last := beginPoolRequest(t, p, id, spdy.Highest, true, pending)
+	last := beginPoolRequest(t, p, id, netbase.Highest, true, pending)
 	var before socketPoolExpandability
 	var count int
 	p.runner.Call(func() {
 		g := last.group
-		g.stopBackupJobTimer()
-		g.jobs.Front().Value.(*poolConnectJob).state.set(netbase.LoadStateConnecting, false)
+		g.backupJobTimer.Stop()
+		g.jobs.Front().Value.(*ConnectJob).ConnectJobImpl.(*testutil.ConnectJob).LoadState = netbase.LoadStateConnecting
 		g.onBackupJobTimerFired()
 		before, count = p.expandability(), p.socketsInUse()
 	})
@@ -433,8 +448,8 @@ func TestNoBackupAfterConnectOrForPreamble(t *testing.T) {
 	for _, id := range []GroupID{preamble(4), {destination: url.SchemeHostPort{Scheme: "http", Host: "example"}}} {
 		p := testPool(t, 2, 2)
 		started := make(chan struct{})
-		r := beginPoolRequest(t, p, id, spdy.MaximumPriority, false, func(ctx context.Context, s *ConnectState) (StreamSocket, error) {
-			p.runner.Call(s.EstablishingProxyTunnel)
+		r := beginPoolRequest(t, p, id, netbase.MaximumPriority, false, func(ctx context.Context, s *testutil.ConnectJob) (StreamSocket, error) {
+			p.runner.Call(func() { s.Established = true; s.LoadState = netbase.LoadStateEstablishingProxyTunnel })
 			close(started)
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -447,7 +462,7 @@ func TestNoBackupAfterConnectOrForPreamble(t *testing.T) {
 					t.Error("preamble timer")
 				}
 			} else {
-				g.stopBackupJobTimer()
+				g.backupJobTimer.Stop()
 				g.onBackupJobTimerFired()
 				if g.jobs.Len() != 1 || g.backupJobTimerIsRunning() {
 					t.Error("backup after connect")
@@ -457,6 +472,41 @@ func TestNoBackupAfterConnectOrForPreamble(t *testing.T) {
 		p.Close()
 		r.wait(t, net.ErrClosed)
 		noPoolSockets(t, p)
+	}
+}
+
+func TestCancelRemovesJobOnPoolSequence(t *testing.T) {
+	for _, flush := range []bool{false, true} {
+		p := testPool(t, 1, 1)
+		p.runner.Call(func() {
+			var pending *ConnectJob
+			factory := func(ctx context.Context) *ConnectJob {
+				pending = testPoolJob(ctx, func(*ConnectJob) error { return netbase.ERR_IO_PENDING })
+				pending.Runner = p.runner
+				pending.timeoutDuration = time.Hour
+				return pending
+			}
+			var h ClientSocketHandle
+			rv := h.Init(context.Background(), p, preamble(1), netbase.Highest, true, factory, func(err error) {
+				if !flush || err != net.ErrClosed {
+					t.Errorf("unexpected result after removal: %v", err)
+				}
+			})
+			if rv != netbase.ERR_IO_PENDING || !pending.TimerIsRunning() {
+				t.Error("expected a pending job with a timer")
+				return
+			}
+			ctx := pending.Context
+			if flush {
+				p.shutdown()
+			} else {
+				h.CancelRequest(true)
+			}
+			if pending.TimerIsRunning() || pending.Delegate != nil || ctx.Err() != context.Canceled {
+				t.Errorf("job survived removal (flush=%t)", flush)
+			}
+		})
+		p.Close()
 	}
 }
 
@@ -493,7 +543,7 @@ func TestExpandabilityBetweenAttempts(t *testing.T) {
 	defer p.Close()
 	id := preamble(1)
 	finish := make(chan struct{})
-	old := beginPoolRequest(t, p, id, spdy.Highest, true, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+	old := beginPoolRequest(t, p, id, netbase.Highest, true, func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -510,7 +560,7 @@ func TestExpandabilityBetweenAttempts(t *testing.T) {
 	if !old.CancelRequest(false) {
 		t.Fatal("request not removed")
 	}
-	replacement := beginPoolRequest(t, p, id, spdy.Highest, true, newSocket)
+	replacement := beginPoolRequest(t, p, id, netbase.Highest, true, newSocket)
 	if !replacement.stalled {
 		t.Fatal("cancellation discarded a job before the next allocation attempt")
 	}
@@ -530,7 +580,7 @@ func TestExpandabilityBetweenAttempts(t *testing.T) {
 func TestFlushWithError(t *testing.T) {
 	p := testPool(t, 2, 1)
 	defer p.Close()
-	used := beginPoolRequest(t, p, preamble(1), spdy.Highest, true, newSocket)
+	used := beginPoolRequest(t, p, preamble(1), netbase.Highest, true, newSocket)
 	used.wait(t, nil)
 	idle := used.Socket.(*poolSocket)
 	idle.idle.Store(true)
@@ -539,33 +589,35 @@ func TestFlushWithError(t *testing.T) {
 	// One job for the second group and another request stalled on the
 	// per-group limit. Simulate a dial returning a socket after cancellation.
 	late := &poolSocket{}
-	req := beginPoolRequest(t, p, preamble(2), spdy.Highest, true, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+	req := beginPoolRequest(t, p, preamble(2), netbase.Highest, true, func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 		<-ctx.Done()
 		return late, nil
 	})
-	queued := beginPoolRequest(t, p, preamble(2), spdy.Highest, true, newSocket)
+	queued := beginPoolRequest(t, p, preamble(2), netbase.Highest, true, newSocket)
 	if !queued.stalled || p.expandability() != capped {
 		t.Fatal("group did not stall at the cap")
 	}
 	p.Close()
 	req.wait(t, net.ErrClosed)
 	queued.wait(t, net.ErrClosed)
+	req.jobs.Wait()
 	if idle.closed.Load() != 1 || late.closed.Load() != 1 || req.Socket != nil || queued.Socket != nil {
 		t.Fatal("socket was delivered or closed incorrectly during flush")
 	}
 	if len(p.pendingCallbackMap) != 0 || p.expandability() != uncapped {
 		t.Fatal("flush left pending callbacks or a capped pool")
 	}
-	beginPoolRequest(t, p, preamble(3), spdy.Highest, true, newSocket).wait(t, net.ErrClosed)
+	beginPoolRequest(t, p, preamble(3), netbase.Highest, true, newSocket).wait(t, net.ErrClosed)
 	noPoolSockets(t, p)
 }
 
 func TestFlushCommitsInRequestOrder(t *testing.T) {
 	p := testPool(t, 1, 1)
 	defer p.Close()
+	var jobs sync.WaitGroup
 	var handles [24]ClientSocketHandle
 	done := make(chan int, len(handles))
-	connect := func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+	connect := func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -573,7 +625,7 @@ func TestFlushCommitsInRequestOrder(t *testing.T) {
 		i := i
 		var rv error
 		p.runner.Call(func() {
-			rv = handles[i].Init(context.Background(), p, preamble(0), spdy.Highest, true, blockingConnect(connect).async(p), func(err error) {
+			rv = handles[i].Init(context.Background(), p, preamble(0), netbase.Highest, true, blockingConnect(connect).async(p, &jobs), func(err error) {
 				if err != net.ErrClosed {
 					t.Errorf("flush %d: %v", i, err)
 				}
@@ -588,6 +640,7 @@ func TestFlushCommitsInRequestOrder(t *testing.T) {
 		}
 	}
 	p.Close()
+	jobs.Wait()
 	timeout := time.After(3 * time.Second)
 	for i := range handles {
 		select {
@@ -606,7 +659,7 @@ func TestFailedUnclaimedJobClosesSocket(t *testing.T) {
 	defer p.Close()
 	s := &poolSocket{}
 	done := make(chan struct{})
-	r := beginPoolRequest(t, p, preamble(1), spdy.Highest, true, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+	r := beginPoolRequest(t, p, preamble(1), netbase.Highest, true, func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 		select {
 		case <-done:
 			return s, netbase.ERR_CONNECTION_CLOSED
@@ -618,7 +671,7 @@ func TestFailedUnclaimedJobClosesSocket(t *testing.T) {
 		t.Fatal("request no longer pending")
 	}
 	close(done)
-	p.jobs.Wait()
+	r.jobs.Wait()
 	if s.closed.Load() != 1 {
 		t.Fatal("failed connect job retained an unclaimed socket")
 	}
@@ -631,7 +684,7 @@ func TestUnboundRequestReplacement(t *testing.T) {
 		id := preamble(1)
 		release := make(chan struct{})
 		exited := make(chan struct{})
-		old := beginPoolRequest(t, p, id, spdy.Highest, true, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+		old := beginPoolRequest(t, p, id, netbase.Highest, true, func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 			defer close(exited)
 			select {
 			case <-ctx.Done():
@@ -644,7 +697,7 @@ func TestUnboundRequestReplacement(t *testing.T) {
 		if limit == 1 {
 			// An additional allocation attempt records kCapped. Canceling
 			// the first request must then free a slot for this waiter.
-			stalled = beginPoolRequest(t, p, preamble(2), spdy.Highest, true, newSocket)
+			stalled = beginPoolRequest(t, p, preamble(2), netbase.Highest, true, newSocket)
 			if !stalled.stalled {
 				t.Fatal("unexpected second slot")
 			}
@@ -656,7 +709,7 @@ func TestUnboundRequestReplacement(t *testing.T) {
 			stalled.wait(t, nil)
 			stalled.Reset()
 		}
-		replacement := beginPoolRequest(t, p, id, spdy.Highest, true, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+		replacement := beginPoolRequest(t, p, id, netbase.Highest, true, func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 			if limit == 1 {
 				return newSocket(ctx, nil)
 			}
@@ -686,16 +739,18 @@ func TestCleanupErasesConsecutiveGroups(t *testing.T) {
 	p := testPool(t, 16, 16)
 	defer p.Close()
 	var sockets [8]poolSocket
+	var closed []*poolSocket
 	for _, i := range []int{3, 1, 6, 4, 0, 7, 5, 2} {
+		sockets[i].onClose = func(s *poolSocket) { closed = append(closed, s) }
 		sockets[i].idle.Store(i == 2 || i == 5)
 		p.addIdleSocket(&sockets[i], p.getOrCreateGroup(preamble(i)))
 	}
 	p.cleanupIdleSockets(false)
-	if len(p.groupMap) != 2 || p.groupMap[0].id != preamble(2) || p.groupMap[1].id != preamble(5) || p.idleSocketCount != 2 || len(p.toClose) != 6 {
-		t.Fatalf("kept %d groups, %d sockets, retired %d", len(p.groupMap), p.idleSocketCount, len(p.toClose))
+	if len(p.groupMap) != 2 || p.groupMap[0].id != preamble(2) || p.groupMap[1].id != preamble(5) || p.idleSocketCount != 2 || len(closed) != 6 {
+		t.Fatalf("kept %d groups, %d sockets, retired %d", len(p.groupMap), p.idleSocketCount, len(closed))
 	}
 	for i, port := range []int{0, 1, 3, 4, 6, 7} {
-		if p.toClose[i] != &sockets[port] {
+		if closed[i] != &sockets[port] {
 			t.Fatalf("group %d retired out of order", port)
 		}
 	}
@@ -708,7 +763,9 @@ func TestAssignLastUsableIdleSocket(t *testing.T) {
 	defer p.Close()
 	g := p.getOrCreateGroup(preamble(0))
 	var sockets [6]poolSocket
+	var closed []*poolSocket
 	for i := range sockets {
+		sockets[i].onClose = func(s *poolSocket) { closed = append(closed, s) }
 		sockets[i].idle.Store(i == 1 || i == 4)
 		p.addIdleSocket(&sockets[i], g)
 	}
@@ -716,11 +773,11 @@ func TestAssignLastUsableIdleSocket(t *testing.T) {
 	if !p.assignIdleSocketToRequest(&Request{handle: &last}, g) || last.Socket != &sockets[4] {
 		t.Fatal("last usable socket was lost when erasing the trailing entry")
 	}
-	if p.idleSocketCount != 1 || len(p.toClose) != 4 {
-		t.Fatalf("idle %d, retired %d", p.idleSocketCount, len(p.toClose))
+	if p.idleSocketCount != 1 || len(closed) != 4 {
+		t.Fatalf("idle %d, retired %d", p.idleSocketCount, len(closed))
 	}
 	for i, index := range []int{0, 2, 3, 5} {
-		if p.toClose[i] != &sockets[index] {
+		if closed[i] != &sockets[index] {
 			t.Fatalf("retired socket %d out of order", i)
 		}
 	}
@@ -733,10 +790,10 @@ func TestAssignLastUsableIdleSocket(t *testing.T) {
 
 func TestJobAssignmentFollowsPendingPriorities(t *testing.T) {
 	g := newGroup(GroupID{}, nil)
-	low := &Request{priority: spdy.Low, respectLimits: true}
-	tail := &Request{priority: spdy.Lowest, respectLimits: true}
-	front := &Request{priority: spdy.MaximumPriority}
-	a, b := new(poolConnectJob), new(poolConnectJob)
+	low := &Request{priority: netbase.Low, respectLimits: true}
+	tail := &Request{priority: netbase.Lowest, respectLimits: true}
+	front := &Request{priority: netbase.MaximumPriority}
+	a, b := new(ConnectJob), new(ConnectJob)
 	g.addJob(a)
 	g.insertUnboundRequest(low)
 	g.insertUnboundRequest(tail)
@@ -757,13 +814,13 @@ func TestJobAssignmentFollowsPendingPriorities(t *testing.T) {
 	if low.job != b || b.priority != low.priority || tail.job != nil {
 		t.Fatal("completion did not transfer the remaining job")
 	}
-	c := new(poolConnectJob)
+	c := new(ConnectJob)
 	g.addJob(c)
 	if g.popNextUnboundRequest() != low || g.popNextUnboundRequest() != tail {
 		t.Fatal("wrong dequeue order")
 	}
 	g.insertUnboundRequest(front)
-	if front.job != b || g.unassignedJobs.Len() != 1 || g.unassignedJobs.Front().Value.(*poolConnectJob) != c {
+	if front.job != b || g.unassignedJobs.Len() != 1 || g.unassignedJobs.Front().Value.(*ConnectJob) != c {
 		t.Fatal("the first spare job was not assigned")
 	}
 	g.removeUnboundJob(b)

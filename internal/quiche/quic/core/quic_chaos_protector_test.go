@@ -19,9 +19,9 @@ func TestChaosProtector(t *testing.T) {
 		ack := i%3 == 0
 		var frames []quicFrame
 		if ack {
-			frames = append(frames, quicFrame{typ: fAck, ack: &ackFrame{}})
+			frames = append(frames, quicFrame{typ: frameAck, ack: &ackFrame{}})
 		}
-		frames = append(frames, quicFrame{typ: fCrypto, offset: offset, dataLength: uint16(n)}, quicFrame{typ: fPadding, value: uint64(pad)})
+		frames = append(frames, quicFrame{typ: frameCrypto, offset: offset, dataLength: uint16(n)}, quicFrame{typ: framePadding, value: uint64(pad)})
 		var description strings.Builder
 		c := chaosProtector{random: &random}
 		if !c.ingestFrames(frames) {
@@ -33,13 +33,13 @@ func TestChaosProtector(t *testing.T) {
 		c.reorderFrames()
 		for _, f := range c.frames {
 			switch f.typ {
-			case fCrypto:
+			case frameCrypto:
 				fmt.Fprintf(&description, "c%d+%d", f.offset, f.dataLength)
-			case fPadding:
+			case framePadding:
 				fmt.Fprintf(&description, "p%d", f.value)
-			case fAck:
+			case frameAck:
 				description.WriteByte('a')
-			case fPing:
+			case framePing:
 				description.WriteByte('g')
 			}
 		}
@@ -58,29 +58,32 @@ func TestMultiPacketChaos(t *testing.T) {
 	}
 	k.decrypter[initial] = k.encrypter[initial]
 	q.encrypter[initial] = k.encrypter[initial]
-	pc := newPacketCreator(&random, q, cid)
+	pc := newPacketCreator(cid, q, &random, nil)
 	for _, length := range []int{1320, 1350, 1536, 1931, 2457, 3180, 5000} {
 		input := make([]byte, length)
 		random.insecureRandBytes(input)
-		q.dataProducer = &Session{}
-		b := &q.dataProducer.cryptoStream.substreams[initialData].sendBuffer
+		producer := &Session{}
+		q.dataProducer = producer
+		b := &producer.cryptoStream.substreams[initialData].sendBuffer
 		b.saveStreamData(input)
-		seq := newStreamSequencer()
-		pc.packet = pc.startPacket(initial, 1, 1350)
-		middle, ok := pc.multiPacketChaosProtect(nil, length, b.streamBytesWritten)
-		if !ok || middle.lo < 55 || middle.lo > 86 || middle.hi >= b.streamOffset {
+		observer := &sequencerObserver{id: maxQuicStreamID}
+		seq := newStreamSequencer(observer)
+		pc.prepareTestPacket(initial, 1, 1350)
+		// Give the real creator one datagram at a time. Resume the gap only
+		// after decoding the previous datagram, as a blocked writer would.
+		writer := &creatorWriter{creator: &pc, budget: 1, coalesce: true, collect: true}
+		pc.delegate = writer
+		n, middle := pc.multiPacketChaosProtect(initial, length, b.streamBytesWritten)
+		if n == 0 || n+middle.length() != uint64(length) || middle.lo < 55 || middle.lo > 86 || middle.hi >= b.streamOffset {
 			t.Fatal(middle)
 		}
-		builder := pc.packet
-		pc.packet = packetBuilder{}
 		for {
-			c := coalescedPacket{limit: 1350}
-			if !builder.serializePacket(c.getPacketBuffer(builder.limit), false) || !c.maybeCoalescePacket(&builder, c.limit) {
-				t.Fatal("coalesce")
+			if writer.budget != 0 || writer.datagram.initialPacket == nil {
+				t.Fatal("missing Initial")
 			}
-			data, e := pc.serializeCoalescedPacket(&c, make([]byte, 1350))
-			if e != nil || len(data) != 1350 {
-				t.Fatal(len(data), e)
+			data := make([]byte, 1350)
+			if n := pc.serializeCoalescedPacket(&writer.datagram, data); n != len(data) {
+				t.Fatalf("coalesced packet length=%d", n)
 			}
 			r := newReader(data)
 			var h packetHeader
@@ -101,9 +104,8 @@ func TestMultiPacketChaos(t *testing.T) {
 			}
 			r = newReader(plain)
 			err := q.collectIETFFrameData(&r, initial, func(f quicFrame) error {
-				if f.typ == fCrypto {
-					_, err := seq.onCryptoFrame(f)
-					return err
+				if f.typ == frameCrypto {
+					seq.onCryptoFrame(f)
 				}
 				return nil
 			})
@@ -113,11 +115,17 @@ func TestMultiPacketChaos(t *testing.T) {
 			if middle.empty() {
 				break
 			}
-			builder = pc.startPacket(initial, 1, 1350)
-			middle.lo += builder.consumeCryptoDataToFillCurrentPacket(middle.length(), middle.lo, notRetransmission)
+			writer.datagram.clear()
+			writer.budget = 1
+			pc.removeSoftMaxPacketLength()
+			next := pc.generateRemainingCryptoFrames(initial, middle.hi, 0, middle.lo)
+			if next <= middle.lo || next > middle.hi {
+				t.Fatal("failed to resume", middle, next)
+			}
+			middle.lo = next
 		}
 		output := make([]byte, length)
-		if n, err := seq.readv(output); err != nil || n != length || !bytes.Equal(input, output) {
+		if n := seq.readv(output); observer.code != qNoError || n != length || !bytes.Equal(input, output) {
 			t.Fatal("corrupt CRYPTO")
 		}
 	}

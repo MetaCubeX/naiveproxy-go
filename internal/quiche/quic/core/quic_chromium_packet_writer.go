@@ -5,7 +5,6 @@
 package core
 
 import (
-	"io"
 	"net"
 	"time"
 
@@ -14,6 +13,13 @@ import (
 )
 
 const maxWriteRetries = 12
+
+// The active session and a path under validation have different delegates.
+// The host writer always completes on the network sequence.
+type packetWriterDelegate interface {
+	onWriteError(error)
+	onWriteUnblocked(time.Time)
+}
 
 // The protocol loop owns the writer and its reusable serialization buffer.
 // While blocked, packet holds the ciphertext awaiting completion. Retrying
@@ -29,6 +35,7 @@ type chromiumPacketWriter struct {
 	completed  chan datagramWrite
 	batch      *writeBatch
 
+	delegate          packetWriterDelegate
 	forceWriteBlocked bool
 }
 
@@ -38,32 +45,11 @@ type datagramWrite struct {
 	sent int // Successful datagrams preceding this result.
 }
 
-// writeClosingPackets drains the last borrowed buffer before submitting
-// close packets. The session watchdog covers transports without deadlines.
-func (w *chromiumPacketWriter) writeClosingPackets(udp net.Conn, datagrams [][]byte) {
-	if len(datagrams) == 0 {
-		return
+func (w *chromiumPacketWriter) setForceWriteBlocked(blocked bool, now time.Time) {
+	w.forceWriteBlocked = blocked
+	if !w.isWriteBlocked() && w.delegate != nil {
+		w.delegate.onWriteUnblocked(now)
 	}
-	_ = udp.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
-	if w.isWriteBlocked() {
-		if result := <-w.completed; result.err != nil || w.onWriteComplete(result) != nil {
-			return
-		}
-	}
-	for _, packet := range datagrams {
-		if err := w.writePacketToSocket(udp, packet); err != nil || w.isWriteBlocked() {
-			return
-		}
-	}
-}
-
-// Called only after closing the connection, which cancels a blocked Write.
-func (w *chromiumPacketWriter) onSocketClosed() {
-	close(w.pending)
-	for range w.completed {
-	}
-	w.packet = nil
-	w.releaseBatch()
 }
 
 func (w *chromiumPacketWriter) writePacket(packet []byte) {
@@ -102,14 +88,6 @@ func (w *chromiumPacketWriter) maybeRetryAfterWriteError(err error, packet []byt
 	return true
 }
 
-func writePacketToSocketImpl(udp net.Conn, packet []byte) datagramWrite {
-	n, err := udp.Write(packet)
-	if err == nil && n != len(packet) {
-		err = io.ErrShortWrite
-	}
-	return datagramWrite{n: n, err: err}
-}
-
 // A final CONNECTION_CLOSE has no future event loop to receive callbacks.
 // Complete its bounded write synchronously before closing the socket.
 func (w *chromiumPacketWriter) writePacketToSocket(udp net.Conn, packet []byte) error {
@@ -122,48 +100,19 @@ func (w *chromiumPacketWriter) onWriteComplete(result datagramWrite) error {
 	packet := w.packet
 	w.packet = nil
 	if result.err != nil && result.sent != 0 {
-		// Each datagram has its own retry budget. Keep the failed
-		// ciphertext and its unsent successors in order.
-		w.batch.next += result.sent
-		packet = w.batch.packet(w.batch.next)
-		w.retryCount = 0
+		packet = w.advanceBatch(result.sent)
 	}
 	if result.err != nil && result.n == 0 && w.maybeRetryAfterWriteError(result.err, packet) {
 		return nil
 	}
 	w.releaseBatch()
 	w.retryCount = 0
-	return result.err
-}
-
-// An asynchronous Go write can finish during a packet callback. Make the
-// socket buffer available before attempting a nested response without
-// blocking the protocol loop on an outstanding send or ENOBUFS backoff.
-func (conn *quicConnection) takeWriteCompletion() {
-	writer := conn.writer
-	if writer == nil || writer.forceWriteBlocked || writer.packet == nil || writer.retryTimer.IsRunning() {
-		return
-	}
-	// A newly promoted writer must run its first OnWriteUnblocked on
-	// the event loop, outside the current packet's nested callbacks.
-	if m := conn.visitor.migration; m != nil && m.sendPacketAfterMigration {
-		return
-	}
-	select {
-	case result := <-writer.completed:
-		if err := writer.onWriteComplete(result); err != nil {
-			conn.onWriteError(err)
+	if w.delegate != nil {
+		if result.err != nil {
+			w.delegate.onWriteError(result.err)
+		} else if !w.forceWriteBlocked {
+			w.delegate.onWriteUnblocked(time.Now())
 		}
-	default:
 	}
-}
-
-// OnWriteComplete calls the active session's delegate synchronously.
-// Probing and closing sockets have separate completion paths.
-func (w *chromiumPacketWriter) dispatchWriteComplete(s *Session, result datagramWrite) {
-	if err := w.onWriteComplete(result); err != nil {
-		s.onWriteError(err)
-	} else if s.err == nil && !w.isWriteBlocked() {
-		s.onWriteUnblocked(time.Now())
-	}
+	return result.err
 }

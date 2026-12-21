@@ -8,8 +8,8 @@ import "fmt"
 
 // ValidateConfigConnectionIds uses only the client side of IETF QUIC.
 // The caller propagates the close through the event loop.
-func (conn *quicConnection) validateConfigConnectionIDs(config *quicConfig) error {
-	expectedInitialSourceConnectionID := conn.packetCreator.serverConnectionID
+func (conn *quicConnection) validateConfigConnectionIDs(config *QuicConfig) bool {
+	expectedInitialSourceConnectionID := conn.defaultPath.serverConnectionID
 	if config.receivedInitialSourceConnectionID == nil ||
 		*config.receivedInitialSourceConnectionID != expectedInitialSourceConnectionID {
 		var receivedValue string
@@ -21,7 +21,8 @@ func (conn *quicConnection) validateConfigConnectionIDs(config *quicConfig) erro
 		errorDetails := fmt.Sprintf(
 			"Bad initial_source_connection_id: expected %s, received %s",
 			expectedInitialSourceConnectionID.String(), receivedValue)
-		return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
+		conn.closeConnection(qProtocolViolation, errorDetails, sendConnectionClosePacket)
+		return false
 	}
 	if config.receivedOriginalDestinationConnectionID == nil ||
 		*config.receivedOriginalDestinationConnectionID != conn.getOriginalDestinationConnectionID() {
@@ -34,7 +35,8 @@ func (conn *quicConnection) validateConfigConnectionIDs(config *quicConfig) erro
 		errorDetails := fmt.Sprintf(
 			"Bad original_destination_connection_id: expected %s, received %s",
 			conn.getOriginalDestinationConnectionID().String(), receivedValue)
-		return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
+		conn.closeConnection(qProtocolViolation, errorDetails, sendConnectionClosePacket)
+		return false
 	}
 	if conn.retrySourceConnectionID != nil {
 		if config.receivedRetrySourceConnectionID == nil ||
@@ -48,26 +50,28 @@ func (conn *quicConnection) validateConfigConnectionIDs(config *quicConfig) erro
 			errorDetails := fmt.Sprintf(
 				"Bad retry_source_connection_id: expected %s, received %s",
 				conn.retrySourceConnectionID.String(), receivedValue)
-			return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
+			conn.closeConnection(qProtocolViolation, errorDetails, sendConnectionClosePacket)
+			return false
 		}
 	} else {
 		if config.receivedRetrySourceConnectionID != nil {
 			errorDetails := "Bad retry_source_connection_id: did not receive RETRY but " +
 				"received " + config.receivedRetrySourceConnectionID.String()
-			return newConnectionCloseFrame(qProtocolViolation, 0, errorDetails, 0)
+			conn.closeConnection(qProtocolViolation, errorDetails, sendConnectionClosePacket)
+			return false
 		}
 	}
-	return nil
+	return true
 }
 
-func (conn *quicConnection) setFromConfig(config *quicConfig) error {
+func (conn *quicConnection) setFromConfig(config *QuicConfig) {
 	if config.negotiated {
 		// ShouldFixTimeouts requires FTOE. The proxy sends ORIG and has no
 		// independent client options or server-side timeout policy.
 		conn.setNetworkTimeouts(infiniteDuration, config.idleNetworkTimeout())
 		conn.silentIdleTimeout = true
-		if err := conn.validateConfigConnectionIDs(config); err != nil {
-			return err
+		if !conn.validateConfigConnectionIDs(config) {
+			return
 		}
 		conn.supportKeyUpdateForConnection = conn.framer.version.isIETFQuic()
 		conn.framer.setKeyUpdateSupportForConnection(conn.supportKeyUpdateForConnection)
@@ -81,9 +85,7 @@ func (conn *quicConnection) setFromConfig(config *quicConfig) error {
 			sequenceNumber:      1,
 			retirePriorTo:       0,
 		}
-		if err := conn.onNewConnectionIDFrameInner(frame); err != nil {
-			return err
-		}
+		conn.onNewConnectionIDFrameInner(frame)
 	}
 	if config.connectionMigrationDisabled.hasReceiveValue {
 		conn.activeMigrationDisabled = true
@@ -91,7 +93,7 @@ func (conn *quicConnection) setFromConfig(config *quicConfig) error {
 	conn.sentPacketManager.setFromConfig(config)
 	conn.maxUndecryptablePackets = config.maxUndecryptablePackets
 	if config.receivedStatelessResetToken != nil {
-		conn.peerResetToken = config.receivedStatelessResetToken
+		conn.defaultPath.statelessResetToken = config.receivedStatelessResetToken
 	}
 	if config.ackDelayExponent.hasReceiveValue {
 		conn.framer.peerAckDelayExponent = config.ackDelayExponent.receiveValue
@@ -99,7 +101,7 @@ func (conn *quicConnection) setFromConfig(config *quicConfig) error {
 	// SupportsServerPreferredAddress is true for clients. Without SPA2
 	// the session is notified only after handshake confirmation.
 	if conn.framer.version.isIETFQuic() && config.preferredAddressConnectionIDAndToken != nil {
-		local := conn.selfAddress.Addr()
+		local := conn.defaultPath.selfAddress.Addr()
 		if local.Is4() && config.receivedAlternateServerAddressIPv4.IsValid() {
 			conn.receivedServerPreferredAddress = config.receivedAlternateServerAddressIPv4
 		} else if local.Is6() && config.receivedAlternateServerAddressIPv6.IsValid() {
@@ -113,5 +115,4 @@ func (conn *quicConnection) setFromConfig(config *quicConfig) error {
 	if config.maxDatagramFrameSize.hasReceiveValue {
 		conn.packetCreator.setMaxDatagramFrameSize(config.maxDatagramFrameSize.receiveValue)
 	}
-	return nil
 }

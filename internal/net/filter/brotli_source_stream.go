@@ -18,15 +18,17 @@ const (
 )
 
 type brotliSourceStream struct {
+	filterSourceStream
 	brotliState                  *brotli.Decoder
 	decodingStatus               decodingStatus
 	consumedBytes, producedBytes uint
 }
 
-func createBrotliSourceStream(upstream SourceStream) *filterSourceStream {
-	// No external dictionary is attached by CreateBrotliSourceStream.
-	source := &brotliSourceStream{brotliState: brotli.CreateInstance(), decodingStatus: decodingInProgress}
-	return &filterSourceStream{upstream: upstream, decoder: source}
+func newBrotliSourceStream(upstream SourceStream) *brotliSourceStream {
+	source := &brotliSourceStream{decodingStatus: decodingInProgress}
+	source.filterSourceStream = newFilterSourceStream(Brotli, upstream, source)
+	source.brotliState = brotli.CreateInstance()
+	return source
 }
 
 func (s *brotliSourceStream) filterData(output, input []byte, _ bool) (int, int, error) {
@@ -52,4 +54,8 @@ func (s *brotliSourceStream) filterData(output, input []byte, _ bool) (int, int,
 		s.decodingStatus = decodingError
 		return bytesUsed, 0, base.ERR_CONTENT_DECODING_FAILED
 	}
+}
+
+func createBrotliSourceStream(previous SourceStream) *filterSourceStream {
+	return &newBrotliSourceStream(previous).filterSourceStream
 }

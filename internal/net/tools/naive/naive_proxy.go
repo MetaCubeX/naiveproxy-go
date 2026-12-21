@@ -44,7 +44,7 @@ type Proxy struct {
 
 	nextID         uint32
 	nextState      proxyState
-	tunnels        map[int]*tunnel
+	tunnels        []tunnel
 	connectionByID map[uint32]*connection
 
 	ctx          context.Context
@@ -65,7 +65,6 @@ func newNaiveProxy(config Config, requestContext urlRequestContext) *Proxy {
 		idleTimeout:       time.Duration(config.idleTimeout) * time.Second,
 		urlRequestContext: requestContext,
 		nextState:         proxyAccept,
-		tunnels:           make(map[int]*tunnel),
 		connectionByID:    make(map[uint32]*connection),
 		ctx:               ctx,
 		cancel:            cancel,
@@ -82,15 +81,9 @@ func newNaiveProxy(config Config, requestContext urlRequestContext) *Proxy {
 }
 
 func (p *Proxy) destroyTunnels() {
-	// The upstream vector is destroyed from the end. Only materialized
-	// slots exist here, even if the configured concurrency is very large.
-	indices := make([]int, 0, len(p.tunnels))
-	for i := range p.tunnels {
-		indices = append(indices, i)
-	}
-	sort.Ints(indices)
-	for i := len(indices) - 1; i >= 0; i-- {
-		if g := p.tunnels[indices[i]].urlGetter; g != nil {
+	// Destroy the vector's elements in reverse order.
+	for i := len(p.tunnels) - 1; i >= 0; i-- {
+		if g := p.tunnels[i].urlGetter; g != nil {
 			g.reset(true)
 		}
 	}
@@ -148,12 +141,12 @@ func (p *Proxy) doAcceptComplete(result error) error {
 		p.nextID++
 	}
 	index := int(p.nextID % uint32(p.concurrency))
-	t := p.tunnels[index]
-	// Materialize each slot on first use. Only the accept loop rotates it.
-	if t == nil {
-		t = &tunnel{nak: base.CreateTransient()}
-		p.tunnels[index] = t
+	// IDs advance in order. Grow the vector on first use so a large
+	// concurrency setting does not allocate unused partitions.
+	if index == len(p.tunnels) {
+		p.tunnels = append(p.tunnels, tunnel{nak: base.CreateTransient()})
 	}
+	t := &p.tunnels[index]
 	now := p.now()
 	if p.isSessionCapable() {
 		if t.deadline.IsZero() {
@@ -177,7 +170,7 @@ func (p *Proxy) doAcceptComplete(result error) error {
 }
 
 func (p *Proxy) doPreamble() error {
-	t := p.tunnels[int(p.nextID%uint32(p.concurrency))]
+	t := &p.tunnels[p.nextID%uint32(p.concurrency)]
 	getter := newPreambleGetter(p.ctx, p.session, t.nak, p.delegate)
 	t.urlGetter = getter
 	p.nextState = proxyPreambleComplete
@@ -200,7 +193,7 @@ func (p *Proxy) doConnect() error {
 		return nil
 	}
 
-	t := p.tunnels[int(p.nextID%uint32(p.concurrency))]
+	t := &p.tunnels[p.nextID%uint32(p.concurrency)]
 	conn := newConnection(p.nextID, p, t.nak)
 	conn.dial, d.conn = d, conn
 	p.connectionByID[conn.id] = conn
@@ -259,12 +252,13 @@ func (p *Proxy) handleRunResult(conn *connection, result error) {
 	p.closeConnection(conn, result)
 }
 
-// A Go callback keeps its receiver alive until it unwinds. Drop the
-// map entry before releasing a failed Connect back to the socket pool.
+// DeleteSoon defers the handle's destructor. Releasing the pool slot can
+// start a waiting job and must not reenter the current callback.
 func (p *Proxy) closeConnection(conn *connection, _ error) {
 	if p.connectionByID[conn.id] != conn {
 		return
 	}
+	p.session.Runner.PostTask(conn.serverSocketHandle.Reset)
 	delete(p.connectionByID, conn.id)
 }
 
@@ -284,8 +278,8 @@ func (p *Proxy) cleanUpIdleConnections(now time.Time) {
 	for id, conn := range p.connectionByID {
 		idle := now.Sub(conn.getLastWriteTime())
 		idleTimeout := p.idleTimeout
-		t := p.tunnels[int(id%uint32(p.concurrency))]
-		if t != nil && !t.deadline.IsZero() && (conn.networkAnonymizationKey() != t.nak || now.After(t.deadline)) {
+		t := &p.tunnels[id%uint32(p.concurrency)]
+		if !t.deadline.IsZero() && (conn.networkAnonymizationKey() != t.nak || now.After(t.deadline)) {
 			idleTimeout = p.idleTimeout / 10
 		}
 		if idle > idleTimeout {
@@ -296,9 +290,16 @@ func (p *Proxy) cleanUpIdleConnections(now time.Time) {
 	// connection_by_id_ is a std::map. Only disconnections need its order.
 	sort.Slice(idleConns, func(i, j int) bool { return idleConns[i].id < idleConns[j].id })
 	for _, conn := range idleConns {
-		conn.disconnectIdle()
-		// A pending Connect has no Run callback to remove it.
+		p.disconnect(conn, base.ERR_TIMED_OUT)
 		p.closeConnection(conn, base.ERR_TIMED_OUT)
 	}
-	p.closeIdleConnections()
+
+	// A retained preamble handle can outlive its Go stream. Release
+	// disconnected streams before sweeping the session's idle sockets.
+	for _, t := range p.tunnels {
+		if t.urlGetter != nil {
+			t.urlGetter.releaseClosedStreams()
+		}
+	}
+	p.session.CloseIdleConnections()
 }

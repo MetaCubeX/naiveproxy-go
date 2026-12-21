@@ -16,17 +16,33 @@ type tlsClientConnection struct {
 	handshakeConfig *ssl.Config
 }
 
-func (c *tlsClientConnection) construct(ctx *ssl.Context, delegate *TLSClientHandshaker, callbacks ssl.QUICMethod, sslConfig qcrypto.SSLConfig) error {
-	config, err := c.tlsConnection.construct(ctx, delegate, callbacks, sslConfig)
+func (c *tlsClientConnection) construct(ctx *ssl.Context, delegate *TLSClientHandshaker, sslConfig qcrypto.SSLConfig) error {
+	config, err := c.tlsConnection.construct(ctx, delegate, sslConfig)
 	if err != nil {
 		return err
 	}
 	c.handshakeConfig = config
-
-	// The shared SSL_CTX has no per-connection data. Bind the callbacks
-	// that find the delegate via ConnectionFromSsl in TlsClientConnection.
-	config.VerifyPeer = delegate.verifyCert
-	config.ClientCertRequested = delegate.onClientCertRequested
-	c.NewSession = delegate.insertSession
 	return nil
+}
+
+// CreateClientSSLCtx configures the TLS client callbacks for this partition.
+func CreateClientSSLCtx(noAESHardware bool) *ssl.Context {
+	config := createQUICSSLCtx(noAESHardware)
+	if config == nil {
+		return nil
+	}
+	config.CustomVerifyCallback = verifyCallback
+	config.CertCallback = clientCertRequestCallback
+	config.ReverifyOnResume = true
+	config.NewSessionCallback = newSessionCallback
+	config.EnableEarlyData = true
+	return config
+}
+
+func newSessionCallback(conn *ssl.Conn, session *ssl.Session) {
+	connectionFromSSL(conn).delegate.insertSession(session)
+}
+
+func clientCertRequestCallback(conn *ssl.Conn) error {
+	return connectionFromSSL(conn).delegate.onClientCertRequested()
 }

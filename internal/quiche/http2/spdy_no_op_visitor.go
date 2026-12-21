@@ -16,7 +16,7 @@ var (
 	_ hpack.HeadersHandler = NoOpVisitor{}
 )
 
-func (NoOpVisitor) OnError(FramerError, string)                                {}
+func (NoOpVisitor) OnError(SpdyFramerError, string)                            {}
 func (v NoOpVisitor) OnHeaderFrameStart(uint32) hpack.HeadersHandler           { return v }
 func (NoOpVisitor) OnHeaderFrameEnd(uint32)                                    {}
 func (NoOpVisitor) OnDataFrameHeader(uint32, int, bool)                        {}

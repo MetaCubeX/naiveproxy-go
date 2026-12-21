@@ -6,8 +6,8 @@ package socket
 
 import (
 	"context"
-	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
@@ -25,7 +25,7 @@ type tcpConnectionState struct {
 }
 
 type tcpConnectJob struct {
-	ConnectJob[net.Conn]
+	ConnectJob
 	network                  Network
 	endpoint                 ServiceEndpoint
 	finalServiceEndpoint     *ServiceEndpoint
@@ -35,22 +35,26 @@ type tcpConnectJob struct {
 	lastAttempt              error
 	hasEstablishedConnection bool
 
-	state *ConnectState
+	hostCalls sync.WaitGroup
 }
 
 // HappyEyeballsV2 uses the same TCP job for a plain proxy and for the
 // nested transport of an SSLConnectJob. Only the fresh connector is needed.
-func newTCPConnectJob(ctx context.Context, network Network, state *ConnectState) *tcpConnectJob {
+func newTCPConnectJob(ctx context.Context, network Network, runner *chromium.SingleThreadTaskRunner) *tcpConnectJob {
 	job := &tcpConnectJob{
-		ConnectJob: ConnectJob[net.Conn]{Context: ctx, timeoutDuration: tcpConnectionTimeout},
+		ConnectJob: ConnectJob{Context: ctx, Runner: runner, timeoutDuration: tcpConnectionTimeout},
 		network:    network,
-		state:      state,
 	}
+	job.ConnectJobImpl = job
 	job.freshState.primaryConnector = &tcpConnector{parent: job, nextState: waitForIPEndPoint}
 	return job
 }
 
-func (j *tcpConnectJob) getLoadState() base.LoadState {
+func (j *tcpConnectJob) HasEstablishedConnection() bool {
+	return j.hasEstablishedConnection
+}
+
+func (j *tcpConnectJob) GetLoadState() base.LoadState {
 	if j.freshState.primaryConnector == nil {
 		return base.LoadStateIdle
 	}
@@ -66,8 +70,7 @@ func (j *tcpConnectJob) passServiceEndpoint() ServiceEndpoint {
 	return endpoint
 }
 
-func (j *tcpConnectJob) connectInternal() error {
-	j.state.set(j.getLoadState(), j.hasEstablishedConnection)
+func (j *tcpConnectJob) ConnectInternal() error {
 	// The host resolver always completes asynchronously. A retry with an
 	// endpoint override has the same final result synchronously.
 	if !j.endpoint.IsValid() {
@@ -165,7 +168,7 @@ func isStateDone(state *tcpConnectionState) bool {
 
 func (j *tcpConnectJob) setDone(result error, connector *tcpConnector) error {
 	if result == nil {
-		j.SetSocket(connector.passSocket())
+		j.SetSocket(&base.HostStream{Conn: connector.passSocket(), Runner: j.Runner})
 		j.finalServiceEndpoint = connector.passFinalServiceEndpoint()
 	} else {
 		// Exhaustion reports the last real connect error, even though

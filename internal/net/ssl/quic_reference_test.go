@@ -11,6 +11,8 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
@@ -25,24 +27,26 @@ type quicRecording struct {
 	read, write [4]trafficKey
 }
 
-func (q *quicRecording) SetReadSecret(level bssl.EncryptionLevel, suite uint16, secret []byte) error {
-	q.read[level] = trafficKey{suite, bytes.Clone(secret)}
-	return nil
+func (q *quicRecording) SetReadSecret(_ *bssl.Conn, level bssl.EncryptionLevel, cipher *bssl.Cipher, secret []byte) bool {
+	q.read[level] = trafficKey{cipher.ProtocolID(), bytes.Clone(secret)}
+	return true
 }
 
-func (q *quicRecording) SetWriteSecret(level bssl.EncryptionLevel, suite uint16, secret []byte) error {
-	q.write[level] = trafficKey{suite, bytes.Clone(secret)}
-	return nil
+func (q *quicRecording) SetWriteSecret(_ *bssl.Conn, level bssl.EncryptionLevel, cipher *bssl.Cipher, secret []byte) bool {
+	q.write[level] = trafficKey{cipher.ProtocolID(), bytes.Clone(secret)}
+	return true
 }
 
-func (q *quicRecording) AddHandshakeData(level bssl.EncryptionLevel, data []byte) error {
+func (q *quicRecording) AddHandshakeData(_ *bssl.Conn, level bssl.EncryptionLevel, data []byte) bool {
 	q.flight[level] = append(q.flight[level], data...)
-	return nil
+	return true
 }
 
-func (q *quicRecording) FlushFlight() error { return nil }
+func (q *quicRecording) FlushFlight(*bssl.Conn) bool { return true }
 
-func (q *quicRecording) SendAlert(level bssl.EncryptionLevel, alert uint8) error { return nil }
+func (q *quicRecording) SendAlert(_ *bssl.Conn, level bssl.EncryptionLevel, alert uint8) bool {
+	return true
+}
 
 func readQUICFrame(t *testing.T, s *testServer) (byte, bssl.EncryptionLevel, uint16, []byte) {
 	t.Helper()
@@ -61,11 +65,33 @@ func readQUICFrame(t *testing.T, s *testServer) (byte, bssl.EncryptionLevel, uin
 	return header[0], bssl.EncryptionLevel(header[1]), binary.BigEndian.Uint16(header[2:]), data
 }
 
-func initQUICHandshake(h *core.TLSClientHandshaker, cfg *qcrypto.ClientConfig, params []byte, callbacks *quicRecording) (*bssl.Config, *qcrypto.ResumptionState, error) {
-	if err := h.Initialize(cfg, callbacks); err != nil {
+// Standalone handshake tests do not create an HTTP/3 session pool.
+func (c *ClientContext) testQUICConfig(allowedHosts map[string]struct{}) *core.CryptoClientConfig {
+	config := core.NewCryptoClientConfig(c.NewProofVerifierChromium(allowedHosts), new(qcrypto.ClientSessionCache))
+	config.PreferredGroups = c.GetSupportedGroups(false)
+	config.ClientKeyShares = c.GetSupportedGroups(true)
+	config.ALPSUseNewCodepoint = true
+	ConfigureCertificateCompression(config.TLS)
+	return config
+}
+
+func initQUICHandshake(h *core.TLSClientHandshaker, cfg *core.CryptoClientConfig, host string, sslConfig qcrypto.SSLConfig, params []byte, callbacks *quicRecording) (*bssl.Config, *qcrypto.ResumptionState, error) {
+	if err := h.Initialize(qcrypto.NewServerID(host, 443), &qcrypto.ProofVerifyContext{CertVerifyFlags: cert.VerifyDisableNetworkFetches}, cfg, sslConfig); err != nil {
 		return nil, nil, err
 	}
-	return h.ConfigureSSL(params)
+	h.SSL.SetQUICMethod(callbacks)
+	var config *bssl.Config
+	var cached *qcrypto.ResumptionState
+	err := h.CryptoConnect(context.Background(), func(options *bssl.Config, state *qcrypto.ResumptionState) error {
+		config, cached = options, state
+		if !config.SetQUICTransportParams(params) {
+			return bssl.ERR_R_INTERNAL_ERROR
+		}
+		// Pause before the first flight so the reference can override
+		// extension permutation and record client certificate callbacks.
+		return nil
+	})
+	return config, cached, err
 }
 
 func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker, rec *quicRecording, early bool) []byte {
@@ -85,8 +111,8 @@ func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker,
 				if len(data) < n {
 					n = len(data)
 				}
-				if err := client.ProcessInput(data[:n], core.QuicEncryptionLevel(level)); err != nil {
-					t.Fatalf("handshake input level %d: %v", level, err)
+				if !client.ProcessInput(data[:n], core.QuicEncryptionLevel(level)) || client.Err() != nil {
+					t.Fatalf("handshake input level %d: %v", level, client.Err())
 				}
 				data = data[n:]
 			}
@@ -105,7 +131,7 @@ func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker,
 			}
 			rec.flight[level] = nil
 		case 'D':
-			if !client.HandshakeComplete() || client.ReadLevel() != bssl.EncryptionApplication || client.WriteLevel() != bssl.EncryptionApplication {
+			if !client.SSL.HandshakeComplete() || client.SSL.ReadLevel() != bssl.EncryptionApplication || client.SSL.WriteLevel() != bssl.EncryptionApplication {
 				t.Fatal("client handshake not complete")
 			}
 			for _, level := range []bssl.EncryptionLevel{bssl.EncryptionEarlyData, bssl.EncryptionHandshake, bssl.EncryptionApplication} {
@@ -137,17 +163,18 @@ func newProofRunner(t *testing.T) *chromium.SingleThreadTaskRunner {
 	return runner
 }
 
-func startProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.VerifyPeerAsync, ctx context.Context, chain [][]byte, ocsp, scts []byte, callback func(error)) (rv error) {
-	runner.Call(func() { _, rv = verify(ctx, runner, chain, ocsp, scts, callback) })
+func startProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.ProofVerifier, host string, ctx context.Context, chain [][]byte, ocsp, scts []byte, callback func(error)) (rv error) {
+	vc := qcrypto.ProofVerifyContext{CertVerifyFlags: cert.VerifyDisableNetworkFetches, Runner: runner}
+	runner.Call(func() { _, rv = verify.VerifyCertChain(ctx, host, 443, chain, ocsp, scts, &vc, nil, callback) })
 	return
 }
 
 // The standalone reference exchange has no QUIC session loop to receive
 // pending verification. Wait only in the test driver, using the real callback.
-func waitForProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.VerifyPeerAsync, ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
+func waitForProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.ProofVerifier, host string, ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
 	done := make(chan error, 1)
-	err := startProof(runner, verify, ctx, chain, ocsp, scts, func(err error) { done <- err })
-	if err != bssl.ErrWantCertificateVerify {
+	err := startProof(runner, verify, host, ctx, chain, ocsp, scts, func(err error) { done <- err })
+	if err != base.ERR_IO_PENDING {
 		return err
 	}
 	select {
@@ -156,6 +183,18 @@ func waitForProof(runner *chromium.SingleThreadTaskRunner, verify qcrypto.Verify
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+type synchronousProofVerifier struct {
+	qcrypto.ProofVerifier
+	runner *chromium.SingleThreadTaskRunner
+}
+
+func (v synchronousProofVerifier) VerifyCertChain(ctx context.Context, host string, port uint16, chain [][]byte, ocsp, scts []byte, vc *qcrypto.ProofVerifyContext, _ *byte, _ func(error)) (func(), error) {
+	if port != 443 || vc.CertVerifyFlags != cert.VerifyDisableNetworkFetches {
+		return nil, base.ERR_INVALID_ARGUMENT
+	}
+	return nil, waitForProof(v.runner, v.ProofVerifier, host, ctx, chain, ocsp, scts)
 }
 
 func TestQUICReference(t *testing.T) {
@@ -179,9 +218,11 @@ func TestQUICReference(t *testing.T) {
 			features := tc.cfg.features
 			s := launchServer(t, credentials, tc.cfg)
 			runner := newProofRunner(t)
-			contextCache := testClientContext(t, credentials.roots).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}})
+			clientContext := testClientContext(t, credentials.roots)
+			config := clientContext.testQUICConfig(map[string]struct{}{"proxy.example": {}})
+			config.ProofVerifier = synchronousProofVerifier{config.ProofVerifier, runner}
 			params := []byte{4, 2, 0x60, 0}
-			peerParams, err := core.ParseTransportParameters(params, true)
+			peerParams, err := core.ParseTransportParameters(core.IsServer, params)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -189,26 +230,20 @@ func TestQUICReference(t *testing.T) {
 			token := []byte{1, 2, 3, 4, 5, 6}
 			for i := 0; i < tc.cfg.count; i++ {
 				rec := new(quicRecording)
-				// Constructing a configuration cannot consume a ticket or token.
-				_ = contextCache.ForServer("proxy.example", 443)
-				config := contextCache.ForEndpoint("proxy.example", 443, s.echConfigList)
-				verify := config.VerifyPeerAsync
-				config.VerifyPeerAsync = func(ctx context.Context, _ *chromium.SingleThreadTaskRunner, chain [][]byte, ocsp, scts []byte, _ func(error)) (func(), error) {
-					return nil, waitForProof(runner, verify, ctx, chain, ocsp, scts)
-				}
+				sslConfig := clientContext.GetQUICSSLConfig("proxy.example", s.echConfigList)
 				client := new(core.TLSClientHandshaker)
-				tlsConfig, cached, err := initQUICHandshake(client, config, []byte{4, 2, 0x40, 64}, rec)
+				tlsConfig, cached, err := initQUICHandshake(client, config, "proxy.example", sslConfig, []byte{4, 2, 0x40, 64}, rec)
 				if err != nil {
 					t.Fatal(err)
 				}
-				request := tlsConfig.ClientCertRequested
+				request := tlsConfig.CertCallback
 				if request == nil {
 					t.Fatal("QUIC client certificate callback not installed")
 				}
 				requests := 0
-				tlsConfig.ClientCertRequested = func() error {
+				tlsConfig.CertCallback = func(tls *bssl.Conn) error {
 					requests++
-					names := client.Get0ServerRequestedCAs()
+					names := client.SSL.Get0ServerRequestedCAs()
 					if strings.Contains(features, "canames") {
 						const prefix = "\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01"
 						if len(names) != 2 || string(names[0]) != prefix+"A" || string(names[1]) != prefix+"B" {
@@ -217,7 +252,7 @@ func TestQUICReference(t *testing.T) {
 					} else if len(names) != 0 {
 						t.Fatalf("unexpected requested CAs %x", names)
 					}
-					return request()
+					return request(tls)
 				}
 				resumed := i != 0
 				if resumed {
@@ -227,39 +262,38 @@ func TestQUICReference(t *testing.T) {
 				}
 				offered := resumed && strings.Contains(features, "early") && !(i > 1 && strings.Contains(features, "reject"))
 				early := offered && tc.cfg.group != bssl.GroupP256 && !strings.Contains(features, "reject")
-				if err := client.Start(context.Background()); err != nil {
+				client.AdvanceHandshake()
+				if err := client.Err(); err != nil {
 					t.Fatal(err)
 				}
-				if offered != client.InEarlyData() || offered != (len(rec.write[bssl.EncryptionEarlyData].data) > 0) {
-					t.Fatalf("0-RTT offer: %v, want %v on connection %d", client.InEarlyData(), offered, i)
+				if offered != client.SSL.InEarlyData() || offered != (len(rec.write[bssl.EncryptionEarlyData].data) > 0) {
+					t.Fatalf("0-RTT offer: %v, want %v on connection %d", client.SSL.InEarlyData(), offered, i)
 				}
 				if i%2 != 0 {
 					client.SetServerApplicationStateForResumption(state)
 				}
 				metadata := exchangeQUIC(t, s, client, rec, early)
-				if client.ECHAccepted() != (s.echConfigList != nil) {
+				if client.SSL.ECHAccepted() != (s.echConfigList != nil) {
 					t.Fatalf("unexpected ECH status on connection %d", i)
 				}
 				wantRequests := 0
 				if strings.Contains(features, "certreq") {
 					wantRequests = 1
 				}
-				if requests != wantRequests || client.Get0ServerRequestedCAs() != nil {
-					t.Fatalf("certificate requests %d, want %d, retained CAs %x", requests, wantRequests, client.Get0ServerRequestedCAs())
+				if requests != wantRequests || client.SSL.Get0ServerRequestedCAs() != nil {
+					t.Fatalf("certificate requests %d, want %d, retained CAs %x", requests, wantRequests, client.SSL.Get0ServerRequestedCAs())
 				}
-				if !bytes.Equal(client.PeerTransportParameters(), params) || client.CipherSuite() != tc.suite || client.NegotiatedProtocol() != "h3" ||
-					client.DidResume() != resumed || client.EarlyDataAccepted() != early || !bytes.Equal(client.PeerApplicationSettings(), serverSettings) {
+				if !bytes.Equal(client.SSL.PeerTransportParameters(), params) || client.SSL.GetCurrentCipher().ProtocolID() != tc.suite || client.SSL.NegotiatedProtocol() != "h3" ||
+					client.SSL.DidResume() != resumed || client.SSL.EarlyDataAccepted() != early || !bytes.Equal(client.SSL.PeerApplicationSettings(), serverSettings) {
 					t.Fatalf("unexpected handshake result %04x %q resumed=%v early=%v params=%x alps=%x",
-						client.CipherSuite(), client.NegotiatedProtocol(), client.DidResume(), client.EarlyDataAccepted(), client.PeerTransportParameters(), client.PeerApplicationSettings())
+						client.SSL.GetCurrentCipher().ProtocolID(), client.SSL.NegotiatedProtocol(), client.SSL.DidResume(), client.SSL.EarlyDataAccepted(), client.SSL.PeerTransportParameters(), client.SSL.PeerApplicationSettings())
 				}
 				checkMetadata(t, metadata, bssl.TLS13, tc.suite, tc.cfg.group, resumed, !resumed && strings.Contains(features, "brotli"), true, early)
 				if i%2 == 0 {
 					client.SetServerApplicationStateForResumption(state)
 				}
 				client.OnNewTokenReceived(token)
-				if err := client.Close(); err != nil {
-					t.Fatal(err)
-				}
+				client.Close()
 			}
 			if err := s.cmd.Wait(); err != nil {
 				t.Fatal(err)

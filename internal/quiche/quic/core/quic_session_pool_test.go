@@ -9,26 +9,84 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
+	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
-func testClientConfig() *qcrypto.ClientConfig {
-	return ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}}).ForServer("proxy.example", 443)
+func testClientConfig() *CryptoClientConfig { return testClientConfigWithVerifier(nil) }
+
+// Transport tests have no Chromium pool to supply a verifier and group preferences.
+func testClientConfigWithVerifier(v *cert.Verifier) *CryptoClientConfig {
+	ctx := ssl.NewClientContext(ssl.NewNaiveConfigService(), v)
+	proof := ctx.NewProofVerifierChromium(map[string]struct{}{"proxy.example": {}, "another.example": {}})
+	config := NewCryptoClientConfig(proof, new(qcrypto.ClientSessionCache))
+	config.PreferredGroups = ctx.GetSupportedGroups(false)
+	config.ClientKeyShares = ctx.GetSupportedGroups(true)
+	config.ALPSUseNewCodepoint = true
+	ssl.ConfigureCertificateCompression(config.TLS)
+	return config
 }
 
-func newSession(udp net.Conn, pool *QuicSessionPool, key quic.SessionKey, requireConfirmation bool, cfg *qcrypto.ClientConfig) (*Session, error) {
-	s, err := pool.NewClientSession(udp, key, requireConfirmation, cfg)
+// Core tests use a bare transport without an HTTP/3 pool, aliases or
+// delegates. The full creation path is exercised in net/quic.
+func (p *QuicSessionPool) newTestClientSession(udp net.Conn, key SessionKey, requireConfirmation bool, cfg *CryptoClientConfig, sslConfig qcrypto.SSLConfig) (session *Session, err error) {
+	if udp == nil {
+		return nil, net.ErrClosed
+	}
+	defer func() {
+		if err != nil {
+			p.closeSocket(udp)
+		}
+	}()
+	random, err := NewQuicheRandom(nil)
+	if err != nil {
+		return nil, err
+	}
+	id, err := CreateRandomConnectionID(random)
+	if err != nil {
+		return nil, err
+	}
+	var runner *chromium.SingleThreadTaskRunner
+	if p != nil {
+		runner = p.Runner
+	}
+	s, err := NewConnection(udp, id, random, runner)
 	if err != nil {
 		return nil, err
 	}
 	if s.alarmFactory.taskRunner == nil {
 		s.alarmFactory = testAlarmFactory()
+	}
+	config := initializeQuicConfig()
+	requireConfirmation = p.configureTestAttempt(key, &s.quicConnection, &config, requireConfirmation)
+	if err := s.ConstructClientSession(p, key, udp, &config, requireConfirmation, cert.VerifyDisableNetworkFetches, cfg, sslConfig); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (p *QuicSessionPool) configureTestAttempt(key SessionKey, conn *quicConnection, config *QuicConfig, requireConfirmation bool) bool {
+	config.AddConnectionOptionsToSend([]uint32{MakeQuicTag('O', 'R', 'I', 'G')})
+	if p == nil {
+		return requireConfirmation
+	}
+	p.ConfigureInitialRTTEstimate(key, config)
+	conn.SetKeepAlivePingTimeout(p.PingTimeout)
+	return requireConfirmation || !p.HasQuicEverWorkedOnCurrentNetwork()
+}
+
+func newSession(udp net.Conn, pool *QuicSessionPool, key SessionKey, requireConfirmation bool, cfg *CryptoClientConfig) (*Session, error) {
+	sslConfig := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil).GetQUICSSLConfig(key.ServerID.Host, nil)
+	s, err := pool.newTestClientSession(udp, key, requireConfirmation, cfg, sslConfig)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.Initialize(nil); err != nil {
 		_ = s.Close()
@@ -37,7 +95,7 @@ func newSession(udp net.Conn, pool *QuicSessionPool, key quic.SessionKey, requir
 	return s, nil
 }
 
-func (p *QuicSessionPool) newTestTransport(udp net.Conn, key quic.SessionKey, requireConfirmation bool, cfg *qcrypto.ClientConfig) (*Session, error) {
+func (p *QuicSessionPool) newTestTransport(udp net.Conn, key SessionKey, requireConfirmation bool, cfg *CryptoClientConfig) (*Session, error) {
 	s, err := newSession(udp, p, key, requireConfirmation, cfg)
 	if err != nil {
 		return nil, err
@@ -48,13 +106,24 @@ func (p *QuicSessionPool) newTestTransport(udp net.Conn, key quic.SessionKey, re
 
 // Transport-only tests reserve the same three IDs without installing
 // an HTTP/3 decoder. The echo peer sends raw unidirectional streams.
-func initializeTestStreams(s *Session) ClientApplication {
-	for _, typ := range []uint64{0, 3, 2} {
-		if s.OpenStaticStream(typ) == nil {
-			panic("missing static stream credit")
-		}
+func initializeTestStreams(s *Session) {
+	spdy := NewSpdySession(s)
+	spdy.initializeTestCodecs()
+	spdy.MaybeInitializeHttp3UnidirectionalStreams()
+	if s.numStaticStreams != 3 {
+		panic("missing static stream credit")
 	}
-	return nil
+}
+
+func testSendStreamType(stream *Stream) uint64 {
+	switch sender := stream.sequencer.stream.(type) {
+	case *SendControlStream:
+		return ControlStream
+	case *qpackSendStream:
+		return sender.http3StreamType
+	default:
+		panic("missing static send stream")
+	}
 }
 
 func testStaticStreams(s *Session) [3]*Stream {
@@ -74,12 +143,12 @@ func newRunningSessionPool(t *testing.T) *QuicSessionPool {
 	return pool
 }
 
-func testProxyKey(port int) quic.SessionKey {
-	return quic.NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, base.DirectProxyChain(), base.CreateTransient())
+func testProxyKey(port int) SessionKey {
+	return NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, base.DirectProxyChain(), base.CreateTransient(), true)
 }
 
-func testOrigin(key quic.SessionKey) url.SchemeHostPort {
-	return url.CheckedHTTPSOrigin(key.ServerID.Host, key.ServerID.Port)
+func testOrigin(key SessionKey) url.SchemeHostPort {
+	return url.NewSchemeHostPort("https", key.ServerID.Host, key.ServerID.Port)
 }
 
 func (s *Session) ConfirmConnection(ctx context.Context) error {
@@ -90,12 +159,16 @@ func (s *Session) ConfirmConnection(ctx context.Context) error {
 		if s.requireConfirmation && !s.OneRTTKeysAvailable() {
 			return errors.New("activation before handshake confirmation")
 		}
-		return s.Activate()
+		if s.err != nil {
+			return s.err
+		}
+		s.pool.ActivateAndMapSessionToAliasKey(s, SessionAliasKey{SessionKey: s.sessionKey})
+		return nil
 	})
 }
 
-func dialTestClient(t *testing.T, ctx context.Context, udp net.Conn, cfg *qcrypto.ClientConfig) (*Session, error) {
-	s, err := newRunningSessionPool(t).newTestTransport(udp, testProxyKey(443), false, cfg)
+func dialTestClient(t *testing.T, ctx context.Context, udp net.Conn, key SessionKey, cfg *CryptoClientConfig) (*Session, error) {
+	s, err := newRunningSessionPool(t).newTestTransport(udp, key, false, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -118,13 +191,13 @@ func TestServerNetworkStats(t *testing.T) {
 		pool.httpServerProperties.SetServerNetworkStats(testOrigin(key), key.NetworkAnonymizationKey, serverproperties.ServerNetworkStats{SRTT: time.Duration(tt.srtt) * time.Microsecond})
 		s := activeTestSession(t)
 		s.pool, s.sessionKey = pool, key
-		s.requireConfirmation = s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
+		s.requireConfirmation = s.pool.configureTestAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
 		s.sentPacketManager.setFromConfig(s.config())
-		b, err := s.cryptoStream.setTransportParameters()
-		if err != nil {
-			t.Fatal(err)
+		b, ok := s.cryptoStream.setTransportParameters(new(bssl.Config))
+		if !ok {
+			t.Fatal("failed to set transport parameters")
 		}
-		p, err := ParseTransportParameters(b, false)
+		p, err := ParseTransportParameters(IsClient, b)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,12 +211,12 @@ func TestServerNetworkStats(t *testing.T) {
 			t.Fatalf("first PTO = %s, want %s", got, 3*tt.initial)
 		}
 		s.sentPacketManager.handshakeFinished = false // 1-RTT keys installed, HANDSHAKE_DONE outstanding
-		s.NotifySessionGoingAway()
+		s.NotifyFactoryOfSessionGoingAway()
 		if got := pool.getServerNetworkStatsSmoothedRTT(key).Microseconds(); got != tt.initial.Microseconds() {
 			t.Fatalf("GOAWAY cached %d", got)
 		}
 		s.sentPacketManager.rttStats.updateRTT(51*time.Millisecond, 0, time.Now())
-		s.fail(errors.New("close"), false)
+		s.closeWithError(errors.New("close"), false)
 		s.tearDownLocalConnectionState()
 		if got := pool.getServerNetworkStatsSmoothedRTT(key).Microseconds(); got != 51000 {
 			t.Fatalf("close cached %d", got)
@@ -151,7 +224,7 @@ func TestServerNetworkStats(t *testing.T) {
 		early := activeTestSession(t)
 		early.pool, early.sessionKey = pool, key
 		early.cryptoStream.state = handshakeStart
-		early.fail(errors.New("0-RTT connection failed"), true)
+		early.closeWithError(errors.New("0-RTT connection failed"), true)
 		early.tearDownLocalConnectionState()
 		if got := pool.getServerNetworkStatsSmoothedRTT(key).Microseconds(); got != 0 {
 			t.Fatalf("failed handshake left cached RTT %d", got)
@@ -167,7 +240,7 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 		s.pool, s.sessionKey = pool, key
 		s.cryptoStream.state = handshakeStart
 		s.sentPacketManager.handshakeFinished = false
-		s.requireConfirmation = s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
+		s.requireConfirmation = s.pool.configureTestAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
 		return s
 	}
 	complete := func(s *Session) {
@@ -179,11 +252,11 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 		t.Fatal("fresh pool did not require confirmation")
 	}
 	complete(cold)
-	if err := cold.ConfirmConnection(ctx); err != nil || !cold.poolActive {
+	if err := cold.ConfirmConnection(ctx); err != nil || cold.pool.ActiveSessions[cold.sessionKey] != cold {
 		t.Fatal("1-RTT not activated", err)
 	}
-	cold.NotifySessionGoingAway()
-	if cold.poolActive || !pool.everWorked || pool.WasQuicRecentlyBroken(key) {
+	cold.NotifyFactoryOfSessionGoingAway()
+	if cold.pool.ActiveSessions[cold.sessionKey] == cold || !pool.everWorked || pool.WasQuicRecentlyBroken(key) {
 		t.Fatal("wrong state after GOAWAY")
 	}
 
@@ -193,10 +266,10 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 	}
 	canceled, stop := context.WithCancel(ctx)
 	stop()
-	if err := inactive.ConfirmConnection(canceled); !errors.Is(err, context.Canceled) || inactive.poolActive {
+	if err := inactive.ConfirmConnection(canceled); !errors.Is(err, context.Canceled) || inactive.pool.ActiveSessions[inactive.sessionKey] == inactive {
 		t.Fatal("activated after cancellation", err)
 	}
-	inactive.fail(net.ErrClosed, true)
+	inactive.closeWithError(net.ErrClosed, true)
 	inactive.tearDownLocalConnectionState()
 	if pool.WasQuicRecentlyBroken(key) || pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 0 {
 		t.Fatal("inactive failure marked recently broken or retained RTT")
@@ -206,7 +279,7 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 	if err := active.ConfirmConnection(ctx); err != nil {
 		t.Fatal(err)
 	}
-	active.fail(net.ErrClosed, true)
+	active.closeWithError(net.ErrClosed, true)
 	active.tearDownLocalConnectionState()
 	if !pool.WasQuicRecentlyBroken(key) {
 		t.Fatal("active failure did not mark recently broken")
@@ -216,7 +289,7 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 		t.Fatal("recent failure not honored")
 	}
 	neverActive := attempt()
-	neverActive.fail(net.ErrClosed, true)
+	neverActive.closeWithError(net.ErrClosed, true)
 	neverActive.tearDownLocalConnectionState()
 	if !pool.WasQuicRecentlyBroken(key) {
 		t.Fatal("inactive failure cleared earlier failure")
@@ -225,11 +298,11 @@ func TestConfirmConnectionPolicy(t *testing.T) {
 	if !pool.WasQuicRecentlyBroken(key) {
 		t.Fatal("handshake completion cleared recently broken too early")
 	}
-	if err := retry.ConfirmConnection(ctx); err != nil || !retry.poolActive {
+	if err := retry.ConfirmConnection(ctx); err != nil || retry.pool.ActiveSessions[retry.sessionKey] != retry {
 		t.Fatal("activation should not require HANDSHAKE_DONE", err)
 	}
 	overlapping := attempt()
-	retry.fail(net.ErrClosed, true)
+	retry.closeWithError(net.ErrClosed, true)
 	retry.tearDownLocalConnectionState()
 	if pool.WasQuicRecentlyBroken(key) || attempt().requireConfirmation || !overlapping.requireConfirmation {
 		t.Fatal("confirmation applies only to future attempts")
@@ -282,7 +355,7 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			if err := first.ConfirmConnection(ctx); err != nil {
 				t.Fatal(err)
 			}
-			first.onTestSequence(func() { first.SetApplicationState([]byte("settings")) })
+			first.onTestSequence(func() { first.cryptoStream.SetServerApplicationStateForResumption([]byte("settings")) })
 			p.echo(t, first, []byte("two tickets"))
 			first.Close()
 
@@ -366,7 +439,7 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			}
 			if mode != "complete" {
 				s.Close()
-				if s.poolActive || !p.recentlyBroken() {
+				if s.pool.ActiveSessions[s.sessionKey] == s || !p.recentlyBroken() {
 					t.Fatal("failed activation cleared previous failure")
 				}
 				return
@@ -377,9 +450,9 @@ func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
 			if !testResult(s, s.EarlyDataAccepted) || !p.recentlyBroken() {
 				t.Fatal("expected accepted 0-RTT and deferred service confirmation")
 			}
-			s.onTestSequence(func() { s.SetApplicationState([]byte("settings")) })
+			s.onTestSequence(func() { s.cryptoStream.SetServerApplicationStateForResumption([]byte("settings")) })
 			p.echo(t, s, []byte("confirmed request"))
-			s.onTestSequence(s.NotifySessionGoingAway)
+			s.onTestSequence(s.NotifyFactoryOfSessionGoingAway)
 			if p.recentlyBroken() {
 				t.Fatal("GOAWAY did not confirm recovered session")
 			}
@@ -404,7 +477,7 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	s := activeTestSession(t)
 	s.pool, s.sessionKey = pool, key
 	pool.httpServerProperties.SetServerNetworkStats(testOrigin(key), key.NetworkAnonymizationKey, serverproperties.ServerNetworkStats{SRTT: time.Duration(17000) * time.Microsecond})
-	s.OnSessionGoingAway()
+	pool.MarkAllActiveSessionsGoingAway()
 	if pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 17000 {
 		t.Fatalf("inactive alias changed pool RTT to %d", pool.getServerNetworkStatsSmoothedRTT(key).Microseconds())
 	}
@@ -413,15 +486,15 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 	}
 	s.sentPacketManager.rttStats.updateRTT(38*time.Millisecond, 0, s.stats.start)
 	req := newTestStreamRequest()
-	if _, err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
+	if err := s.TryCreateStream(req); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("request not queued", err)
 	}
-	s.OnSessionGoingAway()
-	if pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 38000 || s.poolActive || s.goingAway || s.NumPendingStreamRequests() != 1 {
+	pool.MarkAllActiveSessionsGoingAway()
+	if pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 38000 || s.pool.ActiveSessions[s.sessionKey] == s || s.goingAway || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("clock rotation cancelled pending work or kept the alias")
 	}
 	s.sentPacketManager.rttStats.updateRTT(80*time.Millisecond, 0, s.stats.start.Add(time.Second))
-	s.OnSessionGoingAway()
+	pool.MarkAllActiveSessionsGoingAway()
 	if pool.getServerNetworkStatsSmoothedRTT(key).Microseconds() != 38000 {
 		t.Fatal("rotated the same alias twice")
 	}
@@ -436,24 +509,24 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 		t.Fatal("queued request did not receive credit")
 	}
 	next := newTestStreamRequest()
-	if _, err := s.TryCreateStream(next); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
+	if err := s.TryCreateStream(next); err != base.ERR_IO_PENDING || s.NumPendingStreamRequests() != 1 {
 		t.Fatal("second request not queued", err)
 	}
-	s.NotifySessionGoingAway()
+	s.NotifyFactoryOfSessionGoingAway()
 	s.ietfStreamIDManager.bidirectional.outgoingMaxStreams++
 	s.onCanCreateNewOutgoingStream(false)
-	if _, err := s.TryCreateStream(newTestStreamRequest()); !errors.Is(err, net.ErrClosed) || !s.goingAway {
+	if err := s.TryCreateStream(newTestStreamRequest()); err != base.ERR_CONNECTION_CLOSED || !s.goingAway {
 		t.Fatal("new stream opened after GOAWAY", err)
 	}
-	if incoming, err := s.createIncomingStream(1); incoming != nil || err != nil {
-		t.Fatal("checked stream direction after GOAWAY", incoming, err)
+	if incoming := s.createIncomingStream(1); incoming != nil || s.err != nil {
+		t.Fatal("checked stream direction after GOAWAY", incoming, s.err)
 	}
 	select {
 	case <-next.done:
 		t.Fatal("GOAWAY completed an existing stream request", next.err)
 	default:
 	}
-	s.fail(net.ErrClosed, true)
+	s.closeWithError(net.ErrClosed, true)
 	s.tearDownLocalConnectionState()
 	select {
 	case <-next.done:
@@ -468,7 +541,7 @@ func TestPoolGoingAwayKeepsStreamRequests(t *testing.T) {
 func TestPoolPingTimeoutAfterBlackhole(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
-		code             quicErrorCode
+		code             QuicErrorCode
 		complete, active bool
 		reduced, want    time.Duration
 	}{
@@ -485,11 +558,11 @@ func TestPoolPingTimeoutAfterBlackhole(t *testing.T) {
 			session := func() *Session {
 				s := activeTestSession(t)
 				s.pool, s.sessionKey = pool, key
-				s.requireConfirmation = s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
+				s.requireConfirmation = s.pool.configureTestAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
 				return s
 			}
 			s := session()
-			if pool.pingTimeout != pingTimeout || pool.reducedPingTimeout != reducedPingTimeout {
+			if pool.PingTimeout != pingTimeout || pool.reducedPingTimeout != reducedPingTimeout {
 				t.Fatal("wrong default PING interval")
 			}
 			pool.reducedPingTimeout = tc.reduced
@@ -498,15 +571,15 @@ func TestPoolPingTimeoutAfterBlackhole(t *testing.T) {
 				s.cryptoStream.state = handshakeComplete
 			}
 			s.sentPacketManager.handshakeFinished = false
-			s.pendingStreamMap.insert(3, newPendingStream(3, s))
+			s.pendingStreamMap.Insert(3, newPendingStream(3, s))
 			if tc.active {
 				s.createStream(0)
 			}
 			inFlight := session()
-			s.fail(newConnectionCloseFrame(tc.code, 0, "test", 0), true)
+			s.closeWithError(newConnectionCloseFrame(tc.code, 0, "test", 0), true)
 			s.tearDownLocalConnectionState()
-			if pool.pingTimeout != tc.want || inFlight.pingManager.keepAliveTimeout != pingTimeout {
-				t.Fatalf("pool %s, existing %s", pool.pingTimeout, inFlight.pingManager.keepAliveTimeout)
+			if pool.PingTimeout != tc.want || inFlight.pingManager.keepAliveTimeout != pingTimeout {
+				t.Fatalf("pool %s, existing %s", pool.PingTimeout, inFlight.pingManager.keepAliveTimeout)
 			}
 			next := session()
 			next.createStream(0)
@@ -521,10 +594,10 @@ func TestPoolPingTimeoutAfterBlackhole(t *testing.T) {
 func TestSessionPoolSharesNetworkStateAcrossKeys(t *testing.T) {
 	p := newTestSessionPool()
 	a, b := testProxyKey(443), testProxyKey(443)
-	attempt := func(p *QuicSessionPool, key quic.SessionKey) *Session {
+	attempt := func(p *QuicSessionPool, key SessionKey) *Session {
 		s := activeTestSession(t)
 		s.pool, s.sessionKey = p, key
-		s.requireConfirmation = s.pool.configureSessionAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
+		s.requireConfirmation = s.pool.configureTestAttempt(s.sessionKey, &s.quicConnection, s.config(), s.pool.WasQuicRecentlyBroken(s.sessionKey))
 		return s
 	}
 	first, pending := attempt(p, a), attempt(p, b)
@@ -540,7 +613,7 @@ func TestSessionPoolSharesNetworkStateAcrossKeys(t *testing.T) {
 	}
 	first.sentPacketManager.rttStats.updateRTT(37*time.Millisecond, 0, first.stats.start)
 	p.reducedPingTimeout = 4 * time.Second
-	first.fail(newConnectionCloseFrame(qTooManyRTOS, 0, "blackhole", 0), true)
+	first.closeConnection(qTooManyRTOS, "blackhole", silentClose)
 	first.tearDownLocalConnectionState()
 	statsA := p.httpServerProperties.GetServerNetworkStats(testOrigin(a), a.NetworkAnonymizationKey)
 	statsB := p.httpServerProperties.GetServerNetworkStats(testOrigin(b), b.NetworkAnonymizationKey)
@@ -555,7 +628,7 @@ func TestSessionPoolSharesNetworkStateAcrossKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.cryptoStream.state = handshakeStart
-	next.fail(net.ErrClosed, true)
+	next.closeWithError(net.ErrClosed, true)
 	next.tearDownLocalConnectionState()
 	if !p.WasQuicRecentlyBroken(b) || p.WasQuicRecentlyBroken(a) || !attempt(p, b).requireConfirmation || attempt(p, a).requireConfirmation {
 		t.Fatal("recently broken service crossed anonymization keys")
@@ -614,14 +687,14 @@ func TestCreateSessionAndCancelBeforeCryptoConnect(t *testing.T) {
 				t.Fatal("Close before CryptoConnect blocked")
 			}
 		}
-		if s.reader != nil || s.Activate() == nil || s.cryptoStream.QUICConn != nil || s.cryptoStream.handshakeConfig != nil {
+		if s.reader != nil || s.Err() == nil || s.cryptoStream.SSL != nil || s.cryptoStream.handshakeConfig != nil {
 			t.Fatal("pending session survived shutdown")
 		}
 		b.Close()
 	}
 	a, b := net.Pipe()
 	defer b.Close()
-	s, err := p.NewClientSession(a, key, false, testClientConfig())
+	s, err := p.newTestClientSession(a, key, false, testClientConfig(), qcrypto.SSLConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -629,19 +702,19 @@ func TestCreateSessionAndCancelBeforeCryptoConnect(t *testing.T) {
 		t.Fatal("transport initialized before the application registered its session")
 	}
 	h := &s.cryptoStream.TLSClientHandshaker
-	if s.cryptoStream.parser != h || h.QUICConn == nil || h.handshakeConfig == nil || h.NewSession == nil || h.sessionCache == nil {
+	if s.cryptoStream.parser != h || h.SSL == nil || h.handshakeConfig == nil || connectionFromSSL(h.SSL).delegate != h || h.sessionCache == nil {
 		t.Fatal("missing crypto stream or SSL before Initialize")
 	}
-	if h.ServerName() != "" || h.GetSession() != nil || h.handshakeConfig.PermuteExtensions {
+	if h.SSL.ServerName() != "" || h.SSL.GetSession() != nil || h.handshakeConfig.PermuteExtensions {
 		t.Fatal("CryptoConnect setup ran during session construction")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if h.QUICConn != nil || h.handshakeConfig != nil || h.sessionCache != nil || h.proofVerifier != nil {
+	if h.SSL != nil || h.handshakeConfig != nil || h.sessionCache != nil || h.proofVerifier != nil {
 		t.Fatal("closing a session before Initialize retained TLS state")
 	}
-	if _, err := p.NewClientSession(nil, key, false, testClientConfig()); err == nil {
+	if _, err := p.newTestClientSession(nil, key, false, testClientConfig(), qcrypto.SSLConfig{}); err == nil {
 		t.Fatal("accepted a missing UDP connection")
 	}
 	if _, err := b.Read(make([]byte, 1)); err == nil {
@@ -653,7 +726,7 @@ func TestSessionInitializationFailure(t *testing.T) {
 	pool := newTestSessionPool()
 	client, peer := net.Pipe()
 	defer peer.Close()
-	s, err := pool.NewClientSession(client, testProxyKey(443), false, testClientConfig())
+	s, err := pool.newTestClientSession(client, testProxyKey(443), false, testClientConfig(), qcrypto.SSLConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -670,7 +743,7 @@ func TestSessionInitializationFailure(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if s.sentPacketManager.unackedPackets.packets.Capacity() != 0 || s.reader != nil || s.cryptoStream.QUICConn != nil {
+	if s.sentPacketManager.unackedPackets.packets.Capacity() != 0 || s.reader != nil || s.cryptoStream.SSL != nil {
 		t.Fatal("connection retained transport resources")
 	}
 	if _, err := peer.Read(make([]byte, 1)); err == nil {
@@ -686,7 +759,7 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 	if err := first.ConfirmConnection(ctx); err != nil {
 		t.Fatal(err)
 	}
-	first.onTestSequence(func() { first.SetApplicationState([]byte("settings")) })
+	first.onTestSequence(func() { first.cryptoStream.SetServerApplicationStateForResumption([]byte("settings")) })
 	p.echo(t, first, []byte("ticket"))
 	first.Close()
 
@@ -695,7 +768,7 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate := &gatedHandshake{earlyGate: earlyGate{Conn: udp, gate: make(chan struct{})}, release: make(chan struct{}), stop: make(chan struct{})}
-	s, err := p.pool.newTestTransport(gate, p.key, true, p.c.ForServer("proxy.example", p.port))
+	s, err := p.pool.newTestTransport(gate, p.key, true, p.c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,10 +803,10 @@ func TestQUICInteropCreateSessionAttempt(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if !testResult(s, func() bool { return !s.poolActive && s.EarlyDataAccepted() }) {
+	if !testResult(s, func() bool { return s.pool.ActiveSessions[s.sessionKey] != s && s.EarlyDataAccepted() }) {
 		t.Fatal("wrong activation or early data state")
 	}
-	if err := testResult(s, s.Activate); err != nil {
+	if err := s.ConfirmConnection(ctx); err != nil {
 		t.Fatal(err)
 	}
 	p.echo(t, s, []byte("request"))

@@ -15,8 +15,7 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/http2"
-	"github.com/metacubex/naiveproxy-go/internal/net/http3"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
@@ -26,7 +25,7 @@ import (
 
 const mobile = runtime.GOOS == "android" || runtime.GOOS == "ios"
 
-const h2QUICTunnelPriority = spdy.DefaultPriority
+const h2QUICTunnelPriority = base.DefaultPriority
 
 // kHttpProxyConnectJobTunnelTimeout starts after the TCP/TLS connection
 // or before requesting the QUIC session. It is unrelated to NaiveConfig's
@@ -50,16 +49,18 @@ func makeProxyURL(server base.ProxyServer) url.GURL {
 // HttpProxySocketParams for a single CONNECT. The proxy address and
 // TLS preferences belong to this job, including any retry.
 type httpProxySocketParams struct {
-	sslParams               socket.SSLSocketParams
+	sslParams               *socket.SSLSocketParams
+	quicSSLConfig           *ssl.SocketConfig
 	endpoint                base.HostPortPair
 	proxyChain              base.ProxyChain
 	proxyChainIndex         int
 	networkAnonymizationKey base.NetworkAnonymizationKey
 }
 
-func newHTTPProxySocketParams(nestedParams socket.SSLSocketParams, endpoint base.HostPortPair, chain base.ProxyChain, index int, key base.NetworkAnonymizationKey) httpProxySocketParams {
+func newHTTPProxySocketParams(nestedParams *socket.SSLSocketParams, quicSSLConfig *ssl.SocketConfig, endpoint base.HostPortPair, chain base.ProxyChain, index int, key base.NetworkAnonymizationKey) httpProxySocketParams {
 	return httpProxySocketParams{
 		sslParams:               nestedParams,
+		quicSSLConfig:           quicSSLConfig,
 		endpoint:                endpoint,
 		proxyChain:              chain,
 		proxyChainIndex:         index,
@@ -93,30 +94,54 @@ const (
 // A job owns one tunnel attempt. Every callback reenters DoLoop on the
 // same network sequence, at its corresponding Do*Complete step.
 type httpProxyConnectJob struct {
-	socket.ConnectJob[proxyClientSocket]
-	params             httpProxySocketParams
-	nextState          httpProxyConnectState
-	nestedSocket       base.StreamSocket
-	transportSocket    proxyClientSocket
-	spdyStreamRequest  spdy.StreamRequest
-	quicSessionRequest *http3.SessionRequest
-	quicSession        *http3.SessionHandle
-	httpAuthController *authController
+	socket.ConnectJob
+	params                   httpProxySocketParams
+	nextState                httpProxyConnectState
+	hasEstablishedConnection bool
+	nestedConnectJob         *socket.ConnectJob
+	transportSocket          proxyClientSocket
+	spdyStreamRequest        spdy.StreamRequest
+	quicSessionRequest       *quic.SessionRequest
+	quicSession              *quic.SessionHandle
+	httpAuthController       *authController
 
-	session      *NetworkSession
-	state        *socket.ConnectState
-	stopWatching func()
+	session *NetworkSession
 }
 
-func newHTTPProxyConnectJob(session *NetworkSession, params httpProxySocketParams, state *socket.ConnectState) *httpProxyConnectJob {
-	return &httpProxyConnectJob{
-		ConnectJob:         socket.ConnectJob[proxyClientSocket]{Runner: session.Runner},
+func newHTTPProxyConnectJob(ctx context.Context, session *NetworkSession, params httpProxySocketParams) *httpProxyConnectJob {
+	job := &httpProxyConnectJob{
+		ConnectJob:         socket.ConnectJob{Runner: session.Runner, Context: ctx},
 		params:             params,
 		nextState:          jobNone,
 		httpAuthController: newAuthController(AuthProxy, makeProxyURL(params.proxyServer()), params.networkAnonymizationKey, session.HTTPAuthCache, session.httpAuthHandlerFactory),
 		session:            session,
-		state:              state,
 	}
+	job.ConnectJobImpl = job
+	return job
+}
+
+func (j *httpProxyConnectJob) GetLoadState() base.LoadState {
+	switch j.nextState {
+	case jobTransportConnectComplete:
+		return j.nestedConnectJob.GetLoadState()
+	case jobHTTPProxyConnect, jobHTTPProxyConnectComplete,
+		jobSpdyProxyCreateStream, jobSpdyProxyCreateStreamComplete,
+		jobQUICProxyCreateSession, jobQUICProxyCreateStream, jobQUICProxyCreateStreamComplete:
+		return base.LoadStateEstablishingProxyTunnel
+	case jobTransportConnect:
+		panic("unexpected transport connect state")
+	}
+	return base.LoadStateIdle
+}
+
+func (j *httpProxyConnectJob) HasEstablishedConnection() bool {
+	if j.hasEstablishedConnection {
+		return true
+	}
+	if j.nestedConnectJob != nil {
+		return j.nestedConnectJob.HasEstablishedConnection()
+	}
+	return false
 }
 
 // No NetworkQualityEstimator is installed for a Naive proxy.
@@ -129,15 +154,13 @@ func alternateNestedConnectionTimeout() time.Duration {
 }
 
 func (j *httpProxyConnectJob) onConnectJobComplete(result error) {
-	// A host transport can finish after the outer job timed out.
-	if j.Delegate == nil {
-		j.takeResult(base.ERR_ABORTED)
-		return
-	}
 	j.onIOComplete(result)
 }
 
-func (j *httpProxyConnectJob) connectInternal() error {
+func (j *httpProxyConnectJob) ConnectInternal() error {
+	if err := j.Context.Err(); err != nil {
+		return err
+	}
 	j.nextState = jobBeginConnect
 	return j.doLoop(nil)
 }
@@ -193,7 +216,7 @@ func (j *httpProxyConnectJob) doBeginConnect() error {
 	switch j.getProxyServerScheme() {
 	case base.SchemeQUIC:
 		j.nextState = jobQUICProxyCreateSession
-		j.state.EstablishingProxyTunnel()
+		j.hasEstablishedConnection = true
 	case base.SchemeHTTP, base.SchemeHTTPS:
 		j.nextState = jobTransportConnect
 	default:
@@ -209,22 +232,18 @@ func (j *httpProxyConnectJob) doTransportConnect() error {
 		return net.ErrClosed
 	}
 	if scheme == base.SchemeHTTP {
-		j.nextState = jobTransportConnectComplete
-		conn, rv := s.ClientSocketFactory.ConnectTCP(j.Context, j.state, s.Runner, j.onTCPConnectComplete)
-		j.setTransportSocket(conn)
-		return rv
+		j.nestedConnectJob = s.ClientSocketFactory.NewTCPConnectJob(j.Context, s.Runner)
+	} else {
+		if s.SpdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
+			j.hasEstablishedConnection = true
+			j.nextState = jobSpdyProxyCreateStream
+			return nil
+		}
+		j.nestedConnectJob = s.ClientSocketFactory.NewSSLConnectJob(j.Context, s.sslClientContext, *j.params.sslParams)
 	}
-
-	if s.SpdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
-		j.state.EstablishingProxyTunnel()
-		j.nextState = jobSpdyProxyCreateStream
-		return nil
-	}
-
 	j.nextState = jobTransportConnectComplete
-	var rv error
-	j.nestedSocket, rv = s.ClientSocketFactory.ConnectSSL(j.Context, j.state, s.sslClientContext, j.params.sslParams, j.onSSLConnectComplete)
-	return rv
+	j.nestedConnectJob.Delegate = j.onConnectJobComplete
+	return j.nestedConnectJob.Connect()
 }
 
 // Only the first proxy hop is used. Retain the underlying error for
@@ -244,14 +263,14 @@ func (j *httpProxyConnectJob) doTransportConnectComplete(result error) error {
 		return fmt.Errorf("%w: %w", base.ERR_PROXY_CONNECTION_FAILED, result)
 	}
 
-	if j.nestedSocket == nil {
+	if j.nestedConnectJob.Socket() == nil {
 		return base.ERR_PROXY_CONNECTION_FAILED
 	}
 	nextProto := ""
-	if tls, ok := j.nestedSocket.(ssl.ClientSocket); ok {
+	if tls, ok := j.nestedConnectJob.Socket().(ssl.ClientSocket); ok {
 		nextProto = tls.NegotiatedProtocol()
 	}
-	j.state.EstablishingProxyTunnel()
+	j.hasEstablishedConnection = true
 	if nextProto == "h2" {
 		j.nextState = jobSpdyProxyCreateStream
 	} else {
@@ -268,11 +287,11 @@ func (j *httpProxyConnectJob) doHTTPProxyConnect() error {
 		return err
 	}
 	j.nextState = jobHTTPProxyConnectComplete
-	j.resetTunnelTimer()
-	socket := newHTTPProxyClientSocket(j.nestedSocket, j.params.endpoint, j.params.proxyChain, j.params.proxyChainIndex, j.httpAuthController, j.session.ProxyDelegate)
-	j.transportSocket = socket
-	j.nestedSocket = nil
-	return socket.connect(j.onIOComplete)
+	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
+	j.transportSocket = newHTTPProxyClientSocket(j.nestedConnectJob.PassSocket(), j.params.endpoint, j.params.proxyChain, j.params.proxyChainIndex, j.httpAuthController, j.session.ProxyDelegate)
+	j.nestedConnectJob.Close()
+	j.nestedConnectJob = nil
+	return j.transportSocket.connect(j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doHTTPProxyConnectComplete(result error) error {
@@ -297,7 +316,7 @@ func (j *httpProxyConnectJob) doHTTPProxyConnectComplete(result error) error {
 }
 
 func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
-	j.resetTunnelTimer()
+	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
 
 	s := j.session
 	if s.closed {
@@ -310,18 +329,15 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
 	spdySession := s.SpdySessionPool.FindAvailableSession(key)
 	// Another connection may have created the session during ALPN.
 	if spdySession != nil {
-		if j.nestedSocket != nil {
-			_ = j.nestedSocket.Close()
-			j.nestedSocket = nil
+		if j.nestedConnectJob != nil {
+			j.nestedConnectJob.Close()
+			j.nestedConnectJob = nil
 		}
 	} else {
-		tls, ok := j.nestedSocket.(ssl.ClientSocket)
-		if !ok {
-			return base.ERR_CONNECTION_CLOSED
-		}
 		var err error
-		spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, tls)
-		j.nestedSocket = nil
+		spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, j.nestedConnectJob.PassSocket().(ssl.ClientSocket))
+		j.nestedConnectJob.Close()
+		j.nestedConnectJob = nil
 		if err != nil {
 			return err
 		}
@@ -342,21 +358,21 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStreamComplete(result error) erro
 	j.nextState = jobHTTPProxyConnectComplete
 	stream := j.spdyStreamRequest.ReleaseStream()
 	j.spdyStreamRequest = nil
-	socket := newSpdyProxyClientSocket(stream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
-	j.transportSocket = socket
-	return socket.connect(j.onIOComplete)
+	j.transportSocket = newSpdyProxyClientSocket(j.Runner, stream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
+	return j.transportSocket.connect(j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doQUICProxyCreateSession() error {
-	j.resetTunnelTimer()
+	sslConfig := j.params.quicSSLConfig
+	j.ResetTimer(httpProxyConnectJobTunnelTimeout())
 	j.nextState = jobQUICProxyCreateStream
 	proxyServer := j.params.proxyServer().HostPortPair()
-	j.quicSessionRequest = http3.NewSessionRequest(j.session.quicSessionPool)
+	j.quicSessionRequest = quic.NewSessionRequest(j.session.quicSessionPool)
 	quicProxies := j.params.proxyChain.Prefix(j.params.proxyChainIndex)
 	// The checking constructor receives HostPortPair::host(), including
 	// bare IPv6, not the bracketed serialization used in the proxy URL.
-	destination := url.CheckedHTTPSOrigin(proxyServer.Host, proxyServer.Port)
-	return j.quicSessionRequest.Request(j.Context, destination, quicProxies, j.params.networkAnonymizationKey, url.NewGURL("https://"+proxyServer.ToString()), j.onIOComplete)
+	destination := url.NewSchemeHostPort("https", proxyServer.Host, proxyServer.Port)
+	return j.quicSessionRequest.Request(j.Context, destination, quicProxies, j.params.networkAnonymizationKey, sslConfig.GetCertVerifyFlags(), url.NewGURL("https://"+proxyServer.ToString()), j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doQUICProxyCreateStream(result error) error {
@@ -379,15 +395,11 @@ func (j *httpProxyConnectJob) doQUICProxyCreateStreamComplete(result error) erro
 	}
 	j.nextState = jobHTTPProxyConnectComplete
 	quicStream := j.quicSession.ReleaseStream()
-	urgency := h2QUICTunnelPriority.QuicPriority()
-	if err := quicStream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: spdy.DefaultPriorityIncremental}); err != nil {
-		_ = quicStream.Close()
-		return err
-	}
-	socket := newQuicProxyClientSocket(quicStream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
-	j.transportSocket = socket
+	urgency := quic.ConvertRequestPriorityToQuicPriority(h2QUICTunnelPriority)
+	quicStream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: base.DefaultPriorityIncremental})
+	j.transportSocket = newQuicProxyClientSocket(quicStream, j.quicSession, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
 	j.quicSession = nil
-	return socket.connect(j.onIOComplete)
+	return j.transportSocket.connect(j.onIOComplete)
 }
 
 // TransportClientSocketPool::OnNeedsProxyAuth cannot bind a request
@@ -401,9 +413,9 @@ func (j *httpProxyConnectJob) onAuthChallenge() {
 	j.NotifyDelegateOfCompletion(base.ERR_PROXY_AUTH_REQUESTED)
 }
 
-func (j *httpProxyConnectJob) createSpdySessionKey() http2.SessionKey {
+func (j *httpProxyConnectJob) createSpdySessionKey() SpdySessionKey {
 	sessionKeyProxyChain := j.params.proxyChain.Prefix(j.params.proxyChainIndex)
-	return http2.SessionKey{
+	return SpdySessionKey{
 		HostPortPair:            j.params.proxyServer().HostPortPair(),
 		ProxyChain:              sessionKeyProxyChain,
 		NetworkAnonymizationKey: j.params.networkAnonymizationKey,

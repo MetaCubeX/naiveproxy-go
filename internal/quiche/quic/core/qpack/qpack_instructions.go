@@ -106,11 +106,20 @@ type InstructionWithValues struct {
 }
 
 func insertWithNameReference(isStatic bool, nameIndex uint64, value string) InstructionWithValues {
-	return InstructionWithValues{instruction: insertWithNameReferenceInstruction, sBit: isStatic, varint: nameIndex, value: value}
+	return InstructionWithValues{
+		instruction: insertWithNameReferenceInstruction,
+		sBit:        isStatic,
+		varint:      nameIndex,
+		value:       value,
+	}
 }
 
 func insertWithoutNameReference(name, value string) InstructionWithValues {
-	return InstructionWithValues{instruction: insertWithoutNameReferenceInstruction, name: name, value: value}
+	return InstructionWithValues{
+		instruction: insertWithoutNameReferenceInstruction,
+		name:        name,
+		value:       value,
+	}
 }
 
 func duplicate(index uint64) InstructionWithValues {
@@ -143,13 +152,26 @@ func prefix(requiredInsertCount uint64) InstructionWithValues {
 }
 
 func indexedHeaderField(isStatic bool, index uint64) InstructionWithValues {
-	return InstructionWithValues{instruction: indexedHeaderFieldInstruction, sBit: isStatic, varint: index}
+	return InstructionWithValues{
+		instruction: indexedHeaderFieldInstruction,
+		sBit:        isStatic,
+		varint:      index,
+	}
 }
 
 func literalHeaderFieldNameReference(isStatic bool, index uint64, value string) InstructionWithValues {
-	return InstructionWithValues{instruction: literalHeaderFieldNameReferenceInstruction, sBit: isStatic, varint: index, value: value}
+	return InstructionWithValues{
+		instruction: literalHeaderFieldNameReferenceInstruction,
+		sBit:        isStatic,
+		varint:      index,
+		value:       value,
+	}
 }
 
 func literalHeaderField(name, value string) InstructionWithValues {
-	return InstructionWithValues{instruction: literalHeaderFieldInstruction, name: name, value: value}
+	return InstructionWithValues{
+		instruction: literalHeaderFieldInstruction,
+		name:        name,
+		value:       value,
+	}
 }

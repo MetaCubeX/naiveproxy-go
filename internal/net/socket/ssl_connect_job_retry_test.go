@@ -11,7 +11,6 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
-	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 // Exercise the actual SSLClientSocket, including its asynchronous BIO.
@@ -90,9 +89,7 @@ func TestSSLConnectJobHandshakeRetry(t *testing.T) {
 			params := SSLSocketParams{HostAndPort: base.HostPortPair{Host: "proxy.example", Port: 443}}
 			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil)
 			client.Runner = testRunner(t)
-			socket, err := testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
-				return network.ConnectSSL(context.Background(), nil, client, params, done)
-			})
+			socket, err := runConnectJob(network.NewSSLConnectJob(context.Background(), client, params))
 			client.Runner.Close()
 			if socket != nil || !errors.Is(err, tc.result) || resolved != tc.attempts || len(attempts) != tc.attempts {
 				t.Fatalf("socket=%v err=%v want=%v resolve=%d dial=%d", socket, err, tc.result, resolved, len(attempts))

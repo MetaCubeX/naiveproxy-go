@@ -44,7 +44,7 @@ func reducePartial(x uint32) uint32 {
 func reduce(x uint32) uint16 { return reduceOnce(uint16(reducePartial(x))) }
 
 func scalarNTT(s *scalar) {
-	for step, offset := 1, 128; step <= 64; step, offset = step*2, offset/2 {
+	iter := func(step, offset int) {
 		k := 0
 		for i := 0; i < step; i++ {
 			stepRoot := uint32(kNTTRoots[step+i])
@@ -57,6 +57,15 @@ func scalarNTT(s *scalar) {
 			k += 2 * offset
 		}
 	}
+
+	iter(1, 128)
+	iter(2, 64)
+	iter(4, 32)
+	iter(8, 16)
+	iter(16, 8)
+	iter(32, 4)
+	iter(64, 2)
+
 	for i := range s {
 		s[i] = reduce(uint32(s[i]))
 	}
@@ -68,23 +77,32 @@ func vectorNTT(a *vector) {
 	}
 }
 
+// ITER in scalar_inverse_ntt reads the input directly on the first
+// pass. Later passes read and write the same temporary array.
+func inverseNTTIter[T uint16 | uint32](c *[degree]uint32, step, offset int, src []T) {
+	k := 0
+	for i := 0; i < step; i++ {
+		stepRoot := uint32(kInverseNTTRoots[step+i])
+		for j := k; j < k+offset; j++ {
+			even := uint32(src[j])
+			odd := uint32(src[j+offset])
+			c[j] = odd + even
+			c[j+offset] = reducePartial(stepRoot * (128*kPrime + even - odd))
+		}
+		k += 2 * offset
+	}
+}
+
 func scalarInverseNTT(s *scalar) {
 	var c [degree]uint32
-	for i := range s {
-		c[i] = uint32(s[i])
-	}
-	for step, offset := 64, 2; step >= 1; step, offset = step/2, offset*2 {
-		k := 0
-		for i := 0; i < step; i++ {
-			stepRoot := uint32(kInverseNTTRoots[step+i])
-			for j := k; j < k+offset; j++ {
-				even, odd := c[j], c[j+offset]
-				c[j] = odd + even
-				c[j+offset] = reducePartial(stepRoot * (128*kPrime + even - odd))
-			}
-			k += 2 * offset
-		}
-	}
+	inverseNTTIter(&c, 64, 2, s[:])
+	inverseNTTIter(&c, 32, 4, c[:])
+	inverseNTTIter(&c, 16, 8, c[:])
+	inverseNTTIter(&c, 8, 16, c[:])
+	inverseNTTIter(&c, 4, 32, c[:])
+	inverseNTTIter(&c, 2, 64, c[:])
+	inverseNTTIter(&c, 1, 128, c[:])
+
 	for i := range s {
 		s[i] = reduce(c[i] * kInverseDegree)
 	}

@@ -42,15 +42,12 @@ func newPaddingSocket(transportSocket netbase.StreamSocket, paddingType paddingT
 	}
 }
 
-func (c *paddingSocket) Close() error {
-	c.cancelPendingIO()
-	return c.transportSocket.Close()
-}
-
-func (c *paddingSocket) cancelPendingIO() {
+func (c *paddingSocket) disconnect() {
+	// Invalidate callbacks before closing the underlying transport.
 	c.readCallback, c.writeCallback = nil, nil
 	c.readUserBuf = nil
 	c.writeBuf = netbase.DrainableIOBuffer{}
+	_ = c.transportSocket.Close()
 }
 
 func (c *paddingSocket) Read(buf []byte, callback func(int, error)) (int, error) {

@@ -5,8 +5,10 @@
 package core
 
 import (
+	"io"
 	"net"
 	"sync"
+	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 )
@@ -36,9 +38,55 @@ func newChromiumPacketWriter(udp net.Conn, runner *chromium.SingleThreadTaskRunn
 	return w
 }
 
-// Reserve one last slot for the packet still owned by ScopedPacketFlusher.
-func (w *chromiumPacketWriter) canBatchPacket() bool {
-	return w.batch == nil || w.batch.count+1 < maxPacketsPerBatch
+// A packet scope borrows the writer's scratch space until Flush. One
+// datagram needs no batch allocation. Only requesting another write
+// location moves the preceding ciphertext out of the scratch space.
+type packetFlusher struct {
+	now         time.Time
+	batchWriter *chromiumPacketWriter
+	blocked     bool
+	buffer      []byte
+	packet      []byte
+}
+
+// The last complete datagram still occupies the borrowed scratch buffer.
+func (f *packetFlusher) remainingSlots() int {
+	slots := 1
+	if w := f.batchWriter; w != nil {
+		slots = maxPacketsPerBatch
+		if w.batch != nil {
+			slots -= w.batch.count
+		}
+	}
+	if f.packet != nil {
+		slots--
+	}
+	return slots
+}
+
+// A second packet of the same level needs a new datagram. Once the
+// writer has refused it, restoring the previous encryption level must
+// not signal write readiness before this batch has been submitted.
+func (f *packetFlusher) isWriteBlocked(c *coalescedPacket, level encryptionLevel) bool {
+	slots := f.remainingSlots()
+	if slots == 0 || slots == 1 && c.containsPacketOfEncryptionLevel(level) {
+		f.blocked = true
+	}
+	return f.blocked
+}
+
+func (f *packetFlusher) getNextWriteLocation(size int) []byte {
+	if len(f.buffer) < size {
+		return nil
+	}
+	if f.packet != nil {
+		if f.remainingSlots() == 0 {
+			return nil
+		}
+		f.batchWriter.appendPacket(f.packet)
+		f.packet = nil
+	}
+	return f.buffer[:size]
 }
 
 func (w *chromiumPacketWriter) appendPacket(packet []byte) {
@@ -51,23 +99,26 @@ func (w *chromiumPacketWriter) appendPacket(packet []byte) {
 	b.count++
 }
 
-// STREAM and CRYPTO writes can produce several datagrams synchronously.
-// Never wait for new data to fill a batch.
-func (w *chromiumPacketWriter) submitPacket(packet []byte, continuing bool) bool {
-	if len(packet) != 0 {
-		if w.batch == nil && !continuing {
-			w.writePacket(packet)
-			return false
-		}
-		w.appendPacket(packet)
-		if continuing && w.batch.count < maxPacketsPerBatch {
-			return true
-		}
-	}
+// Submit everything serialized by the outer flusher, even if pacing
+// stopped it before the last slot. Never wait for more data to fill a batch.
+func (w *chromiumPacketWriter) submitPacket(packet []byte) {
 	if w.batch != nil {
-		w.writePacket(w.batch.packet(0))
+		if len(packet) != 0 {
+			w.appendPacket(packet)
+		}
+		packet = w.batch.packet(0)
 	}
-	return false
+	if len(packet) != 0 {
+		w.writePacket(packet)
+	}
+}
+
+// Each datagram has its own retry budget. Keep the failed ciphertext
+// and its unsent successors in order after a partial batch.
+func (w *chromiumPacketWriter) advanceBatch(sent int) []byte {
+	w.batch.next += sent
+	w.retryCount = 0
+	return w.batch.packet(w.batch.next)
 }
 
 func (w *chromiumPacketWriter) releaseBatch() {
@@ -93,4 +144,40 @@ func (w *chromiumPacketWriter) writePackets(udp net.Conn, wake func()) {
 		w.completed <- result
 		wake()
 	}
+}
+
+// writeClosingPackets drains the last borrowed buffer before submitting
+// close packets. The session watchdog covers transports without deadlines.
+func (w *chromiumPacketWriter) writeClosingPackets(udp net.Conn, datagrams [][]byte) {
+	if len(datagrams) == 0 {
+		return
+	}
+	_ = udp.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+	if w.isWriteBlocked() {
+		if result := <-w.completed; result.err != nil || w.onWriteComplete(result) != nil {
+			return
+		}
+	}
+	for _, packet := range datagrams {
+		if err := w.writePacketToSocket(udp, packet); err != nil || w.isWriteBlocked() {
+			return
+		}
+	}
+}
+
+// Called only after closing the connection, which cancels a blocked Write.
+func (w *chromiumPacketWriter) onSocketClosed() {
+	close(w.pending)
+	for range w.completed {
+	}
+	w.packet = nil
+	w.releaseBatch()
+}
+
+func writePacketToSocketImpl(udp net.Conn, packet []byte) datagramWrite {
+	n, err := udp.Write(packet)
+	if err == nil && n != len(packet) {
+		err = io.ErrShortWrite
+	}
+	return datagramWrite{n: n, err: err}
 }

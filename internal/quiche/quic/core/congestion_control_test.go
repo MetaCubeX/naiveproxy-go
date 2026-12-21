@@ -76,8 +76,9 @@ func TestCubicSender(t *testing.T) {
 	var rc referenceCases
 	r := newRTTStats()
 	updateRTTCase(&rc, &r, 180001, 0)
-	p := newPacingSender(&r, &quicConnectionStats{})
-	s := &p.sender
+	s := newTCPCubicSenderBytes(&r, &quicConnectionStats{})
+	p := newPacingSender()
+	p.sender = &s
 	rnd := rand.New(rand.NewSource(601))
 	now := int64(10500)
 	event := func(typ int, pn, bytes, prior uint64) {
@@ -96,7 +97,7 @@ func TestCubicSender(t *testing.T) {
 		if p.timeUntilSend(t0, prior) == infiniteDuration {
 			wait = -1
 		}
-		rc.check(fmt.Sprint("S ", now, " ", typ, " ", pn, " ", bytes, " ", prior), s.window, s.threshold, bit(s.inSlowStart()), bit(s.inRecovery()), bit(s.canSend(prior)), s.pacingRate(prior), wait)
+		rc.check(fmt.Sprint("S ", now, " ", typ, " ", pn, " ", bytes, " ", prior), s.congestionWindow, s.slowstartThreshold, bit(s.inSlowStart()), bit(s.inRecovery()), bit(s.canSend(prior)), s.pacingRate(prior), wait)
 	}
 	var pn uint64
 	for round := 0; round < 96; round++ {
@@ -172,7 +173,7 @@ func TestLossDetectionByNumberSpace(t *testing.T) {
 	}
 	for i, level := range []encryptionLevel{initial, handshake, initial, handshake} {
 		n := uint64(i + 1)
-		m.sendTestPacket(n, level, sent, 1200, []quicFrame{{typ: fPing}}, false)
+		m.sendTestPacket(n, level, sent, 1200, []quicFrame{{typ: framePing}}, false)
 		if n >= 3 {
 			m.unackedPackets.removeFromInFlight(m.unackedPackets.getTransmissionInfo(n))
 			m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(getPacketNumberSpace(level), n)
@@ -207,7 +208,7 @@ func TestRuntAndAdaptiveReorderingThresholds(t *testing.T) {
 		if n == 4 {
 			size = 200
 		}
-		m.sendTestPacket(n, application, sent, size, []quicFrame{{typ: fPing}}, false)
+		m.sendTestPacket(n, application, sent, size, []quicFrame{{typ: framePing}}, false)
 	}
 	m.unackedPackets.removeFromInFlight(m.unackedPackets.getTransmissionInfo(4))
 	m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(applicationData, 4)
@@ -233,7 +234,9 @@ func TestRuntAndAdaptiveReorderingThresholds(t *testing.T) {
 func TestPacingBurstAndCwndLimit(t *testing.T) {
 	r := newRTTStats()
 	r.updateRTT(100*time.Millisecond, 0, time.Now())
-	p := newPacingSender(&r, &quicConnectionStats{})
+	s := newTCPCubicSenderBytes(&r, &quicConnectionStats{})
+	p := newPacingSender()
+	p.sender = &s
 	now := time.Unix(10, 0)
 	p.setBurstTokens(0)
 	p.onPacketSent(now, 0, 1, 1250, true)
@@ -265,7 +268,9 @@ func TestPacingBurstAndCwndLimit(t *testing.T) {
 func TestPacingLowBandwidth(t *testing.T) {
 	r := newRTTStats()
 	r.updateRTT(time.Second, 0, time.Now())
-	p := newPacingSender(&r, &quicConnectionStats{})
+	s := newTCPCubicSenderBytes(&r, &quicConnectionStats{})
+	p := newPacingSender()
+	p.sender = &s
 	p.setBurstTokens(0)
 	p.maxPacingRate = bandwidthFromKBitsPerSecond(400)
 	now := time.Unix(10, 0)

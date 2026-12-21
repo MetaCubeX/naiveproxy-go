@@ -59,7 +59,7 @@ func TestCertificateList(t *testing.T) {
 			t.Errorf("length %d: got %d certs, want %d", len(raw), len(certs), n)
 			continue
 		}
-		v, err := NewVerifier(raw)
+		v, err := createBuiltinWithChromeRootStore(raw)
 		if (n > 0) != (err == nil) {
 			t.Fatalf("roots %d: %v", n, err)
 		}
@@ -69,7 +69,7 @@ func TestCertificateList(t *testing.T) {
 			}
 			for _, c := range certs {
 				parsed := parseCertificateFromBuffer(c.CertBuffers[0], nil)
-				if parsed == nil || !v.store.getTrustStore().GetTrust(parsed).IsTrustAnchor() {
+				if parsed == nil || !v.systemTrustStore.getTrustStore().GetTrust(parsed).IsTrustAnchor() {
 					t.Fatal("trust anchor aliases caller's mutable buffer")
 				}
 			}

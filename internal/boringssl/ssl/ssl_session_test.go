@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -119,7 +120,7 @@ func ticketForTest(timeout uint32, ticket []byte, exts ...[]byte) []byte {
 }
 
 func testPSK() *Session {
-	return &Session{version: TLS13, isQUIC: true, suite: GetCipherByValue(0x1301), secret: bytes.Repeat([]byte{7}, 32), ticket: []byte{1, 2},
+	return &Session{version: TLS13, isQUIC: true, cipher: GetCipherByValue(0x1301), secret: bytes.Repeat([]byte{7}, 32), ticket: []byte{1, 2},
 		ticketAgeAdd: 123, ticketAgeAddValid: true, created: 1000, timeout: 600, authTimeout: 700,
 		certs: [][]byte{{1}}, ocsp: []byte{2}, scts: []byte{3},
 		ticketMaxEarlyData: 0xffffffff, earlyALPN: "h3", hasApplicationSettings: true, localApplicationSettings: []byte{0}, peerApplicationSettings: []byte{3, 4}}
@@ -140,7 +141,7 @@ func TestSessionDupFlags(t *testing.T) {
 		if n == s || !n.notResumable || n.ticketAgeAddValid || n.resumableAcrossNames {
 			t.Fatalf("flags=%d copied resumption state", flags)
 		}
-		if n.version != s.version || !n.isQUIC || n.suite != s.suite || n.verifyResult != s.verifyResult ||
+		if n.version != s.version || !n.isQUIC || n.cipher != s.cipher || n.verifyResult != s.verifyResult ||
 			n.peerSignatureAlgorithm != s.peerSignatureAlgorithm || n.created != s.created || n.timeout != s.timeout || n.authTimeout != s.authTimeout ||
 			!bytes.Equal(n.secret, s.secret) || &n.secret[0] == &s.secret[0] || !peerCertificatesEqual(n, s) ||
 			&n.certs[0] == &s.certs[0] || &n.certs[0][0] != &s.certs[0][0] || &n.ocsp[0] != &s.ocsp[0] || &n.scts[0] != &s.scts[0] {
@@ -179,11 +180,11 @@ func TestSessionVerifyResult(t *testing.T) {
 	if h.newSession.verifyResult != x509VErrApplicationVerification {
 		t.Fatal("failed verification not recorded")
 	}
-	h.config.VerifyPeer = func(context.Context, [][]byte, []byte, []byte) error { return nil }
+	h.config.CustomVerifyCallback = func(context.Context, *Conn, *byte) error { return nil }
 	if err := h.verifyPeerCert(); err != nil || h.newSession.verifyResult != x509VOK {
 		t.Fatalf("successful verification not recorded: %v", err)
 	}
-	h.config.VerifyPeer = nil
+	h.config.CustomVerifyCallback = nil
 	if h.reverifyPeerCert(false) == nil || h.newSession.verifyResult != x509VOK {
 		t.Fatal("reverification modified a verified session")
 	}
@@ -198,8 +199,8 @@ func TestSessionVerifyResult(t *testing.T) {
 func TestSessionTicketAfterSheddingHandshakeConfig(t *testing.T) {
 	var got *Session
 	cfg := &testOptions{
-		Now:        func() time.Time { return time.Unix(1010, 0) },
-		NewSession: func(s *Session) { got = s },
+		Now:                func() time.Time { return time.Unix(1010, 0) },
+		NewSessionCallback: func(_ *Conn, s *Session) { got = s },
 	}
 	c := testClientConnection(cfg, nil, &quicTestCallbacks{})
 	c.SetShedHandshakeConfig(true)
@@ -208,7 +209,7 @@ func TestSessionTicketAfterSheddingHandshakeConfig(t *testing.T) {
 	c.established = testPSK()
 	c.hs = nil
 	c.maybeShedHandshakeConfig()
-	cfg.Now, cfg.NewSession = nil, nil
+	cfg.Now, cfg.NewSessionCallback = nil, nil
 	if c.config != nil || c.session != initial {
 		t.Fatal("handshake config or original session had the wrong lifetime")
 	}
@@ -232,7 +233,7 @@ func TestDeriveSessionPSK(t *testing.T) {
 		{0x1302, "6e1b8f2f4db8556a2e3221a427d2d83bc658985e1c7f23a2a3b26c40c7ce6d270b118ae5286c6e9d05cda0bfb884606b", "f074953330bd3a226cf4fdb89cd9e6a96897f03e9f8d4887b1a60586d6838f84e7bb208ff8c90006abca2e6a83427479"},
 	} {
 		s := testPSK()
-		s.suite = GetCipherByValue(tc.id)
+		s.cipher = GetCipherByValue(tc.id)
 		nonce := make([]byte, 256)
 		for i := range nonce {
 			nonce[i] = byte(i*3 + 5)
@@ -327,47 +328,59 @@ type quicTestCallbacks struct {
 	flushed           []int
 }
 
-func (q *quicTestCallbacks) SetReadSecret(level EncryptionLevel, _ uint16, _ []byte) error {
+func (q *quicTestCallbacks) SetReadSecret(_ *Conn, level EncryptionLevel, _ *Cipher, _ []byte) bool {
 	q.gotRead = append(q.gotRead, level)
-	return nil
+	return true
 }
 
-func (q *quicTestCallbacks) SetWriteSecret(level EncryptionLevel, _ uint16, _ []byte) error {
+func (q *quicTestCallbacks) SetWriteSecret(_ *Conn, level EncryptionLevel, _ *Cipher, _ []byte) bool {
 	q.gotWrite = append(q.gotWrite, level)
-	return nil
+	return true
 }
 
-func (q *quicTestCallbacks) AddHandshakeData(level EncryptionLevel, b []byte) error {
+func (q *quicTestCallbacks) AddHandshakeData(_ *Conn, level EncryptionLevel, b []byte) bool {
 	q.flight = append(q.flight, b...)
-	return nil
+	return true
 }
 
-func (q *quicTestCallbacks) FlushFlight() error {
+func (q *quicTestCallbacks) FlushFlight(_ *Conn) bool {
 	q.flushed = append(q.flushed, len(q.flight))
-	return nil
+	return true
 }
 
-func (q *quicTestCallbacks) SendAlert(level EncryptionLevel, code byte) error {
+func (q *quicTestCallbacks) SendAlert(_ *Conn, level EncryptionLevel, code byte) bool {
 	q.alerts = append(q.alerts, code)
-	return nil
+	return true
 }
 
-type failingQUICCallbacks struct {
-	quicTestCallbacks
-	err error
-}
+type failingQUICCallbacks struct{ quicTestCallbacks }
 
-func (q *failingQUICCallbacks) AddHandshakeData(EncryptionLevel, []byte) error { return q.err }
-func (q *failingQUICCallbacks) FlushFlight() error                             { return q.err }
-func (q *failingQUICCallbacks) SendAlert(EncryptionLevel, byte) error          { return q.err }
+func (*failingQUICCallbacks) SetReadSecret(*Conn, EncryptionLevel, *Cipher, []byte) bool {
+	return false
+}
+func (*failingQUICCallbacks) SetWriteSecret(*Conn, EncryptionLevel, *Cipher, []byte) bool {
+	return false
+}
+func (*failingQUICCallbacks) AddHandshakeData(*Conn, EncryptionLevel, []byte) bool { return false }
+func (*failingQUICCallbacks) FlushFlight(_ *Conn) bool                             { return false }
+func (*failingQUICCallbacks) SendAlert(*Conn, EncryptionLevel, byte) bool          { return false }
 
 func TestQUICCallbackReasons(t *testing.T) {
-	rejected := errors.New("QUIC write failed")
-	callbacks := &failingQUICCallbacks{err: rejected}
-	c := testClientConnection(&testOptions{}, nil, callbacks)
+	c := testClientConnection(&testOptions{}, nil, new(failingQUICCallbacks))
+	ctx := aeadContext{cipher: GetCipherByValue(0x1301)}
+	c.readSeq, c.writeSeq = 4, 7
+	for _, err := range []error{c.setReadState(EncryptionHandshake, ctx, nil), c.setWriteState(EncryptionHandshake, ctx, nil)} {
+		if err != errNoReason || err.Error() != "" {
+			t.Fatalf("secret rejection added an error to the queue: %v", err)
+		}
+	}
+	if c.readLevel != EncryptionInitial || c.writeLevel != EncryptionInitial || c.readSeq != 4 || c.writeSeq != 7 ||
+		c.readAEAD.cipher != nil || c.writeAEAD.cipher != nil {
+		t.Fatal("rejected keys changed the record state")
+	}
 	c.pendingHSData = []byte{1}
 	for _, err := range []error{c.flushPendingHSData(), c.flush(), c.sendAlertImpl(alertFatal, SSL_AD_DECODE_ERROR)} {
-		if !errors.Is(err, rejected) || !errors.Is(err, SSL_R_QUIC_INTERNAL_ERROR) {
+		if err != SSL_R_QUIC_INTERNAL_ERROR {
 			t.Fatalf("callback error: %v", err)
 		}
 	}
@@ -387,7 +400,7 @@ func TestQUICCallbackReasons(t *testing.T) {
 
 func earlyConfig() *testOptions {
 	config := &testOptions{EnableEarlyData: true, ReverifyOnResume: true, Now: func() time.Time { return time.Unix(1100, 0) },
-		Config: Config{VerifyPeer: func(context.Context, [][]byte, []byte, []byte) error { return nil }}}
+		Config: Config{CustomVerifyCallback: func(context.Context, *Conn, *byte) error { return nil }}}
 	config.SetALPNProtos([]byte("\x02h3"))
 	config.AddApplicationSettings("h3", []byte{0})
 	return config
@@ -421,7 +434,7 @@ func TestQUICVerifyBeforeEarlyData(t *testing.T) {
 			if err := q.Start(ctx); err != nil {
 				t.Fatal(err)
 			}
-			defer q.Close()
+			defer q.CloseQUIC()
 			if tc.wantPSK && q.session != session || !tc.wantPSK && q.session != nil {
 				t.Fatal("invalid ownership of the supplied session")
 			}
@@ -429,7 +442,7 @@ func TestQUICVerifyBeforeEarlyData(t *testing.T) {
 				t.Fatalf("PSK=%v early=%v writes=%v", len(q.hs.preSharedKeys) != 0, q.InEarlyData(), rec.gotWrite)
 			}
 			if tc.wantEarly {
-				if q.CipherSuite() != 0x1301 || q.NegotiatedProtocol() != "h3" || !bytes.Equal(q.PeerApplicationSettings(), []byte{3, 4}) || rec.gotWrite[0] != EncryptionEarlyData {
+				if q.GetCurrentCipher().ProtocolID() != 0x1301 || q.NegotiatedProtocol() != "h3" || !bytes.Equal(q.PeerApplicationSettings(), []byte{3, 4}) || rec.gotWrite[0] != EncryptionEarlyData {
 					t.Fatal("invalid early settings")
 				}
 				q.PeerApplicationSettings()[0] = 0
@@ -440,11 +453,11 @@ func TestQUICVerifyBeforeEarlyData(t *testing.T) {
 		})
 	}
 	cfg := earlyConfig()
-	cfg.VerifyPeer = func(context.Context, [][]byte, []byte, []byte) error { return rejected }
+	cfg.CustomVerifyCallback = func(context.Context, *Conn, *byte) error { return rejected }
 	rec := &quicTestCallbacks{}
 	q := newTestQUICClient(cfg, []byte{1}, rec)
 	q.SetSession(testPSK())
-	defer q.Close()
+	defer q.CloseQUIC()
 	if err := q.Start(ctx); !errors.Is(err, rejected) || !errors.Is(err, SSL_R_CERTIFICATE_VERIFY_FAILED) || len(rec.gotWrite) != 0 || len(rec.alerts) != 0 || q.InEarlyData() {
 		t.Fatalf("keys installed before verification: %v", err)
 	}
@@ -456,14 +469,14 @@ func TestQUICVerifyBeforeEarlyData(t *testing.T) {
 func TestQUICHandshakeBoundaries(t *testing.T) {
 	ctx := context.Background()
 	cfg := earlyConfig()
-	for _, q := range []*QUICConn{newTestQUICClient(nil, nil, nil), newTestQUICClient(cfg, nil, nil), newTestQUICClient(cfg, nil, &quicTestCallbacks{})} {
+	for _, q := range []*Conn{newTestQUICClient(nil, nil, nil), newTestQUICClient(cfg, nil, nil), newTestQUICClient(cfg, nil, &quicTestCallbacks{})} {
 		if err := q.Start(ctx); err == nil {
 			t.Fatal("started invalid QUIC client")
 		}
 		if q.InEarlyData() {
 			t.Fatal("early state on invalid client")
 		}
-		q.Close()
+		q.CloseQUIC()
 	}
 	for _, tc := range []struct {
 		level EncryptionLevel
@@ -484,7 +497,7 @@ func TestQUICHandshakeBoundaries(t *testing.T) {
 		if err := q.HandleData(tc.level, make([]byte, tc.n)); err == nil || q.HandleData(EncryptionInitial, nil) != err {
 			t.Fatalf("level %v n=%d err=%v", tc.level, tc.n, err)
 		}
-		q.Close()
+		q.CloseQUIC()
 	}
 	rec := &quicTestCallbacks{}
 	q := newTestQUICClient(cfg, []byte{1}, rec)
@@ -498,7 +511,7 @@ func TestQUICHandshakeBoundaries(t *testing.T) {
 	if !bytes.Equal(rec.alerts, []byte{SSL_AD_UNEXPECTED_MESSAGE}) {
 		t.Fatalf("got QUIC alerts %v", rec.alerts)
 	}
-	q.Close()
+	q.CloseQUIC()
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	rec = &quicTestCallbacks{}
@@ -506,7 +519,7 @@ func TestQUICHandshakeBoundaries(t *testing.T) {
 	if err := q.Start(cancelled); err != context.Canceled || len(rec.flight) > 0 {
 		t.Fatalf("ignored cancellation: %v", err)
 	}
-	q.Close()
+	q.CloseQUIC()
 }
 
 func TestQUICZeroRTTRejectOrder(t *testing.T) {
@@ -545,7 +558,7 @@ func TestQUICZeroRTTRejectOrder(t *testing.T) {
 				return q.AdvanceHandshake()
 			}
 
-			defer q.Close()
+			defer q.CloseQUIC()
 			if err := q.Start(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -608,16 +621,16 @@ func TestQUICSeparatedHandshakeOperations(t *testing.T) {
 		if early {
 			q.SetSession(testPSK())
 		}
-		if err := q.Init(context.Background()); err != nil || len(rec.flight) != 0 {
+		if err := q.InitQUIC(context.Background()); err != nil || len(rec.flight) != 0 {
 			t.Fatalf("initialization: %v, flight=%d", err, len(rec.flight))
 		}
-		if err := q.DoHandshake(); early && err != nil || !early && err != ErrWantRead || len(rec.flight) == 0 {
+		if err := q.Handshake(); early && err != nil || !early && err != ErrWantRead || len(rec.flight) == 0 {
 			t.Fatalf("first handshake step: %v, flight=%d", err, len(rec.flight))
 		}
 		if q.InEarlyData() != early || q.DidResume() != early {
 			t.Fatalf("unexpected early state: %v", q.InEarlyData())
 		}
-		if err := q.DoHandshake(); err != ErrWantRead || q.readErr != nil {
+		if err := q.Handshake(); err != ErrWantRead || q.readErr != nil {
 			t.Fatalf("initial retry: %v", err)
 		}
 		if len(rec.flushed) != 1 || rec.flushed[0] != len(rec.flight) {
@@ -635,18 +648,18 @@ func TestQUICSeparatedHandshakeOperations(t *testing.T) {
 		if err := q.ProvideQUICData(EncryptionInitial, []byte{mtFinished, 0}); err != nil {
 			t.Fatal(err)
 		}
-		if err := q.DoHandshake(); err != ErrWantRead {
+		if err := q.Handshake(); err != ErrWantRead {
 			t.Fatalf("partial input: %v", err)
 		}
 		if err := q.ProvideQUICData(EncryptionInitial, []byte{0, 0}); err != nil || len(rec.alerts) > 0 {
 			t.Fatalf("input processed too early: %v", err)
 		}
-		err := q.DoHandshake()
+		err := q.Handshake()
 		expectAlert(t, err, SSL_AD_UNEXPECTED_MESSAGE)
-		if q.DoHandshake() != err || !bytes.Equal(rec.alerts, []byte{SSL_AD_UNEXPECTED_MESSAGE}) {
+		if q.Handshake() != err || !bytes.Equal(rec.alerts, []byte{SSL_AD_UNEXPECTED_MESSAGE}) {
 			t.Fatal("failure not preserved")
 		}
-		q.Close()
+		q.CloseQUIC()
 	}
 }
 
@@ -683,18 +696,18 @@ func TestTCPSessionVisibility(t *testing.T) {
 	c := testClientConnection(earlyConfig(), nil, nil)
 	c.SetSession(ticket)
 	c.SetShedHandshakeConfig(true)
-	if c.GetSession() != ticket || c.GetCurrentCipher() != ticket.Get0Cipher() || c.CipherSuite() != 0x1301 || !c.HasApplicationSettings() || c.DidResume() {
+	if c.GetSession() != ticket || c.GetCurrentCipher() != ticket.Get0Cipher() || c.GetCurrentCipher().ProtocolID() != 0x1301 || !c.HasApplicationSettings() || c.DidResume() {
 		t.Fatal("initial session was not visible")
 	}
 	c.version = TLS13
 	c.hs.getNewSession()
-	if c.GetSession() != c.hs.newSession || c.GetCurrentCipher() != nil || c.CipherSuite() != 0 || c.HasApplicationSettings() || c.PeerApplicationSettings() != nil {
+	if c.GetSession() != c.hs.newSession || c.GetCurrentCipher() != nil || c.HasApplicationSettings() || c.PeerApplicationSettings() != nil {
 		t.Fatal("stale values after rejecting a ticket")
 	}
-	c.hs.newSession.suite = GetCipherByValue(0x1302)
+	c.hs.newSession.cipher = GetCipherByValue(0x1302)
 	c.hs.newSession.hasApplicationSettings = true
 	c.hs.newSession.peerApplicationSettings = []byte{9}
-	if c.CipherSuite() != 0x1302 || !c.HasApplicationSettings() {
+	if c.GetCurrentCipher().ProtocolID() != 0x1302 || !c.HasApplicationSettings() {
 		t.Fatal("new session metadata not visible")
 	}
 	c.PeerApplicationSettings()[0] = 0
@@ -706,7 +719,7 @@ func TestTCPSessionVisibility(t *testing.T) {
 	}
 	c.hs = nil
 	c.maybeShedHandshakeConfig()
-	if c.GetSession() != c.established || c.CipherSuite() != 0x1302 || !bytes.Equal(c.PeerApplicationSettings(), []byte{9}) {
+	if c.GetSession() != c.established || c.GetCurrentCipher().ProtocolID() != 0x1302 || !bytes.Equal(c.PeerApplicationSettings(), []byte{9}) {
 		t.Fatal("established session metadata was lost")
 	}
 }
@@ -740,7 +753,7 @@ func TestConnectionOwnsHandshakeConfig(t *testing.T) {
 	}
 	c.hs = nil
 	c.maybeShedHandshakeConfig()
-	if c.session != ticket || c.config != nil || cfg.VerifyPeer == nil {
+	if c.session != ticket || c.config != nil || cfg.CustomVerifyCallback == nil {
 		t.Fatal("wrong lifetime for config")
 	}
 	c = testClientConnection(&testOptions{Config: Config{KeyShares: []uint16{}, RequestedTrustAnchors: []byte{}}}, nil, nil)
@@ -770,7 +783,7 @@ func TestConnectionInvalidConfig(t *testing.T) {
 		_, tcpErr := newTestClient(ctx, parseTransport{}, &tc.cfg)
 		rec := &quicTestCallbacks{}
 		q := newTestQUICClient(&tc.cfg, []byte{1}, rec)
-		for _, err := range []error{configErr, tcpErr, q.Init(ctx)} {
+		for _, err := range []error{configErr, tcpErr, q.InitQUIC(ctx)} {
 			var alert *AlertError
 			var reason Reason
 			errors.As(err, &reason)
@@ -803,7 +816,7 @@ func TestCertificateVerifyRetryStates(t *testing.T) {
 			before := bytes.Clone(h.ssl.hsBuf)
 			var result error = ErrWantCertificateVerify
 			calls := 0
-			h.config.VerifyPeer = func(context.Context, [][]byte, []byte, []byte) error {
+			h.config.CustomVerifyCallback = func(context.Context, *Conn, *byte) error {
 				calls++
 				return result
 			}
@@ -839,7 +852,7 @@ func TestClientCertificateLookupRetry(t *testing.T) {
 			h.state13 = state13SendClientCertificate
 		}
 		h.certRequest = true
-		h.config.ClientCertRequested = func() error { return ErrWantX509Lookup }
+		h.config.CertCallback = func(*Conn) error { return ErrWantX509Lookup }
 		state, state13 := h.state, h.state13
 		for i := 0; i < 2; i++ {
 			if err := h.ssl.doHandshake(); err != ErrWantX509Lookup || h.wait != hsOK ||
@@ -856,22 +869,22 @@ func TestQUICHandshakeSessionPrecedence(t *testing.T) {
 	ticket.peerSignatureAlgorithm = 0x0403
 	q := newTestQUICClient(earlyConfig(), []byte{1}, &quicTestCallbacks{})
 	q.SetSession(ticket)
-	defer q.Close()
+	defer q.CloseQUIC()
 	if q.GetSession() != ticket || q.DidResume() || q.Version() != TLS12 || !q.InInit() {
 		t.Fatal("pre-handshake ticket lookup")
 	}
 	selected := testPSK()
-	selected.suite = GetCipherByValue(0x1302)
+	selected.cipher = GetCipherByValue(0x1302)
 	selected.groupID = GroupX25519MLKEM768
 	selected.peerSignatureAlgorithm = 0x0804
 	selected.peerApplicationSettings = []byte{9}
 	q.hs.newSession = selected
-	if q.GetSession() != selected || q.CipherSuite() != 0x1302 ||
+	if q.GetSession() != selected || q.GetCurrentCipher().ProtocolID() != 0x1302 ||
 		q.CurveID() != GroupX25519MLKEM768 || q.PeerSignatureAlgorithm() != 0x0804 {
 		t.Fatal("new session did not supersede the offered ticket")
 	}
 	q.hs.earlySession = ticket
-	if q.GetSession() != ticket || q.CipherSuite() != 0x1301 || q.DidResume() {
+	if q.GetSession() != ticket || q.GetCurrentCipher().ProtocolID() != 0x1301 || q.DidResume() {
 		t.Fatal("early ticket must be visible during certificate reverification")
 	}
 	q.hs.inEarlyData = true
@@ -880,7 +893,7 @@ func TestQUICHandshakeSessionPrecedence(t *testing.T) {
 		t.Fatal("early session status")
 	}
 	q.established = selected
-	if q.GetSession() != selected || q.CipherSuite() != 0x1302 || !bytes.Equal(q.PeerApplicationSettings(), []byte{9}) {
+	if q.GetSession() != selected || q.GetCurrentCipher().ProtocolID() != 0x1302 || !bytes.Equal(q.PeerApplicationSettings(), []byte{9}) {
 		t.Fatal("established session must take precedence")
 	}
 	q.version = TLS12
@@ -905,7 +918,7 @@ func TestQUICHandshakeSessionPrecedence(t *testing.T) {
 }
 
 func TestEmptyNegotiatedParameters(t *testing.T) {
-	var c connection
+	var c Conn
 	if c.InInit() || c.CurveID() != 0 || c.PeerSignatureAlgorithm() != 0 || c.ECHAccepted() {
 		t.Fatal("unconfigured connection reported negotiated parameters")
 	}
@@ -913,17 +926,17 @@ func TestEmptyNegotiatedParameters(t *testing.T) {
 
 // Low-level tests inject both context and connection options, including
 // malformed lists. The production handshaker sets them on SSL directly.
-func newTestQUICClient(config *testOptions, localParams []byte, callbacks QUICMethod) *QUICConn {
+func newTestQUICClient(config *testOptions, localParams []byte, callbacks QUICMethod) *Conn {
 	if config == nil {
-		return &QUICConn{connection: &connection{ssl3State: ssl3State{readErr: errors.New("TLS: missing QUIC config")}}}
+		return &Conn{ssl3State: ssl3State{readErr: errors.New("TLS: missing QUIC config")}}
 	}
 	c, err := newTestClientWithOptions(config, callbacks)
 	if err != nil {
-		return &QUICConn{connection: &connection{ssl3State: ssl3State{readErr: err}}}
+		return &Conn{ssl3State: ssl3State{readErr: err}}
 	}
 	c.SetConnectState()
 	c.config.SetQUICTransportParams(localParams)
-	return &QUICConn{connection: c.connection}
+	return c
 }
 
 // A callback can itself report another TLS connection's diagnostics. Only
@@ -931,12 +944,12 @@ func newTestQUICClient(config *testOptions, localParams []byte, callbacks QUICMe
 func TestQUICCallbackAlertOwnership(t *testing.T) {
 	cause := fail(SSL_AD_HANDSHAKE_FAILURE, errors.New("other connection"))
 	cfg := earlyConfig()
-	cfg.VerifyPeer = func(context.Context, [][]byte, []byte, []byte) error {
+	cfg.CustomVerifyCallback = func(context.Context, *Conn, *byte) error {
 		return errors.Join(cause, errors.New("rejected"))
 	}
 	rec := new(quicTestCallbacks)
 	q := newTestQUICClient(cfg, []byte{1}, rec)
-	defer q.Close()
+	defer q.CloseQUIC()
 	q.SetSession(testPSK())
 	if err := q.Start(context.Background()); !errors.Is(err, cause) || !errors.Is(err, SSL_R_CERTIFICATE_VERIFY_FAILED) {
 		t.Fatalf("early verification error = %v", err)
@@ -947,14 +960,21 @@ func TestQUICCallbackAlertOwnership(t *testing.T) {
 }
 
 func TestVerifyPeerCertSendsAlertAtSource(t *testing.T) {
-	for _, mode := range []string{"verify", "reverify", "early"} {
+	for _, mode := range []string{"verify", "reverify", "early", "verify-alert", "reverify-alert", "early-alert"} {
 		t.Run(mode, func(t *testing.T) {
 			h := extHandshake(TLS13)
 			h.newSession.certs = [][]byte{{1}}
 			rec := new(quicTestCallbacks)
-			h.ssl.quic = rec
+			h.ssl.quicMethod = rec
 			cause := fail(SSL_AD_HANDSHAKE_FAILURE, errors.New("other connection"))
-			h.config.VerifyPeer = func(context.Context, [][]byte, []byte, []byte) error {
+			mode, override := strings.CutSuffix(mode, "-alert")
+			h.config.CustomVerifyCallback = func(_ context.Context, _ *Conn, outAlert *byte) error {
+				if *outAlert != SSL_AD_CERTIFICATE_UNKNOWN {
+					t.Fatalf("initial alert = %d", *outAlert)
+				}
+				if override {
+					*outAlert = SSL_AD_BAD_CERTIFICATE
+				}
 				return cause
 			}
 			var err error
@@ -967,6 +987,9 @@ func TestVerifyPeerCertSendsAlertAtSource(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := []byte{SSL_AD_CERTIFICATE_UNKNOWN}
+			if override {
+				want[0] = SSL_AD_BAD_CERTIFICATE
+			}
 			if mode == "early" {
 				want = nil
 			}
@@ -987,7 +1010,7 @@ func TestClientCertificateCallbackErrorAlert(t *testing.T) {
 		}
 		h.certRequest = true
 		cause := errors.New("certificate callback failed")
-		h.config.ClientCertRequested = func() error { return cause }
+		h.config.CertCallback = func(*Conn) error { return cause }
 		var wire bytes.Buffer
 		h.ssl.transport = &boundedBIO{out: &wire, credit: 100}
 		err := h.ssl.doHandshake()

@@ -4,10 +4,8 @@
 
 package core
 
-import "fmt"
-
-type quicErrorCode uint32
-type resetErrorCode uint32
+type QuicErrorCode uint32
+type RstStreamErrorCode uint32
 
 // quic_error_tables.go contains the cases from QuicErrorCodeToString,
 // QuicErrorCodeToTransportErrorCode and the reset-stream converters.
@@ -17,59 +15,48 @@ type quicErrorMapping struct {
 	name             string
 }
 
-func quicErrorCodeToString(code quicErrorCode) string {
-	if code < quicErrorCode(len(quicErrorMappings)) && quicErrorMappings[code].name != "" {
+func quicErrorCodeToString(code QuicErrorCode) string {
+	if code < QuicErrorCode(len(quicErrorMappings)) && quicErrorMappings[code].name != "" {
 		return quicErrorMappings[code].name
 	}
 	return "INVALID_ERROR_CODE"
 }
 
-func quicErrorCodeToTransportErrorCode(code quicErrorCode) quicErrorMapping {
-	if code < quicErrorCode(len(quicErrorMappings)) && quicErrorMappings[code].name != "" {
+func quicErrorCodeToTransportErrorCode(code QuicErrorCode) quicErrorMapping {
+	if code < QuicErrorCode(len(quicErrorMappings)) && quicErrorMappings[code].name != "" {
 		return quicErrorMappings[code]
 	}
 	return quicErrorMapping{true, 1, "INVALID_ERROR_CODE"}
 }
 
-func rstStreamErrorCodeToIETFResetStreamErrorCode(code resetErrorCode) uint64 {
-	if code < resetErrorCode(len(quicResetToIETF)) {
+func rstStreamErrorCodeToIETFResetStreamErrorCode(code RstStreamErrorCode) uint64 {
+	if code < RstStreamErrorCode(len(quicResetToIETF)) {
 		return quicResetToIETF[code]
 	}
 	return 0x102
 }
 
-// QuicResetStreamError preserves both representations. Several internal
+// ResetStreamError preserves both representations. Several internal
 // errors share the same IETF code, and unknown peer codes must round-trip.
-type resetStreamError struct {
-	internal            resetErrorCode
+type ResetStreamError struct {
+	internal            RstStreamErrorCode
 	ietfApplicationCode uint64
 }
 
-func resetErrorFromInternal(code resetErrorCode) resetStreamError {
-	return resetStreamError{code, rstStreamErrorCodeToIETFResetStreamErrorCode(code)}
+func resetErrorFromInternal(code RstStreamErrorCode) ResetStreamError {
+	return ResetStreamError{code, rstStreamErrorCodeToIETFResetStreamErrorCode(code)}
 }
 
-func resetErrorFromIETF(code uint64) resetStreamError {
-	return resetStreamError{ietfResetStreamErrorCodeToRSTStreamErrorCode(code), code}
+func resetErrorFromIETF(code uint64) ResetStreamError {
+	return ResetStreamError{ietfResetStreamErrorCodeToRSTStreamErrorCode(code), code}
 }
 
-func noResetError() resetStreamError {
+func noResetError() ResetStreamError {
 	return resetErrorFromInternal(rStreamNoError)
 }
 
-func (e resetStreamError) ok() bool {
+func (e ResetStreamError) InternalCode() RstStreamErrorCode { return e.internal }
+
+func (e ResetStreamError) ok() bool {
 	return e.internal == rStreamNoError
-}
-
-type StreamError struct {
-	ID, Code uint64
-	Remote   bool
-}
-
-func (e *StreamError) Error() string {
-	who := "local"
-	if e.Remote {
-		who = "peer"
-	}
-	return fmt.Sprintf("quic: %s stream %d reset %#x", who, e.ID, e.Code)
 }

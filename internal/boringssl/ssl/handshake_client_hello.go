@@ -8,6 +8,7 @@ package ssl
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
@@ -31,7 +32,7 @@ func (h *handshake) writeClientCipherList(out *bs.CBB, typ clientHelloType) bool
 
 	if h.maxVersion >= TLS13 {
 		for _, cipher := range h.config.tls13CipherList.ciphers {
-			if !child.AddU16(cipher.id) {
+			if !child.AddU16(cipher.ProtocolID()) {
 				return false
 			}
 		}
@@ -40,14 +41,14 @@ func (h *handshake) writeClientCipherList(out *bs.CBB, typ clientHelloType) bool
 	if h.minVersion < TLS13 && typ != clientHelloInner {
 		anyEnabled := false
 		for _, cipher := range h.ssl.getCiphers().ciphers {
-			if cipher.mkey&maskK != 0 || cipher.auth&maskA != 0 {
+			if cipher.algorithmMKey&maskK != 0 || cipher.algorithmAuth&maskA != 0 {
 				continue
 			}
 			if cipher.minVersion() > h.maxVersion || cipher.maxVersion() < h.minVersion {
 				continue
 			}
 			anyEnabled = true
-			if !child.AddU16(cipher.id) {
+			if !child.AddU16(cipher.ProtocolID()) {
 				return false
 			}
 		}
@@ -88,7 +89,11 @@ func (h *handshake) addClientHello() error {
 	if err := h.addClientHelloExtensions(&body, nil, typ); err != nil {
 		return err
 	}
-	return h.ssl.finishAndAddMessage(&cbb)
+	var msg []byte
+	if !finishMessage(&cbb, &msg) {
+		return errors.New("TLS: could not finish TLS message")
+	}
+	return h.ssl.addMessage(msg)
 }
 
 func (h *handshake) shouldOfferEarlyData() earlyDataReason {

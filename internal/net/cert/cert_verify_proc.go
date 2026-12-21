@@ -192,9 +192,21 @@ func hasTooLongValidity(cert *X509Certificate) bool {
 	return duration > 398*86400
 }
 
-// Verify performs the offline server-auth verification used by proxy TLS.
+func createBuiltinWithChromeRootStore(roots []byte) (*certVerifyProcBuiltin, error) {
+	chromeRoot, err := compiledTrustStoreChrome()
+	if err != nil {
+		return nil, err
+	}
+	store, err := createSSLSystemTrustStoreChromeRoot(chromeRoot, roots)
+	if err != nil {
+		return nil, err
+	}
+	return &certVerifyProcBuiltin{systemTrustStore: store}, nil
+}
+
+// CertVerifyProc::Verify performs the offline server-auth checks for proxy TLS.
 // The caller supplies the peer's leaf first, followed by the intermediates.
-func (v *Verifier) verify(ctx context.Context, cert *X509Certificate, hostname string,
+func (v *certVerifyProcBuiltin) verify(ctx context.Context, cert *X509Certificate, hostname string,
 	ocspResponse, sctList []byte, flags uint32, now func() time.Time) (CertVerifyResult, error) {
 	var verifyResult CertVerifyResult
 	verifyResult.reset()

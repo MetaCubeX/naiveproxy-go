@@ -19,10 +19,12 @@ const (
 
 // InitializeQuicConfig with the proxy's QuicParams. NaiveProxy sets
 // additional_proxy_packet_length to zero in BuildURLRequestContext.
-func initializeQuicConfig() quicConfig {
-	var config quicConfig
+func initializeQuicConfig() QuicConfig {
+	var config QuicConfig
 	config.setDefaults()
 	config.setIdleNetworkTimeout(idleConnectionTimeout)
+	// kExtendQuicHandshakeTimeout is disabled. QuicParams uses the
+	// QuicConfig defaults for both handshake limits and no options.
 	config.maxUndecryptablePackets = maxUndecryptablePackets
 	config.setInitialSessionFlowControlWindowToSend(quicSessionMaxRecvWindowSize)
 	config.setInitialStreamFlowControlWindowToSend(quicStreamMaxRecvWindowSize)

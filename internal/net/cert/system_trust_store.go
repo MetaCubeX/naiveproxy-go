@@ -6,23 +6,9 @@ package cert
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 )
-
-var chrome trustStoreChrome
-var loadOnce sync.Once
-var loadError error
-
-func initializeTrustStores() {
-	var data chromeRootStoreData
-	if !data.createFromCompiledRootStore() {
-		loadError = errors.New("naive: cannot load embedded certificate authorities")
-		return
-	}
-	chrome.init(&data)
-}
 
 type systemTrustStore struct {
 	chrome       *trustStoreChrome
@@ -72,12 +58,8 @@ func addCertificatesFromBytes(data []byte, store *pki.TrustStoreInMemory) bool {
 	return certsOK
 }
 
-func createSSLSystemTrustStoreChromeRoot(bundle []byte) (*systemTrustStore, error) {
-	loadOnce.Do(initializeTrustStores)
-	if loadError != nil {
-		return nil, loadError
-	}
-	s := &systemTrustStore{chrome: &chrome}
+func createSSLSystemTrustStoreChromeRoot(chrome *trustStoreChrome, bundle []byte) (*systemTrustStore, error) {
+	s := &systemTrustStore{chrome: chrome}
 	// An explicit RootCAs bundle replaces default trust anchors for this
 	// verifier only. The compiled Chrome store still identifies public roots.
 	// No certificates are read from system files or platform APIs.

@@ -64,7 +64,7 @@ func (d *AlpsDecoder) Decode(data []byte) AlpsError {
 	if d.settingsParser.settingsAckReceived {
 		return AlpsSettingsWithAck
 	}
-	if d.decoderAdapter.State() != http2.ReadyForFrame {
+	if d.decoderAdapter.State() != http2.SPDY_READY_FOR_FRAME {
 		return AlpsNotOnFrameBoundary
 	}
 	return d.acceptCHParser.err

@@ -33,7 +33,7 @@ func (i interval) intersectsWithOutput(other interval, out *interval) bool {
 		return false
 	}
 	if out != nil {
-		*out = interval{maxBytes(i.lo, other.lo), minBytes(i.hi, other.hi)}
+		*out = interval{max(i.lo, other.lo), min(i.hi, other.hi)}
 	}
 	return true
 }

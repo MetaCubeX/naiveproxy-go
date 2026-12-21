@@ -6,7 +6,6 @@ package core
 
 import (
 	"bytes"
-	"errors"
 	"net/netip"
 	"time"
 )
@@ -51,7 +50,7 @@ type connectionIDAndToken struct {
 	statelessResetToken [statelessResetTokenLength]byte
 }
 
-type quicConfig struct {
+type QuicConfig struct {
 	negotiated                                     bool
 	maxTimeBeforeCryptoHandshake                   time.Duration
 	maxIdleTimeBeforeCryptoHandshake               time.Duration
@@ -83,7 +82,7 @@ type quicConfig struct {
 	initialSourceConnectionIDToSend                *connectionID
 	receivedInitialSourceConnectionID              *connectionID
 	receivedRetrySourceConnectionID                *connectionID
-	receivedCustomTransportParameters              map[uint64][]byte
+	receivedCustomTransportParameters              parameterMap
 	discardLengthToSend                            int32
 	discardLengthReceived                          int32
 	receivedGoogleHandshakeMessage                 []byte
@@ -93,14 +92,30 @@ type quicConfig struct {
 	reliableStreamReset                            bool
 }
 
-func (c *quicConfig) setIdleNetworkTimeout(idleNetworkTimeout time.Duration) {
+func (c *QuicConfig) setConnectionOptionsToSend(connectionOptions []uint32) {
+	c.connectionOptionsToSend = connectionOptions
+}
+
+func (c *QuicConfig) AddConnectionOptionsToSend(connectionOptions []uint32) {
+	if c.connectionOptionsToSend == nil {
+		c.setConnectionOptionsToSend(append([]uint32(nil), connectionOptions...))
+		return
+	}
+	existingConnectionOptions := c.connectionOptionsToSend
+	connectionOptionsToSend := make([]uint32, 0, len(existingConnectionOptions)+len(connectionOptions))
+	connectionOptionsToSend = append(connectionOptionsToSend, existingConnectionOptions...)
+	connectionOptionsToSend = append(connectionOptionsToSend, connectionOptions...)
+	c.setConnectionOptionsToSend(connectionOptionsToSend)
+}
+
+func (c *QuicConfig) setIdleNetworkTimeout(idleNetworkTimeout time.Duration) {
 	if idleNetworkTimeout.Microseconds() <= 0 {
 		return
 	}
 	c.maxIdleTimeoutToSend = idleNetworkTimeout
 }
 
-func (c *quicConfig) idleNetworkTimeout() time.Duration {
+func (c *QuicConfig) idleNetworkTimeout() time.Duration {
 	// Received values are positive. Zero denotes a missing optional value.
 	if c.receivedMaxIdleTimeout == 0 {
 		return c.maxIdleTimeoutToSend
@@ -108,42 +123,42 @@ func (c *quicConfig) idleNetworkTimeout() time.Duration {
 	return c.receivedMaxIdleTimeout
 }
 
-func (c *quicConfig) setInitialStreamFlowControlWindowToSend(windowBytes uint64) {
+func (c *QuicConfig) setInitialStreamFlowControlWindowToSend(windowBytes uint64) {
 	if windowBytes < minimumFlowControlSendWindow {
 		windowBytes = minimumFlowControlSendWindow
 	}
 	c.initialStreamFlowControlWindowBytes.setSendValue(windowBytes)
 }
 
-func (c *quicConfig) getInitialMaxStreamDataBytesIncomingBidirectionalToSend() uint64 {
+func (c *QuicConfig) getInitialMaxStreamDataBytesIncomingBidirectionalToSend() uint64 {
 	if c.initialMaxStreamDataBytesIncomingBidirectional.hasSendValue {
 		return c.initialMaxStreamDataBytesIncomingBidirectional.sendValue
 	}
 	return c.initialStreamFlowControlWindowBytes.sendValue
 }
 
-func (c *quicConfig) getInitialMaxStreamDataBytesOutgoingBidirectionalToSend() uint64 {
+func (c *QuicConfig) getInitialMaxStreamDataBytesOutgoingBidirectionalToSend() uint64 {
 	if c.initialMaxStreamDataBytesOutgoingBidirectional.hasSendValue {
 		return c.initialMaxStreamDataBytesOutgoingBidirectional.sendValue
 	}
 	return c.initialStreamFlowControlWindowBytes.sendValue
 }
 
-func (c *quicConfig) getInitialMaxStreamDataBytesUnidirectionalToSend() uint64 {
+func (c *QuicConfig) getInitialMaxStreamDataBytesUnidirectionalToSend() uint64 {
 	if c.initialMaxStreamDataBytesUnidirectional.hasSendValue {
 		return c.initialMaxStreamDataBytesUnidirectional.sendValue
 	}
 	return c.initialStreamFlowControlWindowBytes.sendValue
 }
 
-func (c *quicConfig) setInitialSessionFlowControlWindowToSend(windowBytes uint64) {
+func (c *QuicConfig) setInitialSessionFlowControlWindowToSend(windowBytes uint64) {
 	if windowBytes < minimumFlowControlSendWindow {
 		windowBytes = minimumFlowControlSendWindow
 	}
 	c.initialSessionFlowControlWindowBytes.setSendValue(windowBytes)
 }
 
-func (c *quicConfig) setDefaults() {
+func (c *QuicConfig) setDefaults() {
 	c.setIdleNetworkTimeout(maximumIdleTimeout)
 	c.maxBidirectionalStreams.setSendValue(defaultMaxStreamsPerConnection)
 	c.maxUnidirectionalStreams.setSendValue(defaultMaxStreamsPerConnection)
@@ -163,7 +178,7 @@ func (c *quicConfig) setDefaults() {
 	c.parseSconePackets = false
 }
 
-func (c *quicConfig) fillTransportParameters(params *transportParameters) {
+func (c *QuicConfig) fillTransportParameters(params *transportParameters) bool {
 	// Original destination ID, reset tokens, preferred addresses and retry
 	// source IDs are server-only. This client sends no custom parameters.
 	params.maxIdleTimeoutMS.value = uint64(c.maxIdleTimeoutToSend / time.Millisecond)
@@ -199,11 +214,12 @@ func (c *quicConfig) fillTransportParameters(params *transportParameters) {
 	params.reliableStreamReset = c.reliableStreamReset
 	params.customParameters = nil
 	params.sconeSupported = c.parseSconePackets
+	return true
 }
 
 // The input can also belong to a cached resumption state. Apply each
 // received value independently without changing the parsed parameters.
-func (c *quicConfig) processTransportParameters(params *transportParameters, isResumption bool) error {
+func (c *QuicConfig) processTransportParameters(params *transportParameters, isResumption bool) (QuicErrorCode, string) {
 	if !isResumption && params.originalDestinationConnectionID != nil {
 		id := *params.originalDestinationConnectionID
 		c.receivedOriginalDestinationConnectionID = &id
@@ -214,7 +230,7 @@ func (c *quicConfig) processTransportParameters(params *transportParameters, isR
 	}
 	if !isResumption && len(params.statelessResetToken) != 0 {
 		if len(params.statelessResetToken) != statelessResetTokenLength {
-			return errors.New("Bad stateless reset token length")
+			return qInternalError, "Bad stateless reset token length"
 		}
 		c.receivedStatelessResetToken = bytes.Clone(params.statelessResetToken)
 	}
@@ -225,8 +241,8 @@ func (c *quicConfig) processTransportParameters(params *transportParameters, isR
 		c.maxDatagramFrameSize.setReceivedValue(params.maxDatagramFrameSize.value)
 	}
 	c.initialSessionFlowControlWindowBytes.setReceivedValue(params.initialMaxData.value)
-	c.maxBidirectionalStreams.setReceivedValue(uint32(minBytes(params.initialMaxStreamsBidi.value, maxQuicStreamCount)))
-	c.maxUnidirectionalStreams.setReceivedValue(uint32(minBytes(params.initialMaxStreamsUni.value, maxQuicStreamCount)))
+	c.maxBidirectionalStreams.setReceivedValue(uint32(min(params.initialMaxStreamsBidi.value, maxQuicStreamCount)))
+	c.maxUnidirectionalStreams.setReceivedValue(uint32(min(params.initialMaxStreamsUni.value, maxQuicStreamCount)))
 	// LOCAL and REMOTE refer to the endpoint which sent these parameters.
 	c.initialMaxStreamDataBytesIncomingBidirectional.setReceivedValue(params.initialMaxStreamDataBidiLocal.value)
 	c.initialMaxStreamDataBytesOutgoingBidirectional.setReceivedValue(params.initialMaxStreamDataBidiRemote.value)
@@ -251,7 +267,7 @@ func (c *quicConfig) processTransportParameters(params *transportParameters, isR
 		}
 		if delay := params.minAckDelayUSDraft10; delay != nil {
 			if *delay > params.maxAckDelay.value*numMicrosPerMilli {
-				return errors.New("MinAckDelay is greater than MaxAckDelay.")
+				return qProtocolViolation, "MinAckDelay is greater than MaxAckDelay."
 			}
 			c.minAckDelayMSDraft10.setReceivedValue(*delay / numMicrosPerMilli)
 		}
@@ -284,7 +300,7 @@ func (c *quicConfig) processTransportParameters(params *transportParameters, isR
 	}
 	c.receivedCustomTransportParameters = nil
 	if len(params.customParameters) != 0 {
-		c.receivedCustomTransportParameters = make(map[uint64][]byte, len(params.customParameters))
+		c.receivedCustomTransportParameters = make(parameterMap, len(params.customParameters))
 		for id, data := range params.customParameters {
 			c.receivedCustomTransportParameters[id] = bytes.Clone(data)
 		}
@@ -299,5 +315,5 @@ func (c *quicConfig) processTransportParameters(params *transportParameters, isR
 	if !isResumption {
 		c.negotiated = true
 	}
-	return nil
+	return qNoError, ""
 }

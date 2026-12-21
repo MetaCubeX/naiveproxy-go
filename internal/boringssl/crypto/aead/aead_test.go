@@ -82,7 +82,7 @@ func TestEVPAEADReference(t *testing.T) {
 					if corrupt {
 						buf[len(ct)-1] ^= 1
 					}
-					pt, err := OpenInPlace(ctx, nonce, buf[:len(ct)], ad)
+					pt, err := OpenInto(ctx, buf[:len(ct)], nonce, buf[:len(ct)], ad)
 					emit(err == nil, len(pt), buf)
 				}
 				open(dec, false)
@@ -146,7 +146,7 @@ func TestChaChaScatter(t *testing.T) {
 			extra := bytes.Repeat([]byte{0x23}, x)
 			all := append(bytes.Clone(in), extra...)
 			want := make([]byte, len(all)+ctx.Overhead())
-			if got, err := ctx.SealInto(want, nonce, all, ad); err != nil || got != len(want) {
+			if got, err := SealInto(ctx, want, nonce, all, ad); err != nil || got != len(want) {
 				t.Fatalf("contiguous length %d: %v", got, err)
 			}
 			for _, inPlace := range []bool{false, true} {
@@ -174,7 +174,7 @@ func TestOpenShortTag(t *testing.T) {
 		nonce := make([]byte, alg.NonceLength())
 		for n := 0; n < ctx.Overhead(); n++ {
 			buf := bytes.Repeat([]byte{0xaa}, n+2)
-			if got, err := OpenInPlace(ctx, nonce, buf[1:n+1], nil); got != nil || err == nil ||
+			if got, err := OpenInto(ctx, buf[1:n+1], nonce, buf[1:n+1], nil); got != nil || err == nil ||
 				buf[0] != 0xaa || buf[n+1] != 0xaa || !bytes.Equal(buf[1:n+1], make([]byte, n)) {
 				t.Fatalf("wrong cleared range, size %d", n)
 			}

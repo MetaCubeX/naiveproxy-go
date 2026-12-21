@@ -277,7 +277,7 @@ func TestParsedCertificateBufferOwnership(t *testing.T) {
 	// A separate buffer with the same bytes has a different identity.
 	raw := make([]byte, len(intermediate), 1<<20)
 	copy(raw, intermediate)
-	other := pki.CreateParsedCertificateFromDER(raw, defaultParseCertificateOptions(), nil)
+	other := pki.CreateParsedCertificateFromBuffer(bytes.Clone(raw), defaultParseCertificateOptions(), nil)
 	raw[0] ^= 1
 	if other == nil || !bytes.Equal(other.Cert, intermediate) || cap(other.Cert) != len(intermediate) {
 		t.Fatal("raw DER was not copied to a certificate-sized span")

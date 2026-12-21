@@ -10,13 +10,12 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
-// The proxy chain and its single pool are fixed by the URLRequestContext.
-// Both NaiveConnection and PreambleGetter enter through this path.
-func (s *NetworkSession) InitSocketHandleForHTTPRequest(ctx context.Context, endpoint url.SchemeHostPort, requestLoadFlags socket.LoadFlags, priority spdy.Priority, key base.NetworkAnonymizationKey, handle *ClientSocketHandle, callback func(error)) error {
+// InitSocketHandleForHTTPRequest follows InitSocketPoolHelper for Naive's
+// fixed proxy chain, normal socket pool and zero preconnect streams.
+func (s *NetworkSession) InitSocketHandleForHTTPRequest(ctx context.Context, endpoint url.SchemeHostPort, requestLoadFlags socket.LoadFlags, priority base.RequestPriority, key base.NetworkAnonymizationKey, handle *socket.ClientSocketHandle, callback func(error)) error {
 	connectionGroup, err := socket.NewGroupID(endpoint, key)
 	if err != nil {
 		return err
@@ -29,8 +28,9 @@ func (s *NetworkSession) InitSocketHandleForHTTPRequest(ctx context.Context, end
 	if requestLoadFlags&socket.LoadIgnoreLimits != 0 {
 		respectLimits = false
 	}
-	connect := func(dial context.Context, state *socket.ConnectState, done socket.ConnectCallback) (socket.StreamSocket, error) {
-		return s.startConnect(dial, endpoint, key, state, done)
+	createJob := func(dial context.Context) *socket.ConnectJob {
+		params := s.createProxyParams(base.HostPortPairFromSchemeHostPort(endpoint), s.Chain.Length()-1, key)
+		return &newHTTPProxyConnectJob(dial, s, params).ConnectJob
 	}
-	return handle.Init(ctx, pool, connectionGroup, priority, respectLimits, connect, callback)
+	return handle.Init(ctx, pool, connectionGroup, priority, respectLimits, createJob, callback)
 }

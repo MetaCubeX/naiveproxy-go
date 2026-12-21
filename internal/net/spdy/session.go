@@ -10,24 +10,38 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 )
 
-// StreamDelegate receives the CONNECT events of a bidirectional SPDY stream.
-// The stream keeps handling DATA and flow control until OnClose.
+// SendStatus is the SpdySendStatus of a HEADERS or DATA write.
+type SendStatus int32
+
+const (
+	MoreDataToSend SendStatus = iota
+	NoMoreDataToSend
+)
+
+// StreamDelegate receives stream events until OnClose detaches it.
 type StreamDelegate interface {
 	OnHeadersSent()
 	OnHeadersReceived(*common.HttpHeaderBlock)
+	OnDataReceived(*Buffer)
+	OnDataSent()
+	OnTrailers(*common.HttpHeaderBlock)
 	OnClose(error)
 }
 
-// ClientStream exposes the HTTP/2 stream state and the delegate's read queue.
+// ClientStream is the bidirectional SpdyStream used by a CONNECT socket.
 type ClientStream interface {
-	base.StreamSocket
 	SetDelegate(StreamDelegate)
-	FailPendingRead(error)
-	SetPriority(Priority) error
-	SendRequestHeaders(*common.HttpHeaderBlock, bool) error
-	IsClosed() bool
+	SetPriority(base.RequestPriority)
+	SendRequestHeaders(*common.HttpHeaderBlock, SendStatus) error
+	SendData([]byte, SendStatus)
 	IsOpen() bool
-	ReadBufferEmpty() bool
+	IsLocallyClosed() bool
+	Cancel(error)
+
+	// The Go relay exposes addresses, partial writes and a local half-close.
+	Transport() base.StreamSocket
+	PendingSendData() *base.DrainableIOBuffer
+	FinInFlight() bool
 }
 
 // Session creates one SpdyStreamRequest for each HTTP/2 proxy tunnel.
@@ -36,7 +50,7 @@ type Session interface {
 }
 
 type StreamRequest interface {
-	StartRequest(context.Context, Priority, func(error)) error
+	StartRequest(context.Context, base.RequestPriority, func(error)) error
 	CancelRequest()
 	ReleaseStream() ClientStream
 }

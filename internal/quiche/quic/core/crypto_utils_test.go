@@ -5,12 +5,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"testing"
+
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
+)
+
+var (
+	testAES128   = ssl.GetCipherByValue(0x1301)
+	testAES256   = ssl.GetCipherByValue(0x1302)
+	testChaCha20 = ssl.GetCipherByValue(0x1303)
 )
 
 // RFC 9001 A.1, A.2, A.3, A.4, A.5.
 func TestInitialObfuscators(t *testing.T) {
 	cid := connectionID(unhex(t, "8394c8f03e515708"))
-	enc, dec, err := createInitialObfuscators(cid)
+	enc, dec, err := createInitialObfuscators(IsClient, cid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,6 +28,10 @@ func TestInitialObfuscators(t *testing.T) {
 	}
 	if got := hex.EncodeToString(dec.iv[:]); got != "0ac1493ca1905853b0bba03e" {
 		t.Fatalf("server IV %s", got)
+	}
+	serverEnc, serverDec, err := createInitialObfuscators(IsServer, cid)
+	if err != nil || serverDec.iv != enc.iv || serverEnc.iv != dec.iv {
+		t.Fatal("server Initial keys do not reverse the client directions", err)
 	}
 	hp, ok := enc.generateHeaderProtectionMask(unhex(t, "d1b1c98dd7689fb8ec11d242b123dc9b"))
 	if !ok || hex.EncodeToString(hp[:5]) != "437b9aec36" {
@@ -50,14 +63,14 @@ func TestInitialObfuscators(t *testing.T) {
 }
 func TestChaCha20Packet(t *testing.T) {
 	secret := unhex(t, "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
-	c, err := testCrypter(tlsChaCha20Poly1305SHA256, secret)
+	c, err := testCrypter(testChaCha20, secret)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := hex.EncodeToString(c.iv[:]); got != "e0459b3474bdd0e44a41c144" {
 		t.Fatalf("IV %s", got)
 	}
-	next := c.generateNextKeyPhaseSecret(secret)
+	next := generateNextKeyPhaseSecret(digest.SHA256(), secret)
 	if got := hex.EncodeToString(next); got != "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9" {
 		t.Fatalf("next %s", got)
 	}
@@ -75,9 +88,9 @@ func TestChaCha20Packet(t *testing.T) {
 	}
 }
 func TestPacketCrypto(t *testing.T) {
-	for _, suite := range []uint16{tlsAES128GCMSHA256, tlsAES256GCMSHA384, tlsChaCha20Poly1305SHA256} {
+	for _, suite := range []*ssl.Cipher{testAES128, testAES256, testChaCha20} {
 		n := 32
-		if suite == tlsAES256GCMSHA384 {
+		if suite == testAES256 {
 			n = 48
 		}
 		secret := bytes.Repeat([]byte{1}, n)
@@ -104,12 +117,12 @@ func TestPacketCrypto(t *testing.T) {
 		}
 	}
 }
-func testCrypter(suite uint16, secret []byte) (*packetCrypter, error) {
-	c, err := createFromCipherSuite(suite)
+func testCrypter(suite *ssl.Cipher, secret []byte) (*quicCrypter, error) {
+	c, err := createFromCipherSuite(suite.ID())
 	if err != nil {
 		return nil, err
 	}
-	if err := c.initializeCrypterSecrets(secret); err != nil {
+	if err := initializeCrypterSecrets(suite.HandshakeDigest(), secret, c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -119,16 +132,16 @@ func TestPacketCryptoBoundaries(t *testing.T) {
 	if _, err := createFromCipherSuite(0xffff); err == nil {
 		t.Fatal("accepted unsupported suite")
 	}
-	if hkdfExpandLabel(sha256.New, []byte{1}, "elevenbytes", 16) != nil {
+	if hkdfExpandLabel(digest.SHA256(), []byte{1}, "elevenbytes", 16) != nil {
 		t.Fatal("overlong HKDF label")
 	}
-	for _, suite := range []uint16{tlsAES128GCMSHA256, tlsAES256GCMSHA384, tlsChaCha20Poly1305SHA256} {
-		c, err := createFromCipherSuite(suite)
+	for _, suite := range []*ssl.Cipher{testAES128, testAES256, testChaCha20} {
+		c, err := createFromCipherSuite(suite.ID())
 		if err != nil {
 			t.Fatal(err)
 		}
-		secret := make([]byte, c.hash().Size())
-		if err = c.initializeCrypterSecrets(secret); err != nil {
+		secret := make([]byte, digest.Size(suite.HandshakeDigest()))
+		if err = initializeCrypterSecrets(suite.HandshakeDigest(), secret, c); err != nil {
 			t.Fatal(err)
 		}
 		if c.setKey(make([]byte, c.getKeySize()-1)) == nil || c.setHeaderProtectionKey(make([]byte, c.getKeySize()+1)) == nil || c.setIV(make([]byte, len(c.iv)-1)) {

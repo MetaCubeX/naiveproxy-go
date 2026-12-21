@@ -12,8 +12,8 @@ import (
 )
 
 func (t *trace) digests(data der.Input) {
-	for _, md := range []digest.NID{digest.SHA1, digest.SHA224, digest.SHA256,
-		digest.SHA384, digest.SHA512, digest.SHA512_256} {
+	for _, md := range []*digest.MD{digest.SHA1(), digest.SHA224(), digest.SHA256(),
+		digest.SHA384(), digest.SHA512(), digest.SHA512_256()} {
 		var out [digest.MaxMDSize]byte
 		var size int
 		t.num(digest.Size(md))
@@ -42,7 +42,7 @@ func TestDigestReference(t *testing.T) {
 func (t *trace) mtcEntry(data der.Input) {
 	var hash TreeHash
 	copy(hash[:], data)
-	cert := CreateParsedCertificateFromDER(data[len(hash):], ParseCertificateOptions{}, nil)
+	cert := CreateParsedCertificateFromBuffer(bytes.Clone(data[len(hash):]), ParseCertificateOptions{}, nil)
 	t.flag(cert != nil)
 	if cert == nil {
 		return
@@ -100,7 +100,7 @@ func TestDigestVerifyFinalPreservesContext(t *testing.T) {
 	var key *evp.PKey
 	var ctx evp.MDContext
 	if !ParsePublicKey(der.Input(fixtureSPKI(1)), &key) ||
-		!ctx.DigestVerifyInit(nil, digest.SHA256, key) {
+		!ctx.DigestVerifyInit(nil, digest.SHA256(), key) {
 		t.Fatal("initializing ECDSA verification")
 	}
 	sig := []byte(fixtureSign("complete", 1))

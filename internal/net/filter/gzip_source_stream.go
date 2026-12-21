@@ -24,7 +24,7 @@ const (
 const maxZlibHeaderSniffBytes = 1000
 
 type gzipSourceStream struct {
-	typ                     SourceStreamType
+	filterSourceStream
 	zlibStream              *zlib.Stream
 	replayData              []byte
 	gzipHeader              gzipHeader
@@ -33,21 +33,24 @@ type gzipSourceStream struct {
 }
 
 func createGzipSourceStream(upstream SourceStream, typ SourceStreamType) *filterSourceStream {
-	source := &gzipSourceStream{typ: typ, inputState: stateStart, replayState: stateCompressedBody}
+	source := &gzipSourceStream{inputState: stateStart, replayState: stateCompressedBody}
+	source.filterSourceStream = newFilterSourceStream(typ, upstream, source)
 	source.gzipHeader.reset()
 	if !source.init() {
 		return nil
 	}
-	return &filterSourceStream{upstream: upstream, decoder: source}
+	return &source.filterSourceStream
 }
 
 func (s *gzipSourceStream) init() bool {
+	s.zlibStream = new(zlib.Stream)
+	var ret int
 	if s.typ == Gzip {
-		s.zlibStream = zlib.NewStream(-15)
+		ret = s.zlibStream.Init2(-zlib.MaxWBits)
 	} else {
-		s.zlibStream = zlib.NewStream(15)
+		ret = s.zlibStream.Init()
 	}
-	return s.zlibStream != nil
+	return ret == zlib.OK
 }
 
 func (s *gzipSourceStream) filterData(outputBuffer, inputBuffer []byte, upstreamEndReached bool) (int, int, error) {

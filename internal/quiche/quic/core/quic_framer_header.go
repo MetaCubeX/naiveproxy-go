@@ -360,41 +360,43 @@ func isVersionNegotiation(header *packetHeader) bool {
 	return header.form == ietfLongHeaderPacket && header.longPacketType == versionNegotiation
 }
 
-func (q *quicFramer) processVersionNegotiationPacket(reader *dataReader, header *packetHeader) (bool, error) {
+func (q *quicFramer) processVersionNegotiationPacket(reader *dataReader, header *packetHeader) bool {
 	packet := versionNegotiationPacket{connectionID: header.getServerConnectionIDAsRecipient()}
 	// The first version is mandatory, including for an empty payload.
 	for first := true; first || !reader.IsDoneReading(); first = false {
 		var versionLabel uint32
 		if !processVersionLabel(reader, &versionLabel) {
 			q.detailedError = "Unable to read supported version in negotiation."
-			return false, q.raiseError(qInvalidVersionNegotiationPacket)
+			return q.raiseError(qInvalidVersionNegotiationPacket)
 		}
 		parsedVersion := parseQuicVersionLabel(versionLabel)
 		if parsedVersion != versionUnsupported {
 			packet.versions = append(packet.versions, parsedVersion)
 		}
 	}
-	return true, q.visitor.onVersionNegotiationPacket(&packet)
+	q.visitor.onVersionNegotiationPacket(&packet)
+	return true
 }
 
-func (q *quicFramer) processRetryPacket(reader *dataReader, header *packetHeader) (bool, error) {
+func (q *quicFramer) processRetryPacket(reader *dataReader, header *packetHeader) bool {
 	if q.dropIncomingRetryPackets {
-		return true, nil
+		return true
 	}
 	bytesRemaining := reader.BytesRemaining()
 	if bytesRemaining <= retryIntegrityTagLength {
 		q.detailedError = "Retry packet too short to parse integrity tag."
-		return false, nil
+		return false
 	}
 	retryTokenLength := bytesRemaining - retryIntegrityTagLength
 	var retryToken []byte
 	if !reader.ReadStringPiece(&retryToken, uint64(retryTokenLength)) {
 		q.detailedError = "Failed to read retry token."
-		return false, nil
+		return false
 	}
 	retryWithoutTag := reader.PreviouslyReadPayload()
 	integrityTag := reader.ReadRemainingPayload()
-	return true, q.visitor.onRetryPacket(header.sourceConnectionID, retryToken, integrityTag, retryWithoutTag)
+	q.visitor.onRetryPacket(header.sourceConnectionID, retryToken, integrityTag, retryWithoutTag)
+	return true
 }
 
 func packetNumberLengthToOnWireValue(packetNumberLength uint8) byte {
@@ -641,7 +643,7 @@ func processAndCalculatePacketNumber(r *dataReader, n int, base uint64, number *
 
 // Associated data is unmasked in separate storage. A queued packet can be
 // retried with a new decrypter without undoing any changes to the ciphertext.
-func removeHeaderProtection(r *dataReader, h *packetHeader, base uint64, c *packetCrypter, fullPacketNumber *uint64, scratch []byte) ([]byte, bool) {
+func removeHeaderProtection(r *dataReader, h *packetHeader, base uint64, c *quicCrypter, fullPacketNumber *uint64, scratch []byte) ([]byte, bool) {
 	sampleReader := newReader(r.PeekRemainingPayload())
 	var pn []byte
 	if c == nil || !sampleReader.ReadStringPiece(&pn, 4) {

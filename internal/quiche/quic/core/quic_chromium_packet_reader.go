@@ -51,19 +51,22 @@ func (r *chromiumPacketReader) startReading(now time.Time) {
 	r.resume <- struct{}{}
 }
 
-// Only a completion already available to the protocol loop counts as
-// synchronous. Waiting for a read completion already yields the thread.
-// A zero packet count makes the session post the next OnReadComplete.
+// StartReading calls ShouldYield only for synchronous reads. Once the
+// socket has returned ERR_IO_PENDING the deadline no longer applies.
+// OnReadComplete starts the next burst with a fresh deadline.
 func (r *chromiumPacketReader) readIfReady(now time.Time) (datagramRead, bool) {
 	select {
 	case d, ok := <-r.completed:
 		if !ok {
 			return datagramRead{}, false
 		}
-		r.shouldYield(now)
+		if !r.yieldAfter.IsZero() {
+			r.shouldYield(now)
+		}
 		return d, true
 	default:
 		r.numPacketsRead = 0
+		r.yieldAfter = time.Time{}
 		return datagramRead{}, false
 	}
 }
@@ -86,6 +89,9 @@ func (r *chromiumPacketReader) closeSocket() {
 func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now time.Time) bool {
 	r.readPending = false
 	defer d.release()
+	if r.stopped {
+		return false
+	}
 	if d.n == 0 && d.err == nil {
 		return true
 	}
@@ -97,7 +103,7 @@ func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now
 	}
 	// A Go read may return both bytes and a terminal error. Complete
 	// delivery using the timestamp from dispatch before reporting it.
-	if !s.onChromiumPacket(d.packet[:d.n], now) || r.stopped {
+	if !s.onPacket(r, d.packet[:d.n], now) || r.stopped {
 		return false
 	}
 	if d.err != nil {
@@ -107,13 +113,7 @@ func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now
 }
 
 func (r *chromiumPacketReader) onReadComplete(s *Session, d datagramRead, now time.Time) {
-	if s.migration != nil {
-		s.migration.receiving = r
-	}
 	if r.processReadResult(s, d, now) && s.err == nil {
 		r.startReading(time.Now())
-	}
-	if s.migration != nil {
-		s.migration.receiving = nil
 	}
 }

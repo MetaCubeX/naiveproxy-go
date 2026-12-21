@@ -244,53 +244,53 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, c := pathTestSession(t, true)
 			s.createStream(0)
-			s.finishStartProbing(c, s.stats.start)
+			s.finishStartProbing(c, nil, s.stats.start)
 			m := s.migration
-			path := m.validator.path
+			path := s.pathValidator.path
 			path.reader.completed <- datagramRead{n: 7}
-			r, packet, ready := m.readIfReady(s.stats.start, s.reader)
-			if !ready || r != path.reader || packet.n != 7 {
+			r, packet := m.readIfReady(s.stats.start, s.pathValidator.path)
+			if r != path.reader || packet.n != 7 {
 				t.Fatal("a pending write held the reply behind newer packets")
 			}
-			m.receiving = r
+			s.lastReceivedPacketInfo.reader = r
 			nonce := []byte("12345678")
 			challenge := func() {
-				if err := s.onPathChallengeFrame(quicFrame{data: nonce}); err != nil {
-					t.Fatal(err)
+				if !s.onPathChallengeFrame(quicFrame{data: nonce}) {
+					t.Fatal(s.err)
 				}
 				nonce[0] = 'x' // the reader can reuse its buffer immediately
 			}
 			if mode == "challenge-first" {
 				challenge()
 			}
-			if err := s.onPathResponseFrame(quicFrame{data: m.validator.probingData[0][:]}); err != nil {
-				t.Fatal(err)
+			if !s.onPathResponseFrame(quicFrame{data: s.pathValidator.probingData[0][:]}) {
+				t.Fatal(s.err)
 			}
 			if mode != "challenge-first" {
 				challenge()
 			}
-			m.receiving = nil
-			s.onProbeEvents(s.stats.start)
-			if !path.validated || !m.validator.retryTimer.isSet() || s.reader == path.reader || string(path.pendingResponse) != "12345678" {
+			s.lastReceivedPacketInfo.reader = nil
+
+			if !path.validated || !s.pathValidator.retryTimer.isSet() || s.reader == path.reader || string(path.pendingResponse) != "12345678" {
 				t.Fatal("lost reverse challenge, write deadline, or original path")
 			}
 			if mode == "timeout" {
 				for i := 0; i <= maxPathValidationRetries; i++ {
-					m.validator.fireRetryTimer()
+					s.pathValidator.fireRetryTimer()
 				}
-				if !c.closed || m.validator.path != nil || s.reader == path.reader || s.err != nil {
+				if !c.closed || s.pathValidator.path != nil || s.reader == path.reader || s.err != nil {
 					t.Fatal("stalled write promoted or leaked a candidate")
 				}
 				return
 			}
 			finishProbeWrite(t, path)
-			s.onProbeEvents(s.stats.start)
-			if s.reader != path.reader || path.pendingResponse != nil || !path.writer.isWriteBlocked() || m.validator.path != nil {
+
+			if s.reader != path.reader || path.pendingResponse != nil || !path.writer.isWriteBlocked() || s.pathValidator.path != nil {
 				t.Fatal("probe completion did not hand off response and socket")
 			}
 			s.framer.expectedClientConnectionIDLength = uint8(len(s.packetCreator.serverConnectionID))
 			_, frames := readApplicationFrames(t, s, path.writer.packet)
-			if len(frames) != 2 || frames[0].typ != fPathResponse || string(frames[0].data) != "12345678" || frames[1].typ != fPadding {
+			if len(frames) != 2 || frames[0].typ != framePathResponse || string(frames[0].data) != "12345678" || frames[1].typ != framePadding {
 				t.Fatal("missing padded response on the candidate socket", frames)
 			}
 			finishProbeWrite(t, path)
@@ -308,20 +308,20 @@ func TestPortMigrationReaderYield(t *testing.T) {
 
 			m := new(clientMigration)
 			s := &Session{migration: m}
-			writer := new(chromiumPacketWriter)
 			var readers []*chromiumPacketReader
 			add := func() *pathValidationContext {
 				reader := &chromiumPacketReader{completed: make(chan datagramRead, 1), yieldAfter: deadline}
 				readers = append(readers, reader)
 				return &pathValidationContext{reader: reader, writer: new(chromiumPacketWriter)}
 			}
-			initial := add()
+			m.packetReaders = []*pathValidationContext{add()}
 			if mode == "validating" {
-				m.validator.path = add()
+				s.pathValidator.path = add()
 			} else {
-				m.original = initial
-				m.paths = []*pathValidationContext{add(), add()}
+				m.packetReaders = append(m.packetReaders, add(), add())
 			}
+			active := m.packetReaders[len(m.packetReaders)-1]
+			s.reader, s.writer = active.reader, active.writer
 			count := make([]int, len(readers))
 			// Every socket stays readable. A continuous synchronous burst on
 			// one reader must eventually yield to all other posted callbacks.
@@ -331,8 +331,8 @@ func TestPortMigrationReaderYield(t *testing.T) {
 						r.completed <- datagramRead{n: index + 1}
 					}
 				}
-				x := s.pollCompletions(initial.reader, writer)
-				if !x.readReady || x.incoming.n < 1 || x.incoming.n > len(readers) {
+				x := s.pollCompletions()
+				if x.packetReader == nil || x.incoming.n < 1 || x.incoming.n > len(readers) {
 					t.Fatal("missing a ready datagram")
 				}
 				count[x.incoming.n-1]++

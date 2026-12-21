@@ -11,7 +11,7 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/url"
@@ -38,7 +38,7 @@ const (
 // quicStreamHandle is the QuicChromiumClientStream::Handle used by
 // QuicProxyClientSocket. A successful WriteStreamData accepts the whole body.
 type quicStreamHandle interface {
-	SetPriority(core.HttpStreamPriority) error
+	SetPriority(core.HttpStreamPriority)
 	IsOpen() bool
 	HasBytesToRead() bool
 	WriteHeaders(*common.HttpHeaderBlock, bool) error
@@ -47,14 +47,14 @@ type quicStreamHandle interface {
 	CancelReadBody()
 	WriteStreamData([]byte, bool, func(error)) error
 	CloseWrite() error
-	Close() error
-	LocalAddr() net.Addr
-	RemoteAddr() net.Addr
+	Reset(core.RstStreamErrorCode)
+	Close()
 }
 
 type quicProxyClientSocket struct {
 	nextState            quicProxySocketState
 	stream               quicStreamHandle
+	session              *quic.SessionHandle
 	request              requestInfo
 	response             responseInfo
 	authorizationHeaders RequestHeaders
@@ -76,9 +76,10 @@ type quicProxyClientSocket struct {
 	preambleIndex               int
 }
 
-func newQuicProxyClientSocket(stream quicStreamHandle, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
+func newQuicProxyClientSocket(stream quicStreamHandle, session *quic.SessionHandle, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
 	s := &quicProxyClientSocket{
 		stream:          stream,
+		session:         session,
 		endpoint:        endpoint,
 		auth:            auth,
 		proxyChain:      chain,
@@ -115,14 +116,21 @@ func (s *quicProxyClientSocket) Close() error {
 	if s.closed {
 		return nil
 	}
+	s.closed = true
+	s.disconnect()
+	s.stream.Close()
+	s.session.Close()
+	return nil
+}
+
+func (s *quicProxyClientSocket) disconnect() {
 	s.connectCallback = nil
 	s.readCallback = nil
 	s.readBuf = nil
 	s.writeCallback = nil
 	s.writeBufLen = 0
 	s.nextState = quicDisconnected
-	s.closed = true
-	return s.stream.Close()
+	s.stream.Reset(core.StreamCancelled)
 }
 
 func (s *quicProxyClientSocket) IsConnected() bool {
@@ -133,8 +141,8 @@ func (s *quicProxyClientSocket) IsConnectedAndIdle() bool {
 	return s.IsConnected() && !s.stream.HasBytesToRead()
 }
 
-func (s *quicProxyClientSocket) LocalAddr() net.Addr  { return s.stream.LocalAddr() }
-func (s *quicProxyClientSocket) RemoteAddr() net.Addr { return s.stream.RemoteAddr() }
+func (s *quicProxyClientSocket) LocalAddr() net.Addr  { return s.session.LocalAddr() }
+func (s *quicProxyClientSocket) RemoteAddr() net.Addr { return s.session.RemoteAddr() }
 
 func (s *quicProxyClientSocket) ReadAsync(buf []byte, callback func(int, error)) (int, error) {
 	if s.nextState == quicDisconnected {
@@ -315,16 +323,14 @@ func (s *quicProxyClientSocket) doCalculateHeadersComplete(result error) error {
 		}
 		path, ok := s.proxyDelegateHeaders.getHeaderView("_path")
 		if ok {
-			priority := spdy.Lowest
+			priority := base.Lowest
 			if path == "/" || strings.HasSuffix(path, ".css") {
-				priority = spdy.Highest
+				priority = base.Highest
 			} else if strings.HasSuffix(path, ".js") {
-				priority = spdy.Low
+				priority = base.Low
 			}
-			urgency := priority.QuicPriority()
-			if err := s.stream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: spdy.DefaultPriorityIncremental}); err != nil {
-				return err
-			}
+			urgency := quic.ConvertRequestPriorityToQuicPriority(priority)
+			s.stream.SetPriority(core.HttpStreamPriority{Urgency: int32(urgency), Incremental: base.DefaultPriorityIncremental})
 			s.request.url = s.request.url.Resolve(path)
 			s.proxyDelegateHeaders.RemoveHeader("_path")
 		} else {

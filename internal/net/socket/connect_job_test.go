@@ -13,13 +13,13 @@ import (
 )
 
 func TestConnectJobPassSocket(t *testing.T) {
-	var job ConnectJob[net.Conn]
+	var job ConnectJob
 	if job.PassSocket() != nil {
 		t.Fatal("handoff without a connected socket")
 	}
-	conn := &trackedTCPConn{}
+	conn := new(poolSocket)
 	job.SetSocket(conn)
-	if job.PassSocket() != conn || job.PassSocket() != nil || conn.closes != 0 {
+	if job.PassSocket() != conn || job.PassSocket() != nil || conn.closed.Load() != 0 {
 		t.Fatal("socket was closed or ownership was not transferred exactly once")
 	}
 }
@@ -27,22 +27,23 @@ func TestConnectJobPassSocket(t *testing.T) {
 func TestConnectJobTimeoutDropsSocket(t *testing.T) {
 	r := testRunner(t)
 	parent := context.Background()
-	job := ConnectJob[net.Conn]{Context: parent, Runner: r, timeoutDuration: time.Hour}
-	conn := new(trackedTCPConn)
+	job := ConnectJob{Context: parent, Runner: r, timeoutDuration: time.Hour}
+	conn := new(poolSocket)
 	var stage context.Context
-	_, rv := testutil.Await(r, func(done func(net.Conn, error)) (net.Conn, error) {
+	_, rv := testutil.Await(r, func(done func(StreamSocket, error)) (StreamSocket, error) {
 		job.Delegate = func(rv error) { done(job.PassSocket(), rv) }
-		return nil, job.Connect(func() error {
+		job.ConnectJobImpl = &testutil.ConnectJob{Start: func() error {
 			job.SetSocket(conn)
 			job.ResetTimer(time.Microsecond)
 			stage = job.Context
 			return base.ERR_IO_PENDING
-		})
+		}}
+		return nil, job.Connect()
 	})
 	r.Close()
-	if rv != base.ERR_TIMED_OUT || job.PassSocket() != nil || conn.closes != 1 || job.Context != parent ||
+	if rv != base.ERR_TIMED_OUT || job.PassSocket() != nil || conn.closed.Load() != 1 || job.Context != parent ||
 		stage.Err() != context.DeadlineExceeded || job.Delegate != nil || job.TimerIsRunning() {
-		t.Fatalf("timeout: %v, closes=%d, stage=%v", rv, conn.closes, stage.Err())
+		t.Fatalf("timeout: %v, closes=%d, stage=%v", rv, conn.closed.Load(), stage.Err())
 	}
 }
 
@@ -50,9 +51,11 @@ func TestConnectJobTimers(t *testing.T) {
 	parent, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	r := testRunner(t)
-	job := ConnectJob[net.Conn]{Context: parent, Runner: r, timeoutDuration: time.Hour}
+	job := ConnectJob{Context: parent, Runner: r, timeoutDuration: time.Hour}
 	r.Call(func() {
-		rv := job.Connect(func() error {
+		impl := &testutil.ConnectJob{}
+		job.ConnectJobImpl = impl
+		impl.Start = func() error {
 			first := job.Context
 			deadline, ok := first.Deadline()
 			want, _ := parent.Deadline()
@@ -66,21 +69,21 @@ func TestConnectJobTimers(t *testing.T) {
 			job.ResetTimer(time.Microsecond)
 			// Even an overdue task cannot interrupt a synchronous result.
 			return nil
-		})
+		}
+		rv := job.Connect()
 		if rv != nil || job.TimerIsRunning() || job.Context != parent || parent.Err() != nil {
 			t.Errorf("job deadline: %v", rv)
 		}
-		rv = job.Connect(func() error {
-			cancel()
-			return job.Context.Err()
-		})
+		impl.Start = func() error { cancel(); return job.Context.Err() }
+		rv = job.Connect()
 		if rv != context.Canceled {
 			t.Errorf("caller cancellation: %v", rv)
 		}
 		ctx, cancelDeadline := context.WithTimeout(context.Background(), -time.Second)
 		defer cancelDeadline()
 		job.Context = ctx
-		rv = job.Connect(func() error { return job.Context.Err() })
+		impl.Start = func() error { return job.Context.Err() }
+		rv = job.Connect()
 		if rv != context.DeadlineExceeded {
 			t.Errorf("caller deadline: %v", rv)
 		}
@@ -100,14 +103,13 @@ func TestTCPConnectJobLateDial(t *testing.T) {
 				<-release
 				return conn, nil
 			},
-		}, nil)
-		job.Runner = r
+		}, r)
 		job.timeoutDuration = time.Millisecond
 		job.endpoint = ServiceEndpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:443")}
 		result := make(chan error, 1)
 		job.Delegate = func(rv error) { result <- rv }
 		r.Call(func() {
-			if rv := job.Connect(job.connectInternal); rv != base.ERR_IO_PENDING {
+			if rv := job.Connect(); rv != base.ERR_IO_PENDING {
 				t.Errorf("Connect returned %v", rv)
 			}
 		})
@@ -145,19 +147,19 @@ func TestTCPEndpointExhaustion(t *testing.T) {
 		{dial: base.ERR_NETWORK_IO_SUSPENDED, want: base.ERR_NETWORK_IO_SUSPENDED},
 		{},
 	} {
-		var progress ConnectState
+		var job *ConnectJob
 		var calls int
 		addr := netip.MustParseAddrPort("[::1]:8443")
 		conn := new(trackedTCPConn)
 		network := Network{
 			Resolve: func(ctx context.Context) (ServiceEndpoint, error) {
-				if state, connected := progress.snapshot(); state != base.LoadStateResolvingHost || connected {
+				if state, connected := job.GetLoadState(), job.HasEstablishedConnection(); state != base.LoadStateResolvingHost || connected {
 					t.Errorf("during DNS: %v, %t", state, connected)
 				}
 				return ServiceEndpoint{AddrPort: addr}, tc.dns
 			},
 			Dial: func(ctx context.Context, proto string, endpoint netip.AddrPort) (net.Conn, error) {
-				if state, connected := progress.snapshot(); state != base.LoadStateConnecting || connected {
+				if state, connected := job.GetLoadState(), job.HasEstablishedConnection(); state != base.LoadStateConnecting || connected {
 					t.Errorf("during connect: %v, %t", state, connected)
 				}
 				if calls != 0 || proto != "tcp" || endpoint != addr {
@@ -168,15 +170,32 @@ func TestTCPEndpointExhaustion(t *testing.T) {
 			},
 		}
 		runner := testRunner(t)
-		got, err := testutil.Await(runner, func(done func(net.Conn, error)) (net.Conn, error) {
-			return network.ConnectTCP(context.Background(), &progress, runner, done)
-		})
+		job = network.NewTCPConnectJob(context.Background(), runner)
+		got, err := runConnectJob(job)
 		runner.Close()
 		if err != tc.want || (got != nil) != (tc.want == nil) || (calls != 0) != (tc.dns == nil) || (conn.closes == 1) != (tc.dial != nil) {
 			t.Fatalf("case %+v: conn=%v, err=%v, attempts=%d, closes=%d", tc, got, err, calls, conn.closes)
 		}
-		if _, connected := progress.snapshot(); connected != (tc.want == nil) {
+		if connected := job.HasEstablishedConnection(); connected != (tc.want == nil) {
 			t.Fatalf("established=%t after %v", connected, err)
 		}
 	}
+}
+
+func runConnectJob(job *ConnectJob) (StreamSocket, error) {
+	return testutil.Await(job.Runner, func(done func(StreamSocket, error)) (StreamSocket, error) {
+		result := func(rv error) (StreamSocket, error) {
+			defer job.Close()
+			if rv != nil {
+				return nil, rv
+			}
+			return job.PassSocket(), nil
+		}
+		job.Delegate = func(rv error) { done(result(rv)) }
+		rv := job.Connect()
+		if rv == base.ERR_IO_PENDING {
+			return nil, rv
+		}
+		return result(rv)
+	})
 }

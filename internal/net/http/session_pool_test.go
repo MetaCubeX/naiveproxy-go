@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/http2"
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
@@ -20,8 +19,7 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 	p := newTestNetwork(testChain(base.SchemeHTTPS, 443), &jobTransport{})
 	defer p.Close()
 	params := p.createProxyParams(base.HostPortPair{Host: "target.test", Port: 443}, 0, p.networkAnonymizationKey)
-	job := newHTTPProxyConnectJob(p.NetworkSession, params, nil)
-	job.Context = ctx
+	job := newHTTPProxyConnectJob(ctx, p.NetworkSession, params)
 	defer job.ResetTimer(0)
 	client, peer := net.Pipe()
 	defer peer.Close()
@@ -49,14 +47,14 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 	if err != nil || job.spdyStreamRequest == nil {
 		t.Fatalf("stream creation: %v", err)
 	}
-	p.Runner.Call(func() { _ = job.spdyStreamRequest.ReleaseStream().Close() })
+	p.Runner.Call(func() { job.spdyStreamRequest.ReleaseStream().Cancel(base.ERR_ABORTED) })
 }
 
 func TestSessionKeyIncludesProxyAndChain(t *testing.T) {
 	p := newTestNetwork(testChain(base.SchemeHTTPS, 8443), nil)
 	defer p.Close()
 	h2 := p.SpdySessionPool
-	k := http2.SessionKey{HostPortPair: p.Chain.Last().HostPortPair(), ProxyChain: base.DirectProxyChain(), NetworkAnonymizationKey: p.networkAnonymizationKey}
+	k := SpdySessionKey{HostPortPair: p.Chain.Last().HostPortPair(), ProxyChain: base.DirectProxyChain(), NetworkAnonymizationKey: p.networkAnonymizationKey}
 	client, peer := net.Pipe()
 	defer peer.Close()
 	p.Runner.Call(func() {

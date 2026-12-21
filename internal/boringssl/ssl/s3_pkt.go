@@ -5,16 +5,13 @@
 
 package ssl
 
-import (
-	"bytes"
-	"errors"
-)
+import "errors"
 
 const errBadWriteRetry Reason = SSL_R_BAD_WRITE_RETRY
 
 // HTTPS does not use TLS early data or SSL_MODE_ENABLE_PARTIAL_WRITE.
 // QUIC application data is carried in STREAM frames outside SSL_write.
-func (c *connection) writeAppData(in []byte) (int, error) {
+func (c *Conn) writeAppData(in []byte) (int, error) {
 	if c.writeShutdown != shutdownNone {
 		return 0, SSL_R_PROTOCOL_IS_SHUTDOWN
 	}
@@ -43,13 +40,11 @@ func (c *connection) writeAppData(in []byte) (int, error) {
 	}
 }
 
-// Keep the sealed record across retries. A non-blocking SSL_write owns its
-// input until its callback completes, just as in do_tls_write. On a Go
-// timeout the caller regains ownership and may move the buffer.
-func (c *connection) doTLSWrite(typ byte, in []byte) (int, error) {
+// Keep the sealed record across retries. Unless the caller selected
+// moving write buffers, a retry must start at the same address.
+func (c *Conn) doTLSWrite(typ byte, in []byte) (int, error) {
 	if len(c.pendingWrite) != 0 && (len(c.pendingWrite) > len(in) ||
-		(c.pendingWriteBorrowed && &c.pendingWrite[0] != &in[0]) ||
-		(!c.pendingWriteBorrowed && !bytes.HasPrefix(in, c.pendingWrite)) ||
+		(c.mode&SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER == 0 && &c.pendingWrite[0] != &in[0]) ||
 		c.pendingWriteType != typ) {
 		return 0, errBadWriteRetry
 	}
@@ -60,7 +55,6 @@ func (c *connection) doTLSWrite(typ byte, in []byte) (int, error) {
 	if len(c.pendingWrite) > 0 {
 		n := len(c.pendingWrite)
 		c.pendingWrite = nil
-		c.pendingWriteBorrowed = false
 		return n, nil
 	}
 
@@ -104,7 +98,6 @@ func (c *connection) doTLSWrite(typ byte, in []byte) (int, error) {
 	if err := c.writeBufferFlush(); err != nil {
 		if len(in) > 0 {
 			c.pendingWrite = in
-			c.pendingWriteBorrowed = typ == recordApplicationData
 			c.pendingWriteType = typ
 		}
 		return 0, err
@@ -112,7 +105,7 @@ func (c *connection) doTLSWrite(typ byte, in []byte) (int, error) {
 	return len(in), nil
 }
 
-func (c *connection) openAppData(outAlert *byte, in []byte) ([]byte, int, openRecordResult, error) {
+func (c *Conn) openAppData(outAlert *byte, in []byte) ([]byte, int, openRecordResult, error) {
 	typ, body, consumed, ret, err := c.openRecord(outAlert, in)
 	if ret != openRecordSuccess {
 		return nil, consumed, ret, err
@@ -134,7 +127,7 @@ func (c *connection) openAppData(outAlert *byte, in []byte) ([]byte, int, openRe
 	return body, consumed, openRecordSuccess, nil
 }
 
-func (c *connection) openChangeCipherSpec(outAlert *byte, in []byte) (int, openRecordResult, error) {
+func (c *Conn) openChangeCipherSpec(outAlert *byte, in []byte) (int, openRecordResult, error) {
 	typ, body, consumed, ret, err := c.openRecord(outAlert, in)
 	if ret != openRecordSuccess {
 		return consumed, ret, err
@@ -151,11 +144,11 @@ func (c *connection) openChangeCipherSpec(outAlert *byte, in []byte) (int, openR
 }
 
 // Sending a fatal alert must preserve the caller's protocol error.
-func (c *connection) sendAlert(level, desc byte) {
+func (c *Conn) sendAlert(level, desc byte) {
 	_ = c.sendAlertImpl(level, desc)
 }
 
-func (c *connection) sendAlertImpl(level, desc byte) error {
+func (c *Conn) sendAlertImpl(level, desc byte) error {
 	if c.writeShutdown != shutdownNone {
 		return SSL_R_PROTOCOL_IS_SHUTDOWN
 	}
@@ -173,10 +166,10 @@ func (c *connection) sendAlertImpl(level, desc byte) error {
 	return errBadWriteRetry
 }
 
-func (c *connection) dispatchAlert() error {
+func (c *Conn) dispatchAlert() error {
 	if c.isQUIC() {
-		if err := c.quic.SendAlert(c.writeLevel, c.sendAlertBytes[1]); err != nil {
-			return errors.Join(err, SSL_R_QUIC_INTERNAL_ERROR)
+		if !c.quicMethod.SendAlert(c, c.writeLevel, c.sendAlertBytes[1]) {
+			return SSL_R_QUIC_INTERNAL_ERROR
 		}
 	} else {
 		if c.writeErr != nil {

@@ -27,7 +27,7 @@ func (c connectJobContext) Err() error {
 	return context.DeadlineExceeded
 }
 
-func (j *ConnectJob[S]) startTimer(delay time.Duration) {
+func (j *ConnectJob) startTimer(delay time.Duration) {
 	deadline := chromium.TimeTicksNow().Add(delay)
 	if parent, ok := j.Context.Deadline(); ok && parent.Before(deadline) {
 		deadline = parent
@@ -38,7 +38,7 @@ func (j *ConnectJob[S]) startTimer(delay time.Duration) {
 	j.timer.Start(j.Runner, delay, j.onTimeout)
 }
 
-func (j *ConnectJob[S]) cancelStage(rv error) {
+func (j *ConnectJob) cancelStage(rv error) {
 	if j.cancel == nil {
 		return
 	}

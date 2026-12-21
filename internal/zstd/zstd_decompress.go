@@ -50,12 +50,15 @@ func (dctx *DStream) initDCtxInternal() {
 	dctx.resetParameters()
 }
 
-// CreateDCtxAdvanced uses Go allocation in place of ZSTD_createDCtx_internal's
-// custom memory callbacks.
-func CreateDCtxAdvanced() *DStream {
+// Go owns the allocation instead of the custom memory callbacks.
+func createDCtxInternal() *DStream {
 	dctx := new(DStream)
 	dctx.initDCtxInternal()
 	return dctx
+}
+
+func CreateDCtxAdvanced() *DStream {
+	return createDCtxInternal()
 }
 
 func frameHeaderSizeInternal(src []byte) int {

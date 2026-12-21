@@ -34,6 +34,6 @@ func quicTagToString(tag uint32) string {
 	return hex.EncodeToString(chars[:])
 }
 
-func makeQuicTag(a, b, c, d uint8) uint32 {
+func MakeQuicTag(a, b, c, d uint8) uint32 {
 	return uint32(a) | uint32(b)<<8 | uint32(c)<<16 | uint32(d)<<24
 }

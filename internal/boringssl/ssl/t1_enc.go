@@ -10,8 +10,8 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hkdf"
 )
 
-func (c *connection) getKeyBlockLengths(suite *cipherSuite) (macSecretLen, keyLen, ivLen int, err error) {
-	algorithm, macSecretLen, ivLen := suite.getEVPAEAD(c.version)
+func (c *Conn) getKeyBlockLengths(cipher *Cipher) (macSecretLen, keyLen, ivLen int, err error) {
+	algorithm, macSecretLen, ivLen := cipher.getEVPAEAD(c.version)
 	if algorithm == nil {
 		return 0, 0, 0, SSL_R_CIPHER_OR_HASH_UNAVAILABLE
 	}
@@ -25,12 +25,12 @@ func (c *connection) getKeyBlockLengths(suite *cipherSuite) (macSecretLen, keyLe
 	return macSecretLen, keyLen, ivLen, nil
 }
 
-func (c *connection) generateKeyBlock(session *Session, n int) []byte {
-	return hkdf.TLS1PRF(session.digest().HashFunc(), session.secret, "key expansion", c.serverRandom[:], c.clientRandom[:], n)
+func (c *Conn) generateKeyBlock(session *Session, n int) []byte {
+	return hkdf.TLS1PRF(session.digest(), session.secret, "key expansion", c.serverRandom[:], c.clientRandom[:], n)
 }
 
-func (c *connection) configureAEAD(direction aead.Direction, keyBlockCache *[]byte, session *Session) error {
-	macSecretLen, keyLen, ivLen, err := c.getKeyBlockLengths(session.suite)
+func (c *Conn) configureAEAD(direction aead.Direction, keyBlockCache *[]byte, session *Session) error {
+	macSecretLen, keyLen, ivLen, err := c.getKeyBlockLengths(session.cipher)
 	if err != nil {
 		return err
 	}
@@ -55,7 +55,7 @@ func (c *connection) configureAEAD(direction aead.Direction, keyBlockCache *[]by
 		iv = keyBlock[2*macSecretLen+2*keyLen+ivLen:]
 	}
 
-	aeadCtx, err := createAEAD(direction, c.version, session.suite, key, macSecret, iv)
+	aeadCtx, err := createAEAD(direction, c.version, session.cipher, key, macSecret, iv)
 	if err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func (h *handshake) generateMasterSecret(premaster []byte) []byte {
 		if hash == nil {
 			return nil
 		}
-		return hkdf.TLS1PRF(h.transcript.digest().HashFunc(), premaster, "extended master secret", hash, nil, 48)
+		return hkdf.TLS1PRF(h.transcript.digest(), premaster, "extended master secret", hash, nil, 48)
 	}
-	return hkdf.TLS1PRF(h.transcript.digest().HashFunc(), premaster, "master secret", h.ssl.clientRandom[:], h.ssl.serverRandom[:], 48)
+	return hkdf.TLS1PRF(h.transcript.digest(), premaster, "master secret", h.ssl.clientRandom[:], h.ssl.serverRandom[:], 48)
 }

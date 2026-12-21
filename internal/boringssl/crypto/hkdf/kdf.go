@@ -7,14 +7,13 @@ package hkdf
 
 import (
 	"crypto/hmac"
-	"hash"
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	md "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 )
 
-func tls1PHash(out []byte, digest func() hash.Hash, secret, label, seed1, seed2 []byte) {
-	ctx := hmac.New(digest, secret)
+func tls1PHash(out []byte, digest *md.MD, secret, label, seed1, seed2 []byte) {
+	ctx := hmac.New(digest.HashFunc(), secret)
 	chunk := ctx.Size()
 	var a1, block [md.MaxMDSize]byte
 	ctx.Write(label)
@@ -25,11 +24,6 @@ func tls1PHash(out []byte, digest func() hash.Hash, secret, label, seed1, seed2 
 	for {
 		ctx.Reset()
 		ctx.Write(a1[:chunk])
-		if len(out) > chunk {
-			// Sum finalizes a copy of the current context. Capture the
-			// ctx_tmp result here before the label and seeds are appended.
-			ctx.Sum(a1[:0])
-		}
 		ctx.Write(label)
 		ctx.Write(seed1)
 		ctx.Write(seed2)
@@ -45,6 +39,12 @@ func tls1PHash(out []byte, digest func() hash.Hash, secret, label, seed1, seed2 
 		if len(out) == 0 {
 			break
 		}
+
+		// Go's HMAC does not expose HMAC_CTX_copy_ex. Rebuild ctx_tmp
+		// from the same A1 before finalizing it for the next block.
+		ctx.Reset()
+		ctx.Write(a1[:chunk])
+		ctx.Sum(a1[:0])
 	}
 	for i := range a1 {
 		a1[i] = 0
@@ -52,7 +52,7 @@ func tls1PHash(out []byte, digest func() hash.Hash, secret, label, seed1, seed2 
 }
 
 // TLS1PRF only needs the single-digest case for TLS 1.2.
-func TLS1PRF(digest func() hash.Hash, secret []byte, label string, seed1, seed2 []byte, length int) []byte {
+func TLS1PRF(digest *md.MD, secret []byte, label string, seed1, seed2 []byte, length int) []byte {
 	if length < 0 {
 		return nil
 	}
@@ -65,7 +65,7 @@ func TLS1PRF(digest func() hash.Hash, secret []byte, label string, seed1, seed2 
 }
 
 // ExpandLabel implements CRYPTO_tls13_hkdf_expand_label for TLS and QUIC.
-func ExpandLabel(digest func() hash.Hash, secret []byte, label string, context []byte, length int) []byte {
+func ExpandLabel(digest *md.MD, secret []byte, label string, context []byte, length int) []byte {
 	const protocolLabel = "tls13 "
 	var cbb, child bs.CBB
 	var hkdfLabel []byte

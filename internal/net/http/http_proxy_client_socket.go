@@ -8,6 +8,7 @@ import (
 	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -36,12 +37,12 @@ type httpProxyClientSocket struct {
 	request          requestInfo
 	response         responseInfo
 	parserBuf        *base.GrowableIOBuffer
-	socket           base.StreamSocket
-	disconnected     bool
+	socket           socket.StreamSocket
+	socketClosed     bool // Issue at most one host Close, keeping the socket for address queries.
 	pendingReadErr   error
 	httpStreamParser *streamParser
 
-	callback             func(error)
+	userCallback         func(error)
 	endpoint             base.HostPortPair
 	auth                 *authController
 	requestLine          string
@@ -53,7 +54,7 @@ type httpProxyClientSocket struct {
 	proxyDelegate        ProxyDelegate
 }
 
-func newHTTPProxyClientSocket(socket base.StreamSocket, endpoint base.HostPortPair, proxyChain base.ProxyChain, proxyChainIndex int, auth *authController, proxyDelegate ProxyDelegate) *httpProxyClientSocket {
+func newHTTPProxyClientSocket(socket socket.StreamSocket, endpoint base.HostPortPair, proxyChain base.ProxyChain, proxyChainIndex int, auth *authController, proxyDelegate ProxyDelegate) *httpProxyClientSocket {
 	s := &httpProxyClientSocket{
 		socket:          socket,
 		endpoint:        endpoint,
@@ -75,53 +76,46 @@ func (s *httpProxyClientSocket) connect(callback func(error)) error {
 	s.nextState = httpGenerateAuthToken
 	rv := s.doLoop(nil)
 	if rv == base.ERR_IO_PENDING {
-		s.callback = callback
+		s.userCallback = callback
 	}
 	return rv
 }
 
-func (s *httpProxyClientSocket) onIOComplete(rv error) {
-	if s.disconnected {
-		return
-	}
-	if rv = s.doLoop(rv); rv != base.ERR_IO_PENDING {
-		callback := s.callback
-		s.callback = nil
-		callback(rv)
+func (s *httpProxyClientSocket) onIOComplete(result error) {
+	rv := s.doLoop(result)
+	if rv != base.ERR_IO_PENDING {
+		s.doCallback(rv)
 	}
 }
 
+func (s *httpProxyClientSocket) doCallback(result error) {
+	callback := s.userCallback
+	s.userCallback = nil
+	callback(result)
+}
+
 func (s *httpProxyClientSocket) Close() error {
-	if !s.disconnected {
-		s.disconnected = true
-		s.callback = nil
-		if p := s.httpStreamParser; p != nil {
-			p.callback = nil
-			s.httpStreamParser, s.parserBuf = nil, nil
-		}
+	if !s.socketClosed {
+		s.socketClosed = true
 		_ = s.socket.Close()
+	}
+	s.nextState = httpNone
+	s.userCallback = nil
+	// Dropping the parser invalidates its weak I/O callback in Chromium.
+	// A pending host write may still own the Go parser and its buffer.
+	if p := s.httpStreamParser; p != nil {
+		p.callback = nil
+		s.httpStreamParser, s.parserBuf = nil, nil
 	}
 	return nil
 }
 
 func (s *httpProxyClientSocket) IsConnected() bool {
-	if s.nextState != httpDone || s.disconnected {
-		return false
-	}
-	connected, ok := s.socket.(interface{ IsConnected() bool })
-	return ok && connected.IsConnected()
+	return s.nextState == httpDone && s.socket.IsConnected()
 }
 
 func (s *httpProxyClientSocket) IsConnectedAndIdle() bool {
-	if s.nextState != httpDone || s.disconnected {
-		return false
-	}
-	if s.pendingReadErr != nil {
-		return false
-	}
-	// A plain net.Conn cannot portably check unread data without consuming it.
-	idle, ok := s.socket.(interface{ IsConnectedAndIdle() bool })
-	return ok && idle.IsConnectedAndIdle()
+	return s.nextState == httpDone && s.pendingReadErr == nil && s.socket.IsConnectedAndIdle()
 }
 
 func (s *httpProxyClientSocket) LocalAddr() net.Addr  { return s.socket.LocalAddr() }
@@ -315,7 +309,7 @@ func (s *httpProxyClientSocket) doProcessResponseCode() error {
 // CheckDone prevents the caller from reading a proxy-auth response body
 // as tunnel data.
 func (s *httpProxyClientSocket) checkDone() bool {
-	if s.nextState != httpDone || s.disconnected {
+	if s.nextState != httpDone {
 		return false
 	}
 	return true

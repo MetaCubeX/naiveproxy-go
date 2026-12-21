@@ -19,7 +19,7 @@ type quicheRandom struct {
 	state  [4]uint64
 }
 
-func newQuicheRandom(src io.Reader) (*quicheRandom, error) {
+func NewQuicheRandom(src io.Reader) (*quicheRandom, error) {
 	if src == nil {
 		src = rand.Reader
 	}

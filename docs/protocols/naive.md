@@ -29,7 +29,8 @@ DNS `ServerName` for certificate verification and preamble requests.
 The [proxy](../../internal/net/tools/naive/naive_proxy.go) accepts one
 `DialContext` request at a time. It selects a partition using the
 connection ID modulo `InsecureConcurrency`. The 32-bit counter skips live
-IDs when it wraps.
+IDs when it wraps. The client allocates partitions in sequence on first
+use and releases them in reverse order during shutdown.
 
 Cleartext HTTP goes straight to CONNECT. On first use of an HTTPS or QUIC
 partition, the [preamble getter](../../internal/net/tools/naive/preamble_getter.go)
@@ -85,6 +86,10 @@ The resource table retains the full index.
   previous handle for that resource. If the pool has capacity, a job
   already in progress can serve a later request. A canceled caller might
   therefore see its dial return while the host is still connecting.
+  When the group removes a [connect job](../../internal/net/socket/connect_job.go),
+  it stops the timer and releases pending stream requests on the network
+  sequence. A [late TCP result](../../internal/net/socket/tcp_connect_job_io.go)
+  closes its socket without calling back into the group.
 - **Reuse.** The [idle pool](../../internal/net/socket/transport_client_socket_pool_idle.go)
   prefers the most recent usable connection in the group. It checks
   connectivity and pending data, including on late backup connections.
@@ -124,9 +129,13 @@ Both directions run on the client's network queue. When a read or write
 would block, the relay saves its position and returns. The application
 or transport resumes that direction when the operation can progress.
 
-On failure, the padding layer reports the payload bytes already written
-and the [I/O adapter](../../internal/net/tools/naive/naive_connection_io.go)
-disconnects the stream. After draining a chunk, the relay yields if it has
+When a read fails, the relay closes the source and lets a pending write
+to the other endpoint finish before closing it. A failed transport write
+closes both endpoints. The [I/O adapter](../../internal/net/tools/naive/naive_connection_io.go)
+also handles half-closes and lets the application drain a completed HTTP
+response if the server has already stopped accepting uploads.
+
+After draining a chunk, the relay yields if it has
 processed more than 32 KiB or spent over 20 ms. Backpressure can combine
 application writes. A write boundary does not imply a packet boundary.
 

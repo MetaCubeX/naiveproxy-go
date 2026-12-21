@@ -72,11 +72,13 @@ type pathBuilderDelegateDataImpl struct {
 	ctRequirementStatus     ctRequirementsStatus
 }
 
+// PathBuilderDelegateDataImpl::Get.
 func getPathBuilderDelegateData(path *pki.CertPathBuilderResultPath) *pathBuilderDelegateDataImpl {
 	data, _ := path.DelegateData.(*pathBuilderDelegateDataImpl)
 	return data
 }
 
+// PathBuilderDelegateDataImpl::GetOrCreate.
 func getOrCreatePathBuilderDelegateData(path *pki.CertPathBuilderResultPath) *pathBuilderDelegateDataImpl {
 	if path.DelegateData == nil {
 		path.DelegateData = &pathBuilderDelegateDataImpl{
@@ -366,7 +368,7 @@ func tryBuildPath(ctx context.Context, target *pki.ParsedCertificate, intermedia
 	if typ == verificationEV {
 		userInitialPolicySet = getEVPolicyOIDs(evMetadata, target)
 	} else {
-		userInitialPolicySet = pki.AnyPolicySet()
+		userInitialPolicySet = pki.PolicySet{pki.AnyPolicyOID: {}}
 	}
 	pathBuilderDelegate := newPathBuilderDelegateImpl(ctx, hostname, &builtinCRLSet, typ, flags, trustStore,
 		ocspResponse, sctList, evMetadata, deadline, currentTime, checkedRevocation)
@@ -425,7 +427,14 @@ func assignVerifyResult(inputCert *X509Certificate, bestPathPossiblyInvalid *pki
 	return base.OK
 }
 
-func (v *Verifier) verifyInternal(ctx context.Context, inputCert *X509Certificate, hostname string, ocspResponse, sctList []byte, flags uint32,
+// Only the immutable verification state reaches the worker. The worker
+// can outlive the request when its caller cancels.
+type certVerifyProcBuiltin struct {
+	systemTrustStore     *systemTrustStore
+	additionalTrustStore pki.TrustStoreInMemory
+}
+
+func (v *certVerifyProcBuiltin) verifyInternal(ctx context.Context, inputCert *X509Certificate, hostname string, ocspResponse, sctList []byte, flags uint32,
 	now func() time.Time, verifyResult *CertVerifyResult) base.NetError {
 	deadline := chromium.TimeTicksNow().Add(maxVerificationTime)
 	var derVerificationSystemTime der.GeneralizedTime
@@ -442,7 +451,7 @@ func (v *Verifier) verifyInternal(ctx context.Context, inputCert *X509Certificat
 	}
 	var intermediates pki.CertIssuerSourceStatic
 	addIntermediatesToIssuerSource(inputCert, &intermediates)
-	trustStore := newCertVerifyProcTrustStore(v.store, &v.additionalTrustStore)
+	trustStore := newCertVerifyProcTrustStore(v.systemTrustStore, &v.additionalTrustStore)
 	evMetadata := getEVRootCAMetadata()
 	checkedRevocationForSomePath := false
 

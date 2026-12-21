@@ -157,7 +157,7 @@ func parseCAList(outAlert *byte, in *bs.CBS) ([][]byte, error) {
 
 func (h *handshake) checkLeafCertificate() error {
 	pkey := h.peerPubKey
-	if h.newCipher.auth&cipherAuthMaskForKey(pkey, true) == 0 {
+	if h.newCipher.algorithmAuth&cipherAuthMaskForKey(pkey, true) == 0 {
 		return SSL_R_WRONG_CERTIFICATE_TYPE
 	}
 
@@ -173,9 +173,18 @@ func (h *handshake) checkLeafCertificate() error {
 
 // Get0ServerRequestedCAs borrows the DER-encoded names for the duration
 // of the handshake. Callers retaining a name must copy its bytes.
-func (c *connection) Get0ServerRequestedCAs() [][]byte {
+func (c *Conn) Get0ServerRequestedCAs() [][]byte {
 	if c.hs == nil {
 		return nil
 	}
 	return c.hs.caNames
+}
+
+// Get0PeerCertificates borrows the DER chain for the current handshake or session.
+func (c *Conn) Get0PeerCertificates() [][]byte {
+	session := c.GetSession()
+	if session == nil {
+		return nil
+	}
+	return session.certs
 }

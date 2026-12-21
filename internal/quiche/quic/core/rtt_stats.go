@@ -28,8 +28,8 @@ func newRTTStats() rttStats {
 }
 
 func (r *rttStats) expireSmoothedMetrics() {
-	r.meanDeviation = maxDelta(r.meanDeviation, microseconds((r.smoothedRTT - r.latestRTT).Abs().Microseconds()))
-	r.smoothedRTT = maxDelta(r.smoothedRTT, r.latestRTT)
+	r.meanDeviation = max(r.meanDeviation, microseconds((r.smoothedRTT - r.latestRTT).Abs().Microseconds()))
+	r.smoothedRTT = max(r.smoothedRTT, r.latestRTT)
 }
 
 func (r *rttStats) updateRTT(sendDelta, ackDelay time.Duration, now time.Time) bool {

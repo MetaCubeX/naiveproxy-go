@@ -10,26 +10,15 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 )
 
-// A sent STREAM/CRYPTO frame holds its length, not its data. The owning
-// send buffer provides the bytes for a retransmission, just as it does for
-// QuicStreamFrame and QuicCryptoFrame in the original implementation.
-type frameRecord struct {
-	typ            uint64
-	id             uint32
-	offset, length uint64
-	controlID      uint32
-	fin            bool
-}
-
 type sessionNotifier interface {
-	onFrameAcked(encryptionLevel, frameRecord, time.Duration, time.Time, bool) bool
-	onFrameLost(encryptionLevel, frameRecord)
-	retransmitFrames(encryptionLevel, []frameRecord, transmissionType, time.Time) bool
-	isFrameOutstanding(encryptionLevel, frameRecord) bool
+	onFrameAcked(quicFrame, time.Duration, time.Time, bool) bool
+	onFrameLost(quicFrame)
+	retransmitFrames([]quicFrame, transmissionType, time.Time) bool
+	isFrameOutstanding(quicFrame) bool
 }
 
 // QuicPacketLength is a uint16 in this version of QUICHE.
-func willStreamFrameLengthSumWrapAround(lhs, rhs uint64) bool {
+func willStreamFrameLengthSumWrapAround(lhs, rhs uint16) bool {
 	return 0xffff-lhs < rhs
 }
 
@@ -47,8 +36,7 @@ type unackedPacketMap struct {
 	lastInFlightPacketSentTime        time.Time
 	lastInFlightPacketsSentTime       [spaceCount]time.Time
 	lastCryptoPacketSentTime          time.Time
-	aggregatedStreamFrame             frameRecord
-	aggregatedStreamLevel             encryptionLevel
+	aggregatedStreamFrame             quicFrame
 	sessionNotifier                   sessionNotifier
 }
 
@@ -58,7 +46,7 @@ func newUnackedPacketMap() unackedPacketMap {
 		largestAcked:            noPacketNumber,
 		largestSentLargestAcked: noPacketNumber,
 		leastUnacked:            firstSendingPacketNumber,
-		aggregatedStreamFrame:   frameRecord{typ: fStream, id: maxQuicStreamID},
+		aggregatedStreamFrame:   quicFrame{typ: frameStream, id: maxQuicStreamID},
 	}
 	for i := range u.largestAckedPackets {
 		u.largestAckedPackets[i] = noPacketNumber
@@ -97,7 +85,10 @@ func (u *unackedPacketMap) addSentPacket(packet *serializedPacket, sentTime time
 	if hasCryptoHandshake {
 		u.lastCryptoPacketSentTime = sentTime
 	}
-	u.packets.Back().retransmittableFrames, packet.retransmittableFrames = packet.retransmittableFrames, nil
+	// Move the frame list. STREAM and CRYPTO carry offsets into their
+	// send buffers, so the loss history never owns a copy of those bytes.
+	u.packets.Back().retransmittableFrames = packet.retransmittableFrames
+	packet.retransmittableFrames = nil
 }
 
 func (u *unackedPacketMap) removeObsoletePackets() {
@@ -115,7 +106,7 @@ func (u *unackedPacketMap) hasRetransmittableFrames(info *transmissionInfo) bool
 		return false
 	}
 	for _, frame := range info.retransmittableFrames {
-		if u.sessionNotifier.isFrameOutstanding(info.encryptionLevel, frame) {
+		if u.sessionNotifier.isFrameOutstanding(frame) {
 			return true
 		}
 	}
@@ -236,11 +227,11 @@ func (u *unackedPacketMap) notifyFramesAcked(packetNumber uint64, ackDelay time.
 	}
 	newDataAcked := false
 	isRetransmission := (*info).transmissionType != notRetransmission
-	// Retain the immutable frame records independently of the deque. A
+	// Retain the immutable frames independently of the deque. A
 	// callback can send a new packet and relocate the transmission entry.
-	frames, level := (*info).retransmittableFrames, (*info).encryptionLevel
+	frames := (*info).retransmittableFrames
 	for _, frame := range frames {
-		if u.sessionNotifier.onFrameAcked(level, frame, ackDelay, receiveTimestamp, isRetransmission) {
+		if u.sessionNotifier.onFrameAcked(frame, ackDelay, receiveTimestamp, isRetransmission) {
 			newDataAcked = true
 		}
 	}
@@ -250,27 +241,27 @@ func (u *unackedPacketMap) notifyFramesAcked(packetNumber uint64, ackDelay time.
 
 func (u *unackedPacketMap) notifyFramesLost(info *transmissionInfo, _ transmissionType) {
 	for _, frame := range info.retransmittableFrames {
-		u.sessionNotifier.onFrameLost(info.encryptionLevel, frame)
+		u.sessionNotifier.onFrameLost(frame)
 	}
 }
 
 func (u *unackedPacketMap) retransmitFrames(info *transmissionInfo, typ transmissionType, now time.Time) bool {
-	return u.sessionNotifier.retransmitFrames(info.encryptionLevel, info.retransmittableFrames, typ, now)
+	return u.sessionNotifier.retransmitFrames(info.retransmittableFrames, typ, now)
 }
 
 func (u *unackedPacketMap) maybeAggregateAckedStreamFrame(packetNumber uint64, ackDelay time.Duration, receiveTimestamp time.Time, info **transmissionInfo) {
 	if u.sessionNotifier == nil {
 		return
 	}
-	frames, level := (*info).retransmittableFrames, (*info).encryptionLevel
+	frames := (*info).retransmittableFrames
 	for _, frame := range frames {
 		aggregate := &u.aggregatedStreamFrame
-		canAggregate := frame.typ == fStream &&
+		canAggregate := frame.typ == frameStream &&
 			frame.id == aggregate.id &&
-			frame.offset == aggregate.offset+aggregate.length &&
-			!willStreamFrameLengthSumWrapAround(aggregate.length, frame.length)
+			frame.offset == aggregate.offset+uint64(aggregate.dataLength) &&
+			!willStreamFrameLengthSumWrapAround(aggregate.dataLength, frame.dataLength)
 		if canAggregate {
-			aggregate.length += frame.length
+			aggregate.dataLength += frame.dataLength
 			aggregate.fin = frame.fin
 			if aggregate.fin {
 				u.notifyAggregatedStreamFrameAcked(ackDelay)
@@ -278,14 +269,13 @@ func (u *unackedPacketMap) maybeAggregateAckedStreamFrame(packetNumber uint64, a
 			continue
 		}
 		u.notifyAggregatedStreamFrameAcked(ackDelay)
-		if frame.typ != fStream || frame.fin {
-			u.sessionNotifier.onFrameAcked(level, frame, ackDelay, receiveTimestamp, false)
+		if frame.typ != frameStream || frame.fin {
+			u.sessionNotifier.onFrameAcked(frame, ackDelay, receiveTimestamp, false)
 			continue
 		}
-		u.aggregatedStreamLevel = level
 		aggregate.id = frame.id
 		aggregate.offset = frame.offset
-		aggregate.length = frame.length
+		aggregate.dataLength = frame.dataLength
 		aggregate.fin = frame.fin
 	}
 	*info = u.getTransmissionInfo(packetNumber)
@@ -295,7 +285,7 @@ func (u *unackedPacketMap) notifyAggregatedStreamFrameAcked(ackDelay time.Durati
 	if u.aggregatedStreamFrame.id == maxQuicStreamID || u.sessionNotifier == nil {
 		return
 	}
-	u.sessionNotifier.onFrameAcked(u.aggregatedStreamLevel, u.aggregatedStreamFrame, ackDelay, time.Time{}, false)
+	u.sessionNotifier.onFrameAcked(u.aggregatedStreamFrame, ackDelay, time.Time{}, false)
 	u.aggregatedStreamFrame.id = maxQuicStreamID
 }
 

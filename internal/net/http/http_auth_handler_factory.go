@@ -41,7 +41,7 @@ func createPreemptiveAuthHandlerFromString(factory authHandlerFactory, challenge
 }
 
 func (r *authHandlerRegistryFactory) registerSchemeFactory(scheme string, factory authHandlerFactory) {
-	lowerScheme := base.LowerASCII(scheme)
+	lowerScheme := base.ToLowerASCII(scheme)
 	if factory != nil {
 		r.factoryMap[lowerScheme] = factory
 	} else {
@@ -87,6 +87,6 @@ func (r *authHandlerRegistryFactory) isSchemeAllowed(scheme string) bool {
 }
 
 func (r *authHandlerRegistryFactory) getSchemeFactory(scheme string) authHandlerFactory {
-	lowerScheme := base.LowerASCII(scheme)
+	lowerScheme := base.ToLowerASCII(scheme)
 	return r.factoryMap[lowerScheme]
 }

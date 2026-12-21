@@ -18,6 +18,6 @@ func decompressBrotliCert(uncompressedLen int, in []byte) ([]byte, bool) {
 	return data, true
 }
 
-func configureCertificateCompression(config *bssl.Context) {
+func ConfigureCertificateCompression(config *bssl.Context) {
 	config.AddCertCompressionAlg(bssl.CertCompression{ID: bssl.CertCompressionBrotli, Decompress: decompressBrotliCert})
 }

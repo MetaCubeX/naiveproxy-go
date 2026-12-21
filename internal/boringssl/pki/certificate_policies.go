@@ -11,6 +11,8 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
 
+const AnyPolicyOID = kAnyPolicyOid
+
 type PolicyQualifierInfo struct{ QualifierOID, QualifierTLV der.Input }
 type PolicyInformation struct {
 	PolicyOID        der.Input

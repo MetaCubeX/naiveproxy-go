@@ -13,6 +13,7 @@ import (
 	"time"
 
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
 type socketBIOTestTransport struct {
@@ -236,7 +237,7 @@ func TestObserveIdleTransport(t *testing.T) {
 	waitForRead := func() {
 		for time.Now().Before(until) {
 			var reading bool
-			conn.context.Runner.Call(func() { reading = conn.bio.reading })
+			conn.context.Runner.Call(func() { reading = conn.bio.readResult == int(base.ERR_IO_PENDING) })
 			if !reading {
 				return
 			}

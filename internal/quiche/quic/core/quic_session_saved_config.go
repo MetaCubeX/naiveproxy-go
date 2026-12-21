@@ -8,17 +8,17 @@ package core
 // The IETF proxy creates streams after discarding the handshake keys.
 // Only the three directional windows are queried after DeleteConfig.
 type savedConfig struct {
-	config                                         *quicConfig
+	config                                         *QuicConfig
 	initialMaxStreamDataBytesUnidirectional        fixedUint62
 	initialMaxStreamDataBytesOutgoingBidirectional fixedUint62
 	initialMaxStreamDataBytesIncomingBidirectional fixedUint62
 }
 
-func newSavedConfig(config quicConfig) savedConfig {
+func newSavedConfig(config QuicConfig) savedConfig {
 	return savedConfig{config: &config}
 }
 
-func (s *Session) config() *quicConfig {
+func (s *Session) config() *QuicConfig {
 	return s.savedConfig.config
 }
 

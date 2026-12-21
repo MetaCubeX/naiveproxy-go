@@ -50,7 +50,7 @@ func (m *receivedPacketManager) recordPacketReceived(header *packetHeader, recei
 
 	if largestAcked(&m.ackFrame) != noPacketNumber && largestAcked(&m.ackFrame) > packetNumber {
 		m.stats.packetsReordered++
-		m.stats.maxSequenceReordering = maxBytes(m.stats.maxSequenceReordering, largestAcked(&m.ackFrame)-packetNumber)
+		m.stats.maxSequenceReordering = max(m.stats.maxSequenceReordering, largestAcked(&m.ackFrame)-packetNumber)
 		reorderingTimeUS := receiptTime.Sub(m.timeLargestObserved).Microseconds()
 		if reorderingTimeUS > m.stats.maxTimeReorderingUS {
 			m.stats.maxTimeReorderingUS = reorderingTimeUS
@@ -64,7 +64,7 @@ func (m *receivedPacketManager) recordPacketReceived(header *packetHeader, recei
 	m.maybeTrimAckRanges()
 
 	if m.leastReceivedPacketNumber != noPacketNumber {
-		m.leastReceivedPacketNumber = minBytes(m.leastReceivedPacketNumber, packetNumber)
+		m.leastReceivedPacketNumber = min(m.leastReceivedPacketNumber, packetNumber)
 	} else {
 		m.leastReceivedPacketNumber = packetNumber
 	}
@@ -96,7 +96,7 @@ func (m *receivedPacketManager) getUpdatedAckFrame(approximateNow time.Time) qui
 	for m.maxAckRanges > 0 && m.ackFrame.packets.numIntervals() > m.maxAckRanges {
 		m.ackFrame.packets.removeSmallestInterval()
 	}
-	return quicFrame{typ: fAck, ack: &m.ackFrame}
+	return quicFrame{typ: frameAck, ack: &m.ackFrame}
 }
 
 func (m *receivedPacketManager) dontWaitForPacketsBefore(leastUnacked uint64) {
@@ -115,8 +115,8 @@ func (m *receivedPacketManager) getMaxAckDelay(lastReceivedPacketNumber uint64, 
 	if lastReceivedPacketNumber < m.peerFirstSendingPacketNumber()+minReceivedBeforeAckDecimation {
 		return m.localMaxAckDelay
 	}
-	ackDelay := minDelta(m.localMaxAckDelay, scaleDelta(rttStats.minRTT, ackDecimationDelay))
-	return maxDelta(ackDelay, alarmGranularity)
+	ackDelay := min(m.localMaxAckDelay, scaleDelta(rttStats.minRTT, ackDecimationDelay))
+	return max(ackDelay, alarmGranularity)
 }
 
 func (m *receivedPacketManager) maybeEnableAckDecimation(lastReceivedPacketNumber uint64) {

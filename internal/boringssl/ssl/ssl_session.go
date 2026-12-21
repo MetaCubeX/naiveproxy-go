@@ -43,7 +43,7 @@ const (
 	sessionPSK
 )
 
-// Session is an immutable client cache entry after publication to NewSession.
+// Session is an immutable client cache entry after publication to NewSessionCallback.
 // The cache never receives an unauthenticated or partially built session.
 type Session struct {
 	version, groupID, peerSignatureAlgorithm              uint16
@@ -52,7 +52,7 @@ type Session struct {
 	verifyResult                                          x509VerifyResult
 	timeout, authTimeout                                  uint32
 	created                                               uint64
-	suite                                                 *cipherSuite
+	cipher                                                *Cipher
 	ticket, scts, ocsp                                    []byte
 	originalHandshakeHash                                 []byte
 	ticketLifetimeHint, ticketAgeAdd, ticketMaxEarlyData  uint32
@@ -67,7 +67,7 @@ func (s *Session) duplicate(dupFlags sessionDupFlags) *Session {
 	newSession.version = s.version
 	newSession.isQUIC = s.isQUIC
 	newSession.secret = bytes.Clone(s.secret)
-	newSession.suite = s.suite
+	newSession.cipher = s.cipher
 	if s.certs != nil {
 		// SSL_SESSION_dup copies the stack, retaining each immutable CRYPTO_BUFFER.
 		newSession.certs = append([][]byte(nil), s.certs...)
@@ -132,8 +132,8 @@ func (s *Session) renewTimeout(now uint64, timeout uint32) {
 	}
 }
 
-func (s *Session) digest() digest.NID {
-	return s.suite.handshakeDigest()
+func (s *Session) digest() *digest.MD {
+	return s.cipher.handshakeDigest()
 }
 
 func (h *handshake) getNewSession() {
@@ -157,14 +157,14 @@ func (h *handshake) getNewSession() {
 }
 
 // SetSession retains the session offered for the initial handshake.
-func (c *connection) SetSession(session *Session) {
+func (c *Conn) SetSession(session *Session) {
 	if c.initialHandshakeComplete || c.hs == nil || c.hs.state != stateStartConnect {
 		panic("SSL_set_session after handshake start")
 	}
 	c.setSession(session)
 }
 
-func (c *connection) setSession(session *Session) {
+func (c *Conn) setSession(session *Session) {
 	if c.session == session {
 		return
 	}
@@ -173,7 +173,7 @@ func (c *connection) setSession(session *Session) {
 
 // GetSession follows SSL_get_session. The caller serializes access while
 // TCP False Start or QUIC early data may still be in progress.
-func (c *connection) GetSession() *Session {
+func (c *Conn) GetSession() *Session {
 	if c.established != nil {
 		return c.established
 	}
@@ -223,8 +223,8 @@ func (s *Session) Time() uint64 {
 	}
 	return s.created
 }
-func (s *Session) Timeout() uint32          { return s.timeout }
-func (s *Session) Get0Cipher() *cipherSuite { return s.suite }
+func (s *Session) Timeout() uint32     { return s.timeout }
+func (s *Session) Get0Cipher() *Cipher { return s.cipher }
 
 func (s *Session) CopyWithoutEarlyData() *Session {
 	if s.version < TLS13 || s.ticketMaxEarlyData == 0 {
@@ -236,14 +236,14 @@ func (s *Session) CopyWithoutEarlyData() *Session {
 	return n
 }
 
-// Client sessions are stored by the context's NewSession callback.
-func (c *connection) updateCache() {
+// Client sessions are stored by the context's NewSessionCallback.
+func (c *Conn) updateCache() {
 	session := c.established
 	if session.sessionType() == sessionNotResumable {
 		return
 	}
-	if c.NewSession != nil {
-		c.NewSession(session)
+	if c.ctx.NewSessionCallback != nil {
+		c.ctx.NewSessionCallback(c, session)
 	}
 }
 

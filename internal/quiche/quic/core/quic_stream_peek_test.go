@@ -7,6 +7,8 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 )
 
 // Keep the receive window unchanged until the test calls MarkConsumed.
@@ -16,7 +18,7 @@ func peekTestMessage(t *testing.T, st *Stream, n int) []byte {
 	for len(got) < n {
 		var data []byte
 		var err error
-		st.session.onTestSequence(func() { data, err = st.PeekRegion(uint64(len(got))) })
+		st.session.onTestSequence(func() { data, err = st.peekTestRegion(uint64(len(got))) })
 		if err != nil || len(data) == 0 {
 			t.Fatalf("peek at offset %d: %v", len(got), err)
 		}
@@ -25,35 +27,9 @@ func peekTestMessage(t *testing.T, st *Stream, n int) []byte {
 	return got
 }
 
-func TestProxyHandleCleanFin(t *testing.T) {
-	s := activeTestSession(t)
-	st := s.createStream(0)
-	st.finBuffered, st.finReceived = true, true
-	if st.HasCleanFin() {
-		t.Fatal("buffering FIN does not count as sending it")
-	}
-	st.finSent, st.finReceived = true, false
-	if st.HasCleanFin() {
-		t.Fatal("missing peer FIN")
-	}
-	st.finReceived = true
-	if !st.HasCleanFin() {
-		t.Fatal("both directions finished without an error")
-	}
-	st.streamError = resetErrorFromInternal(rStreamCancelled)
-	if st.HasCleanFin() {
-		t.Fatal("stream error after FIN")
-	}
-	st.streamError = noResetError()
-	st.connectionError = qInternalError
-	if st.HasCleanFin() {
-		t.Fatal("connection error after FIN")
-	}
-}
-
 func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	s := activeTestSession(t)
-	s.onMaxStreamsFrame(quicFrame{typ: fMaxStreamsBidirectional, streamCount: 1})
+	s.onMaxStreamsFrame(quicFrame{typ: frameMaxStreams, streamCount: 1})
 	st, err := s.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -67,86 +43,93 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	// A later fragment and FIN arrive first. The first missing byte
 	// prevents the decoder from reading past this gap.
 	payload := bytes.Repeat([]byte("0123456789abcdef"), window/16)
-	if err = st.onStreamFrame(quicFrame{typ: fStream, offset: 1, dataLength: uint16(len(payload[1:])), data: payload[1:], fin: true}); err != nil {
+	st.OnStreamFrame(quicFrame{typ: frameStream, offset: 1, dataLength: uint16(len(payload[1:])), data: payload[1:], fin: true})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
-	data, err := st.PeekRegion(0)
+	data, err := st.peekTestRegion(0)
 	if len(data) != 0 || err != nil {
 		t.Fatalf("gap %v %v", data, err)
 	}
-	if err = st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(len(payload[:1])), data: payload[:1]}); err != nil {
+	st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: uint16(len(payload[:1])), data: payload[:1]})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
 	b := &st.sequencer.bufferedFrames
+	// QUICHE can peek at any received offset without peeking at the prefix.
+	if tail := st.sequencer.peekRegion(window - 3); !bytes.Equal(tail, payload[window-3:]) {
+		t.Fatal("missing later region")
+	}
 	for i := 0; i < 4; i++ {
 		off := i * blockSizeBytes
-		view, err := st.PeekRegion(uint64(off))
+		view, err := st.peekTestRegion(uint64(off))
 		if err != nil || len(view) != blockSizeBytes || cap(view) != len(view) || &view[0] != &b.blocks[i][0] || !bytes.Equal(view, payload[off:off+blockSizeBytes]) {
 			t.Fatalf("region %d length %d err %v", i, len(view), err)
 		}
 	}
-	if b.totalBytesRead != 0 || b.numBytesBuffered != window || st.pendingConsumed != window || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 || s.controlFrameManager.controlFrames.Size() != before {
+	if b.totalBytesRead != 0 || b.numBytesBuffered != window || b.readableBytes() != window || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 || s.controlFrameManager.controlFrames.Size() != before {
 		t.Fatal("peek consumed, credited, or copied the unread body")
 	}
 	// Resume part way through the first decoded block, as after a QPACK wait.
-	st.MarkConsumed(13)
-	view, err := st.PeekRegion(13)
-	if err != nil || !bytes.Equal(view, payload[13:blockSizeBytes]) || st.pendingConsumed != window-13 {
+	st.sequencer.MarkConsumed(13)
+	view, err := st.peekTestRegion(13)
+	if err != nil || !bytes.Equal(view, payload[13:blockSizeBytes]) || b.readableBytes() != window-13 {
 		t.Fatalf("resumed region %d: %v", len(view), err)
 	}
-	if stale, err := st.PeekRegion(12); err == nil || len(stale) != 0 {
+	if stale := st.sequencer.peekRegion(12); len(stale) != 0 {
 		t.Fatal("peek returned a consumed byte")
 	}
-	data, err = st.PeekRegion(window)
+	data, err = st.peekTestRegion(window)
 	if len(data) != 0 || err != nil {
 		t.Fatalf("early FIN %d: %v", len(data), err)
 	}
-	st.MarkConsumed(window/2 - 13)
+	st.sequencer.MarkConsumed(window/2 - 13)
 	if s.controlFrameManager.controlFrames.Size() != before || st.flowController.bytesConsumed != window/2 || s.flowController.bytesConsumed != window/2 || b.blocks[0] != nil || b.blocks[1] != nil || b.blocks[2] == nil {
 		t.Fatal("incorrect half-window accounting")
 	}
-	st.MarkConsumed(1)
+	st.sequencer.MarkConsumed(1)
 	frames := s.controlFrameManager.testFrames()[before:]
-	if len(frames) != 2 || frames[0].typ != fMaxStreamData || frames[1].typ != fMaxData || frames[0].offset != window+window/2+1 || frames[1].offset != frames[0].offset {
+	if len(frames) != 2 || frames[0].typ != frameWindowUpdate || frames[0].id == invalidStreamID || frames[1].typ != frameWindowUpdate || frames[1].id != invalidStreamID || frames[0].offset != window+window/2+1 || frames[1].offset != frames[0].offset {
 		t.Fatalf("receive credit %+v", frames)
 	}
-	if st.ReadState().SequencerClosed {
+	if st.SequencerClosed() {
 		t.Fatal("EOF before body consumption")
 	}
-	st.MarkConsumed(window/2 - 1)
-	if _, err = st.PeekRegion(window); err != io.EOF || st.flowController.bytesConsumed != window || s.flowController.bytesConsumed != window || b.blocks != nil || st.pendingConsumed != 0 {
+	st.sequencer.MarkConsumed(window/2 - 1)
+	if _, err = st.peekTestRegion(window); err != io.EOF || st.flowController.bytesConsumed != window || s.flowController.bytesConsumed != window || b.blocks != nil {
 		t.Fatalf("final drain: %v", err)
 	}
 }
 
 func TestStreamResetAfterPeek(t *testing.T) {
 	s := activeTestSession(t)
-	s.onMaxStreamsFrame(quicFrame{typ: fMaxStreamsBidirectional, streamCount: 1})
+	s.onMaxStreamsFrame(quicFrame{typ: frameMaxStreams, streamCount: 1})
 	st, err := s.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	const offset = blockSizeBytes
-	if err = st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(offset), data: make([]byte, offset)}); err != nil {
+	st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: uint16(offset), data: make([]byte, offset)})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
-	if p, err := st.PeekRegion(0); err != nil || len(p) != offset {
+	if p, err := st.peekTestRegion(0); err != nil || len(p) != offset {
 		t.Fatal(len(p), err)
 	}
-	if data, err := st.PeekRegion(offset); len(data) != 0 || err != nil {
+	if data, err := st.peekTestRegion(offset); len(data) != 0 || err != nil {
 		t.Fatal("unexpected read", data, err)
 	}
-	if err = st.onStreamReset(quicFrame{typ: fRSTStream, offset: offset, value: 0x10c}); err != nil || !st.ReadState().Reset {
+	st.onStreamReset(quicFrame{typ: frameRSTStream, offset: offset, value: 0x10c})
+	if err := st.session.err; err != nil || !(st.rstReceived || st.stopSendingSent) {
 		t.Fatal("missing stream reset", err)
 	}
-	// The application may have been returning data concurrently with a
-	// reset. This delayed acknowledgement must not credit discarded bytes.
-	st.MarkConsumed(offset)
+	// A reset releases the borrowed view. The closed read side can no
+	// longer return these bytes for a second flow-control credit.
 	var se *StreamError
-	if p, err := st.PeekRegion(0); !errors.As(err, &se) || !se.Remote || se.Code != 0x10c || len(p) != 0 {
+	if p, err := st.peekTestRegion(0); !errors.As(err, &se) || !se.Remote || se.Code != 0x10c || len(p) != 0 {
 		t.Fatalf("region after reset %d %v", len(p), err)
 	}
-	if st.pendingConsumed != 0 || st.sequencer.bufferedFrames.blocks != nil || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 {
+	if st.sequencer.bufferedFrames.blocks != nil || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 {
 		t.Fatal("retained data or credited reset twice")
 	}
 	st.CancelWrite(0x10c)
@@ -160,7 +143,8 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 	v := &pendingStreamVisitor{}
 	s.application = v
 	onStreamFrame := func(offset uint64, data []byte) error {
-		return s.onStreamFrame(quicFrame{typ: fStream, id: 3, offset: offset, dataLength: uint16(len(data)), data: data}, s.stats.start)
+		s.onStreamFrame(quicFrame{typ: frameStream, id: 3, offset: offset, dataLength: uint16(len(data)), data: data}, s.stats.start)
+		return s.err
 	}
 
 	payload := make([]byte, blockSizeBytes+33)
@@ -171,7 +155,7 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 	if err := onStreamFrame(1, payload[1:]); err != nil {
 		t.Fatal(err)
 	}
-	if !s.pendingStreamMap.contains(3) || v.stream != nil || v.calls != 0 {
+	if !s.pendingStreamMap.Contains(3) || v.stream != nil || v.calls != 0 {
 		t.Fatal("unfilled gap")
 	}
 	if err := onStreamFrame(0, payload[:1]); err != nil {
@@ -188,19 +172,19 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 	for _, span := range []struct{ off, end, consume int }{
 		{4, blockSizeBytes, 7}, {11, blockSizeBytes, blockSizeBytes - 11}, {blockSizeBytes, len(payload), 33},
 	} {
-		data := st.GetReadableRegion()
+		data := st.sequencer.GetReadableRegion()
 		if len(data) != cap(data) || !bytes.Equal(data, payload[span.off:span.end]) {
 			t.Fatalf("region %d: %d", span.off, len(data))
 		}
 		if st.flowController.bytesConsumed != uint64(span.off) || s.flowController.bytesConsumed != st.flowController.bytesConsumed {
 			t.Fatal("credited undecoded prefix", span.off)
 		}
-		st.MarkConsumed(uint64(span.consume))
+		st.sequencer.MarkConsumed(uint64(span.consume))
 	}
-	if data := st.GetReadableRegion(); len(data) != 0 {
+	if data := st.sequencer.GetReadableRegion(); len(data) != 0 {
 		t.Fatal("unexpected decoder input")
 	}
-	if st.pendingConsumed != 0 || st.flowController.bytesConsumed != uint64(len(payload)) {
+	if st.flowController.bytesConsumed != uint64(len(payload)) {
 		t.Fatal("bad final accounting")
 	}
 	if err := onStreamFrame(uint64(len(payload)), []byte{1}); err != nil || v.calls != 2 {
@@ -211,13 +195,14 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 func TestInvalidMarkConsumedResetsOnlyStream(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	if err := st.onStreamFrame(quicFrame{typ: fStream, dataLength: 4, data: []byte("data")}); err != nil {
+	st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: 4, data: []byte("data")})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
-	if len(st.GetReadableRegion()) != 4 {
+	if len(st.sequencer.GetReadableRegion()) != 4 {
 		t.Fatal("missing region")
 	}
-	st.MarkConsumed(5)
+	st.sequencer.MarkConsumed(5)
 	if s.err != nil || !st.rstSent || s.controlFrameManager.controlFrames.Size() != 2 || s.controlFrameManager.controlFrames.At(1).value != rstStreamErrorCodeToIETFResetStreamErrorCode(rErrorProcessingStream) {
 		t.Fatal("invalid consumption should only reset this stream", s.err, s.controlFrameManager.controlFrames)
 	}
@@ -226,32 +211,23 @@ func TestInvalidMarkConsumedResetsOnlyStream(t *testing.T) {
 func TestDetachHandleKeepsTransport(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	st.AttachProxyHandle(nil, nil)
-	if err := st.WriteOrBufferData([]byte("before"), false); err != nil {
+	st.setTestClientStream(nil, nil)
+	st.WriteOrBufferData([]byte("before"), false)
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
 	detached := errors.New("request can be retried")
-	st.DetachHandle(detached)
-	st.Reset(0x10c) // Disconnect must ignore the handle detached by GOAWAY.
-	if st.ReadState().Reset {
-		t.Fatal("GOAWAY signalled RESET")
-	}
-	if err := st.WriteErr(); err != detached {
-		t.Fatal("write wait", err)
-	}
-	if _, err := st.PeekRegion(0); err != detached {
-		t.Fatal("read", err)
-	}
-	if _, err := st.WriteOrBufferBody([]byte{0, 3}, []byte("new"), false); err != detached {
-		t.Fatal("new write", err)
+	st.ClientStream().OnError(detached)
+	if st.ClientStream().(*testClientStream).err != detached || st.writeSideClosed || st.readSideClosed {
+		t.Fatal("detachment must affect only the handle")
 	}
 	if st.rstSent || st.stopSendingSent || s.controlFrameManager.controlFrames.Size() != 0 {
 		t.Fatal("GOAWAY reset transport")
 	}
 	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	defer f.clear()
-	s.onCanWrite(&f)
-	if len(f.current.queuedFrames) != 1 || writtenStreamData(t, s, f.current.queuedFrames[0]) != "before" || !st.isWaitingForAcks() {
+	s.onCanWrite()
+	if len(f.conn.packetCreator.queuedFrames) != 1 || writtenStreamData(t, s, f.conn.packetCreator.queuedFrames[0]) != "before" || !st.isWaitingForAcks() {
 		t.Fatal("buffered data discarded")
 	}
 	st.onStreamFrameAcked(0, 6, false, 0, time.Time{}, new(uint64), false)
@@ -274,13 +250,14 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := activeTestSession(t)
 			st := s.createStream(0)
-			st.AttachProxyHandle(nil, nil)
-			if err := st.WriteOrBufferData([]byte("request"), true); err != nil {
+			st.setTestClientStream(nil, nil)
+			st.WriteOrBufferData([]byte("request"), true)
+			if err := st.session.err; err != nil {
 				t.Fatal(err)
 			}
-			buf := make([]byte, maxOutgoingPacketSize)
-			if wire, err := s.quicConnection.onCanWrite(buf, s.stats.start); err != nil || len(wire) == 0 || !st.finSent {
-				t.Fatal("missing local FIN", err)
+			wire := s.quicConnection.captureOnCanWrite(s.stats.start)
+			if s.err != nil || len(wire) == 0 || !st.finSent {
+				t.Fatal("missing local FIN", s.err)
 			}
 			ack := func() {
 				t.Helper()
@@ -291,26 +268,27 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 			if tt.ackFirst {
 				ack()
 			}
-			if err := st.onStreamFrame(quicFrame{typ: fStream, dataLength: uint16(len(tt.payload)), data: []byte(tt.payload), fin: true}); err != nil || !st.ReadState().FinReceived {
+			st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: uint16(len(tt.payload)), data: []byte(tt.payload), fin: true})
+			if err := st.session.err; err != nil || !st.FinReceived() {
 				t.Fatal("missing peer FIN", err)
 			}
 			end := uint64(len(tt.payload))
 			if end != 0 {
-				data, err := st.PeekRegion(0)
+				data, err := st.peekTestRegion(0)
 				if err != nil || string(data) != tt.payload {
 					t.Fatal("body", err)
 				}
-				if data, err := st.PeekRegion(end); err != nil || len(data) != 0 {
+				if data, err := st.peekTestRegion(end); err != nil || len(data) != 0 {
 					t.Fatal("unexpected early EOF", err)
 				}
-				st.MarkConsumed(end - 1)
-				if st.ReadState().SequencerClosed {
+				st.sequencer.MarkConsumed(end - 1)
+				if st.SequencerClosed() {
 					t.Fatal("early EOF")
 				}
-				st.MarkConsumed(1)
+				st.sequencer.MarkConsumed(1)
 			}
 			for i := 0; i < 2; i++ {
-				if data, err := st.PeekRegion(end); len(data) != 0 || err != io.EOF {
+				if data, err := st.peekTestRegion(end); len(data) != 0 || err != io.EOF {
 					t.Fatalf("EOF %d: %v", i, err)
 				}
 			}
@@ -325,17 +303,17 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 					t.Fatal("retained consumed data")
 				}
 			}
-			if st.ReadState().Reset {
+			if st.rstReceived || st.stopSendingSent {
 				t.Fatal("EOF generated RESET_STREAM")
 			}
 			if tt.peerReset {
-				if err := s.processFrame(application, quicFrame{typ: fRSTStream, id: st.id, offset: end, value: 0x10d}, s.stats.start); err != nil {
+				if err := s.processFrame(application, quicFrame{typ: frameRSTStream, id: st.id, offset: end, value: 0x10d}, s.stats.start); err != nil {
 					t.Fatal(err)
 				}
-				if !st.ReadState().Reset {
+				if !(st.rstReceived || st.stopSendingSent) {
 					t.Fatal("peer reset after EOF missed")
 				}
-				st.Reset(0x10c)
+				st.ResetWithError(resetErrorFromIETF(0x10c))
 				if !tt.ackFirst {
 					ack()
 				}
@@ -344,8 +322,8 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 				}
 				return
 			}
-			st.Reset(0x10c)
-			st.Reset(0x10c)
+			st.ResetWithError(resetErrorFromIETF(0x10c))
+			st.ResetWithError(resetErrorFromIETF(0x10c))
 			if !tt.ackFirst {
 				ack()
 			}
@@ -353,7 +331,7 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 			if s.shouldKeepConnectionAlive() {
 				t.Fatal("detached proxy handle kept the session alive")
 			}
-			if len(s.streamMap) != 0 || len(frames) != 2 || frames[0].typ != fStopSending || frames[1].typ != fRSTStream || frames[1].offset != 7 || frames[0].value != 0x10c || frames[1].value != 0x10c {
+			if len(s.streamMap) != 0 || len(frames) != 2 || frames[0].typ != frameStopSending || frames[1].typ != frameRSTStream || frames[1].offset != 7 || frames[0].value != 0x10c || frames[1].value != 0x10c {
 				t.Fatalf("disconnect after EOF: %+v", frames)
 			}
 		})
@@ -364,8 +342,8 @@ func TestProxyHandleRequiresBidirectionalRequest(t *testing.T) {
 	s := activeTestSession(t)
 	for _, id := range []uint32{2, 3, 6, 7, 10, 11} {
 		st := s.createStream(id)
-		st.AttachProxyHandle(nil, nil)
-		if st.proxyHandle {
+		st.setTestClientStream(nil, nil)
+		if st.ClientStream() != nil {
 			t.Fatal("unidirectional stream attached to proxy", id)
 		}
 	}
@@ -374,22 +352,23 @@ func TestProxyHandleRequiresBidirectionalRequest(t *testing.T) {
 func TestProxyEOFOnConnectionClosed(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	st.AttachProxyHandle(nil, nil)
-	if err := st.onStreamFrame(quicFrame{typ: fStream, fin: true}); err != nil {
+	st.setTestClientStream(nil, nil)
+	st.OnStreamFrame(quicFrame{typ: frameStream, fin: true})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.PeekRegion(0); err != io.EOF || st.readSideClosed {
+	if _, err := st.peekTestRegion(0); err != io.EOF || st.readSideClosed {
 		t.Fatal("lost handle at EOF", err)
 	}
-	s.fail(newConnectionCloseFrame(qNoError, 0, "session closed", 0), false)
+	s.closeConnection(qNoError, "session closed", sendConnectionClosePacket)
 	st.onConnectionClosed()
-	if _, err := st.PeekRegion(0); err != io.EOF || !st.readSideClosed {
+	if _, err := st.peekTestRegion(0); err != io.EOF || !st.readSideClosed {
 		t.Fatal("lost a previously delivered EOF", err)
 	}
-	if err := st.WriteErr(); err != s.Err() {
+	if err := st.testWrite([]byte{1}, false); err != s.Err() {
 		t.Fatal("missing connection error on open write side", err)
 	}
-	if st.ReadState().Reset {
+	if st.rstReceived || st.stopSendingSent {
 		t.Fatal("closed connection became a stream reset")
 	}
 }
@@ -399,20 +378,77 @@ func TestProxyHandleResetThenStopSending(t *testing.T) {
 	st := s.createStream(0)
 	var callbacks int
 	var closed bool
-	st.AttachProxyHandle(func() error {
-		callbacks++
-		closed = st.WriteSideClosed() && st.WriteErr() != nil
-		return nil
-	}, nil)
-	err := s.onRSTStream(quicFrame{typ: fRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.stats.start)
-	if err != nil {
-		t.Fatal(err)
+	st.SetClientStream(&testClientStream{Stream: st,
+		data:      func() { t.Fatal("reset or close delivered as data") },
+		closeRead: func() { callbacks++ },
+		close: func() {
+			callbacks++
+			closed = st.WriteSideClosed() && st.rstSent && st.streamError == resetErrorFromIETF(0x10c)
+		},
+	})
+	s.onRSTStream(quicFrame{typ: frameRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.stats.start)
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
 	if callbacks != 1 || closed || st.writeSideClosed || !st.readSideClosed || st.rstSent || st.stopSendingSent {
 		t.Fatal("RESET_STREAM must only close the read side", callbacks, closed)
 	}
-	err = s.onStopSendingFrame(quicFrame{typ: fStopSending, id: st.id, resetCode: rStreamCancelled, value: 0x10c})
-	if err != nil || callbacks != 2 || !closed || !st.writeSideClosed || !st.rstSent || st.stopSendingSent {
-		t.Fatal("STOP_SENDING must complete the close callback", err, callbacks, closed)
+	s.onStopSendingFrame(quicFrame{typ: frameStopSending, id: st.id, resetCode: rStreamCancelled, value: 0x10c})
+	if s.err != nil || callbacks != 2 || !closed || !st.writeSideClosed || !st.rstSent || st.stopSendingSent {
+		t.Fatal("STOP_SENDING must complete the close callback", s.err, callbacks, closed)
 	}
+}
+
+// Mirror the request stream virtual methods independently. A RESET_STREAM
+// is not a data notification and a half close is not OnClose.
+type testClientStream struct {
+	priorityUpdate func()
+	*Stream
+	err                            error
+	data                           func()
+	write, reset, closeRead, close func()
+}
+
+func (v *testClientStream) MaybeSendPriorityUpdateFrame() {
+	if v.priorityUpdate != nil {
+		v.priorityUpdate()
+	}
+}
+
+func (v *testClientStream) OnError(err error) { v.err, v.write = err, nil }
+
+func (v *testClientStream) OnDataAvailable() {
+	if v.data != nil {
+		v.data()
+	}
+}
+
+func (v *testClientStream) onDatagramReceived(*common.DataReader) {}
+func (v *testClientStream) OnCanWrite() {
+	v.Stream.OnCanWrite()
+	if !v.HasBufferedData() && v.write != nil {
+		v.write()
+	}
+}
+func (v *testClientStream) onStreamReset(frame quicFrame) {
+	if v.reset != nil {
+		v.reset()
+	}
+	v.Stream.onStreamReset(frame)
+}
+func (v *testClientStream) CloseReadSide() {
+	v.Stream.CloseReadSide()
+	if v.closeRead != nil {
+		v.closeRead()
+	}
+}
+func (v *testClientStream) OnClose() {
+	if v.close != nil {
+		v.close()
+	}
+	v.Stream.OnClose()
+}
+
+func (st *Stream) setTestClientStream(data func(), write func()) {
+	st.SetClientStream(&testClientStream{Stream: st, data: data, write: write})
 }

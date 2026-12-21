@@ -11,7 +11,7 @@ import "fmt"
 type ConnectionError struct {
 	Application bool
 	Code        uint64
-	internal    quicErrorCode
+	internal    QuicErrorCode
 	Reason      string
 	FrameType   uint64
 	Remote      bool
@@ -20,7 +20,7 @@ type ConnectionError struct {
 
 // Only IETF QUIC reaches this constructor. The Go error doubles as the
 // close frame so the packet loop can serialize it after a callback returns.
-func newConnectionCloseFrame(errorCode quicErrorCode, ietfError uint64, errorPhrase string, frameType uint64) *ConnectionError {
+func newConnectionCloseFrame(errorCode QuicErrorCode, ietfError uint64, errorPhrase string, frameType uint64) *ConnectionError {
 	frame := &ConnectionError{internal: errorCode, Reason: errorPhrase}
 	mapping := quicErrorCodeToTransportErrorCode(errorCode)
 	if ietfError != 0 {
@@ -39,7 +39,7 @@ func newConnectionCloseFrame(errorCode quicErrorCode, ietfError uint64, errorPhr
 
 // NewConnectionError maps a QUICHE code from an application callback.
 func NewConnectionError(code uint32, reason string) *ConnectionError {
-	return newConnectionCloseFrame(quicErrorCode(code), 0, reason, 0)
+	return newConnectionCloseFrame(QuicErrorCode(code), 0, reason, 0)
 }
 
 // QUICConnectionCancelled is used when the Chromium session pool is destroyed.

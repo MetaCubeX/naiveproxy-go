@@ -7,14 +7,14 @@ package http
 import (
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 )
 
 // The pool takes a proxy socket only after its CONNECT state machine
 // succeeds. With Fast Open the socket continues processing headers.
 type proxyClientSocket interface {
-	netbase.StreamSocket
-	IsConnected() bool
-	IsConnectedAndIdle() bool
+	socket.StreamSocket
+	connect(func(error)) error
 }
 
 // ProxyDelegate receives the chain and the index of the proxy handling the

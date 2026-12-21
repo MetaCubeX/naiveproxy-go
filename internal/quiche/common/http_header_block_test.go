@@ -80,14 +80,18 @@ func TestHeaderIteratorConsolidatesOnDereference(t *testing.T) {
 		t.Fatal("first field")
 	}
 	it.Next()
-	if b.Find("missing") != nil || b.Find("cookie") != &b.entries[1] {
+	entry := b.Find("cookie")
+	if b.Find("missing") != nil || entry == nil {
 		t.Fatal("wrong entry returned by Find")
 	}
-	if b.entries[1].consolidated != "" {
+	if entry.consolidated != "" {
 		t.Fatal("iteration joined unread values")
 	}
 	if got := it.Header(); got.Name != "cookie" || got.Value != "a; b" {
 		t.Fatalf("cookie field %+v", got)
+	}
+	if entry.consolidated != "a; b" {
+		t.Fatal("iterator did not cache the value returned by Find")
 	}
 	it.Next()
 	if it != b.End() {
@@ -95,8 +99,25 @@ func TestHeaderIteratorConsolidatesOnDereference(t *testing.T) {
 	}
 }
 
+func TestHeaderIteratorAcrossInsertions(t *testing.T) {
+	var b HttpHeaderBlock
+	b.Insert("X", "first")
+	it, field := b.Begin(), b.Find("x")
+	for c := 'a'; c <= 't'; c++ {
+		b.Insert(string(c), "other")
+	}
+	b.Insert("x", "updated")
+	if it.Header() != (Header{"X", "updated"}) || field.Value() != "updated" {
+		t.Fatal("insertion invalidated an existing header")
+	}
+	it.Next()
+	if it.Header().Name != "a" {
+		t.Fatal("insertion changed header order")
+	}
+}
+
 func (b *HttpHeaderBlock) Lines() Headers {
-	out := make(Headers, 0, len(b.entries))
+	out := make(Headers, 0, b.Len())
 	b.ForEach(func(key, value string) { out = append(out, Header{key, value}) })
 	return out
 }

@@ -43,7 +43,7 @@ func (v *versionInformation) String() string {
 // one or more integer parameters are outside their allowed ranges.
 func (p *transportParameters) String() string {
 	var b strings.Builder
-	if p.server {
+	if p.perspective == IsServer {
 		b.WriteString("[Server")
 	} else {
 		b.WriteString("[Client")
@@ -52,11 +52,11 @@ func (p *transportParameters) String() string {
 		fmt.Fprintf(&b, " %s", p.versionInformation)
 	}
 	if p.originalDestinationConnectionID != nil {
-		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(tpOriginalDestinationConnectionID), p.originalDestinationConnectionID)
+		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(kOriginalDestinationConnectionID), p.originalDestinationConnectionID)
 	}
 	b.WriteString(p.maxIdleTimeoutMS.toString(true))
 	if len(p.statelessResetToken) > 0 {
-		fmt.Fprintf(&b, " %s %x", transportParameterIDToString(tpStatelessResetToken), p.statelessResetToken)
+		fmt.Fprintf(&b, " %s %x", transportParameterIDToString(kStatelessResetToken), p.statelessResetToken)
 	}
 	b.WriteString(p.maxUDPPayloadSize.toString(true))
 	b.WriteString(p.initialMaxData.toString(true))
@@ -68,40 +68,40 @@ func (p *transportParameters) String() string {
 	b.WriteString(p.ackDelayExponent.toString(true))
 	b.WriteString(p.maxAckDelay.toString(true))
 	if p.minAckDelayUSDraft10 != nil {
-		fmt.Fprintf(&b, " %s %d", transportParameterIDToString(tpMinAckDelayDraft10), *p.minAckDelayUSDraft10)
+		fmt.Fprintf(&b, " %s %d", transportParameterIDToString(kMinAckDelayDraft10), *p.minAckDelayUSDraft10)
 	}
 	if p.disableActiveMigration {
-		b.WriteString(" " + transportParameterIDToString(tpDisableActiveMigration))
+		b.WriteString(" " + transportParameterIDToString(kDisableActiveMigration))
 	}
 	if p.reliableStreamReset {
-		b.WriteString(" " + transportParameterIDToString(tpReliableStreamReset))
+		b.WriteString(" " + transportParameterIDToString(kReliableStreamReset))
 	}
 	if p.sconeSupported {
-		b.WriteString(" " + transportParameterIDToString(tpSconeSupported))
+		b.WriteString(" " + transportParameterIDToString(kSconeSupported))
 	}
 	if p.preferredAddress != nil {
-		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(tpPreferredAddress), p.preferredAddress)
+		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(kPreferredAddress), p.preferredAddress)
 	}
 	b.WriteString(p.activeConnectionIDLimit.toString(true))
 	if p.initialSourceConnectionID != nil {
-		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(tpInitialSourceConnectionID), p.initialSourceConnectionID)
+		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(kInitialSourceConnectionID), p.initialSourceConnectionID)
 	}
 	if p.retrySourceConnectionID != nil {
-		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(tpRetrySourceConnectionID), p.retrySourceConnectionID)
+		fmt.Fprintf(&b, " %s %s", transportParameterIDToString(kRetrySourceConnectionID), p.retrySourceConnectionID)
 	}
 	b.WriteString(p.maxDatagramFrameSize.toString(true))
 	if p.discardLength >= 0 {
-		fmt.Fprintf(&b, " %s length: %d", transportParameterIDToString(tpDiscard), p.discardLength)
+		fmt.Fprintf(&b, " %s length: %d", transportParameterIDToString(kDiscard), p.discardLength)
 	}
 	if p.googleHandshakeMessage != nil {
-		fmt.Fprintf(&b, " %s length: %d", transportParameterIDToString(tpGoogleHandshakeMessage), len(p.googleHandshakeMessage))
+		fmt.Fprintf(&b, " %s length: %d", transportParameterIDToString(kGoogleHandshakeMessage), len(p.googleHandshakeMessage))
 	}
 	if p.debuggingSNI != nil {
-		fmt.Fprintf(&b, " %s value: %s", transportParameterIDToString(tpDebuggingSNI), p.debuggingSNI)
+		fmt.Fprintf(&b, " %s value: %s", transportParameterIDToString(kDebuggingSNI), p.debuggingSNI)
 	}
 	b.WriteString(p.initialRoundTripTimeUS.toString(true))
 	if p.googleConnectionOptions != nil {
-		fmt.Fprintf(&b, " %s ", transportParameterIDToString(tpGoogleConnectionOptions))
+		fmt.Fprintf(&b, " %s ", transportParameterIDToString(kGoogleConnectionOptions))
 		for i, option := range p.googleConnectionOptions {
 			if i != 0 {
 				b.WriteByte(',')

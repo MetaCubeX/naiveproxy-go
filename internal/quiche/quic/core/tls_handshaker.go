@@ -9,21 +9,27 @@ import (
 	"context"
 	"fmt"
 
-	chromium "github.com/metacubex/naiveproxy-go/internal/base"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
 type tlsHandshaker struct {
 	session                        *Session
 	proofVerifyCallback            *proofVerifierCallbackImpl
 	verifyResult                   error
+	certVerifyTLSAlert             byte
 	expectedSSLError               error
 	parserError                    *ConnectionError
+	connectionError                *ConnectionError
 	latestReadSecret               []byte
 	latestWriteSecret              []byte
 	oneRTTReadHeaderProtectionKey  []byte
 	oneRTTWriteHeaderProtectionKey []byte
 	lastTLSAlert                   *tlsAlert
+
+	// TlsHandshaker::GetCipher is virtual and normally reads the current SSL session.
+	getCipher func() *ssl.Cipher
 }
 
 // ProofVerifierCallbackImpl resumes TLS on the same sequence as VerifyCert.
@@ -42,7 +48,7 @@ func (c *proofVerifierCallbackImpl) run(result error) {
 	h.expectedSSLError = ssl.ErrWantRead
 	h.proofVerifyCallback = nil
 	c.parent, c.stop = nil, nil
-	s.fail(h.advanceHandshake(), false)
+	h.AdvanceHandshake()
 	s.signal()
 }
 
@@ -54,68 +60,78 @@ func (c *proofVerifierCallbackImpl) cancel() {
 
 // ErrWantCertificateVerify represents ssl_verify_retry. BoringSSL calls back
 // into VerifyCert on each retry, including while the verifier is still busy.
-func (h *TLSClientHandshaker) verifyCert(ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
+func (h *TLSClientHandshaker) verifyCert(ctx context.Context, outAlert *byte) error {
 	if h.verifyResult != ssl.ErrWantCertificateVerify || h.expectedSSLError == ssl.ErrWantCertificateVerify {
 		result := h.verifyResult
 		h.verifyResult = ssl.ErrWantCertificateVerify
+		*outAlert = h.certVerifyTLSAlert
 		return result
 	}
-	h.matchedTrustAnchorID = h.PeerMatchedTrustAnchor()
-	// BoringSSL has already checked the chain and supplied the OCSP and SCT
-	// bytes. A pending verifier takes its own copy before returning.
-	var runner *chromium.SingleThreadTaskRunner
-	if h.session != nil {
-		runner = h.session.pool.Runner
+	certs := h.SSL.Get0PeerCertificates()
+	if certs == nil {
+		*outAlert = ssl.SSL_AD_INTERNAL_ERROR
+		return ssl.SSL_R_CERTIFICATE_VERIFY_FAILED
 	}
 	callback := &proofVerifierCallbackImpl{parent: h}
-	stop, result := h.proofVerifier(ctx, runner, chain, ocsp, scts, callback.run)
+	h.certVerifyTLSAlert = *outAlert
+	stop, result := h.verifyCertChain(ctx, certs, &h.certVerifyTLSAlert, callback.run)
 	switch result {
 	case nil:
 		return nil
-	case ssl.ErrWantCertificateVerify:
+	case base.ERR_IO_PENDING:
 		callback.stop = stop
 		h.proofVerifyCallback = callback
 		h.expectedSSLError = ssl.ErrWantCertificateVerify
 		return ssl.ErrWantCertificateVerify
 	default:
+		*outAlert = h.certVerifyTLSAlert
 		return result
 	}
 }
 
-func (h *tlsHandshaker) setWriteSecret(level encryptionLevel, suite uint16, writeSecret []byte) error {
-	encrypter, err := createFromCipherSuite(suite)
+func (*tlsHandshaker) prf(cipher *ssl.Cipher) *digest.MD {
+	return cipher.HandshakeDigest()
+}
+
+func (h *tlsHandshaker) setWriteSecret(level encryptionLevel, cipher *ssl.Cipher, writeSecret []byte) {
+	encrypter, err := createFromCipherSuite(cipher.ID())
 	if err != nil {
-		return err
+		h.closeConnection(qHandshakeFailed, 0, "Failed to install QUIC write secret", err)
+		return
 	}
-	if err := encrypter.setKeyAndIV(writeSecret); err != nil {
-		return err
+	prf := h.prf(cipher)
+	if err := setKeyAndIV(prf, writeSecret, encrypter); err != nil {
+		h.closeConnection(qHandshakeFailed, 0, "Failed to install QUIC write secret", err)
+		return
 	}
-	headerProtectionKey := encrypter.generateHeaderProtectionKey(writeSecret)
+	headerProtectionKey := generateHeaderProtectionKey(prf, writeSecret, encrypter.getKeySize())
 	if err := encrypter.setHeaderProtectionKey(headerProtectionKey); err != nil {
-		return err
+		h.closeConnection(qHandshakeFailed, 0, "Failed to install QUIC write secret", err)
+		return
 	}
 	if level == application {
 		h.latestWriteSecret = bytes.Clone(writeSecret)
 		h.oneRTTWriteHeaderProtectionKey = headerProtectionKey
 	}
 
-	return h.session.onNewEncryptionKeyAvailable(level, encrypter)
+	h.session.onNewEncryptionKeyAvailable(level, encrypter)
 }
 
-func (h *tlsHandshaker) setReadSecret(level encryptionLevel, suite uint16, readSecret []byte) error {
-	if h.session.err != nil {
-		return h.session.err
+func (h *tlsHandshaker) setReadSecret(level encryptionLevel, cipher *ssl.Cipher, readSecret []byte) bool {
+	if h.Err() != nil {
+		return false
 	}
-	decrypter, err := createFromCipherSuite(suite)
+	decrypter, err := createFromCipherSuite(cipher.ID())
 	if err != nil {
-		return err
+		return false
 	}
-	if err := decrypter.setKeyAndIV(readSecret); err != nil {
-		return err
+	prf := h.prf(cipher)
+	if err := setKeyAndIV(prf, readSecret, decrypter); err != nil {
+		return false
 	}
-	headerProtectionKey := decrypter.generateHeaderProtectionKey(readSecret)
+	headerProtectionKey := generateHeaderProtectionKey(prf, readSecret, decrypter.getKeySize())
 	if err := decrypter.setHeaderProtectionKey(headerProtectionKey); err != nil {
-		return err
+		return false
 	}
 	if level == application {
 		h.latestReadSecret = bytes.Clone(readSecret)
@@ -126,20 +142,25 @@ func (h *tlsHandshaker) setReadSecret(level encryptionLevel, suite uint16, readS
 }
 
 // Header protection does not change during a 1-RTT key update.
-func (h *tlsHandshaker) advanceKeysAndCreateCurrentOneRTTDecrypter() *packetCrypter {
+func (h *tlsHandshaker) advanceKeysAndCreateCurrentOneRTTDecrypter() *quicCrypter {
 	if len(h.latestReadSecret) == 0 || len(h.latestWriteSecret) == 0 ||
 		len(h.oneRTTReadHeaderProtectionKey) == 0 || len(h.oneRTTWriteHeaderProtectionKey) == 0 {
-		h.session.fail(newConnectionCloseFrame(qInternalError, 0, "1-RTT secret(s) not set yet.", 0), false)
+		h.closeConnection(qInternalError, 0, "1-RTT secret(s) not set yet.", nil)
 		return nil
 	}
-	cipher := h.session.framer.decrypter[application]
-	h.latestReadSecret = cipher.generateNextKeyPhaseSecret(h.latestReadSecret)
-	h.latestWriteSecret = cipher.generateNextKeyPhaseSecret(h.latestWriteSecret)
-	decrypter, err := createFromCipherSuite(cipher.suite)
+	cipher := h.getCipher()
+	if cipher == nil {
+		h.closeConnection(qInternalError, 0, "1-RTT cipher not set yet.", nil)
+		return nil
+	}
+	prf := h.prf(cipher)
+	h.latestReadSecret = generateNextKeyPhaseSecret(prf, h.latestReadSecret)
+	h.latestWriteSecret = generateNextKeyPhaseSecret(prf, h.latestWriteSecret)
+	decrypter, err := createFromCipherSuite(cipher.ID())
 	if err != nil {
 		return nil
 	}
-	if err := decrypter.setKeyAndIV(h.latestReadSecret); err != nil {
+	if err := setKeyAndIV(prf, h.latestReadSecret, decrypter); err != nil {
 		return nil
 	}
 	if err := decrypter.setHeaderProtectionKey(h.oneRTTReadHeaderProtectionKey); err != nil {
@@ -148,17 +169,21 @@ func (h *tlsHandshaker) advanceKeysAndCreateCurrentOneRTTDecrypter() *packetCryp
 	return decrypter
 }
 
-func (h *tlsHandshaker) createCurrentOneRTTEncrypter() *packetCrypter {
+func (h *tlsHandshaker) createCurrentOneRTTEncrypter() *quicCrypter {
 	if len(h.latestWriteSecret) == 0 || len(h.oneRTTWriteHeaderProtectionKey) == 0 {
-		h.session.fail(newConnectionCloseFrame(qInternalError, 0, "1-RTT write secret not set yet.", 0), false)
+		h.closeConnection(qInternalError, 0, "1-RTT write secret not set yet.", nil)
 		return nil
 	}
-	cipher := h.session.framer.encrypter[application]
-	encrypter, err := createFromCipherSuite(cipher.suite)
+	cipher := h.getCipher()
+	if cipher == nil {
+		h.closeConnection(qInternalError, 0, "1-RTT cipher not set yet.", nil)
+		return nil
+	}
+	encrypter, err := createFromCipherSuite(cipher.ID())
 	if err != nil {
 		return nil
 	}
-	if err := encrypter.setKeyAndIV(h.latestWriteSecret); err != nil {
+	if err := setKeyAndIV(h.prf(cipher), h.latestWriteSecret, encrypter); err != nil {
 		return nil
 	}
 	if err := encrypter.setHeaderProtectionKey(h.oneRTTWriteHeaderProtectionKey); err != nil {
@@ -167,9 +192,11 @@ func (h *tlsHandshaker) createCurrentOneRTTEncrypter() *packetCrypter {
 	return encrypter
 }
 
-func (h *tlsHandshaker) writeMessage(level encryptionLevel, data []byte) error {
-	return h.session.cryptoStream.writeCryptoData(level, data)
+func (h *tlsHandshaker) writeMessage(level encryptionLevel, data []byte) {
+	h.session.cryptoStream.writeCryptoData(level, data)
 }
+
+func (*tlsHandshaker) flushFlight() {}
 
 type tlsAlert struct {
 	level encryptionLevel
@@ -180,71 +207,94 @@ func (h *tlsHandshaker) sendAlert(level encryptionLevel, desc uint8) {
 	h.lastTLSAlert = &tlsAlert{level: level, desc: desc}
 }
 
-func (h *TLSClientHandshaker) ProcessInput(input []byte, level encryptionLevel) error {
+// ProcessInput reports whether BoringSSL accepted this region. A failure
+// inside AdvanceHandshake closes the connection but still consumes the input.
+func (h *TLSClientHandshaker) ProcessInput(input []byte, level encryptionLevel) bool {
 	if h.parserError != nil {
-		return h.parserError
+		return false
 	}
-	if err := h.ProvideQUICData(boringEncryptionLevel(level), input); err != nil {
+	if err := h.SSL.ProvideQUICData(boringEncryptionLevel(level), input); err != nil {
 		h.parserError = newConnectionCloseFrame(qInvalidCryptoMessageType, 0, "TLS stack failed to receive data", 0)
 		h.parserError.cause = err
-		return h.parserError
+		return false
 	}
-	return h.advanceHandshake()
+	h.AdvanceHandshake()
+	return true
 }
 
-func (h *TLSClientHandshaker) advanceHandshake() error {
-	if h.session != nil && h.session.err != nil {
-		return h.session.err
+func (h *TLSClientHandshaker) AdvanceHandshake() {
+	if h.Err() != nil {
+		return
 	}
 	if h.oneRTTKeysAvailable() {
-		return h.processPostHandshakeMessage()
+		h.processPostHandshakeMessage()
+		return
 	}
+
 	h.lastTLSAlert = nil
-	err := h.DoHandshake()
-	if h.session != nil && h.session.err != nil {
-		return h.session.err
+	err := h.SSL.Handshake()
+	if h.Err() != nil {
+		return
 	}
-	// An early success can leave an already supplied ServerHello unread.
-	// Retry once. WANT_READ while still in early data is the usual result.
-	if err == nil && h.InEarlyData() {
-		if err := h.onEnterEarlyData(); err != nil {
-			return err
+	// The first success may leave an already supplied ServerHello unread.
+	if err == nil && h.SSL.InEarlyData() {
+		h.onEnterEarlyData()
+		err = h.SSL.Handshake()
+		if h.Err() != nil {
+			return
 		}
-		err = h.DoHandshake()
-		if h.session != nil && h.session.err != nil {
-			return h.session.err
-		}
-		if err == nil && h.InEarlyData() {
-			return newConnectionCloseFrame(qHandshakeFailed, 0, "TLS handshake failed: Still in early data after retry", 0)
+		if err == nil && h.SSL.InEarlyData() {
+			h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed: Still in early data after retry", nil)
+			return
 		}
 	}
 	if err == nil {
-		return h.finishHandshake()
+		h.finishHandshake()
+		return
 	}
 	if err == h.expectedSSLError {
-		return nil
+		return
 	}
-	if closeConnection, rv := h.shouldCloseConnectionOnUnexpectedError(err); !closeConnection {
-		return rv
+	if h.shouldCloseConnectionOnUnexpectedError(err) && h.Err() == nil {
+		// The Go BoringSSL port returns the error stack with the call.
+		if alert := h.lastTLSAlert; alert != nil {
+			details := fmt.Sprintf("TLS handshake failure (%s) %d: %s. SSLErrorStack:%s", alert.level, alert.desc, ssl.AlertDescStringLong(int(alert.desc)), err)
+			h.closeConnection(tlsAlertToQuicErrorCode(alert.desc), 0x100+uint64(alert.desc), details, err)
+		} else {
+			h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), err)
+		}
 	}
-	return h.tlsError(err)
 }
 
-// The Go BoringSSL port returns an error instead of a thread-local stack.
-func (h *tlsHandshaker) tlsError(err error) error {
-	var e *ConnectionError
-	if alert := h.lastTLSAlert; alert != nil {
-		details := fmt.Sprintf("TLS handshake failure (%s) %d: %s. SSLErrorStack:%s", alert.level, alert.desc, ssl.AlertDescStringLong(int(alert.desc)), err)
-		e = newConnectionCloseFrame(tlsAlertToQuicErrorCode(alert.desc), 0x100+uint64(alert.desc), details, 0)
-	} else {
-		e = newConnectionCloseFrame(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), 0)
+func (h *tlsHandshaker) closeConnection(code QuicErrorCode, ietfError uint64, reason string, cause error) {
+	if h.Err() != nil {
+		return
 	}
-	e.cause = err
-	return e
+	frame := newConnectionCloseFrame(code, ietfError, reason, 0)
+	frame.cause = cause
+	if h.session != nil {
+		h.session.closeWithError(frame, sendConnectionClosePacket)
+	} else {
+		h.connectionError = frame
+	}
+}
+
+// Err also exposes a failed standalone handshake without a QUIC session.
+func (h *tlsHandshaker) Err() error {
+	if h.session != nil && h.session.err != nil {
+		return h.session.err
+	}
+	if h.connectionError != nil {
+		return h.connectionError
+	}
+	if h.parserError != nil {
+		return h.parserError
+	}
+	return nil
 }
 
 func (h *TLSClientHandshaker) bufferSizeLimitForLevel(level encryptionLevel) uint64 {
-	if level != application && h.QUICConn != nil && !h.InInit() {
+	if level != application && h.SSL != nil && !h.SSL.InInit() {
 		return 0
 	}
 	return uint64(ssl.QUICMaxHandshakeFlightLen(boringEncryptionLevel(level)))

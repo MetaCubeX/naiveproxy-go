@@ -16,21 +16,21 @@ import (
 // the framer asks the session to write their bytes into the packet.
 // offset also holds window limits and final offsets. value
 // holds an application error, a sequence number or a padding length.
-// MAX_STREAMS and STREAMS_BLOCKED retain the direction in the wire type.
 type quicFrame struct {
-	typ             uint64
-	id, streamCount uint32
-	offset, value   uint64
+	typ             quicFrameType
 	fin             bool
+	unidirectional  bool
 	level           encryptionLevel
-	dataLength      uint16
-	resetCode       resetErrorCode
+	id, streamCount uint32
+	resetCode       RstStreamErrorCode
+	offset, value   uint64
 	data            []byte
 	ack             *ackFrame
 	close           *ConnectionError
 	newID           *newConnectionIDFrame
 	frequency       *ackFrequencyFrame
 	controlID       uint32
+	dataLength      uint16
 }
 
 // frames/quic_new_connection_id_frame.h. The enclosing quicFrame carries
@@ -50,20 +50,14 @@ type ackFrequencyFrame struct {
 	reorderingThreshold   uint64
 }
 
-// record retains just the fields needed by the session notifier after a
-// successful write. STREAM and CRYPTO data remain in their send buffers.
-func (f quicFrame) record() frameRecord {
-	return frameRecord{typ: f.typ, id: f.id, offset: f.offset, length: uint64(f.dataLength), controlID: f.controlID, fin: f.fin}
-}
-
 // Inline fields and immutable strings copy with the frame. STREAM and
 // CRYPTO keep their original payload reference, as in CopyQuicFrame.
 func copyQuicFrame(frame quicFrame) quicFrame {
 	switch frame.typ {
-	case fConnectionClose, fApplicationClose:
+	case frameConnectionClose:
 		closeFrame := *frame.close
 		frame.close = &closeFrame
-	case fAck, fAckECN:
+	case frameAck:
 		ack := *frame.ack
 		ack.packets = append(packetNumberQueue(nil), ack.packets...)
 		if ack.ecnCounters != nil {
@@ -71,12 +65,12 @@ func copyQuicFrame(frame quicFrame) quicFrame {
 			ack.ecnCounters = &c
 		}
 		frame.ack = &ack
-	case fNewConnectionID:
+	case frameNewConnectionID:
 		cid := *frame.newID
 		frame.newID = &cid
-	case fPathChallenge, fPathResponse, fNewToken, fExtensionDatagramV99, fExtensionDatagramNoLengthV99:
+	case framePathChallenge, framePathResponse, frameNewToken, frameDatagram:
 		frame.data = bytes.Clone(frame.data)
-	case fAckFrequency:
+	case frameAckFrequency:
 		freq := *frame.frequency
 		frame.frequency = &freq
 	}
@@ -91,6 +85,6 @@ func copyQuicFrames(frames []quicFrame) []quicFrame {
 	return copied
 }
 
-func (f quicFrame) resetStreamError() resetStreamError {
-	return resetStreamError{f.resetCode, f.value}
+func (f quicFrame) resetStreamError() ResetStreamError {
+	return ResetStreamError{f.resetCode, f.value}
 }

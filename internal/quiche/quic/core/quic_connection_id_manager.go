@@ -71,16 +71,16 @@ func (m *peerIssuedConnectionIDManager) prepareToRetireConnectionIDPriorTo(retir
 	return keep
 }
 
-func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(frame newConnectionIDFrame) (duplicate bool, err error) {
+func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(frame newConnectionIDFrame) (code QuicErrorCode, errorDetail string, isDuplicateFrame bool) {
 	if m.recentNewConnectionIDSequenceNumbers.contains(frame.sequenceNumber) {
-		return true, nil
+		return qNoError, "", true
 	}
 	if !m.isConnectionIDNew(&frame) {
-		return false, newConnectionCloseFrame(qProtocolViolation, 0, "Received a NEW_CONNECTION_ID frame that reuses a previously seen Id.", fNewConnectionID)
+		return qProtocolViolation, "Received a NEW_CONNECTION_ID frame that reuses a previously seen Id.", false
 	}
 	m.recentNewConnectionIDSequenceNumbers.addOptimizedForAppend(frame.sequenceNumber, frame.sequenceNumber+1)
 	if len(m.recentNewConnectionIDSequenceNumbers) > maxConnectionIDSequenceIntervals {
-		return false, newConnectionCloseFrame(qProtocolViolation, 0, "Too many disjoint connection Id sequence number intervals.", fNewConnectionID)
+		return qProtocolViolation, "Too many disjoint connection Id sequence number intervals.", false
 	}
 
 	if frame.sequenceNumber < m.maxNewConnectionIDFrameRetirePriorTo {
@@ -89,7 +89,7 @@ func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(frame newConnecti
 		if !m.retireConnectionIDAlarm.isSet() {
 			m.retireConnectionIDAlarm.set(time.Now())
 		}
-		return false, nil
+		return qNoError, "", false
 	}
 	if frame.retirePriorTo > m.maxNewConnectionIDFrameRetirePriorTo {
 		m.maxNewConnectionIDFrameRetirePriorTo = frame.retirePriorTo
@@ -98,11 +98,11 @@ func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(frame newConnecti
 	}
 
 	if uint(len(m.activeConnectionIDData)+len(m.unusedConnectionIDData)) >= m.activeConnectionIDLimit {
-		return false, newConnectionCloseFrame(qConnectionIDLimitError, 0, "Peer provides more connection IDs than the limit.", fNewConnectionID)
+		return qConnectionIDLimitError, "Peer provides more connection IDs than the limit.", false
 	}
 	m.unusedConnectionIDData = append(m.unusedConnectionIDData,
 		connectionIDData{frame.connectionID, frame.sequenceNumber, frame.statelessResetToken})
-	return false, nil
+	return qNoError, "", false
 }
 
 func (m *peerIssuedConnectionIDManager) consumeOneUnusedConnectionID() *connectionIDData {

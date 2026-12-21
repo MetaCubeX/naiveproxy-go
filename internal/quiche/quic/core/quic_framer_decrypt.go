@@ -6,7 +6,7 @@ package core
 
 import "fmt"
 
-func (q *quicFramer) installDecrypter(level encryptionLevel, decrypter *packetCrypter) {
+func (q *quicFramer) installDecrypter(level encryptionLevel, decrypter *quicCrypter) {
 	q.decrypter[level] = decrypter
 }
 
@@ -49,7 +49,7 @@ func (q *quicFramer) doKeyUpdate() bool {
 	return true
 }
 
-func (q *quicFramer) setEncrypter(level encryptionLevel, encrypter *packetCrypter) {
+func (q *quicFramer) setEncrypter(level encryptionLevel, encrypter *quicCrypter) {
 	q.encrypter[level] = encrypter
 }
 
@@ -57,21 +57,21 @@ func (q *quicFramer) removeEncrypter(level encryptionLevel) {
 	q.encrypter[level] = nil
 }
 
-// A nil result without an error indicates authentication failure.
-// A successfully authenticated empty payload still goes to the frame parser.
+// Authentication success is independent of length. Even an empty
+// authenticated payload must reach the frame parser.
 func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *packetHeader,
-	decryptedBuffer []byte, decryptedLevel *encryptionLevel) ([]byte, error) {
+	decryptedBuffer []byte, decryptedLevel *encryptionLevel) ([]byte, bool) {
 	var keyPhaseParsed, keyPhase, attemptKeyUpdate bool
 	if header.form == googleQuicQ043Packet {
-		return nil, nil
+		return nil, false
 	}
 	level := header.getEncryptionLevel()
 	if !encryptionLevelIsValid(level) {
-		return nil, nil
+		return nil, false
 	}
 	decrypter := q.decrypter[level]
 	if decrypter == nil {
-		return nil, nil
+		return nil, false
 	}
 
 	if q.supportKeyUpdateForConnection && header.form == ietfShortHeaderPacket {
@@ -83,7 +83,7 @@ func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *pa
 				if q.nextDecrypter == nil {
 					q.nextDecrypter = q.visitor.advanceKeysAndCreateCurrentOneRTTDecrypter()
 					if q.nextDecrypter == nil {
-						return nil, q.visitor.err
+						return nil, false
 					}
 				}
 				attemptKeyUpdate = true
@@ -93,7 +93,7 @@ func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *pa
 				if q.previousDecrypter != nil {
 					decrypter = q.previousDecrypter
 				} else {
-					return nil, nil
+					return nil, false
 				}
 			}
 		}
@@ -120,11 +120,5 @@ func (q *quicFramer) decryptPayload(encrypted, associatedData []byte, header *pa
 			q.visitor.onDecryptedFirstPacketInKeyPhase()
 		}
 	}
-	if !success {
-		return nil, nil
-	}
-	if len(decrypted) == 0 {
-		return decryptedBuffer[:0], nil
-	}
-	return decrypted, nil
+	return decrypted, success
 }

@@ -17,8 +17,8 @@ func parseServerVersion(outAlert *byte, serverHello parsedServerHello) (uint16, 
 		return serverHello.legacyVersion, nil
 	}
 
-	supportedVersions := wantExtension(extSupportedVersions)
-	if err := parseExtensions(serverHello.extensions, outAlert, true, supportedVersions); err != nil {
+	supportedVersions := newSSLExtension(extSupportedVersions, true)
+	if err := parseExtensions(serverHello.extensions, outAlert, []*sslExtension{&supportedVersions}, true); err != nil {
 		return 0, err
 	}
 	if !supportedVersions.present {
@@ -129,8 +129,8 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 	cipher := GetCipherByValue(serverHello.cipherSuite)
 	maskA, maskK := h.getClientDisabled()
 	if cipher == nil ||
-		cipher.mkey&maskK != 0 ||
-		cipher.auth&maskA != 0 ||
+		cipher.algorithmMKey&maskK != 0 ||
+		cipher.algorithmAuth&maskA != 0 ||
 		cipher.minVersion() > c.version ||
 		cipher.maxVersion() < c.version ||
 		!c.getCiphers().contains(serverHello.cipherSuite) {
@@ -145,7 +145,7 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 		if c.session.version != c.version {
 			return hsError, c.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_OLD_SESSION_VERSION_NOT_RETURNED)
 		}
-		if c.session.suite != h.newCipher {
+		if c.session.cipher != h.newCipher {
 			return hsError, c.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_OLD_SESSION_CIPHER_NOT_RETURNED)
 		}
 		// The client and its cached sessions both use an empty session ID context.
@@ -154,7 +154,7 @@ func (h *handshake) doReadServerHello() (hsWait, error) {
 		c.setSession(nil)
 		h.getNewSession()
 		h.newSession.sessionID = bytes.Clone(serverHello.sessionID.Data())
-		h.newSession.suite = h.newCipher
+		h.newSession.cipher = h.newCipher
 	}
 
 	if !h.transcript.initHash(h.newCipher) || !h.hashMessage(msg) {

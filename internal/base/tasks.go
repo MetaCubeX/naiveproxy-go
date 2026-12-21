@@ -10,9 +10,9 @@ import "time"
 // Wake-up alignment is disabled. Every task has the same leeway, so ordering
 // by latest_delayed_run_time() is equivalent to ordering by delayedRunTime.
 type postedTask struct {
-	callback          func()
-	delay             time.Duration
-	delayedTaskHandle *DelayedTaskHandle
+	callback                  func()
+	delay                     time.Duration
+	delayedTaskHandleDelegate *delayedTaskHandleDelegate
 }
 
 func (p postedTask) isDelayed() bool { return p.delay != 0 }
@@ -20,7 +20,7 @@ func (p postedTask) isDelayed() bool { return p.delay != 0 }
 type task struct {
 	callback func()
 	taskOrder
-	delayedTaskHandle *DelayedTaskHandle
+	delayedTaskHandleDelegate *delayedTaskHandleDelegate
 }
 
 func newTask(posted postedTask, sequenceOrder, enqueueOrder uint64, delayedRunTime time.Time) task {
@@ -31,18 +31,30 @@ func newTask(posted postedTask, sequenceOrder, enqueueOrder uint64, delayedRunTi
 			delayedRunTime: delayedRunTime,
 			sequenceNum:    int32(sequenceOrder),
 		},
-		delayedTaskHandle: posted.delayedTaskHandle,
+		delayedTaskHandleDelegate: posted.delayedTaskHandleDelegate,
+	}
+}
+
+func (t *task) setHeapHandle(index int) {
+	if d := t.delayedTaskHandleDelegate; d != nil {
+		d.setHeapHandle(index)
+	}
+}
+
+func (t *task) clearHeapHandle() {
+	if d := t.delayedTaskHandleDelegate; d != nil {
+		d.clearHeapHandle()
 	}
 }
 
 // A cancellation after promotion invalidates the handle without
 // removing the task from the work queue.
 func (t *task) willRunTask() bool {
-	if h := t.delayedTaskHandle; h != nil {
-		if !h.valid {
+	if d := t.delayedTaskHandleDelegate; d != nil {
+		if !d.valid {
 			return false
 		}
-		h.valid = false
+		d.willRunTask()
 	}
 	return true
 }

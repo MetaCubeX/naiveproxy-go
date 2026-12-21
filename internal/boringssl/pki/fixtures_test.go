@@ -274,7 +274,7 @@ func pkiCases() []pkiCase {
 
 func TestParsedCertificateOwnership(t *testing.T) {
 	data := []byte(fixture("A", rdn(attr(kTypeCommonNameOid, 12, "  Sample  ")), seq(oid("\x2a")), ext(kSubjectKeyIdentifierOid, false, tlv(4, "id"))))
-	cert := CreateParsedCertificateFromDER(data, ParseCertificateOptions{}, nil)
+	cert := CreateParsedCertificateFromBuffer(bytes.Clone(data), ParseCertificateOptions{}, nil)
 	if cert == nil || cert.SubjectKeyIdentifier == nil || cert.SignatureAlgorithm != nil {
 		t.Fatal("unknown algorithm should survive parsing")
 	}

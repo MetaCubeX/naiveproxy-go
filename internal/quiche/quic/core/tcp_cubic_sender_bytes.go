@@ -24,8 +24,8 @@ type tcpCubicSenderBytes struct {
 	largestSentAtLastCutback   uint64
 	lastCutbackExitedSlowStart bool
 	cubic                      cubicBytes
-	window                     uint64
-	threshold                  uint64
+	congestionWindow           uint64
+	slowstartThreshold         uint64
 }
 
 func newTCPCubicSenderBytes(rtt *rttStats, stats *quicConnectionStats) tcpCubicSenderBytes {
@@ -37,8 +37,8 @@ func newTCPCubicSenderBytes(rtt *rttStats, stats *quicConnectionStats) tcpCubicS
 		largestSentAtLastCutback: noPacketNumber,
 		hybridSlowStart:          newHybridSlowStart(),
 		cubic:                    newCubicBytes(),
-		window:                   initialCongestionWindow * defaultTCPMSS,
-		threshold:                maxCongestionWindow,
+		congestionWindow:         initialCongestionWindow * defaultTCPMSS,
+		slowstartThreshold:       maxCongestionWindow,
 	}
 }
 
@@ -132,7 +132,7 @@ func (s *tcpCubicSenderBytes) inRecovery() bool {
 }
 
 func (s *tcpCubicSenderBytes) exitSlowStart() {
-	s.threshold = s.window
+	s.slowstartThreshold = s.congestionWindow
 }
 
 func (s *tcpCubicSenderBytes) onPacketLost(packetNumber, lostBytes, priorInFlight uint64) {
@@ -151,20 +151,20 @@ func (s *tcpCubicSenderBytes) onPacketLost(packetNumber, lostBytes, priorInFligh
 	}
 
 	s.prr.onPacketLost(priorInFlight)
-	s.window = s.cubic.congestionWindowAfterPacketLoss(s.window)
-	if s.window < minCongestionWindow {
-		s.window = minCongestionWindow
+	s.congestionWindow = s.cubic.congestionWindowAfterPacketLoss(s.congestionWindow)
+	if s.congestionWindow < minCongestionWindow {
+		s.congestionWindow = minCongestionWindow
 	}
-	s.threshold = s.window
+	s.slowstartThreshold = s.congestionWindow
 	s.largestSentAtLastCutback = s.largestSentPacketNumber
 }
 
 func (s *tcpCubicSenderBytes) getCongestionWindow() uint64 {
-	return s.window
+	return s.congestionWindow
 }
 
 func (s *tcpCubicSenderBytes) getSlowStartThreshold() uint64 {
-	return s.threshold
+	return s.slowstartThreshold
 }
 
 func (s *tcpCubicSenderBytes) maybeIncreaseCwnd(_ uint64, ackedBytes, priorInFlight uint64, eventTime time.Time) {
@@ -172,15 +172,15 @@ func (s *tcpCubicSenderBytes) maybeIncreaseCwnd(_ uint64, ackedBytes, priorInFli
 		s.cubic.onApplicationLimited()
 		return
 	}
-	if s.window >= maxCongestionWindow {
+	if s.congestionWindow >= maxCongestionWindow {
 		return
 	}
 
 	if s.inSlowStart() {
-		s.window += defaultTCPMSS
+		s.congestionWindow += defaultTCPMSS
 		return
 	}
 
-	s.window = minBytes(maxCongestionWindow,
-		s.cubic.congestionWindowAfterAck(ackedBytes, s.window, s.rttStats.minRTT, eventTime))
+	s.congestionWindow = min(maxCongestionWindow,
+		s.cubic.congestionWindowAfterAck(ackedBytes, s.congestionWindow, s.rttStats.minRTT, eventTime))
 }

@@ -59,14 +59,9 @@ func (c *ParsedCertificate) GetExtension(oid der.Input, out *ParsedExtension) bo
 	return found
 }
 
-// CreateParsedCertificateFromDER copies raw DER, including views into an OCSP response.
-func CreateParsedCertificateFromDER(data []byte, options ParseCertificateOptions, errors *CertErrors) *ParsedCertificate {
-	return CreateParsedCertificateFromBuffer(bytes.Clone(data), options, errors)
-}
-
-// CreateParsedCertificateFromBuffer retains a reference to a single immutable
-// DER buffer, as ParsedCertificate::Create does with its CRYPTO_BUFFER. Callers
-// must use CreateParsedCertificateFromDER for mutable or temporary input.
+// CreateParsedCertificateFromBuffer retains the immutable DER backing all
+// parsed views. Callers with temporary or mutable data must clone it first,
+// as CRYPTO_BUFFER_new does before ParsedCertificate::Create.
 func CreateParsedCertificateFromBuffer(data []byte, options ParseCertificateOptions, errors *CertErrors) *ParsedCertificate {
 	if errors == nil {
 		errors = new(CertErrors)
@@ -199,7 +194,7 @@ func CreateParsedCertificateFromBuffer(data []byte, options ParseCertificateOpti
 }
 
 func CreateAndAddToVector(data []byte, options ParseCertificateOptions, chain *ParsedCertificateList, errors *CertErrors) bool {
-	cert := CreateParsedCertificateFromDER(data, options, errors)
+	cert := CreateParsedCertificateFromBuffer(bytes.Clone(data), options, errors)
 	if cert == nil {
 		return false
 	}

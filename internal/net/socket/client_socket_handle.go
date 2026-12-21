@@ -9,19 +9,17 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
 
 type StreamSocket interface {
-	Close() error
+	base.StreamSocket
+	IsConnected() bool
 	IsConnectedAndIdle() bool
 }
 
-type ConnectCallback func(StreamSocket, error)
-
-// A connect job returns an immediate result or ERR_IO_PENDING. Only
-// the latter delivers a callback on the pool's network sequence.
-type ConnectFunc func(context.Context, *ConnectState, ConnectCallback) (StreamSocket, error)
+// A request supplies the construction parameters, not a preconnected socket.
+// A backup attempt gets a fresh job with the same proxy and partition key.
+type ConnectJobFactory func(context.Context) *ConnectJob
 
 // One owner initializes and releases a handle. An asynchronous completion
 // transfers ownership of its socket to the callback. CancelRequest returns
@@ -40,7 +38,7 @@ func (h *ClientSocketHandle) passSocket() StreamSocket {
 	return socket
 }
 
-func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, priority spdy.Priority, respectLimits bool, connect ConnectFunc, callback func(error)) error {
+func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, priority base.RequestPriority, respectLimits bool, createJob ConnectJobFactory, callback func(error)) error {
 	chromium.Check(id.destination.IsValid(), "invalid socket group destination")
 	chromium.Check(callback != nil, "socket request requires a callback")
 	h.Reset()
@@ -48,14 +46,13 @@ func (h *ClientSocketHandle) Init(ctx context.Context, pool *Pool, id GroupID, p
 	// A posted result cannot overtake callback registration on this sequence.
 	h.pool = pool
 	rv := pool.requestSocket(id, &Request{
-		handle: h, priority: priority, respectLimits: respectLimits, ctx: ctx, connect: connect,
+		handle: h, priority: priority, respectLimits: respectLimits, ctx: ctx, createJob: createJob,
 	})
 	if rv == base.ERR_IO_PENDING {
 		h.callback = callback
 	} else {
 		h.handleInitCompletion(rv)
 	}
-	pool.closeRetiredSockets()
 	return rv
 }
 
@@ -71,9 +68,16 @@ func (h *ClientSocketHandle) CancelRequest(cancelConnectJob bool) bool {
 // NaiveConnection disconnects the socket before releasing it. A preamble
 // may instead return a connected socket for another Start on the same key.
 func (h *ClientSocketHandle) Reset() {
-	if h.pool != nil {
-		h.resetInternal(true, false)
+	h.resetInternal(true, false)
+}
+
+// ResetAndCloseSocket discards a connected socket and cancels a pending
+// connect job when no other request is waiting for it.
+func (h *ClientSocketHandle) ResetAndCloseSocket() {
+	if h.initialized && h.Socket != nil {
+		_ = h.Socket.Close()
 	}
+	h.resetInternal(true, true)
 }
 
 // Commit the result before the callback can reuse this handle.
@@ -114,8 +118,5 @@ func (h *ClientSocketHandle) resetInternal(cancel, cancelConnectJob bool) bool {
 	h.group = nil
 	h.callback = nil
 	h.pool = nil
-	if pool != nil {
-		pool.closeRetiredSockets()
-	}
 	return canceled
 }

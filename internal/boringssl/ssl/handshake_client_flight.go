@@ -21,8 +21,8 @@ func (h *handshake) doSendClientCertificate() (hsWait, error) {
 		h.state = stateSendClientKeyExchange
 		return hsOK, nil
 	}
-	if cb := h.config.ClientCertRequested; h.ssl.echStatus != echRejected && cb != nil {
-		if err := cb(); err != nil {
+	if cb := h.config.CertCallback; h.ssl.echStatus != echRejected && cb != nil {
+		if err := cb(h.ssl); err != nil {
 			if err == ErrWantX509Lookup {
 				h.state = stateSendClientCertificate
 				return hsX509Lookup, nil
@@ -46,7 +46,7 @@ func (h *handshake) doSendClientKeyExchange() (hsWait, error) {
 	}
 
 	var pms []byte
-	algK := h.newCipher.mkey
+	algK := h.newCipher.algorithmMKey
 	if h.newCipher.usesCertificateAuth() {
 		leaf := h.newSession.certs[0]
 		var leafCBS bs.CBS
@@ -106,7 +106,7 @@ func (h *handshake) doSendClientKeyExchange() (hsWait, error) {
 		return hsError, c.sendFatal(SSL_AD_HANDSHAKE_FAILURE, ERR_R_INTERNAL_ERROR)
 	}
 
-	if err := c.finishAndAddMessage(&cbb); err != nil {
+	if err := c.addMessageCBB(&cbb); err != nil {
 		return hsError, err
 	}
 
@@ -140,7 +140,7 @@ func (h *handshake) doSendClientFinished() (hsWait, error) {
 }
 
 func (h *handshake) canFalseStart() bool {
-	if h.ssl.version != TLS12 || h.newCipher.mkey != kECDHE || h.newCipher.mac != macAEAD {
+	if h.ssl.version != TLS12 || h.newCipher.algorithmMKey != kECDHE || h.newCipher.algorithmMAC != macAEAD {
 		return false
 	}
 	if h.ssl.echStatus == echRejected {
@@ -161,7 +161,7 @@ func (h *handshake) doFinishFlight() (hsWait, error) {
 		return hsError, ERR_R_INTERNAL_ERROR
 	}
 	h.state = stateReadSessionTicket
-	if h.ssl.EnableFalseStart && h.canFalseStart() && !h.ssl.initialHandshakeComplete {
+	if h.ssl.GetMode()&SSL_MODE_ENABLE_FALSE_START != 0 && h.canFalseStart() && !h.ssl.initialHandshakeComplete {
 		h.inFalseStart = true
 		h.canEarlyWrite = true
 		return hsEarlyReturn, nil

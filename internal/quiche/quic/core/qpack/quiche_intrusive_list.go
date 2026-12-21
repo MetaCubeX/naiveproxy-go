@@ -15,15 +15,18 @@ type blockedStreamList struct {
 	sentinel streamRecord
 }
 
-// push_back calls insert_link(end().link(), obj).
 func (l *blockedStreamList) pushBack(obj *streamRecord) {
-	nextLink := &l.sentinel
+	l.insertLink(&l.sentinel, obj)
+}
+
+func (*blockedStreamList) insertLink(nextLink, obj *streamRecord) *streamRecord {
 	objLink := &obj.blockedStreamLink
 	objLink.next = nextLink
 	initialNextPrev := nextLink.prev
 	objLink.prev = initialNextPrev
 	initialNextPrev.next = obj
 	nextLink.prev = obj
+	return obj
 }
 
 func (*blockedStreamList) erase(obj *streamRecord) *streamRecord {

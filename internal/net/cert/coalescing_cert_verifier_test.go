@@ -23,12 +23,12 @@ func TestJoinedVerificationSurvivesFirstCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := NewRequestParams(CreateFromDERCertChain([][]byte{leaf}), "proxy.example", nil, nil)
+	params := NewRequestParams(CreateFromDERCertChain([][]byte{leaf}), "proxy.example", VerifyDisableNetworkFetches, nil, nil)
 	start := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 
 	// Drive the worker only after joining both callers to the same job.
-	job := newVerificationJob(v, params)
-	v.joinableJobs = map[[32]byte]*verificationJob{params.key: job}
+	job := newVerificationJob(&v.verifier, params)
+	v.verifier.joinableJobs = map[requestKey]*verificationJob{params.key: job}
 	worker, stop := context.WithCancel(context.Background())
 	defer stop()
 	pending := attachTestWorker(job, stop)
@@ -41,7 +41,7 @@ func TestJoinedVerificationSurvivesFirstCancellation(t *testing.T) {
 			}
 			finished = append(finished, index)
 		}, fixedVerificationTime(now))
-		if err != base.ERR_IO_PENDING || job.attachedRequests.empty() {
+		if err != base.ERR_IO_PENDING || job.attachedRequests.Empty() {
 			t.Fatal("request did not join the pending job", err)
 		}
 		return request
@@ -53,7 +53,8 @@ func TestJoinedVerificationSurvivesFirstCancellation(t *testing.T) {
 		t.Fatal("two jobs for identical requests")
 	}
 	first.Cancel()
-	result, err := doVerifyOnWorkerThread(worker, v, params, procVerifyDisableNetworkFetches, fixedVerificationTime(start))
+	proc := v.verifier.verifier.verifyProc
+	result, err := doVerifyOnWorkerThread(worker, proc, params, procVerifyDisableNetworkFetches, fixedVerificationTime(start))
 	pending.onJobComplete(result, err)
 	if len(finished) != 1 || finished[0] != 1 {
 		t.Fatalf("completed requests %v", finished)
@@ -62,18 +63,20 @@ func TestJoinedVerificationSurvivesFirstCancellation(t *testing.T) {
 	if first.job != nil || second.job != nil || first.callback != nil || second.callback != nil {
 		t.Fatal("finished request still points to a job")
 	}
-	if len(v.joinableJobs) != 0 || !v.cache.entries[params.key].verificationTime.Equal(secondStart) {
+	cachedForPeriod(t, v, params.key, secondStart)
+	if len(v.verifier.joinableJobs) != 0 {
 		t.Fatal("expected the second request's completed cache entry")
 	}
 }
 
 func TestVerificationCallbacksAreOrderedAndReentrant(t *testing.T) {
 	runner := verifierRunner(t)
-	v := &Verifier{joinableJobs: make(map[[32]byte]*verificationJob)}
+	v := newCachingCertVerifier(coalescingCertVerifier{})
+	v.verifier.joinableJobs = make(map[requestKey]*verificationJob)
 	leaf := &X509Certificate{CertBuffers: [][]byte{{1}}}
-	params := NewRequestParams(leaf, "proxy.example", nil, nil)
-	job := newVerificationJob(v, params)
-	v.joinableJobs[params.key] = job
+	params := NewRequestParams(leaf, "proxy.example", VerifyDisableNetworkFetches, nil, nil)
+	job := newVerificationJob(&v.verifier, params)
+	v.verifier.joinableJobs[params.key] = job
 	worker, cancel := context.WithCancel(context.Background())
 	pending := attachTestWorker(job, cancel)
 	defer cancel()
@@ -87,7 +90,7 @@ func TestVerificationCallbacksAreOrderedAndReentrant(t *testing.T) {
 			if job.pendingRequest != nil || pending.callback != nil || pending.callerResult != nil || pending.stop != nil {
 				t.Fatal("internal request was still attached in a caller's callback")
 			}
-			if worker.Err() == nil || requests[i].job != nil || requests[i].verifyResult != nil || requests[i].previous != nil || requests[i].next != nil {
+			if worker.Err() == nil || requests[i].job != nil || requests[i].verifyResult != nil || requests[i].Previous() != nil || requests[i].Next() != nil {
 				t.Fatal("worker or request was still attached in its callback")
 			}
 			if err != nil || result.VerifiedCert.CertBuffers[0][0] != 1 || result.PublicKeyHashes[0][0] != 2 {
@@ -122,18 +125,18 @@ func TestVerificationCallbacksAreOrderedAndReentrant(t *testing.T) {
 	if len(order) != 3 || order[0] != 0 || order[1] != 1 || order[2] != 3 {
 		t.Fatalf("callback order %v", order)
 	}
-	if !job.attachedRequests.empty() || len(v.joinableJobs) != 0 {
+	if !job.attachedRequests.Empty() || len(v.verifier.joinableJobs) != 0 {
 		t.Fatal("job remained registered after reentrant cancellation")
 	}
 }
 
 func TestLastVerificationCancellationAbortsJob(t *testing.T) {
 	runner := verifierRunner(t)
-	v := new(Verifier)
+	v := newCachingCertVerifier(coalescingCertVerifier{})
 	leaf := &X509Certificate{CertBuffers: [][]byte{{1}}}
-	params := NewRequestParams(leaf, "proxy.example", nil, nil)
-	job := newVerificationJob(v, params)
-	v.joinableJobs = map[[32]byte]*verificationJob{params.key: job}
+	params := NewRequestParams(leaf, "proxy.example", VerifyDisableNetworkFetches, nil, nil)
+	job := newVerificationJob(&v.verifier, params)
+	v.verifier.joinableJobs = map[requestKey]*verificationJob{params.key: job}
 	worker, stop := context.WithCancel(context.Background())
 	defer stop()
 	pending := attachTestWorker(job, stop)
@@ -151,57 +154,73 @@ func TestLastVerificationCancellationAbortsJob(t *testing.T) {
 	if job.pendingRequest != nil || pending.callback != nil || pending.callerResult != nil || pending.stop != nil || job.verifyResult.VerifiedCert != nil {
 		t.Fatal("worker retained the canceled verification or wrote a late result")
 	}
-	if request.job != nil || request.callback != nil || !job.attachedRequests.empty() ||
-		len(v.joinableJobs) != 0 || len(v.cache.entries) != 0 {
+	if request.job != nil || request.callback != nil || !job.attachedRequests.Empty() ||
+		len(v.verifier.joinableJobs) != 0 || v.cache.Size() != 0 {
 		t.Fatal("canceled job or stale verification result retained")
 	}
 }
 
 func TestCacheOverwriteAtCapacity(t *testing.T) {
-	var c verificationCache
-	now := time.Unix(1, 0)
-	expiry := cacheValidityPeriod{now, now.Add(verificationTTL)}
+	c := newCachingCertVerifier(coalescingCertVerifier{}).cache
+	start := time.Unix(1, 0)
+	now := newCacheValidityPeriod(start)
+	expiry := cacheValidityPeriod{start, start.Add(verificationTTL)}
 	for i := 0; i < maxCacheEntries; i++ {
-		c.put([32]byte{byte(i)}, cachedResult{}, now, expiry)
+		c.Put(requestKey{byte(i)}, cachedResult{}, now, expiry)
 	}
-	c.put([32]byte{1}, cachedResult{}, now, expiry)
-	if _, ok := c.get([32]byte{}, now); !ok {
+	c.Put(requestKey{1}, cachedResult{}, now, expiry)
+	if c.Get(requestKey{}, now) == nil {
 		t.Fatal("overwrite evicted an unrelated result")
 	}
-	c.put([32]byte{1, 1}, cachedResult{}, now, expiry)
-	if _, ok := c.get([32]byte{}, now); ok || len(c.entries) != maxCacheEntries {
+	c.Put(requestKey{1, 1}, cachedResult{}, now, expiry)
+	if c.Get(requestKey{}, now) != nil || c.Size() != maxCacheEntries {
 		t.Fatal("insertion did not evict the first key")
+	}
+
+	// Compact removes expired entries before considering the smallest key.
+	c.Put(requestKey{200}, cachedResult{}, now, now)
+	c.Put(requestKey{2, 1}, cachedResult{}, now, expiry)
+	if c.Size() != maxCacheEntries || c.Get(requestKey{1}, now) == nil || c.Get(requestKey{200}, now) != nil {
+		t.Fatal("expired entry displaced a valid smaller key")
 	}
 }
 
 func TestRetiredVerificationDoesNotRemoveNewJob(t *testing.T) {
-	v := &Verifier{joinableJobs: make(map[[32]byte]*verificationJob)}
+	v := &coalescingCertVerifier{joinableJobs: make(map[requestKey]*verificationJob)}
 	ocsp, scts := []byte{3}, []byte{4}
-	params := NewRequestParams(&X509Certificate{CertBuffers: [][]byte{{1}, {2}}}, "proxy.example", ocsp, scts)
+	params := NewRequestParams(&X509Certificate{CertBuffers: [][]byte{{1}, {2}}}, "proxy.example", VerifyDisableNetworkFetches, ocsp, scts)
 	ocsp[0], scts[0] = 4, 5
-	if params.ocspResponse[0] != 3 || params.sctList[0] != 4 || params.flags != verifyDisableNetworkFetches {
+	if params.ocspResponse[0] != 3 || params.sctList[0] != 4 || params.flags != VerifyDisableNetworkFetches {
 		t.Fatal("request parameters changed after building cache key")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	old := newVerificationJob(v, params)
 	pending := attachTestWorker(old, cancel)
+	retired := newVerificationRequest(old, new(CertVerifyResult), func(error) {
+		t.Fatal("a destroyed job called an attached request")
+	})
+	old.addRequest(retired)
 	active := newVerificationJob(v, params)
 	v.joinableJobs[params.key] = active
 	v.removeJob(old)
+	if !old.attachedRequests.Empty() || retired.job != nil || retired.callback != nil || retired.verifyResult != nil {
+		t.Fatal("retired job retained a request")
+	}
+	retired.Cancel()
 	if ctx.Err() == nil || v.joinableJobs[params.key] != active {
 		t.Fatal("removed a newer verification of the same certificate")
 	}
 	called := false
 	active.addRequest(newVerificationRequest(active, new(CertVerifyResult), func(error) { called = true }))
 	pending.onJobComplete(CertVerifyResult{VerifiedCert: params.certificate}, nil)
-	if called || v.findJob(params) != active || active.attachedRequests.empty() ||
+	if called || v.findJob(params) != active || active.attachedRequests.Empty() ||
 		old.verifyResult.VerifiedCert != nil || active.verifyResult.VerifiedCert != nil {
 		t.Fatal("retired worker delivered a stale reply")
 	}
 }
 
 func TestMultiThreadedVerifierRejectsInvalidArguments(t *testing.T) {
-	v := new(Verifier)
+	v := new(multiThreadedCertVerifier)
 	leaf := &X509Certificate{CertBuffers: [][]byte{{1}}}
 	result := CertVerifyResult{VerifiedCert: leaf}
 	callback := func(error) { t.Error("callback ran after synchronous failure") }
@@ -215,8 +234,8 @@ func TestMultiThreadedVerifierRejectsInvalidArguments(t *testing.T) {
 		{"proxy.example", &result, nil},
 		{"", &result, callback},
 	} {
-		params := NewRequestParams(leaf, tc.host, nil, nil)
-		r, err := v.verifyMultiThreaded(nil, params, tc.result, tc.callback, time.Now)
+		params := NewRequestParams(leaf, tc.host, VerifyDisableNetworkFetches, nil, nil)
+		r, err := v.verify(nil, params, tc.result, tc.callback, time.Now)
 		if r != nil || err != base.ERR_INVALID_ARGUMENT || result.VerifiedCert != leaf {
 			t.Fatalf("request %p, result %+v, error %v", r, result, err)
 		}
@@ -246,7 +265,7 @@ func TestVerificationCacheClockPrecision(t *testing.T) {
 		{verificationTTL - time.Microsecond, true},
 	} {
 		done := make(chan error, 1)
-		params := NewRequestParams(cert, "proxy.example", nil, nil)
+		params := NewRequestParams(cert, "proxy.example", VerifyDisableNetworkFetches, nil, nil)
 		_, err := v.startVerification(runner, params, new(CertVerifyResult), func(err error) { done <- err }, fixedVerificationTime(start.Add(tc.offset)))
 		if hit := err != base.ERR_IO_PENDING; hit != tc.hit {
 			t.Errorf("offset %v, cache hit %t, want %t", tc.offset, hit, tc.hit)
@@ -268,7 +287,7 @@ func TestEmptyHostnameVerificationCompletesInline(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert := CreateFromDERCertChain([][]byte{leaf})
-	params := NewRequestParams(cert, "", nil, nil)
+	params := NewRequestParams(cert, "", VerifyDisableNetworkFetches, nil, nil)
 	start := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	callback := make(chan error, 3)
 	for _, offset := range []time.Duration{0, verificationTTL - time.Microsecond, verificationTTL} {
@@ -286,11 +305,9 @@ func TestEmptyHostnameVerificationCompletesInline(t *testing.T) {
 			wantStart = start.Add(verificationTTL)
 		}
 
-		entry := v.cache.entries[params.key]
-		jobs := len(v.joinableJobs)
-
-		if jobs != 0 || entry.err != base.ERR_INVALID_ARGUMENT || !entry.verificationTime.Equal(wantStart) {
-			t.Fatalf("after %v: %d jobs, cached %v at %v, want %v", offset, jobs, entry.err, entry.verificationTime, wantStart)
+		entry := cachedForPeriod(t, v, params.key, wantStart)
+		if jobs := len(v.verifier.joinableJobs); jobs != 0 || entry.err != base.ERR_INVALID_ARGUMENT {
+			t.Fatalf("after %v: %d jobs, cached %v", offset, jobs, entry.err)
 		}
 	}
 	select {

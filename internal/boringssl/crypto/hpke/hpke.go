@@ -8,60 +8,76 @@ package hpke
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"math"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
+	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/curve25519"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hkdf"
 )
 
 const (
 	DHKEMX25519HKDFSHA256 = 0x0020
-	HKDFSHA256            = 0x0001
-	AES128GCM             = 0x0001
-	AES256GCM             = 0x0002
-	ChaCha20Poly1305      = 0x0003
+	HKDFSHA256ID          = 0x0001
+	AES128GCMID           = 0x0001
+	AES256GCMID           = 0x0002
+	ChaCha20Poly1305ID    = 0x0003
 )
-
-type Context struct {
-	aeadID    uint16
-	aeadCtx   aead.Context
-	baseNonce []byte
-	seq       uint64
-}
 
 const hpkeVersionID = "HPKE-v1"
 
-func labeledExtract(salt, suiteID []byte, label string, ikm []byte) []byte {
-	labeledIKM := append([]byte(hpkeVersionID), suiteID...)
-	labeledIKM = append(labeledIKM, label...)
-	labeledIKM = append(labeledIKM, ikm...)
-	return hkdf.Extract(sha256.New, labeledIKM, salt)
+func addLabelString(cbb *bs.CBB, label string) bool {
+	return cbb.AddBytes([]byte(label))
 }
 
-func labeledExpand(prk, suiteID []byte, label string, info []byte, length int) []byte {
-	labeledInfo := binary.BigEndian.AppendUint16(nil, uint16(length))
-	labeledInfo = append(labeledInfo, hpkeVersionID...)
-	labeledInfo = append(labeledInfo, suiteID...)
-	labeledInfo = append(labeledInfo, label...)
-	labeledInfo = append(labeledInfo, info...)
-	return hkdf.Expand(sha256.New, prk, labeledInfo, length)
+func labeledExtract(hkdfMD *digest.MD, salt, suiteID []byte, label string, ikm []byte) []byte {
+	var labeledIKM bs.CBB
+	if !labeledIKM.Init(0) ||
+		!addLabelString(&labeledIKM, hpkeVersionID) ||
+		!labeledIKM.AddBytes(suiteID) ||
+		!addLabelString(&labeledIKM, label) ||
+		!labeledIKM.AddBytes(ikm) {
+		return nil
+	}
+	return hkdf.Extract(hkdfMD, labeledIKM.Data(), salt)
 }
 
-func kemSuiteID() []byte {
-	return binary.BigEndian.AppendUint16([]byte("KEM"), DHKEMX25519HKDFSHA256)
+func labeledExpand(hkdfMD *digest.MD, prk, suiteID []byte, label string, info []byte, length int) []byte {
+	var labeledInfo bs.CBB
+	if !labeledInfo.Init(0) ||
+		!labeledInfo.AddU16(uint16(length)) ||
+		!addLabelString(&labeledInfo, hpkeVersionID) ||
+		!labeledInfo.AddBytes(suiteID) ||
+		!addLabelString(&labeledInfo, label) ||
+		!labeledInfo.AddBytes(info) {
+		return nil
+	}
+	return hkdf.Expand(hkdfMD, prk, labeledInfo.Data(), length)
 }
 
-func dhkemExtractAndExpand(dh, kemContext []byte) []byte {
-	suiteID := kemSuiteID()
-	prk := labeledExtract(nil, suiteID, "eae_prk", dh)
-	return labeledExpand(prk, suiteID, "shared_secret", kemContext, sha256.Size)
+func kemSuiteID(kemID uint16) [5]byte {
+	return [5]byte{'K', 'E', 'M', byte(kemID >> 8), byte(kemID)}
 }
 
-func x25519EncapWithSeed(peerPublicKey []byte, seed *[curve25519.PrivateKeyLen]byte) (enc, sharedSecret []byte, err error) {
+func dhkemExtractAndExpand(kemID uint16, hkdfMD *digest.MD, dh, kemContext []byte) []byte {
+	suiteID := kemSuiteID(kemID)
+	prk := labeledExtract(hkdfMD, nil, suiteID[:], "eae_prk", dh)
+	if prk == nil {
+		return nil
+	}
+	return labeledExpand(hkdfMD, prk, suiteID[:], "shared_secret", kemContext, digest.Size(hkdfMD))
+}
+
+// KEM holds the sender operation used by ECH. Its only key encapsulation
+// mechanism takes a fixed-size X25519 seed.
+type KEM struct {
+	id            uint16
+	encapWithSeed func(*KEM, []byte, *[curve25519.PrivateKeyLen]byte) ([]byte, []byte, error)
+}
+
+func x25519EncapWithSeed(kem *KEM, peerPublicKey []byte, seed *[curve25519.PrivateKeyLen]byte) (enc, sharedSecret []byte, err error) {
 	var public [curve25519.PublicValueLen]byte
 	if err := curve25519.PublicFromPrivate(&public, seed); err != nil {
 		return nil, nil, err
@@ -71,75 +87,140 @@ func x25519EncapWithSeed(peerPublicKey []byte, seed *[curve25519.PrivateKeyLen]b
 		!curve25519.X25519(&dh, seed, (*[curve25519.PublicValueLen]byte)(peerPublicKey)) {
 		return nil, nil, errors.New("HPKE: invalid peer key")
 	}
-	kemContext := append(public[:], peerPublicKey...)
-	return public[:], dhkemExtractAndExpand(dh[:], kemContext), nil
-}
-
-func AEAD(id uint16) *aead.Algorithm {
-	switch id {
-	case AES128GCM:
-		return aead.AES128GCM()
-	case AES256GCM:
-		return aead.AES256GCM()
-	case ChaCha20Poly1305:
-		return aead.ChaCha20Poly1305()
+	var kemContext [2 * curve25519.PublicValueLen]byte
+	copy(kemContext[:], public[:])
+	copy(kemContext[curve25519.PublicValueLen:], peerPublicKey)
+	sharedSecret = dhkemExtractAndExpand(kem.id, digest.SHA256(), dh[:], kemContext[:])
+	if sharedSecret == nil {
+		return nil, nil, errors.New("HPKE: shared secret derivation failed")
 	}
-	return nil
+	return public[:], sharedSecret, nil
 }
 
-func (c *Context) fullSuiteID() []byte {
-	suiteID := binary.BigEndian.AppendUint16([]byte("HPKE"), DHKEMX25519HKDFSHA256)
-	suiteID = binary.BigEndian.AppendUint16(suiteID, HKDFSHA256)
-	return binary.BigEndian.AppendUint16(suiteID, c.aeadID)
+var x25519HKDFSHA256 = KEM{DHKEMX25519HKDFSHA256, x25519EncapWithSeed}
+
+func X25519HKDFSHA256() *KEM { return &x25519HKDFSHA256 }
+
+type KDF struct {
+	id         uint16
+	hkdfMDFunc func() *digest.MD
+}
+
+var hkdfSHA256 = KDF{HKDFSHA256ID, digest.SHA256}
+
+func HKDFSHA256() *KDF      { return &hkdfSHA256 }
+func (kdf *KDF) ID() uint16 { return kdf.id }
+
+type AEAD struct {
+	id       uint16
+	aeadFunc func() *aead.Algorithm
+}
+
+var aes128GCM = AEAD{AES128GCMID, aead.AES128GCM}
+var aes256GCM = AEAD{AES256GCMID, aead.AES256GCM}
+var chaCha20Poly1305 = AEAD{ChaCha20Poly1305ID, aead.ChaCha20Poly1305}
+
+func AES128GCM() *AEAD                { return &aes128GCM }
+func AES256GCM() *AEAD                { return &aes256GCM }
+func ChaCha20Poly1305() *AEAD         { return &chaCha20Poly1305 }
+func (a *AEAD) ID() uint16            { return a.id }
+func (a *AEAD) AEAD() *aead.Algorithm { return a.aeadFunc() }
+
+type Context struct {
+	kem       *KEM
+	kdf       *KDF
+	aead      *AEAD
+	aeadCtx   aead.Context
+	baseNonce []byte
+	seq       uint64
+}
+
+func (c *Context) fullSuiteID() [10]byte {
+	return [10]byte{
+		'H', 'P', 'K', 'E',
+		byte(c.kem.id >> 8), byte(c.kem.id),
+		byte(c.kdf.id >> 8), byte(c.kdf.id),
+		byte(c.aead.id >> 8), byte(c.aead.id),
+	}
 }
 
 const modeBase = 0
 
-func (c *Context) keySchedule(sharedSecret, info []byte) error {
+func (c *Context) keySchedule(mode byte, sharedSecret, info []byte) error {
 	suiteID := c.fullSuiteID()
-	pskIDHash := labeledExtract(nil, suiteID, "psk_id_hash", nil)
-	infoHash := labeledExtract(nil, suiteID, "info_hash", info)
-	context := append([]byte{modeBase}, pskIDHash...)
-	context = append(context, infoHash...)
-	secret := labeledExtract(sharedSecret, suiteID, "secret", nil)
-
-	algorithm := AEAD(c.aeadID)
-	if algorithm == nil {
-		return errors.New("HPKE: unsupported AEAD")
+	hkdfMD := c.kdf.hkdfMDFunc()
+	pskIDHash := labeledExtract(hkdfMD, nil, suiteID[:], "psk_id_hash", nil)
+	if pskIDHash == nil {
+		return errors.New("HPKE: PSK ID hash failed")
 	}
-	key := labeledExpand(secret, suiteID, "key", context, algorithm.KeyLength())
+	infoHash := labeledExtract(hkdfMD, nil, suiteID[:], "info_hash", info)
+	if infoHash == nil {
+		return errors.New("HPKE: info hash failed")
+	}
+
+	var storage [1 + 2*digest.MaxMDSize]byte
+	var context []byte
+	var contextCBB bs.CBB
+	contextCBB.InitFixed(storage[:])
+	if !contextCBB.AddU8(mode) ||
+		!contextCBB.AddBytes(pskIDHash) ||
+		!contextCBB.AddBytes(infoHash) ||
+		!contextCBB.Finish(&context) {
+		return errors.New("HPKE: invalid key schedule context")
+	}
+	secret := labeledExtract(hkdfMD, sharedSecret, suiteID[:], "secret", nil)
+	if secret == nil {
+		return errors.New("HPKE: secret derivation failed")
+	}
+	algorithm := c.aead.AEAD()
+	key := labeledExpand(hkdfMD, secret, suiteID[:], "key", context, algorithm.KeyLength())
+	if key == nil {
+		return errors.New("HPKE: key derivation failed")
+	}
 	var err error
-	c.aeadCtx, err = algorithm.InitWithDirection(key, aead.Seal)
+	c.aeadCtx, err = algorithm.Init(key)
 	if err != nil {
 		return err
 	}
-	c.baseNonce = labeledExpand(secret, suiteID, "base_nonce", context, algorithm.NonceLength())
+	c.baseNonce = labeledExpand(hkdfMD, secret, suiteID[:], "base_nonce", context, algorithm.NonceLength())
+	if c.baseNonce == nil {
+		return errors.New("HPKE: nonce derivation failed")
+	}
 	// The ECH sender never exports key material.
 	return nil
 }
 
-func (c *Context) SetupSender(aeadID uint16, peerPublicKey, info []byte) ([]byte, error) {
+func (c *Context) SetupSender(kem *KEM, kdf *KDF, algorithm *AEAD, peerPublicKey, info []byte) ([]byte, error) {
 	var seed [curve25519.PrivateKeyLen]byte
 	if _, err := rand.Read(seed[:]); err != nil {
 		return nil, err
 	}
-	return c.setupSenderWithSeed(aeadID, peerPublicKey, info, &seed)
+	return c.setupSenderWithSeed(kem, kdf, algorithm, peerPublicKey, info, &seed)
 }
 
-func (c *Context) setupSenderWithSeed(aeadID uint16, peerPublicKey, info []byte, seed *[curve25519.PrivateKeyLen]byte) ([]byte, error) {
-	*c = Context{aeadID: aeadID}
-	enc, secret, err := x25519EncapWithSeed(peerPublicKey, seed)
+func (c *Context) setupSenderWithSeed(kem *KEM, kdf *KDF, algorithm *AEAD, peerPublicKey, info []byte, seed *[curve25519.PrivateKeyLen]byte) ([]byte, error) {
+	*c = Context{kem: kem, kdf: kdf, aead: algorithm}
+	enc, secret, err := kem.encapWithSeed(kem, peerPublicKey, seed)
 	if err != nil {
+		*c = Context{}
 		return nil, err
 	}
-	if err := c.keySchedule(secret, info); err != nil {
+	if err := c.keySchedule(modeBase, secret, info); err != nil {
+		*c = Context{}
 		return nil, err
 	}
 	return enc, nil
 }
 
 func (c *Context) nonce(out []byte) {
-	binary.BigEndian.PutUint64(out[len(out)-8:], c.seq)
+	for i := range out {
+		out[i] = 0
+	}
+	seqCopy := c.seq
+	for i := 0; i < 8; i++ {
+		out[len(out)-i-1] = byte(seqCopy)
+		seqCopy >>= 8
+	}
 	for i := range out {
 		out[i] ^= c.baseNonce[i]
 	}
@@ -152,7 +233,7 @@ func (c *Context) Seal(out, in, ad []byte) (int, error) {
 	var nonce [aead.MaxNonceLength]byte
 	n := c.aeadCtx.NonceSize()
 	c.nonce(nonce[:n])
-	written, err := c.aeadCtx.SealInto(out, nonce[:n], in, ad)
+	written, err := aead.SealInto(c.aeadCtx, out, nonce[:n], in, ad)
 	if err != nil {
 		return 0, err
 	}
@@ -161,4 +242,5 @@ func (c *Context) Seal(out, in, ad []byte) (int, error) {
 }
 
 func (c *Context) MaxOverhead() int { return c.aeadCtx.Overhead() }
-func (c *Context) AEADID() uint16   { return c.aeadID }
+func (c *Context) AEAD() *AEAD      { return c.aead }
+func (c *Context) KDF() *KDF        { return c.kdf }

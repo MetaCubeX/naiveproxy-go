@@ -8,21 +8,19 @@ package hkdf
 
 import (
 	"crypto/hmac"
-	"hash"
 
 	md "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 )
 
 // Extract uses BoringSSL argument order (input keying material before salt).
-func Extract(digest func() hash.Hash, secret, salt []byte) []byte {
-	h := hmac.New(digest, salt)
+func Extract(digest *md.MD, secret, salt []byte) []byte {
+	h := hmac.New(digest.HashFunc(), salt)
 	h.Write(secret)
 	return h.Sum(nil)
 }
 
-func Expand(digest func() hash.Hash, prk, info []byte, length int) []byte {
-	h := hmac.New(digest, prk)
-	digestLen := h.Size()
+func Expand(digest *md.MD, prk, info []byte, length int) []byte {
+	digestLen := md.Size(digest)
 	var previous [md.MaxMDSize]byte
 	if length < 0 || digestLen <= 0 || digestLen > len(previous) || length+digestLen < length {
 		return nil
@@ -31,6 +29,7 @@ func Expand(digest func() hash.Hash, prk, info []byte, length int) []byte {
 	if n > 255 {
 		return nil
 	}
+	h := hmac.New(digest.HashFunc(), prk)
 	out := make([]byte, length)
 	done := 0
 	var ctr [1]byte
@@ -54,7 +53,7 @@ func Expand(digest func() hash.Hash, prk, info []byte, length int) []byte {
 	return out
 }
 
-func HKDF(digest func() hash.Hash, secret, salt, info []byte, length int) []byte {
+func HKDF(digest *md.MD, secret, salt, info []byte, length int) []byte {
 	prk := Extract(digest, secret, salt)
 	return Expand(digest, prk, info, length)
 }

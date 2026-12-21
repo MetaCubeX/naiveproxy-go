@@ -47,7 +47,8 @@ func (c *threadControllerWithMessagePumpImpl) doWork() nextWorkInfo {
 	q := c.taskSource.defaultTaskQueue
 	q.mu.Lock()
 	c.workDeduplicator.onWorkStarted()
-	next := c.doWorkImpl()
+	continuationLazyNow := lazyNow{tickClock: c.taskSource.nowTicks}
+	next := c.doWorkImpl(&continuationLazyNow)
 	immediate := c.workDeduplicator.didCheckForMoreWork(next.immediate)
 	q.mu.Unlock()
 	if immediate {
@@ -62,16 +63,17 @@ func (c *threadControllerWithMessagePumpImpl) doWork() nextWorkInfo {
 
 // The default IO executor runs one task per DoWork with no nested run
 // loops. Return to the pump only after the callback stack has unwound.
-func (c *threadControllerWithMessagePumpImpl) doWorkImpl() nextWorkInfo {
+func (c *threadControllerWithMessagePumpImpl) doWorkImpl(continuationLazyNow *lazyNow) nextWorkInfo {
 	q := c.taskSource.defaultTaskQueue
-	selectedTask := c.taskSource.selectNextTaskImpl()
+	lazyNowSelectTask := lazyNow{tickClock: c.taskSource.nowTicks}
+	selectedTask := c.taskSource.selectNextTaskImpl(&lazyNowSelectTask)
 	if selectedTask != nil {
 		q.mu.Unlock()
 		selectedTask()
 		q.mu.Lock()
 	}
 	c.workDeduplicator.willCheckForMoreWork()
-	next := c.taskSource.getPendingWakeUp()
+	next := c.taskSource.getPendingWakeUp(continuationLazyNow)
 	next.quit = q.unregistered && !next.immediate
 	return next
 }

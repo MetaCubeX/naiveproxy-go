@@ -38,7 +38,13 @@ func (h *handshake) verifyPeerCert() error {
 		return nil
 	}
 
-	ret := h.verifyPeer(h.newSession)
+	alert := SSL_AD_CERTIFICATE_UNKNOWN
+	var ret error
+	if h.config.CustomVerifyCallback != nil {
+		ret = h.config.CustomVerifyCallback(h.ctx, ssl, &alert)
+	} else {
+		ret = errors.New("TLS: missing certificate verifier")
+	}
 	switch ret {
 	case nil:
 		h.newSession.verifyResult = x509VOK
@@ -46,25 +52,24 @@ func (h *handshake) verifyPeerCert() error {
 		// ssl_verify_retry leaves the session's verification result unset.
 	default:
 		h.newSession.verifyResult = x509VErrApplicationVerification
-		return ssl.sendFatal(SSL_AD_CERTIFICATE_UNKNOWN, errors.Join(ret, SSL_R_CERTIFICATE_VERIFY_FAILED))
+		return ssl.sendFatal(alert, errors.Join(ret, SSL_R_CERTIFICATE_VERIFY_FAILED))
 	}
 	return ret
 }
 
 func (h *handshake) reverifyPeerCert(sendAlert bool) error {
-	err := h.verifyPeer(h.session())
+	alert := SSL_AD_CERTIFICATE_UNKNOWN
+	var err error
+	if h.config.CustomVerifyCallback != nil {
+		err = h.config.CustomVerifyCallback(h.ctx, h.ssl, &alert)
+	} else {
+		err = errors.New("TLS: missing certificate verifier")
+	}
 	if err != nil && err != ErrWantCertificateVerify {
 		err = errors.Join(err, SSL_R_CERTIFICATE_VERIFY_FAILED)
 		if sendAlert {
-			return h.ssl.sendFatal(SSL_AD_CERTIFICATE_UNKNOWN, err)
+			return h.ssl.sendFatal(alert, err)
 		}
 	}
 	return err
-}
-
-func (h *handshake) verifyPeer(s *Session) error {
-	if h.config.VerifyPeer == nil || s == nil || len(s.certs) == 0 {
-		return errors.New("TLS: missing certificate verifier or peer certificates")
-	}
-	return h.config.VerifyPeer(h.ctx, s.certs, s.ocsp, s.scts)
 }

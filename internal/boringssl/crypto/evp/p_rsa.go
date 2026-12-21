@@ -66,10 +66,10 @@ func (p *PKeyContext) pkeyRSAInit() bool {
 
 func (p *PKeyContext) pkeyRSAVerify(sig, tbs []byte) bool {
 	key := p.key.RSA
-	if p.md != digest.Undef {
+	if p.md != nil {
 		switch p.padding {
 		case rsa.PKCS1Padding:
-			return rsa.Verify(p.md, tbs, sig, key)
+			return rsa.Verify(p.md.Type(), tbs, sig, key)
 		case rsa.PKCS1PSSPadding:
 			return rsa.VerifyPSSMGF1(key, tbs, p.md, p.mgf1MD, p.saltLen, sig)
 		default:
@@ -88,8 +88,8 @@ func (p *PKeyContext) pkeyRSAVerify(sig, tbs []byte) bool {
 	return true
 }
 
-func checkPaddingMD(md digest.NID, padding rsa.Padding) bool {
-	if md == digest.Undef {
+func checkPaddingMD(md *digest.MD, padding rsa.Padding) bool {
+	if md == nil {
 		return true
 	}
 	if padding == rsa.NoPadding {
@@ -108,7 +108,7 @@ func isKnownPadding(mode rsa.Padding) bool {
 }
 
 // pkey_rsa_ctrl for EVP_PKEY_OP_VERIFY and unrestricted RSA keys.
-func (p *PKeyContext) pkeyRSACtrl(cmd pkeyControl, p1 int, md digest.NID) bool {
+func (p *PKeyContext) pkeyRSACtrl(cmd pkeyControl, p1 int, md *digest.MD) bool {
 	switch cmd {
 	case ctrlRSAPadding:
 		mode := rsa.Padding(p1)
@@ -117,8 +117,8 @@ func (p *PKeyContext) pkeyRSACtrl(cmd pkeyControl, p1 int, md digest.NID) bool {
 			(mode == rsa.PKCS1OAEPPadding && p.operation&opTypeCrypt == 0) {
 			return false
 		}
-		if mode == rsa.PKCS1OAEPPadding && p.md == digest.Undef {
-			p.md = digest.SHA1
+		if mode == rsa.PKCS1OAEPPadding && p.md == nil {
+			p.md = digest.SHA1()
 		}
 		p.padding = mode
 		return true
@@ -152,7 +152,7 @@ func (p *PKeyContext) rsaOrRSAPSSCtrl(opType pkeyOperation, cmd pkeyControl, p1 
 	if p.pmeth.pkeyID != KeyRSA {
 		return false
 	}
-	return p.ctrl(-1, opType, cmd, p1, digest.Undef)
+	return p.ctrl(-1, opType, cmd, p1, nil)
 }
 
 func (p *PKeyContext) SetRSAPadding(mode rsa.Padding) bool {

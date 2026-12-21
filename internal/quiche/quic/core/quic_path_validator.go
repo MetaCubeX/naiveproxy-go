@@ -27,17 +27,21 @@ func newPathValidator(conn *quicConnection) pathValidator {
 }
 
 func (v *pathValidator) onPathResponse(data []byte, reader *chromiumPacketReader) {
-	if v.path == nil || reader != v.path.reader {
+	if !v.hasPendingPathValidation() {
 		return
 	}
+	if reader != v.path.reader {
+		return
+	}
+	// A new host socket can reuse a previously probed local port. Only
+	// match challenges issued during this validation.
 	for i := 0; i <= v.retryCount; i++ {
 		if bytes.Equal(v.probingData[i][:], data) {
 			v.path.validated = true
-			v.path.responsePacket = v.conn.lastReceivedPacketInfo.packetNumber
 			// Dispatch the result before parsing the next frame. A Go Write
 			// still holding the challenge buffer must complete or time out.
 			if !v.path.challengeWritePending() {
-				v.conn.visitor.onPathValidationSuccess(v.path, v.conn.lastReceivedPacketInfo.now)
+				v.conn.visitor.onPathValidationSuccess(v.releaseContext(), v.conn.lastReceivedPacketInfo.now)
 			}
 			return
 		}
@@ -62,8 +66,24 @@ func (v *pathValidator) cancelPathValidation() {
 	if v.path == nil {
 		return
 	}
-	v.conn.onPathValidationFailureAtClient(v.path)
+	v.conn.visitor.onPathValidationFailure(v.path)
 	v.resetPathValidation()
+}
+
+func (v *pathValidator) hasPendingPathValidation() bool {
+	return v.path != nil
+}
+
+func (v *pathValidator) releaseContext() *pathValidationContext {
+	path := v.path
+	v.resetPathValidation()
+	return path
+}
+
+func (v *pathValidator) generatePathChallengePayload() ([]byte, error) {
+	payload := v.probingData[v.retryCount][:]
+	err := v.conn.packetCreator.random.randBytes(payload)
+	return payload, err
 }
 
 func (v *pathValidator) onRetryTimeout(now time.Time) {
@@ -76,11 +96,10 @@ func (v *pathValidator) onRetryTimeout(now time.Time) {
 }
 
 func (v *pathValidator) sendPathChallengeAndSetAlarm(now time.Time) {
-	payload := v.probingData[v.retryCount][:]
-	if err := v.conn.packetCreator.random.randBytes(payload); err != nil || !v.conn.sendPathChallenge(v.path, payload, now) {
+	payload, err := v.generatePathChallengePayload()
+	if err != nil || !v.conn.sendPathChallenge(v.path, payload, now) {
 		v.cancelPathValidation()
 		return
 	}
-	// GetRetryTimeout uses three initial RTTs for a non-default writer.
-	v.retryTimer.set(now.Add(3 * initialRTT))
+	v.retryTimer.set(v.conn.getRetryTimeout(v.path.writer, now))
 }

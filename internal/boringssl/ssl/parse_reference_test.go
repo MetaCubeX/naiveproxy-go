@@ -45,7 +45,7 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 	cfg.CertCompression = []CertCompression{{ID: 2, Decompress: func(int, []byte) ([]byte, bool) { return nil, false }}}
 	cfg.ServerName = "proxy.example"
 	if v.op == 'Q' {
-		if cfg.SetALPNProtos([]byte("\x02h3")) != 0 {
+		if cfg.SetALPNProtos([]byte("\x02h3")) != nil {
 			t.Fatal("failed to configure HTTP/3")
 		}
 		cfg.alpsConfigs = nil
@@ -54,7 +54,7 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 		}
 		rec := new(quicTestCallbacks)
 		q := newTestQUICClient(cfg, []byte{1}, rec)
-		defer q.Close()
+		defer q.CloseQUIC()
 		if err := q.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -62,7 +62,7 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 		h := q.hs
 		h.getNewSession()
 		h.newCipher = GetCipherByValue(0x1301)
-		h.newSession.suite = h.newCipher
+		h.newSession.cipher = h.newCipher
 		err := h.parseServerHelloExtensions(cbsForTest(v.data))
 		if err == nil && len(rec.alerts) == 0 {
 			return 0, nil
@@ -116,7 +116,7 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 			err = result
 		case 'N':
 			c.established = h.newSession
-			c.established.suite = GetCipherByValue(0x1301)
+			c.established.cipher = GetCipherByValue(0x1301)
 			c.established.secret = make([]byte, 32)
 			_, err = c.createSessionWithTicket(cbsForTest(v.data))
 		default:
@@ -467,8 +467,8 @@ func TestCipherQueriesReference(t *testing.T) {
 	var rows bytes.Buffer
 	for id := 0; id <= 0xffff; id++ {
 		if cipher := GetCipherByValue(uint16(id)); cipher != nil {
-			if cipher.id != uint16(id) {
-				t.Fatalf("cipher %04x returned %04x", id, cipher.id)
+			if cipher.ProtocolID() != uint16(id) {
+				t.Fatalf("cipher %04x returned %04x", id, cipher.ProtocolID())
 			}
 			aead := 0
 			if cipher.IsAEAD() {

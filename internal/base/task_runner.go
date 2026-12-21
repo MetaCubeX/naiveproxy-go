@@ -7,7 +7,7 @@ package base
 // TaskRunner posts work to the default TaskQueueImpl. Post* methods
 // never run the callback synchronously.
 type TaskRunner struct {
-	taskQueue *taskQueueImpl
+	taskPoster guardedTaskPoster
 }
 
 func (r *TaskRunner) PostTask(task func()) bool {

@@ -9,52 +9,55 @@ import (
 	"time"
 )
 
-// ACK ranges are delivered while reading a frame. The connection validates
-// the largest acknowledged packet before the framer reads the block count.
+// A false visitor result stops delivery of this packet. Parsing succeeded
+// unless an ACK callback rejected a range or the frame itself. The connection
+// owns its close reason independently of the framer's parse result.
 type quicFramerVisitor interface {
-	onStreamFrame(quicFrame) error
-	onCryptoFrame(quicFrame) error
-	onAckFrameStart(largestAcked uint64, ackDelayTime time.Duration) error
+	onStreamFrame(quicFrame) bool
+	onCryptoFrame(quicFrame) bool
+	onAckFrameStart(largestAcked uint64, ackDelayTime time.Duration) bool
 	onAckRange(start, end uint64) bool
-	onAckFrameEnd(start uint64, counts *ecnCounts) error
-	onPaddingFrame(quicFrame) error
-	onPingFrame(quicFrame) error
-	onRSTStreamFrame(quicFrame) error
-	onConnectionCloseFrame(quicFrame) error
-	onStopSendingFrame(quicFrame) error
-	onPathChallengeFrame(quicFrame) error
-	onPathResponseFrame(quicFrame) error
-	onWindowUpdateFrame(quicFrame) error
-	onBlockedFrame(quicFrame) error
-	onNewConnectionIDFrame(quicFrame) error
-	onRetireConnectionIDFrame(quicFrame) error
-	onNewTokenFrame(quicFrame) error
-	onDatagramFrame(quicFrame) error
-	onHandshakeDoneFrame(quicFrame) error
-	onAckFrequencyFrame(quicFrame) error
-	onImmediateAckFrame(quicFrame) error
-	onMaxStreamsFrame(quicFrame) error
-	onStreamsBlockedFrame(quicFrame) error
+	onAckFrameEnd(start uint64, counts *ecnCounts) bool
+	onPaddingFrame(quicFrame) bool
+	onPingFrame(quicFrame) bool
+	onRSTStreamFrame(quicFrame) bool
+	onConnectionCloseFrame(quicFrame) bool
+	onStopSendingFrame(quicFrame) bool
+	onPathChallengeFrame(quicFrame) bool
+	onPathResponseFrame(quicFrame) bool
+	onWindowUpdateFrame(quicFrame) bool
+	onBlockedFrame(quicFrame) bool
+	onNewConnectionIDFrame(quicFrame) bool
+	onRetireConnectionIDFrame(quicFrame) bool
+	onNewTokenFrame(quicFrame) bool
+	onDatagramFrame(quicFrame) bool
+	onHandshakeDoneFrame(quicFrame) bool
+	onAckFrequencyFrame(quicFrame) bool
+	onImmediateAckFrame(quicFrame) bool
+	onMaxStreamsFrame(quicFrame) bool
+	onStreamsBlockedFrame(quicFrame) bool
 }
 
 type quicFramer struct {
 	detailedError                 string
 	visitor                       *quicConnection
-	errorCode                     quicErrorCode
+	errorCode                     QuicErrorCode
 	largestDecryptedPacketNumbers [spaceCount]uint64
 	version                       parsedQuicVersion
 	supportedVersions             [1]parsedQuicVersion
-	decrypter                     [levelCount]*packetCrypter
-	encrypter                     [levelCount]*packetCrypter
+	decrypter                     [levelCount]*quicCrypter
+	encrypter                     [levelCount]*quicCrypter
 
 	supportKeyUpdateForConnection            bool
 	currentKeyPhaseBit                       bool
 	keyUpdatePerformed                       bool
 	currentKeyPhaseFirstReceivedPacketNumber uint64
 	potentialPeerKeyUpdateAttemptCount       uint64
-	previousDecrypter                        *packetCrypter
-	nextDecrypter                            *packetCrypter
+	previousDecrypter                        *quicCrypter
+	nextDecrypter                            *quicCrypter
 
+	// QuicSession is the client's sole QuicStreamFrameDataProducer.
+	// Keeping it concrete lets the packet writer stay on the stack.
 	dataProducer                                *Session
 	isProcessingPacket                          bool
 	expectedClientConnectionIDLength            uint8
@@ -62,6 +65,11 @@ type quicFramer struct {
 	lastWrittenPacketNumberLength               int
 	peerAckDelayExponent, localAckDelayExponent uint32
 	currentFrameType, previousFrameType         uint64
+
+	// ProcessPacket is non-reentrant. Frame visitors borrow plaintext only
+	// for the duration of the call. Keep QUICHE's stack scratch space here
+	// so passing it to the decrypter does not allocate on every packet.
+	buffer [maxIncomingPacketSize]byte
 }
 
 func newQuicFramer() *quicFramer {
@@ -100,47 +108,45 @@ func (q *quicFramer) getEncryptionLevelToSendApplicationData() encryptionLevel {
 	return earlyData
 }
 
-func (q *quicFramer) processPacket(packet []byte) (processed bool, err error) {
+func (q *quicFramer) processPacket(packet []byte) bool {
 	q.isProcessingPacket = true
-	processed, err = q.processPacketInternal(packet)
+	result := q.processPacketInternal(packet)
 	q.isProcessingPacket = false
-	return processed, err
+	return result
 }
 
-func (q *quicFramer) processPacketInternal(packet []byte) (bool, error) {
+func (q *quicFramer) processPacketInternal(packet []byte) bool {
 	reader := newReader(packet)
 	q.visitor.onPacket()
 
 	var header packetHeader
 	if !q.processIETFPacketHeader(&reader, &header) {
-		return false, q.raiseError(qInvalidPacketHeader)
+		return q.raiseError(qInvalidPacketHeader)
 	}
 	if !q.visitor.onUnauthenticatedPublicHeader(&header) {
-		return true, nil
+		return true
 	}
 	if isVersionNegotiation(&header) {
 		return q.processVersionNegotiationPacket(&reader, &header)
 	}
 	if header.versionFlag && header.version != q.version {
 		q.detailedError = "Client received unexpected version."
-		return false, q.raiseError(qPacketWrongVersion)
+		return q.raiseError(qPacketWrongVersion)
 	}
 
 	var rv bool
-	var err error
 	if header.longPacketType == retryPacket {
-		rv, err = q.processRetryPacket(&reader, &header)
+		rv = q.processRetryPacket(&reader, &header)
 	} else if len(packet) <= maxIncomingPacketSize {
-		var buffer [maxIncomingPacketSize]byte
-		rv, err = q.processIETFDataPacket(&reader, &header, packet, buffer[:])
+		rv = q.processIETFDataPacket(&reader, &header, packet, q.buffer[:])
 	} else {
 		largeBuffer := make([]byte, len(packet))
-		rv, err = q.processIETFDataPacket(&reader, &header, packet, largeBuffer)
+		rv = q.processIETFDataPacket(&reader, &header, packet, largeBuffer)
 	}
-	return rv, err
+	return rv
 }
 
-func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *packetHeader, packet, decryptedBuffer []byte) (bool, error) {
+func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *packetHeader, packet, decryptedBuffer []byte) bool {
 	header.lengthLength = 0
 	header.remainingPacketLength = 0
 	if header.form == ietfShortHeaderPacket {
@@ -152,7 +158,7 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 		}
 	}
 	if !q.maybeProcessIETFLength(encryptedReader, header) {
-		return false, q.raiseError(qInvalidPacketHeader)
+		return q.raiseError(qInvalidPacketHeader)
 	}
 
 	// Version negotiation and Retry have already been dispatched. All
@@ -160,7 +166,7 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 	var associatedData []byte
 	pnSpace := header.getPacketNumberSpace()
 	if pnSpace == spaceCount {
-		return false, q.raiseError(qInvalidPacketHeader)
+		return q.raiseError(qInvalidPacketHeader)
 	}
 	basePacketNumber := q.largestDecryptedPacketNumbers[pnSpace]
 	var fullPacketNumber uint64
@@ -177,48 +183,41 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 	}
 	if hpRemovalFailed || !isValidFullPacketNumber(fullPacketNumber, q.version) {
 		if q.isIETFStatelessResetPacket(header) {
-			return true, q.visitor.onAuthenticatedIETFStatelessResetPacket()
+			q.visitor.onAuthenticatedIETFStatelessResetPacket()
+			return true
 		}
 		if hpRemovalFailed {
 			decryptionLevel := header.getEncryptionLevel()
 			hasDecryptionKey := q.decrypter[decryptionLevel] != nil
-			if err := q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(),
-				decryptionLevel, hasDecryptionKey); err != nil {
-				return false, err
-			}
+			q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(), decryptionLevel, hasDecryptionKey)
 			missingKey := ""
 			if !hasDecryptionKey {
 				missingKey = " (missing key)"
 			}
 			q.detailedError = fmt.Sprintf("Unable to decrypt %s header protection%s.",
 				decryptionLevel, missingKey)
-			return false, q.raiseError(qDecryptionFailure)
+			return q.raiseError(qDecryptionFailure)
 		}
 		q.detailedError = "packet numbers cannot be 0."
-		return false, q.raiseError(qInvalidPacketHeader)
+		return q.raiseError(qInvalidPacketHeader)
 	}
 	header.packetNumber = fullPacketNumber
-	if err := q.visitor.onUnauthenticatedHeader(); err != nil {
+	if !q.visitor.onUnauthenticatedHeader() {
 		q.detailedError = "Visitor asked to stop processing of unauthenticated header."
-		return false, err
+		return false
 	}
 	encrypted := encryptedReader.ReadRemainingPayload()
 	var decryptedLevel encryptionLevel
-	decrypted, err := q.decryptPayload(encrypted, associatedData, header,
+	decrypted, success := q.decryptPayload(encrypted, associatedData, header,
 		decryptedBuffer[len(associatedData):], &decryptedLevel)
-	if err != nil {
-		return false, err
-	}
-	if decrypted == nil {
+	if !success {
 		if q.isIETFStatelessResetPacket(header) {
-			return true, q.visitor.onAuthenticatedIETFStatelessResetPacket()
+			q.visitor.onAuthenticatedIETFStatelessResetPacket()
+			return true
 		}
 		decryptionLevel := header.getEncryptionLevel()
 		hasDecryptionKey := q.decrypter[decryptionLevel] != nil
-		if err := q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(),
-			decryptionLevel, hasDecryptionKey); err != nil {
-			return false, err
-		}
+		q.visitor.onUndecryptablePacket(encryptedReader.FullPayload(), decryptionLevel, hasDecryptionKey)
 		missingKey := ""
 		if !hasDecryptionKey {
 			missingKey = " (missing key)"
@@ -227,26 +226,27 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 			"Unable to decrypt %s payload with reconstructed packet number %s (largest decrypted was %s)%s.",
 			decryptionLevel, packetNumberToString(header.packetNumber),
 			packetNumberToString(basePacketNumber), missingKey)
-		return false, q.raiseError(qDecryptionFailure)
+		return q.raiseError(qDecryptionFailure)
 	}
 	if len(packet) > maxIncomingPacketSize {
 		q.detailedError = "Packet too large."
-		return false, q.raiseError(qPacketTooLarge)
+		return q.raiseError(qPacketTooLarge)
 	}
 	reader := newReader(decrypted)
 	updateMaxPacketNumber(&q.largestDecryptedPacketNumbers[getPacketNumberSpace(decryptedLevel)], header.packetNumber)
 	if !q.visitor.onPacketHeader(header) {
-		return true, nil
+		return true
 	}
 	q.currentFrameType = 0
 	q.previousFrameType = 0
-	err = q.processIETFFrameData(&reader, header, decryptedLevel, q.visitor)
+	processed := q.processIETFFrameData(&reader, header, decryptedLevel, q.visitor)
 	q.currentFrameType = 0
 	q.previousFrameType = 0
-	if err != nil && err != stopPacketProcessing {
-		return false, err
+	if !processed {
+		return false
 	}
-	return true, q.visitor.onPacketComplete()
+	q.visitor.onPacketComplete()
+	return true
 }
 
 func (q *quicFramer) isIETFStatelessResetPacket(header *packetHeader) bool {
@@ -255,10 +255,10 @@ func (q *quicFramer) isIETFStatelessResetPacket(header *packetHeader) bool {
 		q.visitor.isValidStatelessResetToken(header.possibleStatelessResetToken[:])
 }
 
-func (q *quicFramer) raiseError(code quicErrorCode) error {
+func (q *quicFramer) raiseError(code QuicErrorCode) bool {
 	q.errorCode = code
 	if q.visitor != nil {
-		return q.visitor.onError(q)
+		q.visitor.onError(q)
 	}
-	return nil
+	return false
 }

@@ -36,7 +36,7 @@ type signatureAlgorithm struct {
 	sigalg                     uint16
 	keyType                    evp.KeyID
 	curve                      *ec.Group
-	md                         digest.NID
+	digestFunc                 func() *digest.MD
 	isRSAPSS, tls12OK, tls13OK bool
 }
 
@@ -53,9 +53,9 @@ var signatureAlgorithms = [...]signatureAlgorithm{
 	{SignECDSAP256SHA256, evp.KeyEC, &ec.P256, digest.SHA256, false, true, true},
 	{SignECDSAP384SHA384, evp.KeyEC, &ec.P384, digest.SHA384, false, true, true},
 	{SignECDSAP521SHA512, evp.KeyEC, &ec.P521, digest.SHA512, false, true, true},
-	{SignMLDSA44, evp.KeyMLDSA44, nil, digest.Undef, false, false, true},
-	{SignMLDSA65, evp.KeyMLDSA65, nil, digest.Undef, false, false, true},
-	{SignMLDSA87, evp.KeyMLDSA87, nil, digest.Undef, false, false, true},
+	{SignMLDSA44, evp.KeyMLDSA44, nil, nil, false, false, true},
+	{SignMLDSA65, evp.KeyMLDSA65, nil, nil, false, false, true},
+	{SignMLDSA87, evp.KeyMLDSA87, nil, nil, false, false, true},
 }
 
 func getSignatureAlgorithm(id uint16) *signatureAlgorithm {
@@ -78,7 +78,7 @@ func pkeySupportsAlgorithm(version uint16, key *evp.PKey, id uint16) bool {
 	if alg == nil || key == nil || key.ID() != alg.keyType {
 		return false
 	}
-	if alg.isRSAPSS && key.Size() < 2*digest.Size(alg.md)+2 {
+	if alg.isRSAPSS && key.Size() < 2*digest.Size(alg.digestFunc())+2 {
 		return false
 	}
 	if version >= TLS13 {
@@ -99,8 +99,12 @@ func setupCtx(version uint16, ctx *evp.MDContext, key *evp.PKey, id uint16) bool
 		return false
 	}
 	alg := getSignatureAlgorithm(id)
+	var md *digest.MD
+	if alg.digestFunc != nil {
+		md = alg.digestFunc()
+	}
 	var pctx *evp.PKeyContext
-	if !ctx.DigestVerifyInit(&pctx, alg.md, key) {
+	if !ctx.DigestVerifyInit(&pctx, md, key) {
 		return false
 	}
 	if alg.isRSAPSS {

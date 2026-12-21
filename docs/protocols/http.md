@@ -68,10 +68,13 @@ caller write while the response is pending. This is separate from TCP
 Fast Open.
 
 - [HTTP/2](../../internal/net/http/spdy_proxy_client_socket.go) can return
-  the stream from `OnHeadersSent`. The proxy socket processes the reply
-  in `OnHeadersReceived`. If the host reports a reply before the write
-  completes, the [stream delegate](../../internal/net/http2/spdy_proxy_client_socket.go)
-  delivers the send notification first.
+  the stream from `OnHeadersSent`. The proxy socket is the delegate of
+  [SpdyStream](../../internal/net/http/spdy_stream.go). It owns the CONNECT
+  state and DATA queue. If a reply arrives before the host reports the
+  HEADERS write completion, the [stream](../../internal/net/http/spdy_stream_io.go)
+  accounts for flow control immediately and delays only its own delegate
+  callbacks. The socket sees the send notification before the reply and
+  validates the reply before exposing DATA to a pending read.
 - [HTTP/3](../../internal/net/http/quic_proxy_client_socket.go) calls
   `ReadInitialHeaders` once. If the reply is ready, the socket validates
   it immediately. Only a pending read allows an early return. Its callback
@@ -84,6 +87,7 @@ Successful CONNECT headers leave that read pending until DATA or EOF.
 A refused CONNECT releases the buffer and reports the error to the read
 callback before the relay can disconnect. The refusal body stays out of
 the tunnel.
+
 Later operations can report `ERR_SOCKET_NOT_CONNECTED`. The Go error chain
 retains the underlying failure where available. If an HTTP/2 stream closes
 before headers arrive, a socket already returned to the caller can report EOF.
@@ -121,7 +125,7 @@ The [connection job](../../internal/net/http/http_proxy_connect_job.go)
 checks for a reusable session before opening a TCP connection and again
 before requesting a stream. If another dial established a session during
 the TLS handshake, the job closes its redundant socket without sending
-an HTTP/2 preface. A new [session](../../internal/net/http2/spdy_session.go)
+an HTTP/2 preface. A new [session](../../internal/net/http/spdy_session.go)
 queues the preface write before the first read. It assigns stream IDs
 and runs [HPACK](../../internal/quiche/http2/hpack) when HEADERS leaves
 the write queue.
@@ -131,7 +135,11 @@ application settings before handing over the session. It applies SETTINGS
 in order and keeps the first ACCEPT_CH entry for each canonically serialized
 origin. A decoding failure ends the session with `ERR_HTTP2_PROTOCOL_ERROR`.
 
-| [Initial setting](../../internal/net/http2/http_network_session.go) | Value |
+[Naive](../../internal/net/tools/naive/naive_proxy_bin.go) sets the session
+and stream receive windows. The [network session](../../internal/net/http/http_network_session.go)
+fills in the remaining settings before constructing the pool.
+
+| [Initial setting](../../internal/net/http/http_network_session.go) | Value |
 | --- | --- |
 | Server push | Disabled |
 | HPACK dynamic table | 64 KiB |
@@ -141,27 +149,27 @@ origin. A decoding failure ends the session with `ERR_HTTP2_PROTOCOL_ERROR`.
 
 If the peer lowers its stream limit, queued requests recheck capacity in
 priority order when a stream is released. A request that still needs to
-wait remains queued for the next round. Assigning the [last stream ID](../../internal/net/http2/spdy_write_queue_test.go)
+wait remains queued for the next round. Assigning the [last stream ID](../../internal/net/http/spdy_write_queue_test.go)
 stops new streams immediately, even for a request already told that a
 slot was available.
 
 ### Data and liveness
 
-The [read loop](../../internal/net/http2/spdy_session_io.go) offers TLS
+The [read loop](../../internal/net/http/spdy_session_io.go) offers TLS
 an 8 KiB buffer and processes bytes before a simultaneous error. It yields
 before another read once a batch exceeds 32 KiB or 20 ms. The
-[boundary tests](../../internal/net/http2/spdy_read_loop_test.go) cover
+[boundary tests](../../internal/net/http/spdy_read_loop_test.go) cover
 equality. Outgoing DATA payloads fit within 16 KiB minus the nine-byte
 frame header and obey both send windows. Consuming or discarding received
 bytes restores flow-control credit.
 
 After more than ten seconds without a read, creating HEADERS or nonempty
-DATA can trigger a [PING](../../internal/net/http2/spdy_session_frames.go).
+DATA can trigger a [PING](../../internal/net/http/spdy_session_frames.go).
 Additional input can postpone the check for an outstanding PING. The
 session fails with `ERR_HTTP2_PING_FAILED` if the last read is over ten
 seconds old or no new input has arrived since the preceding check.
 
-The [write queue](../../internal/net/http2/spdy_write_queue.go) counts
+The [write queue](../../internal/net/http/spdy_write_queue.go) counts
 limited control frames. If the count already exceeds 10,000 at enqueue
 time, it schedules draining after the active frame callback returns.
 When a stream closes, the queue removes its pending writes before releasing
@@ -185,9 +193,9 @@ for another stream.
   After the last frame of a write, `OnDataSent` posts the write callback
   so the session can finish handling that frame first.
 - If the peer's END_STREAM arrives while the local `CloseWrite` end frame
-  is still being written, the [socket](../../internal/net/http2/spdy_proxy_client_socket.go)
+  is still being written, the [socket](../../internal/net/http/spdy_proxy_client_socket.go)
   waits for that write to finish or fail before delivering EOF.
-- [Idle session cleanup](../../internal/net/http2/spdy_session_pool.go)
+- [Idle session cleanup](../../internal/net/http/spdy_session_pool.go)
   skips draining sessions and those with active or newly created streams.
   Requests still waiting for stream slots do not keep a session active.
 
@@ -205,24 +213,25 @@ service cache. The configured proxy stays in control of the tunnel route.
 
 ### Session and settings
 
-The [direct job](../../internal/net/http3/quic_session_pool_direct_job.go)
-resolves the proxy. The [attempt](../../internal/net/http3/quic_session_attempt.go)
+The [direct job](../../internal/net/quic/quic_session_pool_direct_job.go)
+resolves the proxy. The [attempt](../../internal/net/quic/quic_session_attempt.go)
 checks recent QUIC failures and asks the pool to open a UDP socket.
 Reading starts before the handshake. A successful attempt makes the
 session available to other requests. See [QUIC session setup](quic.md#session-setup).
 
-The [HTTP/3 session](../../internal/net/http3/quic_chromium_client_session.go)
-uses [QUICHE](../../internal/quiche/quic/core/http/quic_spdy_session.go)
+The [HTTP/3 session](../../internal/net/quic/quic_chromium_client_session.go)
+uses [QUICHE](../../internal/quiche/quic/core/quic_spdy_session.go)
 to open the control stream, QPACK decoder stream and QPACK encoder stream
 with IDs 2, 6 and 10. [QPACK](../../internal/quiche/quic/core/qpack)
 instructions and request HEADERS can share a flush.
 
 Application settings can come from a resumption ticket, TLS ALPS or the
 control stream. ALPS must end on a complete frame boundary. Only a valid
-control-stream SETTINGS frame sets `SettingsReceived`. If the peer lowers
-a previously applied QPACK capacity, header list limit or blocked-stream
-limit, the error distinguishes rejected early data from a resumption
-settings mismatch.
+control-stream SETTINGS frame sets `SettingsReceived`. The [client session](../../internal/quiche/quic/core/quic_spdy_client_session_base.go)
+supplies the serialized settings to the TLS handshaker for future tickets.
+If the peer lowers a previously applied QPACK capacity, header list limit
+or blocked-stream limit, the error distinguishes rejected early data from
+a resumption settings mismatch.
 
 The client advertises RFC H3_DATAGRAM and ignores datagrams when the
 extension is unnegotiated. When negotiated, the quarter stream ID locates
@@ -231,13 +240,14 @@ provides neither a datagram API nor WebTransport.
 
 ### Stream processing
 
-The [transport](../../internal/quiche/quic/core/quic_spdy_session.go)
-waits for a complete unidirectional stream type. HTTP/3 registers the
-control or QPACK receiver, then the transport activates the stream and lets
-the decoder consume buffered data. Unknown types trigger STOP_SENDING.
-A duplicate control or QPACK stream closes the connection.
+The [HTTP/3 session](../../internal/quiche/quic/core/quic_spdy_session.go)
+waits for a complete unidirectional stream type before activating the
+control or QPACK receiver. The [QUIC session](../../internal/quiche/quic/core/quic_session.go)
+removes the pending entry before letting the decoder consume buffered
+data. Unknown types trigger STOP_SENDING. A duplicate control or QPACK
+stream closes the connection.
 
-[FIN timing](../../internal/net/http3/http3_interop_test.go) matters. A
+[FIN timing](../../internal/net/quic/http3_interop_test.go) matters. A
 FIN that arrives before classification retains its receive offset. The
 control stream still processes SETTINGS in that frame and occupies its
 slot. A later FIN on an active static stream closes the connection with
@@ -250,12 +260,13 @@ insert counts, and queues any required acknowledgment before delivering
 headers. The 256 KiB response header list limit includes 32 bytes of
 overhead per field.
 
-For a nonempty write, the [request stream](../../internal/quiche/quic/core/http/quic_spdy_stream.go)
-declares the full DATA length. The [transport](../../internal/quiche/quic/core/quic_spdy_stream.go)
-buffers the header and body in the same packet flush scope. A write can
-span several datagrams. Once the stream has handed off all its buffered
-data, the [handle](../../internal/net/http3/quic_chromium_client_stream.go)
-can complete the write without waiting for an ACK. Application deadlines
+For a nonempty write, the [request stream](../../internal/quiche/quic/core/quic_spdy_stream.go)
+declares the full DATA length and submits the header and body as two
+writes inside one packet flush scope. A write can span several datagrams.
+Once the stream has handed off all its buffered data, the [handle](../../internal/net/quic/quic_chromium_client_stream.go)
+can complete the write without waiting for an ACK. The request stream
+keeps track of frame headers so acknowledgments and retransmissions
+count only payload bytes for the application. Application deadlines
 apply at the [relay](../../internal/net/tools/naive/client_socket.go).
 
 ### Responses and half-closes
@@ -263,7 +274,7 @@ apply at the [relay](../../internal/net/tools/naive/client_socket.go).
 The [proxy socket](../../internal/net/http/quic_proxy_client_socket.go)
 issues a single initial header read. A 103 Early Hints response completes
 it immediately. A subsequent final status cannot replace that result.
-The [request stream](../../internal/net/http3/quic_chromium_client_stream.go)
+The [request stream](../../internal/net/quic/quic_chromium_client_stream.go)
 delivers other header, body, trailer and close notifications in posting
 order after its synchronous read loop yields.
 
@@ -277,7 +288,7 @@ order after its synchronous read loop yields.
   posts close callbacks in header, body and write order. Disconnecting
   in one callback cancels the remaining ones.
 - STOP_SENDING on its own closes the write side while the body remains
-  readable. A still-attached [handle](../../internal/quiche/quic/core/quic_chromium_client_stream.go)
+  readable. A still-attached [handle](../../internal/net/quic/quic_chromium_client_stream.go)
   with no backlog can complete a later write without sending new data.
   A buffered write can remain pending until the handle closes.
 - A remote reset and a local disconnect check FIN independently. Both can
@@ -299,7 +310,7 @@ They interpret the identifier differently.
 | HTTP/2 | Last accepted stream | A clean GOAWAY rejects queued, newly created and higher-numbered streams with `ERR_HTTP2_SERVER_REFUSED_STREAM`. New requests on the session receive `ERR_FAILED` while earlier streams remain and `ERR_CONNECTION_CLOSED` once draining. |
 | HTTP/3 | First rejected request | Assigned IDs at or above the boundary receive `ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED`. New requests on that handle fail with `ERR_CONNECTION_CLOSED`. Requests already waiting for `MAX_STREAMS` without an ID can wait for cancellation or closure. |
 
-For HTTP/3, a GOAWAY in the [same packet](../../internal/net/http3/http3_interop_test.go)
+For HTTP/3, a GOAWAY in the [same packet](../../internal/net/quic/http3_interop_test.go)
 as a 200 response can reject the stream before the response is delivered.
 Streams below the boundary keep the 200. A stream assigned an ID just
 before its HTTP/3 handle attaches also checks the recorded boundary.
@@ -307,8 +318,8 @@ before its HTTP/3 handle attaches also checks the recorded boundary.
 Rejection detaches the handle and wakes waiters. The transport can still
 hold queued bytes and a blocked header decoder. A late table insertion may
 trigger an acknowledgment and a later reset can trigger cancellation.
-[Detached handles](../../internal/net/http3/quic_chromium_client_stream_test.go)
+[Detached handles](../../internal/net/quic/quic_chromium_client_stream_test.go)
 no longer receive headers, body or trailer callbacks.
 
-See the [HTTP/2 tests](../../internal/net/http2), [HTTP/3 tests](../../internal/net/http3)
+See the [HTTP/2 tests](../../internal/net/http), [HTTP/3 tests](../../internal/net/quic)
 and [HTTP/1.1 fallback test](../../internal/integration/http11_test.go).

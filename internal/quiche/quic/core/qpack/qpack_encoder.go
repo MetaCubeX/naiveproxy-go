@@ -59,7 +59,7 @@ func encodeLiteralHeaderField(name, value string) InstructionWithValues {
 	return literalHeaderField(name, value)
 }
 
-func minIndex(a, b uint64) uint64 {
+func min[T int | uint64](a, b T) T {
 	if a < b {
 		return a
 	}
@@ -72,7 +72,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 	canWriteToEncoderStream := e.encoderStreamSender.CanWrite()
 	representations := make([]InstructionWithValues, 0, headerList.Len())
 	knownReceivedCount := e.blockingManager.KnownReceivedCount()
-	smallestNonEvictableIndex := minIndex(e.blockingManager.SmallestBlockingIndex(), knownReceivedCount)
+	smallestNonEvictableIndex := min(e.blockingManager.SmallestBlockingIndex(), knownReceivedCount)
 	drainingIndex := e.headerTable.DrainingIndex(drainingFraction)
 	blockingAllowed := e.blockingManager.BlockingAllowedOnStream(streamID, e.maximumBlockedStreams)
 
@@ -96,7 +96,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 				} else {
 					representations = append(representations, encodeIndexedHeaderField(
 						matchResult.IsStatic, matchResult.Index, referredIndices))
-					smallestNonEvictableIndex = minIndex(smallestNonEvictableIndex, matchResult.Index)
+					smallestNonEvictableIndex = min(smallestNonEvictableIndex, matchResult.Index)
 					e.headerTable.setDynamicTableEntryReferenced()
 					break
 				}
@@ -104,7 +104,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 				if !blockingAllowed {
 					blockedStreamLimitExhausted = true
 				} else if hpack.EntrySize(name, value) >
-					e.headerTable.MaxInsertSizeWithoutEvictingGivenEntry(minIndex(smallestNonEvictableIndex, matchResult.Index)) {
+					e.headerTable.MaxInsertSizeWithoutEvictingGivenEntry(min(smallestNonEvictableIndex, matchResult.Index)) {
 					dynamicTableInsertionBlocked = true
 				} else {
 					if canWriteToEncoderStream {
@@ -113,7 +113,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 						newIndex := e.headerTable.InsertEntry(name, value)
 						representations = append(representations, encodeIndexedHeaderField(
 							matchResult.IsStatic, newIndex, referredIndices))
-						smallestNonEvictableIndex = minIndex(smallestNonEvictableIndex, matchResult.Index)
+						smallestNonEvictableIndex = min(smallestNonEvictableIndex, matchResult.Index)
 						e.headerTable.setDynamicTableEntryReferenced()
 						break
 					}
@@ -138,7 +138,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 						newIndex := e.headerTable.InsertEntry(name, value)
 						representations = append(representations, encodeIndexedHeaderField(
 							false, newIndex, referredIndices))
-						smallestNonEvictableIndex = minIndex(smallestNonEvictableIndex, newIndex)
+						smallestNonEvictableIndex = min(smallestNonEvictableIndex, newIndex)
 						break
 					}
 				}
@@ -149,7 +149,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 			if !blockingAllowed {
 				blockedStreamLimitExhausted = true
 			} else if hpack.EntrySize(name, value) >
-				e.headerTable.MaxInsertSizeWithoutEvictingGivenEntry(minIndex(smallestNonEvictableIndex, matchResult.Index)) {
+				e.headerTable.MaxInsertSizeWithoutEvictingGivenEntry(min(smallestNonEvictableIndex, matchResult.Index)) {
 				dynamicTableInsertionBlocked = true
 			} else {
 				if canWriteToEncoderStream {
@@ -158,7 +158,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 					newIndex := e.headerTable.InsertEntry(name, value)
 					representations = append(representations, encodeIndexedHeaderField(
 						matchResult.IsStatic, newIndex, referredIndices))
-					smallestNonEvictableIndex = minIndex(smallestNonEvictableIndex, matchResult.Index)
+					smallestNonEvictableIndex = min(smallestNonEvictableIndex, matchResult.Index)
 					e.headerTable.setDynamicTableEntryReferenced()
 					break
 				}
@@ -166,7 +166,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 			if (blockingAllowed || matchResult.Index < knownReceivedCount) && matchResult.Index >= drainingIndex {
 				representations = append(representations, encodeLiteralHeaderFieldWithNameReference(
 					matchResult.IsStatic, matchResult.Index, value, referredIndices))
-				smallestNonEvictableIndex = minIndex(smallestNonEvictableIndex, matchResult.Index)
+				smallestNonEvictableIndex = min(smallestNonEvictableIndex, matchResult.Index)
 				e.headerTable.setDynamicTableEntryReferenced()
 				break
 			}
@@ -183,7 +183,7 @@ func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpH
 					newIndex := e.headerTable.InsertEntry(name, value)
 					representations = append(representations, encodeIndexedHeaderField(
 						false, newIndex, referredIndices))
-					smallestNonEvictableIndex = minIndex(smallestNonEvictableIndex, newIndex)
+					smallestNonEvictableIndex = min(smallestNonEvictableIndex, newIndex)
 					break
 				}
 			}
@@ -227,7 +227,9 @@ func (e *QpackEncoder) EncodeHeaderList(streamID uint64, headerList *common.Http
 	representations := e.firstPassEncode(streamID, headerList, &referredIndices, encoderStreamSentByteCount)
 	var requiredInsertCount uint64
 	if !referredIndices.Empty() {
-		requiredInsertCount = requiredInsertCountForIndices(referredIndices)
+		requiredInsertCount = RequiredInsertCount(referredIndices)
+	}
+	if !referredIndices.Empty() {
 		e.blockingManager.OnHeaderBlockSent(streamID, referredIndices, requiredInsertCount)
 	}
 	return e.secondPassEncode(representations, requiredInsertCount)
@@ -280,7 +282,7 @@ func (e *QpackEncoder) OnErrorDetected(code ErrorCode, message string) {
 	e.decoderStreamErrorDelegate.OnDecoderStreamError(code, message)
 }
 
-func (e *QpackEncoder) SetStreamSenderDelegate(delegate StreamSenderDelegate) {
+func (e *QpackEncoder) SetQpackStreamSenderDelegate(delegate StreamSenderDelegate) {
 	e.encoderStreamSender.setQpackStreamSenderDelegate(delegate)
 }
 

@@ -10,7 +10,9 @@ import (
 )
 
 type mlDSATraits struct {
-	k, publicKeyBytes, signatureBytes int
+	publicKeyBytes, signatureBytes int
+	parsePublicKey                 func(*mldsa.PublicKey, *bs.CBS) bool
+	verify                         func(*mldsa.PublicKey, []byte, []byte, []byte) bool
 }
 
 var (
@@ -19,21 +21,30 @@ var (
 		pubDecode: mlDSADecodePublic, pubEncode: mlDSAEncodePublic,
 		pkeyMethod: &pkeyMethod{pkeyID: KeyMLDSA44, verifyMessage: (*PKeyContext).mlDSAVerifyMessage},
 		pkeySize:   mlDSAPkeySize, pkeyBits: mlDSAPkeyBits,
-		mlDSA: mlDSATraits{4, mldsa.PublicKeyBytes44, mldsa.SignatureBytes44},
+		mlDSA: mlDSATraits{
+			mldsa.PublicKeyBytes44, mldsa.SignatureBytes44,
+			mldsa.MLDSA44.ParsePublicKey, mldsa.MLDSA44.Verify,
+		},
 	}}
 	MLDSA65 = &PKeyAlgorithm{method: &pkeyASN1Method{
 		id: KeyMLDSA65, oid: "\x60\x86\x48\x01\x65\x03\x04\x03\x12",
 		pubDecode: mlDSADecodePublic, pubEncode: mlDSAEncodePublic,
 		pkeyMethod: &pkeyMethod{pkeyID: KeyMLDSA65, verifyMessage: (*PKeyContext).mlDSAVerifyMessage},
 		pkeySize:   mlDSAPkeySize, pkeyBits: mlDSAPkeyBits,
-		mlDSA: mlDSATraits{6, mldsa.PublicKeyBytes65, mldsa.SignatureBytes65},
+		mlDSA: mlDSATraits{
+			mldsa.PublicKeyBytes65, mldsa.SignatureBytes65,
+			mldsa.MLDSA65.ParsePublicKey, mldsa.MLDSA65.Verify,
+		},
 	}}
 	MLDSA87 = &PKeyAlgorithm{method: &pkeyASN1Method{
 		id: KeyMLDSA87, oid: "\x60\x86\x48\x01\x65\x03\x04\x03\x13",
 		pubDecode: mlDSADecodePublic, pubEncode: mlDSAEncodePublic,
 		pkeyMethod: &pkeyMethod{pkeyID: KeyMLDSA87, verifyMessage: (*PKeyContext).mlDSAVerifyMessage},
 		pkeySize:   mlDSAPkeySize, pkeyBits: mlDSAPkeyBits,
-		mlDSA: mlDSATraits{8, mldsa.PublicKeyBytes87, mldsa.SignatureBytes87},
+		mlDSA: mlDSATraits{
+			mldsa.PublicKeyBytes87, mldsa.SignatureBytes87,
+			mldsa.MLDSA87.ParsePublicKey, mldsa.MLDSA87.Verify,
+		},
 	}}
 )
 
@@ -41,7 +52,7 @@ func mlDSASetRawPublic(alg *PKeyAlgorithm, out *PKey, in []byte) bool {
 	pub := new(mldsa.PublicKey)
 	var c bs.CBS
 	c.Init(in)
-	if !mldsa.ParsePublicKey(pub, &c, alg.method.mlDSA.k) || c.Len() != 0 {
+	if !alg.method.mlDSA.parsePublicKey(pub, &c) || c.Len() != 0 {
 		return false
 	}
 	out.set0(alg.method, pkeyData{MLDSA: pub})
@@ -76,5 +87,5 @@ func mlDSAPkeySize(key *PKey) int { return key.ameth.mlDSA.signatureBytes }
 func mlDSAPkeyBits(key *PKey) int { return key.ameth.mlDSA.publicKeyBytes * 8 }
 
 func (p *PKeyContext) mlDSAVerifyMessage(sig, tbs []byte) bool {
-	return mldsa.Verify(p.key.MLDSA, sig, tbs, nil)
+	return p.key.ameth.mlDSA.verify(p.key.MLDSA, sig, tbs, nil)
 }

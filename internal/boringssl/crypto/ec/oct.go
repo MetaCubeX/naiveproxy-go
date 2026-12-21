@@ -15,21 +15,31 @@ const (
 	PointConversionUncompressed = 4
 )
 
-// The SPKI encoder always requests POINT_CONVERSION_UNCOMPRESSED.
-func pointByteLen(group *Group) int {
+func pointByteLen(group *Group, form byte) int {
+	if form != PointConversionCompressed && form != PointConversionUncompressed {
+		return 0
+	}
 	fieldLen := bn.NumBytes(group.Curve.Params().P)
-	return 1 + 2*fieldLen
+	outputLen := 1 + fieldLen
+	if form == PointConversionUncompressed {
+		outputLen += fieldLen
+	}
+	return outputLen
 }
 
-func pointToBytes(key *PublicKey, out []byte) int {
-	outputLen := pointByteLen(key.Group)
-	if len(out) < outputLen {
+func pointToBytes(key *PublicKey, form byte, out []byte) int {
+	outputLen := pointByteLen(key.Group, form)
+	if outputLen == 0 || len(out) < outputLen {
 		return 0
 	}
 	fieldLen := bn.NumBytes(key.Group.Curve.Params().P)
 	key.X.FillBytes(out[1 : 1+fieldLen])
-	key.Y.FillBytes(out[1+fieldLen : outputLen])
-	out[0] = PointConversionUncompressed
+	if form == PointConversionUncompressed {
+		key.Y.FillBytes(out[1+fieldLen : outputLen])
+		out[0] = form
+	} else {
+		out[0] = form + byte(key.Y.Bit(0))
+	}
 	return outputLen
 }
 
@@ -72,14 +82,14 @@ func simpleOctToPoint(g *Group, in []byte) (*big.Int, *big.Int) {
 	return pointFromCompressed(g, in)
 }
 
-func pointToOct(key *PublicKey, buf []byte) int {
+func pointToOct(key *PublicKey, form byte, buf []byte) int {
 	if key.Group == nil || key.X == nil || key.Y == nil || key.X.Sign() == 0 && key.Y.Sign() == 0 {
 		return 0
 	}
 	if buf == nil {
-		return pointByteLen(key.Group)
+		return pointByteLen(key.Group, form)
 	}
-	return pointToBytes(key, buf)
+	return pointToBytes(key, form, buf)
 }
 
 // EC_KEY_oct2key in fipsmodule/ec/ec_key.cc.inc uses a fresh point.

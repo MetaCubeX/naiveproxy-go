@@ -20,10 +20,10 @@ const (
 
 func normalizeSchemeHostPort(server url.SchemeHostPort) url.SchemeHostPort {
 	if server.Scheme == "wss" {
-		return url.NewSchemeHostPort("https", server.Host, server.Port, url.CheckCanonicalization)
+		return url.NewSchemeHostPort("https", server.Host, server.Port)
 	}
 	if server.Scheme == "ws" {
-		return url.NewSchemeHostPort("http", server.Host, server.Port, url.CheckCanonicalization)
+		return url.NewSchemeHostPort("http", server.Host, server.Port)
 	}
 	return server
 }
@@ -119,6 +119,7 @@ func (p *ServerProperties) ClearServerNetworkStats(server url.SchemeHostPort, ke
 	p.clearServerNetworkStatsInternal(normalizeSchemeHostPort(server), key)
 }
 
+// GetServerNetworkStats returns a read-only reference on the network sequence.
 func (p *ServerProperties) GetServerNetworkStats(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey) *ServerNetworkStats {
 	return p.getServerNetworkStatsInternal(normalizeSchemeHostPort(server), key)
 }
@@ -161,9 +162,7 @@ func (p *ServerProperties) getServerNetworkStatsInternal(server url.SchemeHostPo
 	if info == nil || info.Value.serverNetworkStats == nil {
 		return nil
 	}
-	// Return a snapshot since another goroutine can replace the entry.
-	stats := *info.Value.serverNetworkStats
-	return &stats
+	return info.Value.serverNetworkStats
 }
 
 func (p *ServerProperties) createServerInfoKey(server url.SchemeHostPort, key netbase.NetworkAnonymizationKey) serverInfoMapKey {

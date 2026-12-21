@@ -90,8 +90,9 @@ type versionNegotiationPacket struct {
 // serializedPacket borrows the ciphertext until WritePacket. Only the
 // retransmittable frame offsets transfer to the unacked packet map.
 type serializedPacket struct {
-	encryptedBuffer       []byte
-	retransmittableFrames []frameRecord
+	encryptedBuffer []byte
+
+	retransmittableFrames []quicFrame
 	// Only Initial packets need full non-retransmittable frames for
 	// serialization a second time during datagram coalescing.
 	nonretransmittableFrames     []quicFrame
@@ -125,15 +126,9 @@ func newSerializedPacket(number uint64, packetNumberLength uint8, encrypted []by
 // Coalescing calls CopySerializedPacket with copy_buffer=false. Preserve
 // the Initial packet number, its width and a private copy of the frames,
 // while retaining the encrypted slice only for its length.
-func copySerializedPacket(packet *packetBuilder) *packetBuilder {
+func copySerializedPacket(packet *serializedPacket) *serializedPacket {
 	c := *packet
-	c.queuedFrames = make([]quicFrame, 0, len(packet.retransmittableFrames))
-	for _, frame := range packet.queuedFrames {
-		if isRetransmittableFrame(frame.typ) {
-			c.queuedFrames = append(c.queuedFrames, copyQuicFrame(frame))
-		}
-	}
-	c.retransmittableFrames = append([]frameRecord(nil), packet.retransmittableFrames...)
+	c.retransmittableFrames = copyQuicFrames(packet.retransmittableFrames)
 	c.nonretransmittableFrames = copyQuicFrames(packet.nonretransmittableFrames)
 	return &c
 }

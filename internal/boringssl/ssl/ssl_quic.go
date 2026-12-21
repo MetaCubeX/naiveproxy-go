@@ -7,26 +7,20 @@ package ssl
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"net"
 )
 
-// QUICConn supplies BoringSSL's QUIC handshake and recordless TLS entry
-// points. The QUIC connection sequence serializes these calls.
-type QUICConn struct {
-	*connection
-	started bool
-	closed  bool // Host lifetime, independent of a TLS alert shutting down writes.
+// SetQUICMethod selects the method copied to each SSL created by NewSSL.
+// This client only implements TLS_with_buffers_method, never DTLS.
+func (ctx *Context) SetQUICMethod(method QUICMethod) bool {
+	ctx.quicMethod = method
+	return true
 }
 
-// NewQUICClient binds the shared QUIC method to this SSL's callbacks.
-func NewQUICClient(ctx *Context, callbacks QUICMethod) (*QUICConn, *Config, error) {
-	c, config, err := newSSL(ctx, callbacks)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &QUICConn{connection: c}, config, nil
+func (c *Conn) SetQUICMethod(method QUICMethod) bool {
+	c.quicMethod = method
+	return true
 }
 
 func (cfg *Config) SetQUICTransportParams(params []byte) bool {
@@ -35,26 +29,6 @@ func (cfg *Config) SetQUICTransportParams(params []byte) bool {
 	}
 	cfg.quicTransportParams = bytes.Clone(params)
 	return true
-}
-
-// Init is the Go lifetime boundary. It checks the callbacks and binds ctx
-// exactly once. It does not run SSL_do_handshake or emit a ClientHello.
-func (q *QUICConn) Init(ctx context.Context) error {
-	if q.closed {
-		return net.ErrClosed
-	}
-	if q.started {
-		return errors.New("TLS: QUIC handshake already started")
-	}
-	if q.readErr != nil {
-		return q.readErr
-	}
-	if q.quic == nil {
-		return errors.New("TLS: missing QUIC callbacks")
-	}
-	q.started = true
-	q.hs.ctx = ctx
-	return nil
 }
 
 // QUICMaxHandshakeFlightLen returns SSL_quic_max_handshake_flight_len for a
@@ -79,14 +53,14 @@ func QUICMaxHandshakeFlightLen(level EncryptionLevel) int {
 
 // ProvideQUICData appends bytes at the current read level without driving
 // the handshake. The QUIC transport owns errors from this call.
-func (q *QUICConn) ProvideQUICData(level EncryptionLevel, data []byte) error {
-	if q.closed {
+func (q *Conn) ProvideQUICData(level EncryptionLevel, data []byte) error {
+	if q.quicClosed {
 		return net.ErrClosed
 	}
 	if !q.isQUIC() {
 		return ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED
 	}
-	if !q.started {
+	if !q.quicStarted {
 		return errors.New("TLS: QUIC handshake not started")
 	}
 	if level != q.readLevel {
@@ -104,8 +78,8 @@ func (q *QUICConn) ProvideQUICData(level EncryptionLevel, data []byte) error {
 
 // ProcessQUICPostHandshake processes complete post-handshake messages
 // already buffered by ProvideQUICData.
-func (q *QUICConn) ProcessQUICPostHandshake() error {
-	if q.closed {
+func (q *Conn) ProcessQUICPostHandshake() error {
+	if q.quicClosed {
 		return net.ErrClosed
 	}
 	if !q.isQUIC() || q.InInit() {
@@ -127,35 +101,6 @@ func (q *QUICConn) ProcessQUICPostHandshake() error {
 	}
 }
 
-// DoHandshake enters SSL_do_handshake. A handshake failure belongs to
-// hsError, while a failed flush leaves hsFlush pending. Only post-handshake
-// processing saves a QUIC read error.
-func (q *QUICConn) DoHandshake() error {
-	if q.closed {
-		return net.ErrClosed
-	}
-	if !q.started {
-		return errors.New("TLS: QUIC handshake not started")
-	}
-	if q.InInit() && q.hs.wait != hsError {
-		if err := q.hs.ctx.Err(); err != nil {
-			return err
-		}
-	}
-	return q.doHandshake()
-}
-
-func (q *QUICConn) PeerTransportParameters() []byte { return bytes.Clone(q.peerParams) }
-func (q *QUICConn) ReadLevel() EncryptionLevel      { return q.readLevel }
-func (q *QUICConn) WriteLevel() EncryptionLevel     { return q.writeLevel }
-
-func (q *QUICConn) Close() error {
-	q.closed = true
-	q.writeShutdown = shutdownError
-	q.hs = nil
-	q.hsBuf = nil
-	q.config = nil
-	q.ctx = nil
-	q.NewSession = nil
-	return nil
-}
+func (q *Conn) PeerTransportParameters() []byte { return bytes.Clone(q.peerParams) }
+func (q *Conn) ReadLevel() EncryptionLevel      { return q.readLevel }
+func (q *Conn) WriteLevel() EncryptionLevel     { return q.writeLevel }

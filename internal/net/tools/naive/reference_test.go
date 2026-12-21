@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"math/rand"
-	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -24,8 +23,8 @@ type referenceHTTPTransport struct {
 	raw *captureSocket
 }
 
-func (t referenceHTTPTransport) ConnectTCP(context.Context, *socket.ConnectState, *chromium.SingleThreadTaskRunner, func(net.Conn, error)) (net.Conn, error) {
-	return t.raw, nil
+func (t referenceHTTPTransport) NewTCPConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
+	return originJob(ctx, runner, &base.HostStream{Conn: t.raw, Runner: runner}, nil)
 }
 
 // Use the normal single-hop configuration, pool and proxy auth cache. Only

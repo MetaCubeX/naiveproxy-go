@@ -68,7 +68,7 @@ func TestInvalidPacketNumberSpace(t *testing.T) {
 	if getPacketNumberSpace(levelCount) != spaceCount || getEncryptionLevelToSendAckOfSpace(spaceCount) != levelCount || levelCount.String() != "Unknown(4)" {
 		t.Fatal("invalid encryption level or number space was accepted")
 	}
-	if name := quicErrorCodeToString(quicErrorCode(0xffffffff)); name != "INVALID_ERROR_CODE" {
+	if name := quicErrorCodeToString(QuicErrorCode(0xffffffff)); name != "INVALID_ERROR_CODE" {
 		t.Fatal(name)
 	}
 }

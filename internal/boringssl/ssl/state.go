@@ -32,7 +32,7 @@ type alpsConfig struct {
 type Config struct {
 	MaxVersion, MinVersion                 uint16
 	cipherList, tls13CipherList            cipherPreferenceList
-	VerifyPeer                             func(ctx context.Context, chain [][]byte, ocsp, scts []byte) error
+	CustomVerifyCallback                   func(context.Context, *Conn, *byte) error
 	RequestedTrustAnchors                  []byte
 	Groups, KeyShares                      []uint16
 	alpnClientProtoList                    []byte
@@ -45,7 +45,7 @@ type Config struct {
 	EnableECHGrease, EnableSCT, EnableOCSP bool
 	PermuteExtensions, UseNewALPSCodepoint bool
 	shedHandshakeConfig                    bool
-	ClientCertRequested                    func() error
+	CertCallback                           func(*Conn) error
 	NoAESHardware                          bool
 }
 
@@ -55,12 +55,15 @@ type Config struct {
 // context's TLS 1.2 list until a connection installs its own.
 type Context struct {
 	Config
-	CertCompression                                        []CertCompression
-	SessionTimeout, sessionPSKDHETimeout                   uint32
-	Now                                                    func() time.Time
-	ReverifyOnResume                                       bool
-	GreaseEnabled, GreaseSigAlgs                           bool
-	LegacyServerConnect, EnableFalseStart, EnableEarlyData bool
+	quicMethod                           QUICMethod
+	NewSessionCallback                   func(*Conn, *Session)
+	CertCompression                      []CertCompression
+	SessionTimeout, sessionPSKDHETimeout uint32
+	Now                                  func() time.Time
+	ReverifyOnResume                     bool
+	GreaseEnabled, GreaseSigAlgs         bool
+	options, mode                        uint32
+	EnableEarlyData                      bool
 }
 
 // ssl_shutdown_t from ssl/internal.h.
@@ -110,47 +113,51 @@ type ssl3State struct {
 	peerParams                                     []byte
 }
 
-// SSLImpl embeds the client SSL3_STATE. The TCP adapter supplies both BIOs.
-type connection struct {
+// Conn is the client SSLImpl with its SSL3_STATE. Only the owning network
+// sequence enters an SSL. TCP uses a non-blocking BIO and QUIC supplies
+// CRYPTO data and receives callbacks on the same object.
+type Conn struct {
 	config    *Config
 	transport io.ReadWriter
 	ssl3State
-	session                                                *Session
-	ctx                                                    *Context
-	hostname                                               string
-	LegacyServerConnect, EnableFalseStart, EnableEarlyData bool
-	// Bind the session callback to this SSL's owner, like SSL_set_ex_data.
-	NewSession      func(*Session)
-	quic            QUICMethod
+	session         *Session
+	ctx             *Context
+	hostname        string
+	options, mode   uint32
+	EnableEarlyData bool
+	exData          any
+	quicMethod      QUICMethod
 	handshakeFunc   func(*handshake) (hsWait, error)
 	renegotiateMode RenegotiateMode
 
-	pendingWriteBorrowed bool
-	writeErr             error
+	// Host lifetime is independent of a TLS alert shutting down writes.
+	quicStarted, quicClosed bool
+	pendingWriteCopied      bool
+	writeErr                error
 }
 
-func (c *connection) isQUIC() bool { return c.quic != nil }
+func (c *Conn) isQUIC() bool { return c.quicMethod != nil }
 
-func (c *connection) InEarlyData() bool {
+func (c *Conn) InEarlyData() bool {
 	if c.hs == nil {
 		return false
 	}
 	return c.hs.inEarlyData
 }
 
-func (c *connection) NegotiatedProtocol() string {
+func (c *Conn) NegotiatedProtocol() string {
 	if c.InEarlyData() {
 		return c.hs.earlySession.earlyALPN
 	}
 	return c.alpn
 }
 
-func (c *connection) HasApplicationSettings() bool {
+func (c *Conn) HasApplicationSettings() bool {
 	session := c.GetSession()
 	return session != nil && session.hasApplicationSettings
 }
 
-func (c *connection) PeerApplicationSettings() []byte {
+func (c *Conn) PeerApplicationSettings() []byte {
 	session := c.GetSession()
 	if session == nil {
 		return nil
@@ -158,18 +165,18 @@ func (c *connection) PeerApplicationSettings() []byte {
 	return bytes.Clone(session.peerApplicationSettings)
 }
 
-func (c *connection) DidResume() bool { return c.sessionReused || c.InEarlyData() }
+func (c *Conn) DidResume() bool { return c.sessionReused || c.InEarlyData() }
 
-func (c *connection) GetCurrentCipher() *cipherSuite {
+func (c *Conn) GetCurrentCipher() *Cipher {
 	session := c.GetSession()
 	if session == nil {
 		return nil
 	}
-	return session.suite
+	return session.cipher
 }
 
-func (c *connection) HandshakeComplete() bool { return !c.InInit() }
-func (c *connection) EarlyDataAccepted() bool { return c.earlyDataAccepted }
+func (c *Conn) HandshakeComplete() bool { return !c.InInit() }
+func (c *Conn) EarlyDataAccepted() bool { return c.earlyDataAccepted }
 
 type clientState uint8
 
@@ -236,7 +243,7 @@ const (
 )
 
 type handshake struct {
-	ssl                    *connection
+	ssl                    *Conn
 	config                 *Config
 	wait                   hsWait
 	state                  clientState
@@ -267,7 +274,7 @@ type handshake struct {
 	certificateTypes                             []byte
 	peerPubKey                                   *evp.PKey
 	newSession, earlySession                     *Session
-	newCipher                                    *cipherSuite
+	newCipher                                    *Cipher
 	keyBlock                                     []byte
 
 	handshakeFinalized                       bool

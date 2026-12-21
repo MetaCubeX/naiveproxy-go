@@ -57,8 +57,8 @@ func TestPKeyMethodTables(t *testing.T) {
 	}
 	// Control dispatch consults the operation method selected when the
 	// context was created, even after the key object is reassigned.
-	if !ctx.SetRSAPadding(rsa.PKCS1PSSPadding) || !ctx.ctrl(KeyRSA, opVerify, ctrlRSAPSSSaltLen, 32, 0) ||
-		ctx.ctrl(KeyEC, opVerify, ctrlRSAPSSSaltLen, 32, 0) {
+	if !ctx.SetRSAPadding(rsa.PKCS1PSSPadding) || !ctx.ctrl(KeyRSA, opVerify, ctrlRSAPSSSaltLen, 32, nil) ||
+		ctx.ctrl(KeyEC, opVerify, ctrlRSAPSSSaltLen, 32, nil) {
 		t.Fatal("control dispatch used current key instead of operation method")
 	}
 }

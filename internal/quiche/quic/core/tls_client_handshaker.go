@@ -22,7 +22,8 @@ type TLSClientHandshaker struct {
 	tlsHandshaker
 
 	serverID               qcrypto.ServerID
-	proofVerifier          qcrypto.VerifyPeerAsync
+	proofVerifier          qcrypto.ProofVerifier
+	verifyContext          *qcrypto.ProofVerifyContext
 	sessionCache           *qcrypto.ClientSessionCache
 	state                  handshakeState
 	encryptionEstablished  bool
@@ -43,19 +44,23 @@ type TLSClientHandshaker struct {
 
 // TlsClientHandshaker constructs its TlsClientConnection before applying
 // the group preferences, client key shares and ALPS codepoint to SSL.
-func (h *TLSClientHandshaker) Initialize(cfg *qcrypto.ClientConfig, callbacks ssl.QUICMethod) error {
-	if cfg == nil || cfg.TLS == nil || cfg.VerifyPeerAsync == nil || callbacks == nil {
+func (h *TLSClientHandshaker) Initialize(serverID qcrypto.ServerID, verifyContext *qcrypto.ProofVerifyContext, cfg *CryptoClientConfig, sslConfig qcrypto.SSLConfig) error {
+	if cfg == nil || cfg.TLS == nil || cfg.ProofVerifier == nil {
 		return base.ERR_QUIC_HANDSHAKE_FAILED
 	}
-	h.serverID = cfg.ServerID
-	h.proofVerifier = cfg.VerifyPeerAsync
+	h.serverID = serverID
+	h.verifyContext = verifyContext
+	h.proofVerifier = cfg.ProofVerifier
 	h.sessionCache = cfg.SessionCache
 	h.verifyResult = ssl.ErrWantCertificateVerify
+	h.certVerifyTLSAlert = ssl.SSL_AD_CERTIFICATE_UNKNOWN
 	h.expectedSSLError = ssl.ErrWantRead
 
-	if err := h.tlsClientConnection.construct(cfg.TLS, h, callbacks, cfg.SSLConfig); err != nil {
-		return h.tlsError(err)
+	if err := h.tlsClientConnection.construct(cfg.TLS, h, sslConfig); err != nil {
+		h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), err)
+		return h.Err()
 	}
+	h.getCipher = h.SSL.GetCurrentCipher
 	config := h.handshakeConfig
 	if len(cfg.PreferredGroups) != 0 {
 		config.SetGroupIDs(cfg.PreferredGroups)
@@ -67,92 +72,104 @@ func (h *TLSClientHandshaker) Initialize(cfg *qcrypto.ClientConfig, callbacks ss
 	return nil
 }
 
-func (h *TLSClientHandshaker) cryptoConnect(ctx context.Context) error {
+// CryptoConnect configures the client SSL and advances the handshake.
+// A standalone TLS driver can supply the first advance to inspect the
+// configured SSL or install transport parameters without a QUIC session.
+func (h *TLSClientHandshaker) CryptoConnect(ctx context.Context, advance func(*ssl.Config, *qcrypto.ResumptionState) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, _, err := h.ConfigureSSL(nil); err != nil {
-		return err
-	}
-	return h.Start(ctx)
-}
-
-// ConfigureSSL is the setup part of CryptoConnect. Standalone exchanges
-// may supply serialized transport parameters before calling Start.
-func (h *TLSClientHandshaker) ConfigureSSL(params []byte) (*ssl.Config, *qcrypto.ResumptionState, error) {
 	config, sslConfig := h.handshakeConfig, h.sslConfig
 	if config == nil {
-		return nil, nil, base.ERR_QUIC_HANDSHAKE_FAILED
+		return base.ERR_QUIC_HANDSHAKE_FAILED
 	}
 	// BoringSSL now owns the config until it sheds handshake state.
 	h.handshakeConfig = nil
 	h.sslConfig = qcrypto.SSLConfig{}
 
+	// The proxy uses RFC v1 and the standard TLS extension codepoint.
 	config.PermuteExtensions = true
-	h.SetConnectState()
-	if name := h.serverID.Host; name != "" && common.IsValidSNI(name) && !h.SetTLSExtHostName(name) {
-		return nil, nil, base.ERR_QUIC_HANDSHAKE_FAILED
+
+	h.SSL.SetConnectState()
+	if h.serverID.Host != "" && common.IsValidSNI(h.serverID.Host) &&
+		h.SSL.SetTLSExtHostName(h.serverID.Host) != nil {
+		return base.ERR_QUIC_HANDSHAKE_FAILED
 	}
 	if !h.setALPN(config) {
-		return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set ALPN", 0)
+		h.closeConnection(qHandshakeFailed, 0, "Client failed to set ALPN", nil)
+		return h.Err()
 	}
-	var err error
-	if params == nil && h.session != nil {
-		params, err = h.setTransportParameters()
-	}
-	if err != nil || params == nil || !config.SetQUICTransportParams(params) {
-		return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set Transport Parameters", 0)
+	if h.session != nil {
+		if _, ok := h.setTransportParameters(config); !ok {
+			h.closeConnection(qHandshakeFailed, 0, "Client failed to set Transport Parameters", nil)
+			return h.Err()
+		}
 	}
 
-	h.cachedState = nil
 	if h.sessionCache != nil {
 		h.cachedState = h.sessionCache.Lookup(h.serverID, uint64(time.Now().Unix()))
 	}
 	if h.cachedState != nil {
-		h.SetSession(h.cachedState.TLSSession)
-		if h.session != nil && len(h.cachedState.Token) != 0 {
+		h.SSL.SetSession(h.cachedState.TLSSession)
+		if len(h.cachedState.Token) != 0 && h.session != nil {
 			h.session.setSourceAddressTokenToSend(h.cachedState.Token)
 		}
 	}
+
 	config.EnableECHGrease = sslConfig.ECHGreaseEnabled
 	config.RejectUnusableECHConfig = sslConfig.RejectUnusableECHConfig
-	if list := sslConfig.ECHConfigList; len(list) != 0 && !config.SetECHConfigList(list) {
-		return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set ECHConfigList", 0)
+	if len(sslConfig.ECHConfigList) != 0 && !config.SetECHConfigList(sslConfig.ECHConfigList) {
+		h.closeConnection(qHandshakeFailed, 0, "Client failed to set ECHConfigList", nil)
+		return h.Err()
 	}
-	if ids := sslConfig.TrustAnchorIDs; ids != nil {
-		if !config.SetRequestedTrustAnchors(ids) {
-			return nil, nil, newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to set TLS Trust Anchor IDs", 0)
+
+	if sslConfig.TrustAnchorIDs != nil {
+		if config.SetRequestedTrustAnchors(sslConfig.TrustAnchorIDs) != nil {
+			h.closeConnection(qHandshakeFailed, 0, "Client failed to set TLS Trust Anchor IDs", nil)
+			return h.Err()
 		}
 	}
-	return config, h.cachedState, nil
+
+	if err := h.SSL.InitQUIC(ctx); err != nil {
+		h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), err)
+		return h.Err()
+	}
+	if advance != nil {
+		return advance(config, h.cachedState)
+	}
+	h.AdvanceHandshake()
+	return h.Err()
 }
 
-// Start installs the Go cancellation context before the first SSL_do_handshake.
-func (h *TLSClientHandshaker) Start(ctx context.Context) error {
-	if err := h.Init(ctx); err != nil {
-		return h.tlsError(err)
-	}
-	return h.advanceHandshake()
+func (h *TLSClientHandshaker) verifyCertChain(ctx context.Context, certs [][]byte, outAlert *byte, callback func(error)) (func(), error) {
+	h.matchedTrustAnchorID = h.SSL.PeerMatchedTrustAnchor()
+	ocspResponse := h.SSL.Get0OCSPResponse()
+	sctList := h.SSL.Get0SignedCertTimestampList()
+	return h.proofVerifier.VerifyCertChain(ctx, h.serverID.Host, h.serverID.Port, certs, ocspResponse, sctList, h.verifyContext, outAlert, callback)
 }
 
-func (h *TLSClientHandshaker) prepareZeroRTTConfig(cachedState *qcrypto.ResumptionState) error {
-	if cachedState == nil {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to parse cached Transport Parameters.", 0)
+func (h *TLSClientHandshaker) prepareZeroRTTConfig(cachedState *qcrypto.ResumptionState) bool {
+	var params *transportParameters
+	if cachedState != nil {
+		params, _ = cachedState.TransportParams.(*transportParameters)
 	}
-	params, _ := cachedState.TransportParams.(*transportParameters)
-	if params == nil || h.session.processTransportParameters(params, true) != nil {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to parse cached Transport Parameters.", 0)
+	if params == nil {
+		h.closeConnection(qHandshakeFailed, 0, "Client failed to parse cached Transport Parameters.", nil)
+		return false
 	}
-	if err := h.session.onChromiumConfigNegotiated(); err != nil {
-		return err
+	if code, _ := h.session.processTransportParameters(params, true); code != qNoError {
+		h.closeConnection(qHandshakeFailed, 0, "Client failed to parse cached Transport Parameters.", nil)
+		return false
 	}
+	h.session.onChromiumConfigNegotiated()
 	h.earlyState = cachedState.ApplicationState
 	if app := h.session.application; app != nil {
 		if h.earlyState == nil || !app.ResumeApplicationState(h.earlyState) {
-			return newConnectionCloseFrame(qHandshakeFailed, 0, "Client failed to parse cached application state.", 0)
+			h.closeConnection(qHandshakeFailed, 0, "Client failed to parse cached application state.", nil)
+			return false
 		}
 	}
-	return nil
+	return true
 }
 
 func isValidALPN(alpnString string) bool {
@@ -177,7 +194,7 @@ func (h *TLSClientHandshaker) setALPN(config *ssl.Config) bool {
 		success = success && alpnWriter.WriteUInt8(uint8(len(alpnString))) &&
 			alpnWriter.WriteBytes([]byte(alpnString))
 	}
-	success = success && config.SetALPNProtos(alpnWriter.Data()) == 0
+	success = success && config.SetALPNProtos(alpnWriter.Data()) == nil
 	if !success {
 		return false
 	}
@@ -196,44 +213,51 @@ func (h *TLSClientHandshaker) setALPN(config *ssl.Config) bool {
 	return true
 }
 
-func (h *TLSClientHandshaker) setTransportParameters() ([]byte, error) {
-	params := newTransportParameters(false)
+func (h *TLSClientHandshaker) setTransportParameters(config *ssl.Config) ([]byte, bool) {
+	params := newTransportParameters(IsClient)
 	params.versionInformation = &versionInformation{}
 	version := createQuicVersionLabel(h.session.version())
 	params.versionInformation.chosenVersion = version
 	params.versionInformation.otherVersions = append(params.versionInformation.otherVersions, version)
-	h.session.fillTransportParameters(params)
-	return serializeTransportParameters(params, h.session.packetCreator.random)
+	if !h.session.fillTransportParameters(params) {
+		return nil, false
+	}
+	paramBytes, err := serializeTransportParameters(params, h.session.packetCreator.random)
+	return paramBytes, err == nil && config.SetQUICTransportParams(paramBytes)
 }
 
-func (h *TLSClientHandshaker) processTransportParameters() error {
+func (h *TLSClientHandshaker) processTransportParameters() (string, bool) {
 	s := h.session
-	raw := h.PeerTransportParameters()
+	raw := h.SSL.PeerTransportParameters()
 	if len(raw) == 0 {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, "Server's transport parameters are missing", 0)
+		return "Server's transport parameters are missing", false
 	}
-	params, err := ParseTransportParameters(raw, true)
+	params, err := ParseTransportParameters(IsServer, raw)
 	if err != nil {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, fmt.Sprintf("Unable to parse server's transport parameters: %v", err), 0)
+		return fmt.Sprintf("Unable to parse server's transport parameters: %v", err), false
 	}
 	h.receivedTransportParams = params
 	if versions := params.versionInformation; versions != nil {
 		if err := validateChosenVersion(versions.chosenVersion, s.version()); err != nil {
-			return newConnectionCloseFrame(qHandshakeFailed, 0, err.Error(), 0)
+			return err.Error(), false
 		}
 		// This proxy offers a single version and never retries with a fallback.
 		if err := validateServerVersions(versions.otherVersions, s.version(), nil); err != nil {
-			return newConnectionCloseFrame(qHandshakeFailed, 0, err.Error(), 0)
+			return err.Error(), false
 		}
 	}
 	// A stand-alone TLS reference exchange has no session delegate.
 	if s == nil {
-		return nil
+		return "", true
 	}
-	if err := s.processTransportParameters(params, false); err != nil {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, err.Error(), 0)
+	if code, details := s.processTransportParameters(params, false); code != qNoError {
+		return details, false
 	}
-	return s.onChromiumConfigNegotiated()
+	s.onChromiumConfigNegotiated()
+	if h.Err() != nil {
+		return "Session closed the connection when parsing negotiated config.", false
+	}
+	return "", true
 }
 
 func (h *TLSClientHandshaker) isCryptoFrameExpectedForEncryptionLevel(level encryptionLevel) bool {
@@ -262,28 +286,25 @@ func (h *TLSClientHandshaker) onHandshakePacketSent(now time.Time) {
 	h.session.discardOldDecryptionKey(initial)
 }
 
-func (h *TLSClientHandshaker) setWriteSecret(level encryptionLevel, suite uint16, writeSecret []byte) error {
+func (h *TLSClientHandshaker) setWriteSecret(level encryptionLevel, cipher *ssl.Cipher, writeSecret []byte) {
 	if h.session.err != nil {
-		return h.session.err
+		return
 	}
 	if level == application || level == earlyData {
 		h.encryptionEstablished = true
 	}
-	if err := h.tlsHandshaker.setWriteSecret(level, suite, writeSecret); err != nil {
-		return err
-	}
+	h.tlsHandshaker.setWriteSecret(level, cipher, writeSecret)
 	if level == application {
 		h.session.discardOldEncryptionKey(earlyData, h.session.lastReceivedPacketInfo.now)
 	}
-	return nil
 }
 
-func (h *TLSClientHandshaker) onHandshakeDoneReceived(now time.Time) error {
+func (h *TLSClientHandshaker) onHandshakeDoneReceived(now time.Time) {
 	if !h.oneRTTKeysAvailable() {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, "Unexpected handshake done received", fHandshakeDone)
+		h.session.closeConnection(qHandshakeFailed, "Unexpected handshake done received", sendConnectionClosePacket)
+		return
 	}
 	h.onHandshakeConfirmed(now)
-	return nil
 }
 
 func (h *TLSClientHandshaker) OnNewTokenReceived(token []byte) {
@@ -305,15 +326,17 @@ func (h *TLSClientHandshaker) onHandshakeConfirmed(now time.Time) {
 	s.discardOldDecryptionKey(handshake)
 }
 
-func (h *TLSClientHandshaker) finishHandshake() error {
+func (h *TLSClientHandshaker) finishHandshake() {
 	h.fillNegotiatedParams()
-	h.earlyAccepted = h.EarlyDataAccepted()
-	if err := h.processTransportParameters(); err != nil {
-		return err
+	h.earlyAccepted = h.SSL.EarlyDataAccepted()
+	if details, ok := h.processTransportParameters(); !ok {
+		h.closeConnection(qHandshakeFailed, 0, details, nil)
+		return
 	}
-	receivedALPN := h.NegotiatedProtocol()
+	receivedALPN := h.SSL.NegotiatedProtocol()
 	if receivedALPN == "" {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, "Server did not select ALPN", 0)
+		h.closeConnection(qHandshakeFailed, 0, "Server did not select ALPN", nil)
+		return
 	}
 	offeredALPNs := h.session.getALPNsToOffer()
 	found := false
@@ -324,69 +347,64 @@ func (h *TLSClientHandshaker) finishHandshake() error {
 		}
 	}
 	if !found {
-		return newConnectionCloseFrame(qHandshakeFailed, 0, "Client received mismatched ALPN", 0)
+		h.closeConnection(qHandshakeFailed, 0, "Client received mismatched ALPN", nil)
+		return
 	}
-	alpsData := h.PeerApplicationSettings()
-	if len(alpsData) > 0 && h.session != nil {
-		if err := h.session.onAlpsData(alpsData); err != nil {
-			return err
+	alpsData := h.SSL.PeerApplicationSettings()
+	if len(alpsData) > 0 && h.session != nil && h.session.application != nil {
+		detail := h.session.application.OnAlpsData(alpsData)
+		if detail != "" {
+			h.closeConnection(qHandshakeFailed, 0, "Error processing ALPS data: "+detail, nil)
+			return
 		}
 	}
-	h.serverSentPadding = h.ServerSentRequestedPadding()
+	h.serverSentPadding = h.SSL.ServerSentRequestedPadding()
 	h.state = handshakeComplete
 	if h.session != nil {
 		h.session.onChromiumTLSHandshakeComplete()
 	}
-	return nil
 }
 
-func (h *TLSClientHandshaker) onEnterEarlyData() error {
+func (h *TLSClientHandshaker) onEnterEarlyData() {
 	h.fillNegotiatedParams()
-	if h.session == nil {
-		return nil
+	if h.session != nil {
+		h.prepareZeroRTTConfig(h.cachedState)
 	}
-	if err := h.prepareZeroRTTConfig(h.cachedState); err != nil {
-		return err
-	}
-	return nil
 }
 
 func (h *TLSClientHandshaker) fillNegotiatedParams() {
-	if cipher := h.CipherSuite(); cipher != 0 {
-		h.cryptoNegotiatedParams.CipherSuite = cipher
+	if cipher := h.SSL.GetCurrentCipher(); cipher != nil {
+		h.cryptoNegotiatedParams.CipherSuite = cipher.ProtocolID()
 	}
-	h.cryptoNegotiatedParams.KeyExchangeGroup = h.CurveID()
-	h.cryptoNegotiatedParams.PeerSignatureAlgorithm = h.PeerSignatureAlgorithm()
-	h.cryptoNegotiatedParams.EncryptedClientHello = h.ECHAccepted()
+	h.cryptoNegotiatedParams.KeyExchangeGroup = h.SSL.CurveID()
+	h.cryptoNegotiatedParams.PeerSignatureAlgorithm = h.SSL.PeerSignatureAlgorithm()
+	h.cryptoNegotiatedParams.EncryptedClientHello = h.SSL.ECHAccepted()
 }
 
-func (h *TLSClientHandshaker) processPostHandshakeMessage() error {
-	if err := h.ProcessQUICPostHandshake(); err != nil {
-		e := newConnectionCloseFrame(qHandshakeFailed, 0, "Unexpected post-handshake data", 0)
-		e.cause = err
-		return e
+func (h *TLSClientHandshaker) processPostHandshakeMessage() {
+	if err := h.SSL.ProcessQUICPostHandshake(); err != nil {
+		h.closeConnection(qHandshakeFailed, 0, "Unexpected post-handshake data", err)
 	}
-	return nil
 }
 
-// HandleZeroRttReject can synchronously resume (and fail) the handshake.
-func (h *TLSClientHandshaker) shouldCloseConnectionOnUnexpectedError(sslError error) (bool, error) {
+func (h *TLSClientHandshaker) shouldCloseConnectionOnUnexpectedError(sslError error) bool {
 	if sslError != ssl.ErrEarlyDataRejected {
-		return true, nil
+		return true
 	}
-	return false, h.handleZeroRTTReject()
+	h.handleZeroRTTReject()
+	return false
 }
 
-func (h *TLSClientHandshaker) handleZeroRTTReject() error {
+func (h *TLSClientHandshaker) handleZeroRTTReject() {
 	h.encryptionEstablished = false
 	if h.session != nil {
 		h.session.onZeroRTTRejected()
 	}
-	h.ResetEarlyDataReject()
+	h.SSL.ResetEarlyDataReject()
 	if h.sessionCache != nil {
 		h.sessionCache.ClearEarlyData(h.serverID)
 	}
-	return h.advanceHandshake()
+	h.AdvanceHandshake()
 }
 
 func (h *TLSClientHandshaker) insertSession(session *ssl.Session) {
@@ -411,7 +429,7 @@ func (h *TLSClientHandshaker) insertSession(session *ssl.Session) {
 // OnClientCertRequested. This outbound never preinstalls a client chain.
 // Copy each requested CA before handing the list to the proof handler.
 func (h *TLSClientHandshaker) onClientCertRequested() error {
-	caNames := h.Get0ServerRequestedCAs()
+	caNames := h.SSL.Get0ServerRequestedCAs()
 	var certAuthorities []string
 	for _, name := range caNames {
 		certAuthorities = append(certAuthorities, string(name))
@@ -422,15 +440,11 @@ func (h *TLSClientHandshaker) onClientCertRequested() error {
 	return nil
 }
 
-// QuicChromiumClientSession inherits ProofHandler's default implementation.
-// It does not suspend the handshake to supply a certificate.
-func (*Session) onCertificateRequested([]string) bool { return false }
-
-func (h *TLSClientHandshaker) writeMessage(level encryptionLevel, data []byte) error {
+func (h *TLSClientHandshaker) writeMessage(level encryptionLevel, data []byte) {
 	if level == handshake && h.state < handshakeProcessed {
 		h.state = handshakeProcessed
 	}
-	return h.tlsHandshaker.writeMessage(level, data)
+	h.tlsHandshaker.writeMessage(level, data)
 }
 
 func (h *TLSClientHandshaker) SetServerApplicationStateForResumption(applicationState []byte) {
@@ -445,27 +459,21 @@ func (h *TLSClientHandshaker) SetServerApplicationStateForResumption(application
 }
 
 // Close also covers cancellation between construction and CryptoConnect.
-func (h *TLSClientHandshaker) Close() error {
+func (h *TLSClientHandshaker) Close() {
 	if h.proofVerifyCallback != nil {
 		h.proofVerifyCallback.cancel()
-		h.proofVerifyCallback = nil
 	}
-	h.proofVerifier = nil
-	h.verifyResult = nil
-	if h.QUICConn != nil {
-		_ = h.QUICConn.Close()
+	if h.SSL != nil {
+		h.SSL.CloseQUIC()
 	}
+	// Release handshake state while the pool can still query the result.
+	h.tlsHandshaker = tlsHandshaker{}
 	h.tlsClientConnection = tlsClientConnection{}
+	h.proofVerifier = nil
+	h.verifyContext = nil
 	h.sessionCache = nil
 	h.cachedState = nil
-	h.parserError = nil
-	h.lastTLSAlert = nil
 	h.cachedTLSSessions = [2]*ssl.Session{}
 	h.receivedTransportParams = nil
 	h.receivedApplicationState = nil
-	h.latestReadSecret = nil
-	h.latestWriteSecret = nil
-	h.oneRTTReadHeaderProtectionKey = nil
-	h.oneRTTWriteHeaderProtectionKey = nil
-	return nil
 }

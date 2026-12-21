@@ -128,13 +128,13 @@ func ParseHashAlgorithm(input der.Input, out *DigestAlgorithm) bool {
 	var cbs bs.CBS
 	cbs.Init(input)
 	md := digest.ParseDigestAlgorithm(&cbs)
-	if md == digest.SHA1 {
+	if md == digest.SHA1() {
 		*out = Sha1
-	} else if md == digest.SHA256 {
+	} else if md == digest.SHA256() {
 		*out = Sha256
-	} else if md == digest.SHA384 {
+	} else if md == digest.SHA384() {
 		*out = Sha384
-	} else if md == digest.SHA512 {
+	} else if md == digest.SHA512() {
 		*out = Sha512
 	} else {
 		return false

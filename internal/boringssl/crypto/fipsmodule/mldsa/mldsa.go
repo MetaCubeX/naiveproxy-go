@@ -6,8 +6,6 @@
 package mldsa
 
 import (
-	"encoding/binary"
-
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/fipsmodule/keccak"
 )
@@ -21,39 +19,6 @@ type PublicKey struct {
 	publicKeyHash [64]byte
 }
 
-func scalarEncode10(out []byte, s *scalar) {
-	for i := 0; i < degree/4; i++ {
-		a, b, c, d := s[4*i], s[4*i+1], s[4*i+2], s[4*i+3]
-		out[5*i] = byte(a)
-		out[5*i+1] = byte(a>>8 | b<<2)
-		out[5*i+2] = byte(b>>6 | c<<4)
-		out[5*i+3] = byte(c>>4 | d<<6)
-		out[5*i+4] = byte(d >> 2)
-	}
-}
-
-func scalarDecode10(out *scalar, in []byte) {
-	for i := 0; i < degree/4; i++ {
-		v := binary.LittleEndian.Uint32(in[5*i:])
-		out[4*i] = v & 0x3ff
-		out[4*i+1] = (v >> 10) & 0x3ff
-		out[4*i+2] = (v >> 20) & 0x3ff
-		out[4*i+3] = v>>30 | uint32(in[5*i+4])<<2
-	}
-}
-
-func vectorEncode10(out []byte, v []scalar) {
-	for i := range v {
-		scalarEncode10(out[i*10*degree/8:], &v[i])
-	}
-}
-
-func vectorDecode10(out []scalar, in []byte) {
-	for i := range out {
-		scalarDecode10(&out[i], in[i*10*degree/8:])
-	}
-}
-
 func MarshalPublicKey(out *bs.CBB, pub *PublicKey) bool {
 	if !out.AddBytes(pub.rho[:]) {
 		return false
@@ -62,23 +27,20 @@ func MarshalPublicKey(out *bs.CBB, pub *PublicKey) bool {
 	if !out.AddSpace(&buf, 320*len(pub.t1)) {
 		return false
 	}
-	vectorEncode10(buf, pub.t1)
+	vectorEncode(buf, pub.t1, 10)
 	return true
 }
 
-func ParsePublicKey(pub *PublicKey, in *bs.CBS, k int) bool {
-	if k != 4 && k != 6 && k != 8 {
-		return false
-	}
+func (p params) ParsePublicKey(pub *PublicKey, in *bs.CBS) bool {
 	orig := *in
 	if !in.CopyBytes(pub.rho[:]) {
 		return false
 	}
 	var encoded bs.CBS
-	if !in.GetBytes(&encoded, 320*k) || in.Len() != 0 {
+	if !in.GetBytes(&encoded, 320*p.k) || in.Len() != 0 {
 		return false
 	}
-	pub.t1 = make([]scalar, k)
+	pub.t1 = make([]scalar, p.k)
 	vectorDecode10(pub.t1, encoded.Data())
 	keccak.Keccak(pub.publicKeyHash[:], orig.Data(), keccak.SHAKE256)
 	return true

@@ -14,26 +14,31 @@ import (
 
 const MaxMDSize = 64 // EVP_MAX_MD_SIZE from include/openssl/digest.h.
 
-// Each EVP_MD binds a fixed output size and its init, update and final
-// primitives. The latter two are methods on the returned hash.
-type method struct {
+// MD is an EVP_MD. The hash returned by init implements update and final.
+type MD struct {
 	nid    NID
 	mdSize int
 	init   func() hash.Hash
 }
 
-var sha1Method = method{SHA1, sha1.Size, sha1.New}
-var sha224Method = method{SHA224, sha256.Size224, sha256.New224}
-var sha256Method = method{SHA256, sha256.Size, sha256.New}
-var sha384Method = method{SHA384, sha512.Size384, sha512.New384}
-var sha512Method = method{SHA512, sha512.Size, sha512.New}
-var sha512_256Method = method{SHA512_256, sha512.Size256, sha512.New512_256}
+var sha1Method = MD{NIDSHA1, sha1.Size, sha1.New}
+var sha224Method = MD{NIDSHA224, sha256.Size224, sha256.New224}
+var sha256Method = MD{NIDSHA256, sha256.Size, sha256.New}
+var sha384Method = MD{NIDSHA384, sha512.Size384, sha512.New384}
+var sha512Method = MD{NIDSHA512, sha512.Size, sha512.New}
+var sha512_256Method = MD{NIDSHA512_256, sha512.Size256, sha512.New512_256}
+
+func SHA1() *MD       { return &sha1Method }
+func SHA224() *MD     { return &sha224Method }
+func SHA256() *MD     { return &sha256Method }
+func SHA384() *MD     { return &sha384Method }
+func SHA512() *MD     { return &sha512Method }
+func SHA512_256() *MD { return &sha512_256Method }
 
 // HashFunc returns the SHA constructor used by the Go HMAC primitive.
-func (md NID) HashFunc() func() hash.Hash {
-	m := methodForNID(md)
-	if m == nil {
+func (md *MD) HashFunc() func() hash.Hash {
+	if md == nil {
 		return nil
 	}
-	return m.init
+	return md.init
 }

@@ -11,88 +11,72 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-// base/containers/linked_list.{h,cc}, specialized for verification requests.
-// The list owns a sentinel, while every attached request owns its link.
-type requestLink struct {
-	previous, next *requestLink
-	value          *Request
+type coalescingCertVerifier struct {
+	verifier     multiThreadedCertVerifier
+	joinableJobs map[requestKey]*verificationJob
 }
-
-func (n *requestLink) removeFromList() {
-	n.previous.next = n.next
-	n.next.previous = n.previous
-	n.next = nil
-	n.previous = nil
-}
-
-func (n *requestLink) insertBefore(e *requestLink) {
-	chromium.Check(n.previous == nil, "verification request is already attached")
-	chromium.Check(n.next == nil, "verification request is already attached")
-	n.next = e
-	n.previous = e.previous
-	e.previous.next = n
-	e.previous = n
-}
-
-type requestList struct {
-	root requestLink
-}
-
-func (l *requestList) init() {
-	l.root.previous, l.root.next = &l.root, &l.root
-}
-
-func (l *requestList) append(r *Request)  { r.insertBefore(&l.root) }
-func (l *requestList) head() *requestLink { return l.root.next }
-func (l *requestList) empty() bool        { return l.head() == &l.root }
 
 type verificationJob struct {
-	parentVerifier   *Verifier
+	parentVerifier   *coalescingCertVerifier
 	params           RequestParams
 	verifyResult     CertVerifyResult
 	pendingRequest   *internalRequest
-	attachedRequests requestList
+	attachedRequests chromium.LinkedList[Request]
 }
 
 // Request is owned by the socket until completion or cancellation.
 type Request struct {
-	requestLink
+	chromium.LinkNode[Request]
 	job          *verificationJob
 	verifyResult *CertVerifyResult
 	callback     func(error)
 }
 
-func newVerificationJob(parent *Verifier, params RequestParams) *verificationJob {
+func newVerificationJob(parent *coalescingCertVerifier, params RequestParams) *verificationJob {
 	j := &verificationJob{parentVerifier: parent, params: params}
-	j.attachedRequests.init()
+	j.attachedRequests.Init()
 	return j
 }
 
+// CoalescingCertVerifier::Job::~Job releases attached requests before
+// the underlying verification request is destroyed.
+func (j *verificationJob) destroy() {
+	for !j.attachedRequests.Empty() {
+		link := j.attachedRequests.Head()
+		link.RemoveFromList()
+		link.Value.onJobAbort()
+	}
+	if j.pendingRequest != nil {
+		j.pendingRequest.detach()
+		j.pendingRequest = nil
+	}
+}
+
 func (j *verificationJob) addRequest(request *Request) {
-	j.attachedRequests.append(request)
+	j.attachedRequests.Append(&request.LinkNode)
 }
 
 func (j *verificationJob) abortRequest(request *Request) {
-	request.removeFromList()
-	if j.attachedRequests.empty() {
+	request.RemoveFromList()
+	if j.attachedRequests.Empty() {
 		j.parentVerifier.removeJob(j)
 	}
 }
 
-func (j *verificationJob) start(runner *chromium.SingleThreadTaskRunner, now func() time.Time) error {
+func (j *verificationJob) start(underlyingVerifier *multiThreadedCertVerifier, runner *chromium.SingleThreadTaskRunner, now func() time.Time) error {
 	j.verifyResult.reset()
 	var err error
-	j.pendingRequest, err = j.parentVerifier.verifyMultiThreaded(runner, j.params, &j.verifyResult, j.onVerifyComplete, now)
+	j.pendingRequest, err = underlyingVerifier.verify(runner, j.params, &j.verifyResult, j.onVerifyComplete, now)
 	return err
 }
 
 func (j *verificationJob) onVerifyComplete(err error) {
 	j.pendingRequest = nil
 	v := j.parentVerifier
-	for !j.attachedRequests.empty() {
-		link := j.attachedRequests.head()
-		link.removeFromList()
-		link.value.complete(err)
+	for !j.attachedRequests.Empty() {
+		link := j.attachedRequests.Head()
+		link.RemoveFromList()
+		link.Value.complete(err)
 		// A callback may have canceled the last attached request.
 		if v.findJob(j.params) != j {
 			return
@@ -103,7 +87,7 @@ func (j *verificationJob) onVerifyComplete(err error) {
 
 func newVerificationRequest(job *verificationJob, result *CertVerifyResult, callback func(error)) *Request {
 	r := &Request{job: job, verifyResult: result, callback: callback}
-	r.requestLink.value = r
+	r.LinkNode.Value = r
 	return r
 }
 
@@ -127,17 +111,23 @@ func (r *Request) complete(err error) {
 	callback(err)
 }
 
-func (v *Verifier) verifyCoalesced(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult,
+func (r *Request) onJobAbort() {
+	r.job = nil
+	r.callback = nil
+	r.verifyResult = nil
+}
+
+func (v *coalescingCertVerifier) verify(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult,
 	callback func(error), now func() time.Time) (*Request, error) {
 	job := v.findJob(params)
 	if job == nil {
 		job = newVerificationJob(v, params)
-		if err := job.start(runner, now); err != base.ERR_IO_PENDING {
+		if err := job.start(&v.verifier, runner, now); err != base.ERR_IO_PENDING {
 			*result = job.verifyResult.clone()
 			return nil, err
 		}
 		if v.joinableJobs == nil {
-			v.joinableJobs = make(map[[32]byte]*verificationJob)
+			v.joinableJobs = make(map[requestKey]*verificationJob)
 		}
 		v.joinableJobs[params.key] = job
 	}
@@ -146,17 +136,14 @@ func (v *Verifier) verifyCoalesced(runner *chromium.SingleThreadTaskRunner, para
 	return request, base.ERR_IO_PENDING
 }
 
-func (v *Verifier) findJob(params RequestParams) *verificationJob {
+func (v *coalescingCertVerifier) findJob(params RequestParams) *verificationJob {
 	return v.joinableJobs[params.key]
 }
 
-func (v *Verifier) removeJob(job *verificationJob) {
+func (v *coalescingCertVerifier) removeJob(job *verificationJob) {
 	// A canceled job can finish after a fresh job with the same key has started.
 	if v.joinableJobs[job.params.key] == job {
 		delete(v.joinableJobs, job.params.key)
 	}
-	if job.pendingRequest != nil {
-		job.pendingRequest.detach()
-		job.pendingRequest = nil
-	}
+	job.destroy()
 }

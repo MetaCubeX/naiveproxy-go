@@ -154,13 +154,9 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 	t.Helper()
 	client := testClientContext(t, keys.roots)
 	raw := &heldWriteTransport{readyTransport: &readyTransport{Conn: s.dial(t), waiting: make(chan func(error), 1)}}
-	cfg := client.tlsConfig(raw, "proxy.example", 443, false)
+	sessions := 0
+	cfg := client.observeTestTickets(raw, func(*bssl.Session) { sessions++ })
 	c := cfg.Conn
-	sessions, insert := 0, cfg.onSession
-	cfg.onSession = func(session *bssl.Session) {
-		sessions++
-		insert(session)
-	}
 	if err := c.connectWithoutAutomaticPeek(); err != nil {
 		t.Fatal(err)
 	}

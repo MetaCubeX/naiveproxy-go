@@ -22,11 +22,11 @@ proxy, including its protocol state, authentication and trust policy.
    groups requests by destination and partition. The [proxy connect job](../internal/net/http/http_proxy_connect_job.go)
    can reuse a multiplexed session to open another stream.
 4. **Reach the proxy.** For a new connection, the [TCP job](../internal/net/socket/tcp_connect_job.go)
-   or [QUIC job](../internal/net/http3/quic_session_pool_direct_job.go)
+   or [QUIC job](../internal/net/quic/quic_session_pool_direct_job.go)
    asks the [host](../transport.go) for one proxy endpoint. It contains an IP
    address, port and optional [ECH configuration](protocols/tls.md#ech).
    The [TCP](../internal/net/socket/tcp_connect_job_io.go) and
-   [QUIC](../internal/net/http3/quic_session_pool_io.go) workers dial only
+   [QUIC](../internal/quiche/quic/core/quic_session_pool_io.go) workers dial only
    that endpoint and return the result to the client's network sequence.
 5. **Set up the tunnel.** The [delegate](../internal/net/tools/naive/naive_proxy_delegate.go)
    supplies request headers and records the negotiated padding. The
@@ -60,7 +60,7 @@ new key. Existing streams can finish on their original connections.
 - The [TLS session cache](../internal/net/ssl/ssl_client_session_cache.go)
   and [HTTP/1.1 fallback records](../internal/net/http/serverproperties/http_server_properties.go)
   share capacity across a client. Both include the partition key in lookups.
-- The [QUIC pool](../internal/net/http3/quic_session_pool.go) shares setup
+- The [QUIC pool](../internal/net/quic/quic_session_pool.go) shares setup
   work within a partition. The client tracks previous QUIC success, PING
   timing and clock changes across its partitions. A session can remain
   alive for existing streams after GOAWAY stops new streams from using it.
@@ -76,8 +76,10 @@ Each client has its own queue. No goroutine is pinned to an OS thread.
 
 The [default queue](../internal/base/task_queue_impl.go) receives immediate
 tasks in posting order. The [sequence manager](../internal/base/sequence_manager_impl.go)
-moves due timers to the delayed work queue as a group. The
-[selector](../internal/base/task_queue_selector.go) compares the two queues
+uses the [wake-up queue](../internal/base/wake_up_queue.go) to move due timers
+to the delayed work queue as a group. Selection uses one [clock sample](../internal/base/lazy_now.go).
+After the callback, the controller checks the next deadline against a fresh
+sample. The [selector](../internal/base/task_queue_selector.go) compares the two queues
 by enqueue order. While an immediate task is waiting, at most three delayed
 tasks can run in a row. The [Go message pump](../internal/base/message_pump_io.go)
 waits for a notification or the next deadline using one reusable timer.
@@ -93,14 +95,15 @@ provides blocking reads, writes and deadlines. It resumes the relay when
 data or buffer space becomes available. A deadline on one tunnel leaves
 the shared transport and other tunnels alone. Inside the relay,
 [TLS](../internal/net/ssl/ssl_client_socket_impl.go),
-[HTTP/2](../internal/net/http2/spdy_proxy_client_socket.go) and
-[HTTP/3](../internal/net/http3/quic_chromium_client_stream.go) use the
+[HTTP/2](../internal/net/http/spdy_proxy_client_socket.go) and
+[HTTP/3](../internal/net/quic/quic_chromium_client_stream.go) use the
 network sequence directly. Synchronous results continue the caller's
 state machine. Only a pending operation retains a completion callback.
 
 Closing the client cancels requests and tears down its pools on the
-network queue. The caller waits outside the queue for outstanding jobs
-and transport cleanup. The runner stops accepting new tasks, cancels
+network queue. The caller waits outside the queue for active host calls
+and transport cleanup. An operation that already timed out can return
+later and release its own result. The runner stops accepting new tasks, cancels
 future timers and drains runnable work. Host callbacks must respect
 cancellation and connections must unblock pending I/O on close.
 

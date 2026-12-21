@@ -16,7 +16,7 @@ type controlFrameManager struct {
 	controlFrames              common.QuicheCircularDeque[quicFrame]
 	lastControlFrameID         uint32
 	leastUnacked, leastUnsent  uint32
-	pendingRetransmissions     quicheLinkedHashMap[uint32, bool]
+	pendingRetransmissions     common.QuicheLinkedHashMap[uint32, bool]
 	delegate                   *Session
 	windowUpdateFrames         map[uint32]uint32
 	numBufferedMaxStreamFrames int
@@ -48,56 +48,40 @@ func (m *controlFrameManager) writeOrBufferQuicFrame(f quicFrame) {
 	m.writeBufferedFrames()
 }
 
-func (m *controlFrameManager) writeOrBufferRSTStream(id uint32, code resetStreamError, bytesWritten uint64) {
+func (m *controlFrameManager) writeOrBufferRSTStream(id uint32, code ResetStreamError, bytesWritten uint64) {
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: fRSTStream, id: id, resetCode: code.internal, value: code.ietfApplicationCode, offset: bytesWritten})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameRSTStream, id: id, resetCode: code.internal, value: code.ietfApplicationCode, offset: bytesWritten})
 }
 
 func (m *controlFrameManager) writeOrBufferWindowUpdate(id uint32, byteOffset uint64) {
-	typ := fMaxStreamData
-	if id == invalidStreamID {
-		typ = fMaxData
-	}
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: typ, id: id, offset: byteOffset})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameWindowUpdate, id: id, offset: byteOffset})
 }
 
 func (m *controlFrameManager) writeOrBufferBlocked(id uint32, byteOffset uint64) {
-	typ := fStreamDataBlocked
-	if id == invalidStreamID {
-		typ = fDataBlocked
-	}
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: typ, id: id, offset: byteOffset})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameBlocked, id: id, offset: byteOffset})
 }
 
 func (m *controlFrameManager) writeOrBufferStreamsBlocked(streamCount uint32, unidirectional bool) {
-	typ := fStreamsBlockedBidirectional
-	if unidirectional {
-		typ = fStreamsBlockedUnidirectional
-	}
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: typ, streamCount: streamCount})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameStreamsBlocked, streamCount: streamCount, unidirectional: unidirectional})
 }
 
 func (m *controlFrameManager) writeOrBufferMaxStreams(streamCount uint32, unidirectional bool) {
-	typ := fMaxStreamsBidirectional
-	if unidirectional {
-		typ = fMaxStreamsUnidirectional
-	}
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: typ, streamCount: streamCount})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameMaxStreams, streamCount: streamCount, unidirectional: unidirectional})
 	m.numBufferedMaxStreamFrames++
 }
 
-func (m *controlFrameManager) writeOrBufferStopSending(code resetStreamError, streamID uint32) {
+func (m *controlFrameManager) writeOrBufferStopSending(code ResetStreamError, streamID uint32) {
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: fStopSending, id: streamID, resetCode: code.internal, value: code.ietfApplicationCode})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameStopSending, id: streamID, resetCode: code.internal, value: code.ietfApplicationCode})
 }
 
 func (m *controlFrameManager) writeOrBufferRetireConnectionID(sequenceNumber uint64) {
 	m.lastControlFrameID++
-	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: fRetireConnectionID, value: sequenceNumber})
+	m.writeOrBufferQuicFrame(quicFrame{controlID: m.lastControlFrameID, typ: frameRetireConnectionID, value: sequenceNumber})
 }
 
 func (m *controlFrameManager) onControlFrameSent(f quicFrame) {
@@ -105,14 +89,14 @@ func (m *controlFrameManager) onControlFrameSent(f quicFrame) {
 	if id == 0 {
 		return
 	}
-	if f.typ == fMaxData || f.typ == fMaxStreamData {
+	if f.typ == frameWindowUpdate {
 		stream := f.id
 		if previous := m.windowUpdateFrames[stream]; previous != 0 && id > previous {
 			m.onControlFrameIDAcked(previous)
 		}
 		m.windowUpdateFrames[stream] = id
 	}
-	if m.pendingRetransmissions.erase(id) {
+	if m.pendingRetransmissions.Erase(id) {
 		return
 	}
 	if id > m.leastUnsent {
@@ -122,23 +106,25 @@ func (m *controlFrameManager) onControlFrameSent(f quicFrame) {
 	m.leastUnsent++
 }
 
-func (m *controlFrameManager) onControlFrameAcked(f frameRecord) bool {
-	if !m.onControlFrameIDAcked(f.controlID) {
+func (m *controlFrameManager) onControlFrameAcked(frame quicFrame) bool {
+	id := frame.controlID
+	if !m.onControlFrameIDAcked(id) {
 		return false
 	}
-	if f.typ == fMaxData || f.typ == fMaxStreamData {
-		stream := f.id
-		if m.windowUpdateFrames[stream] == f.controlID {
+	if frame.typ == frameWindowUpdate {
+		stream := frame.id
+		if m.windowUpdateFrames[stream] == id {
 			delete(m.windowUpdateFrames, stream)
 		}
 	}
-	if (f.typ == fMaxStreamsBidirectional || f.typ == fMaxStreamsUnidirectional) && m.numBufferedMaxStreamFrames > 0 {
+	if frame.typ == frameMaxStreams && m.numBufferedMaxStreamFrames > 0 {
 		m.numBufferedMaxStreamFrames--
 	}
 	return true
 }
 
-func (m *controlFrameManager) onControlFrameLost(id uint32) {
+func (m *controlFrameManager) onControlFrameLost(frame quicFrame) {
+	id := frame.controlID
 	if id == 0 {
 		return
 	}
@@ -146,15 +132,16 @@ func (m *controlFrameManager) onControlFrameLost(id uint32) {
 		m.delegate.onControlFrameManagerError(qInternalError, "Try to mark unsent control frame as lost")
 		return
 	}
-	if !m.isControlFrameOutstanding(id) {
+	if id < m.leastUnacked || m.controlFrames.At(int(id-m.leastUnacked)).controlID == 0 {
 		return
 	}
-	if !m.pendingRetransmissions.contains(id) {
-		m.pendingRetransmissions.insert(id, true)
+	if !m.pendingRetransmissions.Contains(id) {
+		m.pendingRetransmissions.Insert(id, true)
 	}
 }
 
-func (m *controlFrameManager) isControlFrameOutstanding(id uint32) bool {
+func (m *controlFrameManager) isControlFrameOutstanding(frame quicFrame) bool {
+	id := frame.controlID
 	if id == 0 {
 		return false
 	}
@@ -163,7 +150,7 @@ func (m *controlFrameManager) isControlFrameOutstanding(id uint32) bool {
 }
 
 func (m *controlFrameManager) hasPendingRetransmission() bool {
-	return !m.pendingRetransmissions.empty()
+	return !m.pendingRetransmissions.Empty()
 }
 
 func (m *controlFrameManager) willingToWrite() bool {
@@ -175,7 +162,7 @@ func (m *controlFrameManager) numBufferedMaxStreams() int {
 }
 
 func (m *controlFrameManager) nextPendingRetransmission() quicFrame {
-	id := m.pendingRetransmissions.begin().key
+	id := m.pendingRetransmissions.Begin().Key()
 	return *m.controlFrames.At(int(id - m.leastUnacked))
 }
 
@@ -189,7 +176,7 @@ func (m *controlFrameManager) onCanWrite() {
 
 // RetransmitControlFrame does not consume the head of the loss queue or
 // advance leastUnsent. This control frame was already sent.
-func (m *controlFrameManager) retransmitControlFrame(frame frameRecord, typ transmissionType) bool {
+func (m *controlFrameManager) retransmitControlFrame(frame quicFrame, typ transmissionType) bool {
 	id := frame.controlID
 	if id == 0 {
 		return true
@@ -198,10 +185,10 @@ func (m *controlFrameManager) retransmitControlFrame(frame frameRecord, typ tran
 		m.delegate.onControlFrameManagerError(qInternalError, "Try to retransmit unsent control frame")
 		return false
 	}
-	if !m.isControlFrameOutstanding(id) {
+	if id < m.leastUnacked || m.controlFrames.At(int(id-m.leastUnacked)).controlID == 0 {
 		return true
 	}
-	frameCopy := copyQuicFrame(*m.controlFrames.At(int(id - m.leastUnacked)))
+	frameCopy := copyQuicFrame(frame)
 	return m.delegate.writeControlFrame(frameCopy, typ)
 }
 
@@ -235,11 +222,11 @@ func (m *controlFrameManager) onControlFrameIDAcked(id uint32) bool {
 		m.delegate.onControlFrameManagerError(qInternalError, "Try to ack unsent control frame")
 		return false
 	}
-	if !m.isControlFrameOutstanding(id) {
+	if id < m.leastUnacked || m.controlFrames.At(int(id-m.leastUnacked)).controlID == 0 {
 		return false
 	}
 	m.controlFrames.At(int(id - m.leastUnacked)).controlID = 0
-	m.pendingRetransmissions.erase(id)
+	m.pendingRetransmissions.Erase(id)
 	for !m.controlFrames.Empty() && m.controlFrames.Front().controlID == 0 {
 		m.controlFrames.PopFront()
 		m.leastUnacked++

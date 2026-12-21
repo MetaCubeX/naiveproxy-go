@@ -45,6 +45,7 @@ type sentPacketManager struct {
 	stats                                                       *quicConnectionStats
 	networkChangeVisitor                                        *quicConnection
 	rttStats                                                    rttStats
+	sendAlgorithm                                               tcpCubicSenderBytes
 	lossAlgorithm                                               *uberLossAlgorithm
 	pendingTimerTransmissionCount                               uint
 	packetsAcked                                                []ackedPacket
@@ -66,26 +67,27 @@ type sentPacketManager struct {
 
 func newSentPacketManager(stats *quicConnectionStats) *sentPacketManager {
 	m := &sentPacketManager{
-		stats:                         stats,
 		unackedPackets:                newUnackedPacketMap(),
-		largestPacketPeerKnowsIsAcked: noPacketNumber,
+		stats:                         stats,
 		rttStats:                      newRTTStats(),
 		lossAlgorithm:                 newUberLossAlgorithm(),
+		pacingSender:                  newPacingSender(),
+		largestPacketPeerKnowsIsAcked: noPacketNumber,
 		peerMaxAckDelay:               defaultPeerDelayedAckTime,
 		lastAckFrame:                  ackFrame{largestAcked: noPacketNumber},
 		ackedPacketsIter:              -1,
 		largestNewlyAcked:             noPacketNumber,
 	}
-	m.pacingSender = newPacingSender(&m.rttStats, m.stats)
 	for i := initialData; i < spaceCount; i++ {
 		m.largestPacketsPeerKnowsIsAcked[i] = noPacketNumber
 	}
+	m.setSendAlgorithm(newTCPCubicSenderBytes(&m.rttStats, m.stats))
 	return m
 }
 
 // The proxy sends ORIG and no independent congestion, pacing or loss
 // options. RTT and ACK delay are the variable client inputs here.
-func (m *sentPacketManager) setFromConfig(config *quicConfig) {
+func (m *sentPacketManager) setFromConfig(config *QuicConfig) {
 	if config.initialRoundTripTimeUS.hasReceiveValue && config.initialRoundTripTimeUS.receiveValue > 0 {
 		m.setInitialRTT(microseconds(int64(config.initialRoundTripTimeUS.receiveValue)))
 	} else if config.initialRoundTripTimeUS.hasSendValue && config.initialRoundTripTimeUS.sendValue > 0 {
@@ -109,9 +111,8 @@ func (m *sentPacketManager) postProcessNewlyAckedPackets(ackReceiveTime time.Tim
 	m.maybeInvokeCongestionEvent(rttUpdated, priorBytesInFlight, ackReceiveTime)
 	m.unackedPackets.removeObsoletePackets()
 
-	sender := &m.pacingSender.sender
-	m.sustainedBandwidthRecorder.recordEstimate(sender.inRecovery(), sender.inSlowStart(),
-		sender.bandwidthEstimate(), ackReceiveTime, time.Now(), m.rttStats.smoothedRTT)
+	m.sustainedBandwidthRecorder.recordEstimate(m.sendAlgorithm.inRecovery(), m.sendAlgorithm.inSlowStart(),
+		m.sendAlgorithm.bandwidthEstimate(), ackReceiveTime, time.Now(), m.rttStats.smoothedRTT)
 
 	if rttUpdated {
 		if m.consecutivePTOCount > uint(m.stats.maxConsecutiveRTOWithForwardProgress) {
@@ -440,9 +441,9 @@ func (m *sentPacketManager) getMTUReductionDelay(numRTOsForBlackholeDetection in
 
 func (m *sentPacketManager) probeTimeoutDelay(space packetNumberSpace) time.Duration {
 	if m.rttStats.smoothedRTT == 0 {
-		return m.backOffPTO(maxDelta(ptoMultiplierWithoutRTTSamples*m.rttStats.initialRTT, minHandshakeTimeout))
+		return m.backOffPTO(max(ptoMultiplierWithoutRTTSamples*m.rttStats.initialRTT, minHandshakeTimeout))
 	}
-	ptoDelay := m.rttStats.smoothedRTT + maxDelta(ptoRTTVarMultiplier*m.rttStats.meanDeviation, alarmGranularity)
+	ptoDelay := m.rttStats.smoothedRTT + max(ptoRTTVarMultiplier*m.rttStats.meanDeviation, alarmGranularity)
 	if m.shouldAddMaxAckDelay(space) {
 		ptoDelay += m.peerMaxAckDelay
 	}
@@ -457,8 +458,15 @@ func (m *sentPacketManager) backOffPTO(delay time.Duration) time.Duration {
 	return delay << m.consecutivePTOCount
 }
 
+// QUICHE owns the congestion controller here. The pacer borrows the
+// same controller for transmission and congestion events.
+func (m *sentPacketManager) setSendAlgorithm(sendAlgorithm tcpCubicSenderBytes) {
+	m.sendAlgorithm = sendAlgorithm
+	m.pacingSender.sender = &m.sendAlgorithm
+}
+
 func (m *sentPacketManager) estimateMaxPacketsInFlight(maxPacketLength int) uint64 {
-	return m.pacingSender.sender.getCongestionWindow() / uint64(maxPacketLength)
+	return m.sendAlgorithm.getCongestionWindow() / uint64(maxPacketLength)
 }
 
 func (m *sentPacketManager) onAckFrameStart(largestAcked uint64, ackDelayTime time.Duration, ackReceiveTime time.Time) {
@@ -484,11 +492,11 @@ func (m *sentPacketManager) onAckRange(start, end uint64) {
 	}
 	// Bound work by locally tracked packets even when the peer's range
 	// stretches back to the very first packet.
-	start = maxBytes(start, leastUnacked)
+	start = max(start, leastUnacked)
 	for {
 		newlyAckedStart := start
 		if m.ackedPacketsIter >= 0 {
-			newlyAckedStart = maxBytes(start, m.lastAckFrame.packets[m.ackedPacketsIter].hi)
+			newlyAckedStart = max(start, m.lastAckFrame.packets[m.ackedPacketsIter].hi)
 		}
 		for acked := end - 1; acked >= newlyAckedStart; acked-- {
 			m.packetsAcked = append(m.packetsAcked, ackedPacket{packetNumber: acked})
@@ -499,7 +507,7 @@ func (m *sentPacketManager) onAckRange(start, end uint64) {
 		if m.ackedPacketsIter < 0 || start > m.lastAckFrame.packets[m.ackedPacketsIter].lo {
 			return
 		}
-		end = minBytes(end, m.lastAckFrame.packets[m.ackedPacketsIter].lo)
+		end = min(end, m.lastAckFrame.packets[m.ackedPacketsIter].lo)
 		m.ackedPacketsIter--
 		if start >= end {
 			break
@@ -570,7 +578,7 @@ func (m *sentPacketManager) setInitialRTT(rtt time.Duration) {
 		minUntrustedInitialRTT = 10 * time.Millisecond
 		maxInitialRTT          = time.Second
 	)
-	m.rttStats.setInitialRTT(maxDelta(minUntrustedInitialRTT, minDelta(maxInitialRTT, rtt)))
+	m.rttStats.setInitialRTT(max(minUntrustedInitialRTT, min(maxInitialRTT, rtt)))
 }
 
 func (m *sentPacketManager) getLargestAckedPacket(level encryptionLevel) uint64 {
@@ -595,20 +603,20 @@ func (m *sentPacketManager) getLargestPacketPeerKnowsIsAcked(level encryptionLev
 }
 
 func (m *sentPacketManager) bandwidthEstimate() bandwidth {
-	return m.pacingSender.sender.bandwidthEstimate()
+	return m.sendAlgorithm.bandwidthEstimate()
 }
 
 func (m *sentPacketManager) getNConsecutiveRetransmissionTimeoutDelay(numTimeouts int) time.Duration {
 	var totalDelay time.Duration
 	srtt := m.rttStats.smoothedOrInitialRTT()
-	numTLPs := minInt(numTimeouts, defaultMaxTailLossProbes)
+	numTLPs := min(numTimeouts, defaultMaxTailLossProbes)
 	numTimeouts -= numTLPs
 	if numTLPs > 0 {
 		minProbe := minTailLossProbeTimeout
 		if !m.unackedPackets.hasMultipleInFlightPackets() {
 			minProbe = scaleDelta(srtt, 1.5) + minRetransmissionTime/2
 		}
-		tlpDelay := maxDelta(2*srtt, minProbe)
+		tlpDelay := max(2*srtt, minProbe)
 		totalDelay += time.Duration(numTLPs) * tlpDelay
 	}
 	if numTimeouts == 0 {
@@ -617,7 +625,7 @@ func (m *sentPacketManager) getNConsecutiveRetransmissionTimeoutDelay(numTimeout
 
 	retransmissionDelay := defaultRetransmissionTime
 	if m.rttStats.smoothedRTT != 0 {
-		retransmissionDelay = maxDelta(srtt+4*m.rttStats.meanDeviation, minRetransmissionTime)
+		retransmissionDelay = max(srtt+4*m.rttStats.meanDeviation, minRetransmissionTime)
 	}
 	totalDelay += ((1 << numTimeouts) - 1) * retransmissionDelay
 	return totalDelay

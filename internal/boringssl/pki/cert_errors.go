@@ -116,6 +116,7 @@ func (e *CertPathErrors) GetErrorsForCert(index int) *CertErrors {
 	return &e.certErrors[index]
 }
 
+// LookupErrorsForCert is the const overload of GetErrorsForCert.
 func (e *CertPathErrors) LookupErrorsForCert(index int) *CertErrors {
 	if index >= len(e.certErrors) {
 		return nil

@@ -18,7 +18,7 @@ func NewSingleThreadTaskExecutor() *SingleThreadTaskExecutor {
 	e.sequenceManager.nextSequenceNumber = 2 // EnqueueOrder::kFirst
 	e.sequenceManager.setDefaultTaskQueue(&e.defaultTaskQueue)
 	e.sequenceManager.bindToMessagePump(newMessagePump())
-	e.runner.taskQueue = &e.defaultTaskQueue
+	e.runner.taskPoster.outer = &e.defaultTaskQueue
 	e.runner.done = make(chan struct{})
 	return e
 }

@@ -4,86 +4,61 @@
 
 package core
 
-import (
-	"fmt"
-	"net"
-)
+import "fmt"
 
 // WriteOrBufferData copies the whole fragment and its optional FIN as
 // one operation. As in QuicStream, this path does not enforce the buffered
 // data threshold. The HTTP layer uses it for control streams and headers.
 // HTTP/3 writes bodies through WriteOrBufferBody.
-func (st *Stream) WriteOrBufferData(data []byte, fin bool) error {
-	if err := st.writeError(); err != nil {
-		if st.proxyWriteStopped() {
-			return nil
-		}
-		return err
-	}
-	return st.writeOrBufferDataAtLevel(data, fin)
+func (st *Stream) WriteOrBufferData(data []byte, fin bool) {
+	st.writeOrBufferDataAtLevel(data, fin, st.session.getEncryptionLevelToSendApplicationData())
 }
 
-// All outbound calls use GetEncryptionLevelToSendApplicationData. The
-// packet loop resolves that level in applicationPacket when it invokes
-// WriteBufferedData, including writes resumed after 0-RTT rejection.
-func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool) error {
-	s := st.session
+func (st *Stream) writeOrBufferDataAtLevel(data []byte, fin bool, level encryptionLevel) {
 	if len(data) == 0 && !fin {
-		return nil
+		return
 	}
-	if st.finBuffered {
-		return net.ErrClosed
+	if st.finBuffered || st.rstSent {
+		return
 	}
 	if st.writeSideClosed {
 		if st.typ == readUnidirectional {
-			err := newConnectionCloseFrame(qTryToWriteDataOnReadUnidirectionalStream, 0, "Try to send data on read unidirectional stream", 0)
-			s.fail(err, false)
-			return err
+			st.onUnrecoverableError(qTryToWriteDataOnReadUnidirectionalStream, "Try to send data on read unidirectional stream")
 		}
-		return net.ErrClosed
+		return
 	}
-	if s.err != nil {
-		return s.err
-	}
-
 	st.finBuffered = fin
 	hadBufferedData := st.HasBufferedData()
 	if len(data) > 0 {
 		offset := st.sendBuffer.streamOffset
 		if maxStreamLength-offset < uint64(len(data)) {
-			err := newConnectionCloseFrame(qStreamLengthOverflow, 0, fmt.Sprintf("Write too many data via stream %d", st.id), fStream)
-			s.fail(err, false)
-			return err
+			st.onUnrecoverableError(qStreamLengthOverflow, fmt.Sprintf("Write too many data via stream %d", st.id))
+			return
 		}
 		st.sendBuffer.saveStreamData(data)
 	}
-
-	if (!hadBufferedData || st.directWrite) && (st.HasBufferedData() || st.finBuffered) {
-		s.flusher.push(st, hadBufferedData)
+	if !hadBufferedData && (st.HasBufferedData() || st.finBuffered) {
+		st.writeBufferedData(level)
 	}
-	return nil
 }
 
-// OnCanWrite is called for retransmission or after PopFront. The
-// return value only tells the packet loop when to yield to the socket.
-func (st *Stream) onCanWrite() bool {
+func (st *Stream) OnCanWrite() {
 	if st.hasPendingRetransmission() {
-		return st.writePendingRetransmission()
+		st.writePendingRetransmission()
+		return
 	}
-	if st.writeSideClosed {
-		return true
+	if st.writeSideClosed || st.rstSent {
+		return
 	}
 	if st.HasBufferedData() || st.finBuffered && !st.finSent {
-		return st.writeBufferedData(&st.session.flusher.active)
+		st.writeBufferedData(st.session.getEncryptionLevelToSendApplicationData())
 	}
-	return true
 }
 
 func (st *Stream) maybeSendBlocked() {
 	st.flowController.maybeSendBlocked()
 	st.session.flowController.maybeSendBlocked()
 	if !st.writeSideClosed && st.session.flowController.isBlocked() && !st.flowController.isBlocked() {
-		st.directWrite = false
 		st.session.markConnectionLevelWriteBlocked(st.id)
 	}
 	if st.session.controlFrameManager.willingToWrite() {
@@ -91,29 +66,18 @@ func (st *Stream) maybeSendBlocked() {
 	}
 }
 
-func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool) (consumed uint64, finConsumed bool, err error) {
-	if err := st.writeError(); err != nil {
-		if st.proxyWriteStopped() {
-			return 0, false, nil
-		}
-		return 0, false, err
-	}
+func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool) (consumed uint64, finConsumed bool) {
 	if len(span) == 0 && !fin {
-		return 0, false, nil
+		return 0, false
 	}
-	if st.finBuffered {
-		return 0, false, net.ErrClosed
+	if st.finBuffered || st.rstSent {
+		return 0, false
 	}
 	if st.writeSideClosed {
 		if st.typ == readUnidirectional {
-			err := newConnectionCloseFrame(qTryToWriteDataOnReadUnidirectionalStream, 0, "Try to send data on read unidirectional stream", 0)
-			st.session.fail(err, false)
-			return 0, false, err
+			st.onUnrecoverableError(qTryToWriteDataOnReadUnidirectionalStream, "Try to send data on read unidirectional stream")
 		}
-		return 0, false, net.ErrClosed
-	}
-	if st.session.err != nil {
-		return 0, false, st.session.err
+		return 0, false
 	}
 	hadBufferedData := st.HasBufferedData()
 	if st.canWriteNewData() || len(span) == 0 || bufferUnconditionally {
@@ -122,17 +86,16 @@ func (st *Stream) writeMemSlices(span [][]byte, fin, bufferUnconditionally bool)
 			offset := st.sendBuffer.streamOffset
 			consumed = st.sendBuffer.saveMemSliceSpan(span)
 			if offset > st.sendBuffer.streamOffset || maxStreamLength < st.sendBuffer.streamOffset {
-				err = newConnectionCloseFrame(qStreamLengthOverflow, 0, fmt.Sprintf("Write too many data via stream %d", st.id), 0)
-				st.session.fail(err, false)
-				return consumed, finConsumed, err
+				st.onUnrecoverableError(qStreamLengthOverflow, fmt.Sprintf("Write too many data via stream %d", st.id))
+				return consumed, finConsumed
 			}
 		}
 	}
 	st.finBuffered = finConsumed
-	if (!hadBufferedData || st.directWrite && (consumed != 0 || finConsumed)) && (st.HasBufferedData() || st.finBuffered) {
-		st.session.flusher.push(st, hadBufferedData)
+	if !hadBufferedData && (st.HasBufferedData() || st.finBuffered) {
+		st.writeBufferedData(st.session.getEncryptionLevelToSendApplicationData())
 	}
-	return consumed, finConsumed, nil
+	return consumed, finConsumed
 }
 
 func (st *Stream) addBytesSent(n uint64) {
@@ -142,24 +105,20 @@ func (st *Stream) addBytesSent(n uint64) {
 
 // RetransmitStreamData subtracts already acknowledged bytes and handles
 // an outstanding FIN even when the entire payload has been acknowledged.
-func (st *Stream) retransmitStreamData(flusher *scopedPacketFlusher, frame frameRecord, typ transmissionType) bool {
+func (st *Stream) retransmitStreamData(offset, dataLength uint64, fin bool, typ transmissionType) bool {
 	var retransmission intervalSet
-	retransmission.add(frame.offset, frame.offset+frame.length)
+	retransmission.add(offset, offset+dataLength)
 	retransmission.differenceSet(st.sendBuffer.bytesAcked)
-	retransmitFin := frame.fin && st.finOutstanding
+	retransmitFin := fin && st.finOutstanding
 	if len(retransmission) == 0 && !retransmitFin {
 		return true
 	}
-	if flusher.applicationPacket() == nil {
-		return false
-	}
-	var fast bool
 	for _, interval := range retransmission {
 		retransmissionOffset := interval.lo
 		retransmissionLength := interval.length()
 		canBundleFin := retransmitFin && retransmissionOffset+retransmissionLength == st.sendBuffer.streamBytesWritten
-		bytesConsumed, finConsumed := st.session.writevData(st.id, retransmissionLength, retransmissionOffset, canBundleFin, typ, &fast)
-		st.onStreamFrameRetransmitted(retransmissionOffset, bytesConsumed, finConsumed)
+		bytesConsumed, finConsumed := st.session.writevData(st.id, retransmissionLength, retransmissionOffset, canBundleFin, typ, st.session.getEncryptionLevelToSendApplicationData())
+		st.frameHandler().onStreamFrameRetransmitted(retransmissionOffset, bytesConsumed, finConsumed)
 		if canBundleFin {
 			retransmitFin = !finConsumed
 		}
@@ -168,7 +127,7 @@ func (st *Stream) retransmitStreamData(flusher *scopedPacketFlusher, frame frame
 		}
 	}
 	if retransmitFin {
-		_, finConsumed := st.session.writevData(st.id, 0, st.sendBuffer.streamBytesWritten, true, typ, &fast)
+		_, finConsumed := st.session.writevData(st.id, 0, st.sendBuffer.streamBytesWritten, true, typ, st.session.getEncryptionLevelToSendApplicationData())
 		if !finConsumed {
 			return false
 		}
@@ -180,32 +139,29 @@ func (st *Stream) writeStreamData(offset, dataLength uint64, writer *dataWriter)
 	return st.sendBuffer.writeStreamData(offset, dataLength, writer)
 }
 
-func (st *Stream) writeBufferedData(w *streamWrite) bool {
+func (st *Stream) writeBufferedData(level encryptionLevel) {
 	s := st.session
 	if s.shouldYield(st) {
-		st.directWrite = false
 		s.markConnectionLevelWriteBlocked(st.id)
-		return true
+		return
 	}
-	// A queued WriteOrBufferData observes its own end, before any later writes.
-	writeLength := w.end - st.sendBuffer.streamBytesWritten
-	finWithZeroData := w.fin && writeLength == 0
-	fin := w.fin
+	writeLength := st.BufferedDataBytes()
+	finWithZeroData := st.finBuffered && writeLength == 0
+	fin := st.finBuffered
 	sendWindow := st.calculateSendWindowSize()
 	if sendWindow == 0 && !finWithZeroData {
-		st.directWrite = false
 		st.maybeSendBlocked()
-		return true
+		return
 	}
 	if writeLength > sendWindow {
 		fin = false
 		writeLength = sendWindow
 	}
-	consumed, finConsumed := s.writevData(st.id, writeLength, st.sendBuffer.streamBytesWritten, fin, notRetransmission, &w.fast)
+	consumed, finConsumed := s.writevData(st.id, writeLength, st.sendBuffer.streamBytesWritten, fin, notRetransmission, level)
 	st.sendBuffer.onStreamDataConsumed(consumed)
 	st.addBytesSent(consumed)
 	if st.writeSideClosed {
-		return true
+		return
 	}
 	if consumed == writeLength {
 		if !finWithZeroData {
@@ -215,38 +171,28 @@ func (st *Stream) writeBufferedData(w *streamWrite) bool {
 			st.finSent = true
 			st.finOutstanding = true
 			if st.finReceived {
-				s.streamDraining(st)
+				s.streamDraining(st.id)
+				st.wasDraining = true
 			}
 			st.closeWriteSide()
-		} else if fin && !finConsumed {
-			st.directWrite = false
+		} else if fin && !finConsumed && !st.writeSideClosed {
 			s.markConnectionLevelWriteBlocked(st.id)
 		}
 	} else {
-		// QUICHE ConsumeData keeps building packets until it is blocked.
-		// Resume that call after the current datagram. A pacing or writer
-		// block instead moves it to the blocked list in pauseStreamWrites.
-		s.flusher.continuing = true
+		s.markConnectionLevelWriteBlocked(st.id)
 	}
-	if consumed < writeLength {
-		return false
-	}
-	if st.sendBuffer.streamBytesWritten < w.end {
-		st.directWrite = false
-	}
-	return true
 }
 
-func (st *Stream) bufferedDataBytes() uint64 {
+func (st *Stream) BufferedDataBytes() uint64 {
 	return st.sendBuffer.streamOffset - st.sendBuffer.streamBytesWritten
 }
 
 func (st *Stream) canWriteNewData() bool {
-	return st.bufferedDataBytes() < bufferedDataThreshold
+	return st.BufferedDataBytes() < bufferedDataThreshold
 }
 
 func (st *Stream) canWriteNewDataAfterData(length uint64) bool {
-	return st.bufferedDataBytes()+length < bufferedDataThreshold
+	return st.BufferedDataBytes()+length < bufferedDataThreshold
 }
 
 func (st *Stream) HasBufferedData() bool {
@@ -257,34 +203,28 @@ func (st *Stream) hasPendingRetransmission() bool {
 	return st.sendBuffer.hasPendingRetransmission() || st.finLost
 }
 
-func (st *Stream) writePendingRetransmission() bool {
+func (st *Stream) writePendingRetransmission() {
 	s := st.session
 	for st.hasPendingRetransmission() {
 		if !st.sendBuffer.hasPendingRetransmission() {
-			_, finConsumed := s.writevData(st.id, 0, st.sendBuffer.streamBytesWritten, true, lossRetransmission, &s.flusher.lossFast)
+			_, finConsumed := s.writevData(st.id, 0, st.sendBuffer.streamBytesWritten, true, lossRetransmission, s.getEncryptionLevelToSendApplicationData())
 			st.finLost = !finConsumed
 			if st.finLost {
-				return false
+				return
 			}
 		} else {
 			pending := st.sendBuffer.nextPendingRetransmission()
 			canBundleFin := st.finLost && pending.offset+pending.length == st.sendBuffer.streamBytesWritten
-			consumed, finConsumed := s.writevData(st.id, pending.length, pending.offset, canBundleFin, lossRetransmission, &s.flusher.lossFast)
-			st.onStreamFrameRetransmitted(pending.offset, consumed, finConsumed)
-			if consumed < pending.length || (canBundleFin && !finConsumed) {
-				s.flusher.continuing = consumed != 0
-				return false
+			consumed, finConsumed := s.writevData(st.id, pending.length, pending.offset, canBundleFin, lossRetransmission, s.getEncryptionLevelToSendApplicationData())
+			st.frameHandler().onStreamFrameRetransmitted(pending.offset, consumed, finConsumed)
+			if consumed < pending.length || canBundleFin && !finConsumed {
+				return
 			}
 		}
-		if s.flusher.lossFast {
-			s.flusher.lossFast = false
-			return false
-		}
 	}
-	return true
 }
 
 func (st *Stream) calculateSendWindowSize() uint64 {
 	sendWindow := st.flowController.sendWindowSize()
-	return minBytes(sendWindow, st.session.flowController.sendWindowSize())
+	return min(sendWindow, st.session.flowController.sendWindowSize())
 }

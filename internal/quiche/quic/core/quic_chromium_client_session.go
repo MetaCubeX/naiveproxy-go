@@ -12,21 +12,21 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
 const additionalOverheadForIPv6 = 20
 
 // Construct the base session before attaching the Chromium client fields.
-// The HTTP/3 half of this constructor lives in net/http3.
-func (s *Session) constructClientSession(pool *QuicSessionPool, key quic.SessionKey, socket net.Conn, config *quicConfig, requireConfirmation bool, cryptoConfig *qcrypto.ClientConfig) error {
+// The HTTP/3 half of this constructor lives in net/quic.
+func (s *Session) ConstructClientSession(pool *QuicSessionPool, key SessionKey, socket net.Conn, config *QuicConfig, requireConfirmation bool, certVerifyFlags uint32, cryptoConfig *CryptoClientConfig, sslConfig qcrypto.SSLConfig) error {
 	s.constructSession(config, expectedUnidirectionalStaticStreams)
 	s.sessionKey = key
 	s.requireConfirmation = requireConfirmation
 	s.pool = pool
 	s.reader = newChromiumPacketReader(socket)
-	if err := s.cryptoStream.construct(s, cryptoConfig); err != nil {
+	verifyContext := &qcrypto.ProofVerifyContext{CertVerifyFlags: certVerifyFlags, Runner: s.alarmFactory.taskRunner}
+	if err := s.cryptoStream.construct(key.ServerID, s, verifyContext, cryptoConfig, sslConfig); err != nil {
 		return err
 	}
 	s.adjustPacketLengthForLocalAddress(s.local)
@@ -46,7 +46,7 @@ func socketAddress(addr net.Addr) netip.AddrPort {
 // GetLocalAddress reports IPv6, including explicit IPv4-mapped IPv6.
 func (s *Session) adjustPacketLengthForLocalAddress(local net.Addr) {
 	if socketAddress(local).Addr().Is6() {
-		s.setMaxPacketLength(uint64(s.maxPacketLength() - additionalOverheadForIPv6))
+		s.SetMaxPacketLength(uint64(s.maxPacketLength() - additionalOverheadForIPv6))
 	}
 }
 
@@ -68,14 +68,11 @@ func (s *Session) CryptoConnect(ctx context.Context, callback func(error)) error
 		return base.ERR_STRICT_ECH_REQUIRED
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	events := &sessionIO{ctx: runCtx, runner: s.pool.Runner}
-	s.startIO(events)
-	if err := s.cryptoStream.cryptoConnect(runCtx); err != nil {
+	events := s.startIO(s.pool.Runner)
+	if err := s.cryptoStream.cryptoConnect(events.ctx); err != nil {
 		// Keep the detailed QUIC error on the connection. The session
 		// attempt observes the net error from CryptoConnect.
-		s.fail(err, false)
+		s.closeWithError(err, sendConnectionClosePacket)
 		return base.ERR_QUIC_HANDSHAKE_FAILED
 	}
 	if s.cryptoStream.oneRTTKeysAvailable() {
@@ -107,13 +104,12 @@ func (s *Session) onReadError(err error, reader *chromiumPacketReader) bool {
 	// The host does not perform network-change migration via ignore_read_error_.
 	e := newConnectionCloseFrame(qPacketReadError, 0, base.MapSystemError(err).Error(), 0)
 	e.cause = err
-	s.fail(e, true)
+	s.closeWithError(e, silentClose)
 	return false
 }
 
-func (s *Session) onChromiumPacket(packet []byte, now time.Time) bool {
-	err := s.processUDPPacket(packet, now, now)
-	s.fail(err, s.silent)
+func (s *Session) onPacket(reader *chromiumPacketReader, packet []byte, now time.Time) bool {
+	s.processUDPPacket(reader, packet, now, now)
 	if s.err != nil {
 		s.goingAway = true
 		return false
@@ -130,9 +126,9 @@ func (s *Session) onChromiumConnectionClosed() {
 			s.pool.onBlackholeAfterHandshakeConfirmed()
 		}
 	}
-	s.notifyFactoryOfSessionGoingAway()
+	s.NotifyFactoryOfSessionGoingAway()
 	s.onConnectionClosed()
-	s.handlesClosed = true
+	s.CloseAllHandles()
 	s.cancelAllRequests(base.ERR_CONNECTION_CLOSED)
 }
 
@@ -148,39 +144,66 @@ func (s *Session) GoingAway() bool {
 	return s.goingAway || s.err != nil
 }
 
-// HandlesClosed reports CloseAllHandles. A GOAWAY by itself only prevents
-// acquiring new handles. Posted close tasks may run before socket cleanup.
-func (s *Session) HandlesClosed() bool {
-	return s.handlesClosed
+// SessionHandle is owned by a QuicSessionRequest, a connect job or a
+// proxy socket. Closing the connection detaches it before failing requests.
+type SessionHandle interface {
+	OnSessionClosed()
+}
+
+func (s *Session) AddHandle(handle SessionHandle) {
+	if s.GoingAway() {
+		handle.OnSessionClosed()
+		return
+	}
+	if s.handles == nil {
+		s.handles = make(map[SessionHandle]struct{})
+	}
+	s.handles[handle] = struct{}{}
+}
+
+func (s *Session) RemoveHandle(handle SessionHandle) {
+	delete(s.handles, handle)
+}
+
+func (s *Session) CloseAllHandles() {
+	for handle := range s.handles {
+		delete(s.handles, handle)
+		handle.OnSessionClosed()
+	}
 }
 
 // StreamRequest is the request owned by the HTTP/3 session handle.
 // Success runs on the network sequence and may reenter the transport.
 // Failure posts its callback so session teardown can finish first.
 type StreamRequest interface {
+	SetStream(*Stream)
 	OnRequestCompleteSuccess(*Stream)
 	OnRequestCompleteFailure(error)
 }
 
-func (s *Session) TryCreateStream(request StreamRequest) (*Stream, error) {
+func (s *Session) TryCreateStream(request StreamRequest) error {
+	if s.GoAwayReceived() {
+		return base.ERR_CONNECTION_CLOSED
+	}
 	if s.err != nil {
-		return nil, s.err
+		return base.ERR_CONNECTION_CLOSED
 	}
 	if s.goingAway {
-		return nil, net.ErrClosed
+		return base.ERR_CONNECTION_CLOSED
 	}
 
 	canOpenNext := s.canOpenNextOutgoingBidirectionalStream()
 	if canOpenNext {
-		return s.createOutgoingReliableStreamImpl(), nil
+		request.SetStream(s.CreateOutgoingReliableStreamImpl())
+		return nil
 	}
 
 	// CanOpenNextOutgoingBidirectionalStream may close the connection.
 	if s.err != nil {
-		return nil, s.err
+		return base.ERR_CONNECTION_CLOSED
 	}
 	s.streamRequests.PushBack(request)
-	return nil, base.ERR_IO_PENDING
+	return base.ERR_IO_PENDING
 }
 
 // CancelRequest removes an outstanding request for stream credit.
@@ -201,28 +224,30 @@ func (s *Session) cancelAllRequests(err error) {
 	}
 }
 
-func (s *Session) shouldCreateIncomingStream(id uint32) (bool, error) {
+func (s *Session) shouldCreateIncomingStream(id uint32) bool {
 	if s.err != nil {
-		return false, nil
+		return false
 	}
-	// The HTTP/3 session owns goaway_received(). It calls
-	// NotifySessionGoingAway synchronously before returning to the framer.
+	if s.GoAwayReceived() {
+		return false
+	}
 	if s.goingAway {
-		return false, nil
+		return false
 	}
 	// STREAM and RESET_STREAM reject the reserved ID before admission.
 	// IsClientInitiatedStreamId tests the low bit on IETF stream IDs.
 	if isClientInitiatedStreamID(id) || isBidirectionalStreamID(id) {
-		return false, newConnectionCloseFrame(qInvalidStreamID, 0, "Server created non write unidirectional stream", s.framer.currentFrameType)
+		s.closeConnection(qInvalidStreamID, "Server created non write unidirectional stream", sendConnectionClosePacket)
+		return false
 	}
-	return true, nil
+	return true
 }
 
-func (s *Session) createIncomingStream(id uint32) (*Stream, error) {
-	if ok, err := s.shouldCreateIncomingStream(id); !ok {
-		return nil, err
+func (s *Session) createIncomingStream(id uint32) *Stream {
+	if !s.shouldCreateIncomingStream(id) {
+		return nil
 	}
-	return s.createIncomingReliableStreamImpl(id), nil
+	return s.createIncomingReliableStreamImpl(id)
 }
 
 func (s *Session) createIncomingReliableStreamImpl(id uint32) *Stream {
@@ -232,7 +257,9 @@ func (s *Session) createIncomingReliableStreamImpl(id uint32) *Stream {
 	return stream
 }
 
-func (s *Session) createOutgoingReliableStreamImpl() *Stream {
+// CreateOutgoingReliableStreamImpl allocates the next request stream.
+// TryCreateStream and OnCanCreateNewOutgoingStream check credit first.
+func (s *Session) CreateOutgoingReliableStreamImpl() *Stream {
 	id := s.getNextOutgoingBidirectionalStreamID()
 	stream := newSpdyStream(id, s)
 	s.activateStream(stream)
@@ -244,9 +271,9 @@ func (s *Session) createOutgoingReliableStreamImpl() *Stream {
 // MAX_STREAMS update. Static HTTP/3 streams never enter this queue.
 func (s *Session) onCanCreateNewOutgoingStream(unidirectional bool) {
 	for s.canOpenNextOutgoingBidirectionalStream() && s.streamRequests.Len() != 0 &&
-		s.cryptoStream.encryptionEstablished && !s.goingAway && s.err == nil {
+		s.cryptoStream.encryptionEstablished && !s.GoAwayReceived() && !s.goingAway && s.err == nil {
 		request := s.streamRequests.Remove(s.streamRequests.Front()).(StreamRequest)
-		request.OnRequestCompleteSuccess(s.createOutgoingReliableStreamImpl())
+		request.OnRequestCompleteSuccess(s.CreateOutgoingReliableStreamImpl())
 	}
 }
 
@@ -254,12 +281,12 @@ func (s *Session) NumPendingStreamRequests() int {
 	return s.streamRequests.Len()
 }
 
-func (s *Session) onChromiumConfigNegotiated() error {
+func (s *Session) onChromiumConfigNegotiated() {
 	s.connectionMigrationDisabled = s.config().connectionMigrationDisabled.hasReceiveValue
 	if s.config().receivedConnectionOptions != nil {
 		s.receivedConnectionOptions = append([]uint32{}, s.config().receivedConnectionOptions...)
 	}
-	return s.onConfigNegotiated()
+	s.onConfigNegotiated()
 }
 
 func (s *Session) onChromiumTLSHandshakeComplete() {
@@ -268,36 +295,51 @@ func (s *Session) onChromiumTLSHandshakeComplete() {
 	s.onTLSHandshakeComplete()
 }
 
-func (s *Session) onNewEncryptionKeyAvailable(level encryptionLevel, encrypter *packetCrypter) error {
+func (s *Session) onNewEncryptionKeyAvailable(level encryptionLevel, encrypter *quicCrypter) {
 	if level == earlyData {
 		s.attemptedZeroRTT = true
 	}
-	if err := s.onSpdyNewEncryptionKeyAvailable(level, encrypter); err != nil {
-		return err
-	}
-	if !s.requireConfirmation && level == earlyData {
+	s.onSpdyNewEncryptionKeyAvailable(level, encrypter)
+	if s.err == nil && !s.requireConfirmation && level == earlyData {
 		s.runConnectCallback()
 	}
-	return nil
 }
 
 // OnWriteComplete and the posted WriteToNewSocket both resume the
 // connection before dispatching the next read or alarm callback.
 func (s *Session) onWriteUnblocked(now time.Time) {
-	if err := s.writeIfNotBlocked(now); err != nil {
-		s.fail(err, s.silent)
+	if s.err != nil {
 		return
 	}
-	if m := s.migration; m != nil && m.sendPacketAfterMigration {
+	m := s.migration
+	// A reverse challenge can arrive in the packet that promoted this
+	// socket. Send the retained response before any queued traffic or PING.
+	if m != nil && m.sendPacketAfterMigration && len(m.packetReaders) != 0 {
+		path := m.packetReaders[len(m.packetReaders)-1]
+		if data := path.pendingResponse; data != nil && path.writer == s.writer {
+			path.pendingResponse = nil
+			f := s.scopedPacketFlusher(nil, now)
+			s.sendPathResponse(data, path.reader, now)
+			f.close()
+			if s.writer.isWriteBlocked() || s.err != nil {
+				m.sendPacketAfterMigration = false
+				return
+			}
+		}
+	}
+	s.quicConnection.onCanWrite(now)
+	if m != nil && m.sendPacketAfterMigration {
 		m.sendPacketAfterMigration = false
 		if !s.writer.isWriteBlocked() && s.err == nil {
 			level := s.framer.getEncryptionLevelToSendApplicationData()
-			s.fail(s.sendPingAtLevel(level, now), s.silent)
+			s.sendPingAtLevel(level, now)
 		}
 	}
 }
 
-func (s *Session) notifyFactoryOfSessionGoingAway() {
+func (s *Session) NotifyFactoryOfSessionGoingAway() {
 	s.goingAway = true
-	s.onSessionGoingAway()
+	if s.pool != nil {
+		s.pool.OnSessionGoingAway(s)
+	}
 }

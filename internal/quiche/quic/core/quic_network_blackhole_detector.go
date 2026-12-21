@@ -17,10 +17,10 @@ type networkBlackholeDetector struct {
 	permanentlyCancelled     bool
 }
 
-func (d *networkBlackholeDetector) onAlarm() error {
+func (d *networkBlackholeDetector) onAlarm() {
 	nextDeadline := d.getEarliestDeadline()
 	if nextDeadline.IsZero() {
-		return nil
+		return
 	}
 	if d.pathDegradingDeadline.Equal(nextDeadline) {
 		d.pathDegradingDeadline = time.Time{}
@@ -32,12 +32,9 @@ func (d *networkBlackholeDetector) onAlarm() error {
 	}
 	if d.blackholeDeadline.Equal(nextDeadline) {
 		d.blackholeDeadline = time.Time{}
-		if err := d.delegate.onBlackholeDetected(); err != nil {
-			return err
-		}
+		d.delegate.onBlackholeDetected()
 	}
 	d.updateAlarm()
-	return nil
 }
 
 func (d *networkBlackholeDetector) stopDetection(permanent bool) {

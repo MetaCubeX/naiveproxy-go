@@ -23,18 +23,12 @@ func TestSequencerBuffer(t *testing.T) {
 		code := qNoError
 		switch method {
 		case 0:
-			var err *ConnectionError
-			processed, err = b.onStreamData(off, bytes.Repeat([]byte{v}, int(n)))
-			if err != nil {
-				code = err.internal
-			}
+			processed, code, _ = b.onStreamData(off, bytes.Repeat([]byte{v}, int(n)))
 		case 1:
 			dst := make([]byte, n)
-			bytesRead, err := b.readv(dst)
+			bytesRead, result, _ := b.readv(dst)
 			processed = uint64(bytesRead)
-			if err != nil {
-				code = err.internal
-			}
+			code = result
 			checksum = streamChecksum(dst[:processed])
 		case 2:
 			processed = uint64(bit(b.markConsumed(n)))
@@ -160,7 +154,7 @@ func TestStreamSendBuffer(t *testing.T) {
 		event(1, 0, end-start, 0)
 		for j := 0; j < 20; j++ {
 			off := start + uint64(rnd.Intn(int(end-start)))
-			n := minBytes(end-off, uint64(rnd.Intn(6400)+1))
+			n := min(end-off, uint64(rnd.Intn(6400)+1))
 			if j < 4 {
 				event(5, off, n, 0)
 			}
@@ -253,13 +247,13 @@ func TestSequencerScatterGatherWrap(t *testing.T) {
 	const capacity = 8*blockSizeBytes + 7
 	const start = blockSizeBytes - 5
 	b := newStreamSequencerBuffer(capacity)
-	if n, err := b.onStreamData(0, make([]byte, start)); err != nil || n != start || !b.markConsumed(n) {
-		t.Fatal(n, err)
+	if n, code, details := b.onStreamData(0, make([]byte, start)); code != qNoError || n != start || !b.markConsumed(n) {
+		t.Fatal(n, code, details)
 	}
 	input := make([]byte, capacity)
 	rand.New(rand.NewSource(900)).Read(input)
-	if n, err := b.onStreamData(start, input); err != nil || n != capacity {
-		t.Fatal(n, err)
+	if n, code, details := b.onStreamData(start, input); code != qNoError || n != capacity {
+		t.Fatal(n, code, details)
 	}
 	var iov [10][]byte
 	if n := b.getReadableRegions(iov[:2]); n != 2 || len(iov[0]) != 5 || len(iov[1]) != blockSizeBytes {
@@ -277,27 +271,48 @@ func TestSequencerScatterGatherWrap(t *testing.T) {
 		t.Fatal("invalid regions")
 	}
 	output := make([]byte, capacity)
-	n, err := b.readv(output[:3], nil, output[3:10], output[10:capacity-1])
-	if err != nil || n != capacity-1 || b.blocks[0] == nil || b.blocks[8] != nil {
-		t.Fatal("premature block retirement", n, err)
+	n, code, details := b.readv(output[:3], nil, output[3:10], output[10:capacity-1])
+	if code != qNoError || n != capacity-1 || b.blocks[0] == nil || b.blocks[8] != nil {
+		t.Fatal("premature block retirement", n, code, details)
 	}
-	if n, err := b.readv(output[capacity-1:]); err != nil || n != 1 || b.blocks[0] != nil || !bytes.Equal(output, input) {
-		t.Fatal("final block", n, err)
+	if n, code, details := b.readv(output[capacity-1:]); code != qNoError || n != 1 || b.blocks[0] != nil || !bytes.Equal(output, input) {
+		t.Fatal("final block", n, code, details)
 	}
 	if n := b.getReadableRegions(iov[:]); n != 0 || iov[0] != nil {
 		t.Fatal("empty regions")
 	}
 }
 
+type sequencerObserver struct {
+	code          QuicErrorCode
+	details       string
+	id            uint64
+	notifications int
+	consumed      uint64
+	finAt         uint64
+	reset         ResetStreamError
+}
+
+func (o *sequencerObserver) ID() uint64       { return o.id }
+func (o *sequencerObserver) OnDataAvailable() { o.notifications++ }
+func (o *sequencerObserver) onUnrecoverableError(code QuicErrorCode, details string) {
+	o.code, o.details = code, details
+}
+func (o *sequencerObserver) onFinRead()                           { o.finAt = o.consumed }
+func (o *sequencerObserver) addBytesConsumed(n uint64)            { o.consumed += n }
+func (o *sequencerObserver) ResetWithError(code ResetStreamError) { o.reset = code }
+
 func TestStreamSequencerEvents(t *testing.T) {
 	for _, level := range []bool{false, true} {
-		s := newStreamSequencer()
+		stream := &sequencerObserver{id: 4}
+		s := newStreamSequencer(stream)
 		s.levelTriggered = level
 		frame := func(offset uint64, data string, fin, notify bool) {
 			t.Helper()
-			n, available, err := s.onStreamFrame(quicFrame{typ: fStream, id: 4, offset: offset, dataLength: uint16(len(data)), data: []byte(data), fin: fin})
-			if err != nil || n != 0 || available != notify {
-				t.Fatal(level, offset, n, available, err)
+			before := stream.notifications
+			s.onStreamFrame(NewStreamFrame(4, fin, offset, []byte(data)))
+			if stream.code != qNoError || stream.notifications-before != int(bit(notify)) {
+				t.Fatal(level, offset, stream.notifications-before, stream.details)
 			}
 		}
 		frame(5, "f", false, false)
@@ -305,7 +320,8 @@ func TestStreamSequencerEvents(t *testing.T) {
 		frame(0, "a", false, false)
 		frame(1, "bcde", false, level)
 		frame(6, "", false, false)
-		if s.numFramesReceived != 5 || s.numDuplicateFramesReceived != 1 || !s.markConsumed(6) {
+		s.MarkConsumed(6)
+		if s.numFramesReceived != 5 || s.numDuplicateFramesReceived != 1 || stream.consumed != 6 {
 			t.Fatal("incorrect duplicate accounting")
 		}
 		frame(6, "", true, true)
@@ -313,40 +329,73 @@ func TestStreamSequencerEvents(t *testing.T) {
 			t.Fatal("standalone FIN")
 		}
 	}
-	s := newStreamSequencer()
-	if n, err := s.onCryptoFrame(quicFrame{offset: 3, data: []byte("d")}); n || err != nil {
-		t.Fatal(n, err)
+	stream := &sequencerObserver{id: maxQuicStreamID}
+	s := newStreamSequencer(stream)
+	s.onCryptoFrame(quicFrame{offset: 3, data: []byte("d"), dataLength: 1})
+	if stream.notifications != 0 || stream.code != qNoError {
+		t.Fatal(stream.notifications, stream.details)
 	}
-	if available, err := s.onCryptoFrame(quicFrame{data: []byte("abc")}); !available || err != nil {
-		t.Fatal(available, err)
+	s.onCryptoFrame(quicFrame{data: []byte("abc"), dataLength: 3})
+	if stream.notifications != 1 || stream.code != qNoError {
+		t.Fatal(stream.notifications, stream.details)
 	}
-	if available, err := s.onCryptoFrame(quicFrame{offset: 4, data: []byte("e")}); available || err != nil {
-		t.Fatal(available, err)
+	s.onCryptoFrame(quicFrame{offset: 4, data: []byte("e"), dataLength: 1})
+	if stream.notifications != 1 || stream.code != qNoError {
+		t.Fatal(stream.notifications, stream.details)
 	}
-	if view := s.getReadableRegion(); string(view) != "abcde" {
+	if view := s.GetReadableRegion(); string(view) != "abcde" {
 		t.Fatal(string(view))
 	}
 }
 
-func TestStreamSequencerErrors(t *testing.T) {
-	s := newStreamSequencer()
-	s.onReliableReset(9)
-	if _, _, err := s.onStreamFrame(quicFrame{id: 5, offset: 8, fin: true}); err == nil || err.(*ConnectionError).internal != qStreamMultipleOffset {
-		t.Fatal(err)
+func TestSequencerStopReadingCreditsBeforeFin(t *testing.T) {
+	stream := &sequencerObserver{id: 5}
+	s := newStreamSequencer(stream)
+	s.setBlockedUntilFlush()
+	s.onStreamFrame(NewStreamFrame(5, true, 0, []byte("abc")))
+	if stream.notifications != 0 || stream.code != qNoError {
+		t.Fatal("unexpected notification while blocked", stream)
 	}
-	if _, _, err := s.onStreamFrame(quicFrame{id: 5, data: []byte("ab")}); err != nil {
-		t.Fatal(err)
+	s.setUnblocked()
+	if stream.code != qNoError || stream.notifications != 1 {
+		t.Fatal(stream)
+	}
+	s.stopReading()
+	s.stopReading()
+	if stream.consumed != 3 || stream.finAt != 3 || stream.notifications != 1 {
+		t.Fatal(stream)
+	}
+}
+
+func TestStreamSequencerErrors(t *testing.T) {
+	stream := &sequencerObserver{id: 5}
+	s := newStreamSequencer(stream)
+	s.MarkConsumed(1)
+	if stream.reset != resetErrorFromInternal(rErrorProcessingStream) || stream.consumed != 0 {
+		t.Fatal(stream)
+	}
+	s.onReliableReset(9)
+	s.onStreamFrame(NewStreamFrame(5, true, 8, nil))
+	if stream.code != qStreamMultipleOffset {
+		t.Fatal(stream)
+	}
+	stream = &sequencerObserver{id: 5}
+	s = newStreamSequencer(stream)
+	s.onStreamFrame(NewStreamFrame(5, false, 0, []byte("ab")))
+	if stream.code != qNoError {
+		t.Fatal(stream)
 	}
 	s.bufferedFrames.blocks[0] = nil
-	n, err := s.readv(make([]byte, 2))
-	if n != 0 || err == nil || err.internal != qStreamSequencerInvalidState ||
-		err.Reason != "Stream 5: QuicStreamSequencerBuffer error: Readv() dest == nullptr: 0 blocks_[0] == nullptr: 1 Received frames: { [0, 2) } total_bytes_read_ = 0" {
-		t.Fatal(n, err)
+	n := s.readv(make([]byte, 2))
+	if n != 0 || stream.code != qStreamSequencerInvalidState ||
+		stream.details != "Stream 5: QuicStreamSequencerBuffer error: Readv() dest == nullptr: 0 blocks_[0] == nullptr: 1 Received frames: { [0, 2) } total_bytes_read_ = 0" {
+		t.Fatal(n, stream)
 	}
-	f := quicFrame{offset: streamReceiveWindowLimit, data: []byte("x")}
-	if _, err := s.onCryptoFrame(f); err == nil || err.(*ConnectionError).FrameType != fCrypto ||
-		err.(*ConnectionError).Reason != "Stream 4294967295: QUIC_INTERNAL_ERROR: Received data beyond available range." {
-		t.Fatal(err)
+	stream = &sequencerObserver{id: maxQuicStreamID}
+	crypto := newStreamSequencer(stream)
+	crypto.onCryptoFrame(quicFrame{offset: streamReceiveWindowLimit, data: []byte("x"), dataLength: 1})
+	if stream.code != qInternalError || stream.details != "Stream 4294967295: QUIC_INTERNAL_ERROR: Received data beyond available range." {
+		t.Fatal(stream)
 	}
 }
 
@@ -402,7 +451,7 @@ func TestStreamIDs(t *testing.T) {
 		for control.willingToWrite() {
 			f, _ := control.nextFrame()
 			control.onControlFrameSent(f)
-			control.onControlFrameAcked(frameRecord{typ: f.typ, controlID: f.controlID})
+			control.onControlFrameAcked(f)
 		}
 	}
 	rnd := rand.New(rand.NewSource(549))
@@ -424,14 +473,15 @@ func TestStreamIDs(t *testing.T) {
 func TestPendingStreamConsumesOnlyReadableBytes(t *testing.T) {
 	s := activeTestSession(t)
 	st := newPendingStream(3, s)
-	if err := st.onStreamFrame(quicFrame{typ: fStream, id: 3, data: []byte{0x40}, dataLength: 1}); err != nil {
+	st.onStreamFrame(quicFrame{typ: frameStream, id: 3, data: []byte{0x40}, dataLength: 1})
+	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
-	st.markConsumed(2)
+	st.sequencer.MarkConsumed(2)
 	if st.sequencer.numBytesConsumed() != 0 || st.flowController.bytesConsumed != 0 || s.flowController.bytesConsumed != 0 {
 		t.Fatal("credited bytes past a partial stream type")
 	}
-	st.markConsumed(1)
+	st.sequencer.MarkConsumed(1)
 	if st.sequencer.numBytesConsumed() != 1 || st.flowController.bytesConsumed != 1 || s.flowController.bytesConsumed != 1 {
 		t.Fatal("missing flow-control credit")
 	}

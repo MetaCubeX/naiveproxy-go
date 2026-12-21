@@ -18,7 +18,7 @@ const (
 	maxWarningAlerts = 4
 )
 
-func (c *connection) recordVersion() uint16 {
+func (c *Conn) recordVersion() uint16 {
 	if c.version == 0 {
 		return TLS10
 	}
@@ -40,7 +40,7 @@ const (
 	openRecordError
 )
 
-func (c *connection) openRecord(outAlert *byte, in []byte) (outType byte, out []byte, consumed int, ret openRecordResult, err error) {
+func (c *Conn) openRecord(outAlert *byte, in []byte) (outType byte, out []byte, consumed int, ret openRecordResult, err error) {
 	ret = openRecordError
 	if c.readShutdown == shutdownCloseNotify {
 		return 0, nil, 0, openRecordCloseNotify, io.EOF
@@ -158,7 +158,7 @@ func (c *connection) openRecord(outAlert *byte, in []byte) (outType byte, out []
 	return
 }
 
-func (c *connection) doSealRecord(out []byte, typ byte, in []byte) error {
+func (c *Conn) doSealRecord(out []byte, typ byte, in []byte) error {
 	var extra []byte
 	if !c.writeAEAD.isNull() && c.version >= TLS13 {
 		extra = []byte{typ}
@@ -191,11 +191,11 @@ func (c *connection) doSealRecord(out []byte, typ byte, in []byte) error {
 
 // Record splitting is only possible before TLS 1.1. The client's TLS
 // versions always write a single header and explicit nonce.
-func (c *connection) sealScatterPrefixLen() int {
+func (c *Conn) sealScatterPrefixLen() int {
 	return recordHeaderLength + c.writeAEAD.explicitNonceLen()
 }
 
-func (c *connection) sealScatterSuffixLen(inLen int) (int, bool) {
+func (c *Conn) sealScatterSuffixLen(inLen int) (int, bool) {
 	extraInLen := 0
 	if !c.writeAEAD.isNull() && c.version >= TLS13 {
 		extraInLen = 1
@@ -205,7 +205,7 @@ func (c *connection) sealScatterSuffixLen(inLen int) (int, bool) {
 
 // sealRecord receives disjoint storage from the write buffer or pending
 // flight. As in tls_seal_record, the caller bounds the output before sealing.
-func (c *connection) sealRecord(out []byte, typ byte, in []byte) (int, error) {
+func (c *Conn) sealRecord(out []byte, typ byte, in []byte) (int, error) {
 	if len(in) > maxPlainLength {
 		return 0, SSL_R_RECORD_TOO_LARGE
 	}
@@ -227,7 +227,7 @@ func (c *connection) sealRecord(out []byte, typ byte, in []byte) (int, error) {
 	return n, nil
 }
 
-func (c *connection) processAlert(outAlert *byte, in []byte) (openRecordResult, error) {
+func (c *Conn) processAlert(outAlert *byte, in []byte) (openRecordResult, error) {
 	if len(in) != 2 {
 		*outAlert = SSL_AD_DECODE_ERROR
 		return openRecordError, fail(*outAlert, SSL_R_BAD_ALERT)
@@ -258,7 +258,7 @@ func (c *connection) processAlert(outAlert *byte, in []byte) (openRecordResult, 
 }
 
 // SSL_max_seal_overhead. TLS 1.2 and later never split CBC records.
-func (c *connection) maxSealOverhead() int {
+func (c *Conn) maxSealOverhead() int {
 	ret := recordHeaderLength
 	ret += c.writeAEAD.maxOverhead()
 	if !c.writeAEAD.isNull() && c.version >= TLS13 {

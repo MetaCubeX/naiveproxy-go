@@ -21,30 +21,18 @@ type PoolManager struct {
 
 func NewPoolManager(runner *chromium.SingleThreadTaskRunner, limits PoolLimits) *PoolManager {
 	if limits == (PoolLimits{}) {
-		limits = PoolLimits{
-			SocketSoftCapPerPool:    socketSoftCapPerPool,
-			MaxSocketsPerProxyChain: maxSocketsPerProxyChain,
-			MaxSocketsPerGroup:      maxSocketsPerGroup,
-			UsedIdleSocketTimeout:   usedIdleSocketTimeout,
-		}
+		limits = normalPoolLimits
 	}
 	return &PoolManager{runner: runner, PoolLimits: limits}
 }
 
-// Tear down the pool on its owning sequence, then wait for outstanding
-// jobs from the caller of NetworkSession.Close.
 func (m *PoolManager) Close() {
-	var pool *Pool
 	m.runner.Call(func() {
 		m.closed = true
-		pool = m.pool
-		if pool != nil {
-			pool.shutdown()
+		if m.pool != nil {
+			m.pool.shutdown()
 		}
 	})
-	if pool != nil {
-		pool.jobs.Wait()
-	}
 }
 
 func (m *PoolManager) CloseIdleSockets() {

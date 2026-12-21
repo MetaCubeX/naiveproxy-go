@@ -26,10 +26,10 @@ func recordConn(t testing.TB, id uint16) *Conn {
 	t.Helper()
 	suite := GetCipherByValue(id)
 	v := TLS12
-	if suite.mkey == kGeneric {
+	if suite.algorithmMKey == kGeneric {
 		v = TLS13
 	}
-	mac, key, iv, err := (&connection{ssl3State: ssl3State{version: v}}).getKeyBlockLengths(suite)
+	mac, key, iv, err := (&Conn{ssl3State: ssl3State{version: v}}).getKeyBlockLengths(suite)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,14 +40,14 @@ func recordConn(t testing.TB, id uint16) *Conn {
 		}
 		return a
 	}
-	c := &connection{config: &Config{}, ssl3State: ssl3State{version: v, readAEAD: newAEAD(aead.Open), writeAEAD: newAEAD(aead.Seal), established: &Session{version: v, suite: suite}}}
+	c := &Conn{config: &Config{}, ssl3State: ssl3State{version: v, readAEAD: newAEAD(aead.Open), writeAEAD: newAEAD(aead.Seal), established: &Session{version: v, cipher: suite}}}
 	if v == TLS13 {
 		c.readSecret = bytes.Repeat([]byte{9}, digest.Size(suite.handshakeDigest()))
 		c.writeSecret = bytes.Clone(c.readSecret)
 	}
 	c.SetConnectState()
 	c.initialHandshakeComplete = true
-	return &Conn{c}
+	return c
 }
 
 func sealForTest(t *testing.T, c *Conn, typ byte, in []byte) []byte {
@@ -63,8 +63,8 @@ func sealForTest(t *testing.T, c *Conn, typ byte, in []byte) []byte {
 func TestRecordCipherSuites(t *testing.T) {
 	for _, id := range clientCipherIDs(true, false) {
 		suite := GetCipherByValue(id)
-		t.Run(fmt.Sprintf("%04x", suite.id), func(t *testing.T) {
-			c := recordConn(t, suite.id)
+		t.Run(fmt.Sprintf("%04x", suite.ProtocolID()), func(t *testing.T) {
+			c := recordConn(t, suite.ProtocolID())
 			for _, length := range []int{0, 1, 11, 12, 15, 16, 31, 255, 1024, maxPlainLength - 1, maxPlainLength} {
 				in := bytes.Repeat([]byte{0x4d}, length)
 				b := sealForTest(t, c, recordApplicationData, in)
@@ -96,7 +96,7 @@ func TestRecordCipherSuites(t *testing.T) {
 				t.Fatal("oversize record")
 			}
 			for _, off := range []int{0, 1, -1} {
-				c := recordConn(t, suite.id)
+				c := recordConn(t, suite.ProtocolID())
 				b := sealForTest(t, c, recordHandshake, []byte{mtFinished, 0, 0, 0})
 				i := recordHeaderLength + off
 				if off < 0 {
@@ -116,7 +116,7 @@ func TestRecordCipherSuites(t *testing.T) {
 
 func TestRecordLengthsAndVersion(t *testing.T) {
 	c := recordConn(t, 0x1301)
-	plain := &connection{}
+	plain := &Conn{}
 	if plain.recordVersion() != TLS10 {
 		t.Fatal("initial record version")
 	}
@@ -179,7 +179,7 @@ func TestEmptyFragmentsAndCCS(t *testing.T) {
 	for _, ccs := range []bool{false, true} {
 		c := recordConn(t, 0x1301)
 		if ccs {
-			c.hs = &handshake{ssl: c.connection}
+			c.hs = &handshake{ssl: c}
 		}
 		for i := 0; i <= maxEmptyRecords; i++ {
 			var b []byte
@@ -356,7 +356,7 @@ func TestHandshakeBufferLifetime(t *testing.T) {
 func TestHandshakeRequiresTranscript(t *testing.T) {
 	c := testClientConnection(&testOptions{}, nil, nil)
 	h := c.hs
-	h.newSession = &Session{version: TLS12, suite: GetCipherByValue(0xc02f)}
+	h.newSession = &Session{version: TLS12, cipher: GetCipherByValue(0xc02f)}
 	if h.recordHandshakeHashesForChannelID() {
 		t.Error("recorded a missing handshake digest")
 	}
@@ -383,7 +383,7 @@ func TestTLS13TrafficKeyOwnership(t *testing.T) {
 		for _, quic := range []bool{false, true} {
 			c := recordConn(t, id)
 			if quic {
-				c.quic = &quicTestCallbacks{}
+				c.quicMethod = &quicTestCallbacks{}
 			}
 			secret := bytes.Repeat([]byte{0xa1}, digest.Size(c.established.digest()))
 			for _, direction := range []aead.Direction{aead.Seal, aead.Open} {
@@ -540,7 +540,7 @@ func TestRecordAlertOutput(t *testing.T) {
 		{"version", []byte{recordHandshake, 2, 0, 0, 0}, openRecordError, 0, SSL_AD_PROTOCOL_VERSION, 0},
 		{"short alert", []byte{recordAlert, 3, 3, 0, 1, alertFatal}, openRecordError, 0, SSL_AD_DECODE_ERROR, 6},
 	} {
-		var c connection
+		var c Conn
 		alert := byte(0xff)
 		typ, _, n, ret, err := c.openRecord(&alert, tc.record)
 		if typ != tc.typ || n != tc.consumed || ret != tc.ret || alert != tc.alert {
@@ -555,19 +555,19 @@ func TestRecordAlertOutput(t *testing.T) {
 func TestRecordMethodAlerts(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		open  func(*connection, *byte, []byte) (int, openRecordResult, error)
+		open  func(*Conn, *byte, []byte) (int, openRecordResult, error)
 		input []byte
 		alert byte
 	}{
-		{"handshake", (*connection).sslOpenHandshake, []byte{recordApplicationData, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
-		{"CCS type", (*connection).sslOpenChangeCipherSpec, []byte{recordApplicationData, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
-		{"CCS body", (*connection).sslOpenChangeCipherSpec, []byte{recordChangeCipherSpec, 3, 3, 0, 1, 2}, SSL_AD_ILLEGAL_PARAMETER},
-		{"app data", func(c *connection, alert *byte, b []byte) (int, openRecordResult, error) {
+		{"handshake", (*Conn).sslOpenHandshake, []byte{recordApplicationData, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
+		{"CCS type", (*Conn).sslOpenChangeCipherSpec, []byte{recordApplicationData, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
+		{"CCS body", (*Conn).sslOpenChangeCipherSpec, []byte{recordChangeCipherSpec, 3, 3, 0, 1, 2}, SSL_AD_ILLEGAL_PARAMETER},
+		{"app data", func(c *Conn, alert *byte, b []byte) (int, openRecordResult, error) {
 			_, n, ret, err := c.sslOpenAppData(alert, b)
 			return n, ret, err
 		}, []byte{recordChangeCipherSpec, 3, 3, 0, 1, 1}, SSL_AD_UNEXPECTED_MESSAGE},
 	} {
-		var c connection
+		var c Conn
 		alert := SSL_AD_DECODE_ERROR
 		if n, ret, err := tc.open(&c, &alert, tc.input[:1]); n != recordHeaderLength || ret != openRecordPartial || alert != SSL_AD_DECODE_ERROR || err != nil {
 			t.Fatalf("%s: partial record needs %d, status %d, alert %d, err %v", tc.name, n, ret, alert, err)

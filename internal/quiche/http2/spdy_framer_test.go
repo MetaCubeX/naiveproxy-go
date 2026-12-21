@@ -16,7 +16,7 @@ type trace struct {
 	accept bool
 }
 
-func (t *trace) OnError(err FramerError, detail string) {
+func (t *trace) OnError(err SpdyFramerError, detail string) {
 	t.U8(1)
 	t.U32(uint32(err))
 	t.StringField(detail)
@@ -201,7 +201,7 @@ func TestFrameAdapter(t *testing.T) {
 			c.Output.U8(0)
 			c.Output.U32(uint32(n))
 			c.Output.U32(uint32(d.State()))
-			c.Output.U32(uint32(d.FramerError()))
+			c.Output.U32(uint32(d.SpdyFramerError()))
 			c.Output.Bool(d.ProbableHTTPResponse())
 		}
 	}
@@ -363,10 +363,10 @@ func TestAltSvcRoundTrip(t *testing.T) {
 }
 func TestDecoderAdapterStateNumbers(t *testing.T) {
 	for i, state := range []SpdyState{
-		StateError, ReadyForFrame, FrameComplete, ReadingCommonHeader, ControlFramePayload,
-		ReadDataFramePaddingLength, ConsumePadding, IgnoreRemainingPayload, ForwardStreamFrame,
-		ControlFrameBeforeHeaderBlock, ControlFrameHeaderBlock, GoAwayFramePayload, SettingsFrameHeader,
-		SettingsFramePayload, AltSvcFramePayload, ExtensionFramePayload,
+		SPDY_ERROR, SPDY_READY_FOR_FRAME, SPDY_FRAME_COMPLETE, SPDY_READING_COMMON_HEADER, SPDY_CONTROL_FRAME_PAYLOAD,
+		SPDY_READ_DATA_FRAME_PADDING_LENGTH, SPDY_CONSUME_PADDING, SPDY_IGNORE_REMAINING_PAYLOAD, SPDY_FORWARD_STREAM_FRAME,
+		SPDY_CONTROL_FRAME_BEFORE_HEADER_BLOCK, SPDY_CONTROL_FRAME_HEADER_BLOCK, SPDY_GOAWAY_FRAME_PAYLOAD, SPDY_SETTINGS_FRAME_HEADER,
+		SPDY_SETTINGS_FRAME_PAYLOAD, SPDY_ALTSVC_FRAME_PAYLOAD, SPDY_EXTENSION_FRAME_PAYLOAD,
 	} {
 		if int(state) != i {
 			t.Errorf("SpdyState %d = %d", i, state)

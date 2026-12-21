@@ -5,16 +5,15 @@
 package core
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
-	"hash"
 
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hkdf"
 )
 
-func hkdfExpandLabel(prf func() hash.Hash, secret []byte, label string, length int) []byte {
+func hkdfExpandLabel(prf *digest.MD, secret []byte, label string, length int) []byte {
 	const prefix = "tls13 "
 	const maxLabelLength = 10
 	var buf [2 + 1 + len(prefix) + maxLabelLength + 1]byte
@@ -36,40 +35,40 @@ func getLabelForVersion(predicate string) string {
 	return string(w.Data())
 }
 
-func (c *packetCrypter) initializeCrypterSecrets(ppSecret []byte) error {
-	if err := c.setKeyAndIV(ppSecret); err != nil {
+func initializeCrypterSecrets(prf *digest.MD, ppSecret []byte, crypter *quicCrypter) error {
+	if err := setKeyAndIV(prf, ppSecret, crypter); err != nil {
 		return err
 	}
-	headerProtectionKey := c.generateHeaderProtectionKey(ppSecret)
-	return c.setHeaderProtectionKey(headerProtectionKey)
+	headerProtectionKey := generateHeaderProtectionKey(prf, ppSecret, crypter.getKeySize())
+	return crypter.setHeaderProtectionKey(headerProtectionKey)
 }
 
-func (c *packetCrypter) setKeyAndIV(ppSecret []byte) error {
+func setKeyAndIV(prf *digest.MD, ppSecret []byte, crypter *quicCrypter) error {
 	// Enforce the length guaranteed by BoringSSL's traffic secret callback.
-	if len(ppSecret) != c.hash().Size() {
+	if len(ppSecret) != digest.Size(prf) {
 		return errors.New("quic: invalid traffic secret length")
 	}
 	versionLabel := getLabelForVersion("key")
-	key := hkdfExpandLabel(c.hash, ppSecret, versionLabel, c.getKeySize())
+	key := hkdfExpandLabel(prf, ppSecret, versionLabel, crypter.getKeySize())
 	versionLabel = getLabelForVersion("iv")
-	iv := hkdfExpandLabel(c.hash, ppSecret, versionLabel, len(c.iv))
-	if err := c.setKey(key); err != nil {
+	iv := hkdfExpandLabel(prf, ppSecret, versionLabel, len(crypter.iv))
+	if err := crypter.setKey(key); err != nil {
 		return err
 	}
-	if !c.setIV(iv) {
+	if !crypter.setIV(iv) {
 		return errors.New("quic: invalid IV size")
 	}
 	return nil
 }
 
-func (c *packetCrypter) generateHeaderProtectionKey(ppSecret []byte) []byte {
+func generateHeaderProtectionKey(prf *digest.MD, ppSecret []byte, length int) []byte {
 	versionLabel := getLabelForVersion("hp")
-	return hkdfExpandLabel(c.hash, ppSecret, versionLabel, c.getKeySize())
+	return hkdfExpandLabel(prf, ppSecret, versionLabel, length)
 }
 
-func (c *packetCrypter) generateNextKeyPhaseSecret(currentSecret []byte) []byte {
+func generateNextKeyPhaseSecret(prf *digest.MD, currentSecret []byte) []byte {
 	versionLabel := getLabelForVersion("ku")
-	return hkdfExpandLabel(c.hash, currentSecret, versionLabel, len(currentSecret))
+	return hkdfExpandLabel(prf, currentSecret, versionLabel, len(currentSecret))
 }
 
 // InitialSaltForVersion and RetryIntegrityKeysForVersion have one
@@ -88,39 +87,39 @@ var rfcV1RetryIntegrityNonce = [12]byte{
 	0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 }
 
-// PopulateInitialObfuscators derives client encryption and server
-// decryption material independently from the destination connection ID.
-func populateInitialObfuscators(cid connectionID, encrypter, decrypter *packetCrypter) error {
-	prf := sha256.New
+func populateInitialObfuscators(perspective Perspective, cid connectionID, encrypter, decrypter *quicCrypter) error {
+	prf := digest.SHA256()
 	salt := rfcV1InitialSalt[:]
 	handshakeSecret := hkdf.Extract(prf, []byte(cid), salt)
-	const encryptionLabel = "client in"
-	const decryptionLabel = "server in"
+	const clientLabel = "client in"
+	const serverLabel = "server in"
+	var encryptionLabel, decryptionLabel string
+	if perspective == IsClient {
+		encryptionLabel = clientLabel
+		decryptionLabel = serverLabel
+	} else {
+		encryptionLabel = serverLabel
+		decryptionLabel = clientLabel
+	}
 	if encrypter != nil {
-		encryptionSecret := hkdfExpandLabel(prf, handshakeSecret, encryptionLabel, sha256.Size)
-		if err := encrypter.initializeCrypterSecrets(encryptionSecret); err != nil {
+		encryptionSecret := hkdfExpandLabel(prf, handshakeSecret, encryptionLabel, digest.Size(prf))
+		if err := initializeCrypterSecrets(prf, encryptionSecret, encrypter); err != nil {
 			return err
 		}
 	}
 	if decrypter != nil {
-		decryptionSecret := hkdfExpandLabel(prf, handshakeSecret, decryptionLabel, sha256.Size)
-		if err := decrypter.initializeCrypterSecrets(decryptionSecret); err != nil {
+		decryptionSecret := hkdfExpandLabel(prf, handshakeSecret, decryptionLabel, digest.Size(prf))
+		if err := initializeCrypterSecrets(prf, decryptionSecret, decrypter); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func createInitialObfuscators(cid connectionID) (*packetCrypter, *packetCrypter, error) {
-	encrypter, err := createFromCipherSuite(tlsAES128GCMSHA256)
-	if err != nil {
-		return nil, nil, err
-	}
-	decrypter, err := createFromCipherSuite(tlsAES128GCMSHA256)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err = populateInitialObfuscators(cid, encrypter, decrypter); err != nil {
+func createInitialObfuscators(perspective Perspective, cid connectionID) (*quicCrypter, *quicCrypter, error) {
+	encrypter := newAES128GCMCrypter()
+	decrypter := newAES128GCMCrypter()
+	if err := populateInitialObfuscators(perspective, cid, encrypter, decrypter); err != nil {
 		return nil, nil, err
 	}
 	return encrypter, decrypter, nil
@@ -140,10 +139,7 @@ func validateRetryIntegrityTag(original connectionID, retryWithoutTag, tag []byt
 		return false
 	}
 	key, nonce := rfcV1RetryIntegrityKey[:], rfcV1RetryIntegrityNonce[:]
-	crypter, err := createFromCipherSuite(tlsAES128GCMSHA256)
-	if err != nil {
-		return false
-	}
+	crypter := newAES128GCMCrypter()
 	if crypter.setKey(key) != nil {
 		return false
 	}

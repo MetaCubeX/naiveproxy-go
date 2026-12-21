@@ -1,6 +1,6 @@
 // Copyright (c) 2012 The Chromium Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license in licenses/quiche.txt.
-// Go translation of quiche/quic/core/quic_coalesced_packet.cc and quic_packet_creator.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of quiche/quic/core/quic_coalesced_packet.cc in NaiveProxy v154.0.8037.49-5.
 
 package core
 
@@ -13,49 +13,10 @@ type coalescedPacket struct {
 	length, limit     uint16
 	encryptedBuffers  [levelCount][]byte
 	transmissionTypes [levelCount]transmissionType
-	initialPacket     *packetBuilder
-
-	minimum int
-	buffer  []byte
-	// The socket writer receives a complete datagram.
-	// Keep its sealed slice here when the handshake has ended and no coalescing is needed.
-	direct []byte
+	initialPacket     *serializedPacket
 }
 
-// SetSoftMaxPacketLength uses the previous packet header. After an
-// encryption-level change a shorter header may still fit. Without a
-// soft limit, STREAM data uses the full packet size.
-func (c *coalescedPacket) packetLengthLimit(creator *packetCreator, level encryptionLevel) (int, bool) {
-	remaining := int(c.limit) - int(c.length)
-	if remaining >= c.minimum || level == initial || level == handshake {
-		return remaining, true
-	}
-	headerSize := creator.packetHeaderSize(level, creator.packetNumberLength)
-	if creator.framer.getMaxPlaintextSize(remaining) < headerSize+minPlaintextPacketSize(creator.packetNumberLength) {
-		return 0, false
-	}
-	return int(c.limit), true
-}
-
-// SetSoftMaxPacketLength latches the previous upper bound only when
-// another packet can fit. The Go builder is recreated at each level.
-func (c *coalescedPacket) hasSoftMaxPacketLength() bool {
-	return c.minimum != 0 && int(c.limit)-int(c.length) >= c.minimum
-}
-
-func (c *coalescedPacket) getPacketBuffer(size int) []byte {
-	if c.buffer == nil {
-		c.buffer = make([]byte, c.limit)
-	}
-	// A pending Initial can grow at flush time. Capture subsequent
-	// ciphertext separately, just as QuicCoalescedPacket does.
-	if c.containsPacketOfEncryptionLevel(initial) || size > len(c.buffer)-int(c.length) {
-		return make([]byte, size)
-	}
-	return c.buffer[c.length : int(c.length)+size]
-}
-
-func (c *coalescedPacket) maybeCoalescePacket(packet *packetBuilder, currentMaxPacketLength uint16) bool {
+func (c *coalescedPacket) maybeCoalescePacket(packet *serializedPacket, currentMaxPacketLength uint16) bool {
 	encrypted := packet.encryptedBuffer
 	if len(encrypted) == 0 {
 		return true
@@ -85,7 +46,6 @@ func (c *coalescedPacket) maybeCoalescePacket(packet *packetBuilder, currentMaxP
 	c.length += uint16(len(encrypted))
 	c.transmissionTypes[level] = packet.transmissionType
 	// SetSoftMaxPacketLength runs before changing encryption level.
-	c.minimum = packet.headerSize + authTagSize + minPlaintextPacketSize(packet.packetNumberLength)
 	if level == initial {
 		c.initialPacket = copySerializedPacket(packet)
 		return true

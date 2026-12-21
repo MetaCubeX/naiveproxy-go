@@ -13,7 +13,6 @@
 // limitations under the License.
 //
 // Go translation of third_party/abseil-cpp/absl/strings/charconv.cc
-// and the absl/numeric/int128.h operations used by the decimal conversion
 // in NaiveProxy v154.0.8037.49-5.
 
 package common
@@ -62,28 +61,6 @@ func power10Exact(n int) bool { return n >= 0 && n <= 27 }
 type calculatedFloat struct {
 	mantissa uint64
 	exponent int
-}
-
-// The Abseil decimal parser and formatter only multiply 64-bit factors,
-// add a single word, and shift the product by less than one word.
-type uint128 struct {
-	high, low uint64
-}
-
-func multiply64(a, b uint64) uint128 {
-	high, low := bits.Mul64(a, b)
-	return uint128{high, low}
-}
-
-func (v *uint128) add64(word uint64) {
-	var carry uint64
-	v.low, carry = bits.Add64(v.low, word, 0)
-	v.high += carry
-}
-
-func (v *uint128) shiftRight(amount int) {
-	v.low = v.low>>amount | v.high<<(64-amount)
-	v.high >>= amount
 }
 
 func bitWidth(value uint128) int {

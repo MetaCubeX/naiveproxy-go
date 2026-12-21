@@ -11,7 +11,7 @@ import (
 func (list *cipherPreferenceList) ids() []uint16 {
 	var ids []uint16
 	for _, cipher := range list.ciphers {
-		ids = append(ids, cipher.id)
+		ids = append(ids, cipher.ProtocolID())
 	}
 	return ids
 }
@@ -73,7 +73,7 @@ func TestCipherCatalogAndClientOrder(t *testing.T) {
 	}
 	for i := range ciphers {
 		c := &ciphers[i]
-		if i > 0 && c.id <= ciphers[i-1].id || c != GetCipherByValue(c.id) {
+		if i > 0 && c.ProtocolID() <= ciphers[i-1].ProtocolID() || c != GetCipherByValue(c.ProtocolID()) {
 			t.Fatalf("invalid catalog at index %d", i)
 		}
 	}
@@ -88,7 +88,7 @@ func TestCipherCatalogAndClientOrder(t *testing.T) {
 			}
 			for _, id := range ids {
 				c := GetCipherByValue(id)
-				if c.auth == aPSK || c.isDeprecated() || c.auth == aECDSA && c.mac == macSHA1 || ecdhe && c.mkey == kRSA {
+				if c.algorithmAuth == aPSK || c.isDeprecated() || c.algorithmAuth == aECDSA && c.algorithmMAC == macSHA1 || ecdhe && c.algorithmMKey == kRSA {
 					t.Fatalf("disallowed cipher %04x", id)
 				}
 			}

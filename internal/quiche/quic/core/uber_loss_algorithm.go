@@ -31,7 +31,7 @@ func (a *uberLossAlgorithm) detectLosses(unackedPackets *unackedPacketMap, now t
 			continue
 		}
 		stats := a.generalLossAlgorithms[i].detectLosses(unackedPackets, now, rttStats, largestAcked, packetsAcked, packetsLost)
-		overallStats.sentPacketsMaxSequenceReordering = maxBytes(overallStats.sentPacketsMaxSequenceReordering, stats.sentPacketsMaxSequenceReordering)
+		overallStats.sentPacketsMaxSequenceReordering = max(overallStats.sentPacketsMaxSequenceReordering, stats.sentPacketsMaxSequenceReordering)
 		overallStats.sentPacketsNumBorderlineTimeReorderings += stats.sentPacketsNumBorderlineTimeReorderings
 		overallStats.totalLossDetectionResponseTime += stats.totalLossDetectionResponseTime
 	}

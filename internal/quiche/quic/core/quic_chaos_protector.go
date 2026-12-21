@@ -22,7 +22,7 @@ func (c *chaosProtector) ingestFrames(frames []quicFrame) bool {
 	hasCryptoFrame, hasPaddingFrame := false, false
 	var maxCryptoData uint64
 	for _, frame := range frames {
-		if frame.typ == fCrypto {
+		if frame.typ == frameCrypto {
 			if c.level != frame.level {
 				return false
 			}
@@ -31,15 +31,15 @@ func (c *chaosProtector) ingestFrames(frames []quicFrame) bool {
 				c.cryptoBufferOffset = frame.offset
 				maxCryptoData = c.cryptoBufferOffset + c.cryptoDataLength
 			} else {
-				c.cryptoBufferOffset = minBytes(c.cryptoBufferOffset, frame.offset)
-				maxCryptoData = maxBytes(maxCryptoData, frame.offset+uint64(frame.dataLength))
+				c.cryptoBufferOffset = min(c.cryptoBufferOffset, frame.offset)
+				maxCryptoData = max(maxCryptoData, frame.offset+uint64(frame.dataLength))
 				c.cryptoDataLength = maxCryptoData - c.cryptoBufferOffset
 			}
 			hasCryptoFrame = true
 			c.frames = append(c.frames, frame)
 			continue
 		}
-		if frame.typ == fPadding {
+		if frame.typ == framePadding {
 			if hasPaddingFrame {
 				return false
 			}
@@ -75,7 +75,7 @@ func (c *chaosProtector) splitCryptoFrame() {
 			break
 		}
 		frameToSplitIndex := c.random.insecureRandUint64() % uint64(len(c.frames))
-		if c.frames[frameToSplitIndex].typ != fCrypto {
+		if c.frames[frameToSplitIndex].typ != frameCrypto {
 			continue
 		}
 		frameToSplit := &c.frames[frameToSplitIndex]
@@ -87,7 +87,7 @@ func (c *chaosProtector) splitCryptoFrame() {
 		newFrameDataLength := frameToSplit.dataLength - frameToSplitNewDataLength
 		newFrameOffset := frameToSplit.offset + uint64(frameToSplitNewDataLength)
 		frameToSplit.dataLength -= newFrameDataLength
-		c.frames = append(c.frames, quicFrame{typ: fCrypto, level: c.level, offset: newFrameOffset, dataLength: newFrameDataLength})
+		c.frames = append(c.frames, quicFrame{typ: frameCrypto, level: c.level, offset: newFrameOffset, dataLength: newFrameDataLength})
 		frameToSplitNewOverhead := getMinCryptoFrameSize(frameToSplit.offset, int(frameToSplit.dataLength))
 		newFrameOverhead := getMinCryptoFrameSize(newFrameOffset, int(newFrameDataLength))
 		c.remainingPaddingBytes -= int32(newFrameOverhead)
@@ -101,9 +101,9 @@ func (c *chaosProtector) addPingFrames() {
 		return
 	}
 	const minAddedPingFrames, maxAddedPingFrames = 2, 10
-	numPingFrames := minBytes(minAddedPingFrames+c.random.insecureRandUint64()%(maxAddedPingFrames+1-minAddedPingFrames), uint64(c.remainingPaddingBytes))
+	numPingFrames := min(minAddedPingFrames+c.random.insecureRandUint64()%(maxAddedPingFrames+1-minAddedPingFrames), uint64(c.remainingPaddingBytes))
 	for i := uint64(0); i < numPingFrames; i++ {
-		c.frames = append(c.frames, quicFrame{typ: fPing})
+		c.frames = append(c.frames, quicFrame{typ: framePing})
 	}
 	c.remainingPaddingBytes -= int32(numPingFrames)
 }
@@ -111,7 +111,7 @@ func (c *chaosProtector) addPingFrames() {
 func (c *chaosProtector) reorderFrames() {
 	for i := len(c.frames) - 1; i > 0; i-- {
 		j := c.random.insecureRandUint64() % uint64(i+1)
-		if !isIETFAckFrame(c.frames[i].typ) && !isIETFAckFrame(c.frames[j].typ) {
+		if c.frames[i].typ != frameAck && c.frames[j].typ != frameAck {
 			c.frames[i], c.frames[j] = c.frames[j], c.frames[i]
 		}
 	}
@@ -123,17 +123,17 @@ func (c *chaosProtector) spreadPadding() {
 		if paddingBytes <= 0 {
 			continue
 		}
-		if isIETFAckFrame(c.frames[i].typ) {
+		if c.frames[i].typ == frameAck {
 			continue
 		}
 		c.frames = append(c.frames, quicFrame{})
 		copy(c.frames[i+1:], c.frames[i:])
-		c.frames[i] = quicFrame{typ: fPadding, value: uint64(paddingBytes)}
+		c.frames[i] = quicFrame{typ: framePadding, value: uint64(paddingBytes)}
 		i++
 		c.remainingPaddingBytes -= paddingBytes
 	}
 	if c.remainingPaddingBytes > 0 {
-		c.frames = append(c.frames, quicFrame{typ: fPadding, value: uint64(c.remainingPaddingBytes)})
+		c.frames = append(c.frames, quicFrame{typ: framePadding, value: uint64(c.remainingPaddingBytes)})
 	}
 }
 

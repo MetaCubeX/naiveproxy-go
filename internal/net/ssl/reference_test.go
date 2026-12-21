@@ -173,7 +173,9 @@ func (c *Conn) referenceState() (state referenceTLSState) {
 	c.context.Runner.Call(func() {
 		state.hasInfo = c.GetSSLInfo(&state.info)
 		state.version = c.tls.Version()
-		state.cipher = c.tls.CipherSuite()
+		if cipher := c.tls.GetCurrentCipher(); cipher != nil {
+			state.cipher = cipher.ProtocolID()
+		}
 		state.alpn = c.NegotiatedProtocol()
 		state.settings = c.PeerApplicationSettings()
 		state.resumed = c.tls.DidResume()
@@ -355,8 +357,8 @@ func TestTCPKeyUsageReference(t *testing.T) {
 			raw := s.dial(t)
 			_, err := testClientContext(t, tc.cert.roots).Connect(context.Background(), raw, "proxy.example", 443)
 			_ = raw.Close()
-			if !errors.Is(err, bssl.SSL_R_KEY_USAGE_BIT_INCORRECT) || MapHandshakeError(err) != base.ERR_SSL_KEY_USAGE_INCOMPATIBLE {
-				t.Fatalf("key usage error %v mapped to %v", err, MapHandshakeError(err))
+			if !errors.Is(err, bssl.SSL_R_KEY_USAGE_BIT_INCORRECT) || base.MapSystemError(err) != base.ERR_SSL_KEY_USAGE_INCOMPATIBLE {
+				t.Fatalf("key usage error %v mapped to %v", err, base.MapSystemError(err))
 			}
 			var alert *bssl.AlertError
 			if errors.As(err, &alert) != tc.wantAlert || alert != nil && (alert.Remote || alert.Alert != bssl.SSL_AD_ILLEGAL_PARAMETER) {
@@ -503,10 +505,8 @@ func TestTCPReverifyReference(t *testing.T) {
 			s := launchServer(t, keys, tc)
 			client := testClientContext(t, keys.roots)
 			raw := s.dial(t)
-			cfg := client.tlsConfig(raw, "proxy.example", 443, false)
 			received := make(chan struct{}, 4)
-			add := cfg.onSession
-			cfg.onSession = func(s *bssl.Session) { add(s); received <- struct{}{} }
+			cfg := client.observeTestTickets(raw, func(*bssl.Session) { received <- struct{}{} })
 			conn := cfg.Conn
 			if err := conn.connectAndWait(context.Background()); err != nil {
 				t.Fatal(err)
@@ -570,13 +570,14 @@ func TestTCPStatusReference(t *testing.T) {
 			for i := 0; i < tc.count; i++ {
 				raw := s.dial(t)
 				cfg := client.tlsConfig(raw, "proxy.example", 443, false)
-				verify := cfg.VerifyPeer
+				verify := cfg.CustomVerifyCallback
 				var verification []error
-				cfg.VerifyPeer = func(ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
+				cfg.CustomVerifyCallback = func(ctx context.Context, tls *bssl.Conn, outAlert *byte) error {
+					ocsp, scts := tls.Get0OCSPResponse(), tls.Get0SignedCertTimestampList()
 					if !bytes.Equal(ocsp, []byte{0x30, 3, 10, 1, 3}) || !bytes.Equal(scts, []byte{0, 3, 0, 1, 1}) {
 						return fmt.Errorf("connection %d ocsp=%x scts=%x", i, ocsp, scts)
 					}
-					err := verify(ctx, chain, ocsp, scts)
+					err := verify(ctx, tls, outAlert)
 					verification = append(verification, err)
 					return err
 				}

@@ -17,7 +17,7 @@ func TestMGF1PartialDigest(t *testing.T) {
 	}
 	for _, n := range []int{0, 1, 31, 32, 33, 63, 64, 65, 95, 96} {
 		buf := bytes.Repeat([]byte{0xff}, n+1)
-		if !PKCS1MGF1(buf[:n], seed, digest.SHA256) || !bytes.Equal(buf[:n], mask[:n]) || buf[n] != 0xff {
+		if !PKCS1MGF1(buf[:n], seed, digest.SHA256()) || !bytes.Equal(buf[:n], mask[:n]) || buf[n] != 0xff {
 			t.Fatalf("unexpected mask or write past output at length %d", n)
 		}
 	}

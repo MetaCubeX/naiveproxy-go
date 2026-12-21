@@ -27,7 +27,9 @@ func resourceTrace(s string) []string {
 	d := newProxyDelegate(nil, []paddingType{paddingVariant1, paddingNone})
 	rng := sequenceReader(binary.LittleEndian.Uint64([]byte(s)))
 	d.entropy = &rng
-	session := http.NewNetworkSession(normalSocketPoolLimits(), http.NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: testProxyChain(base.SchemeHTTPS), ProxyDelegate: d, ClientSocketFactory: origin})
+	params := http.NewNetworkSessionParams()
+	params.SocketPoolLimits = normalSocketPoolLimits()
+	session := http.NewNetworkSession(params, http.NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: testProxyChain(base.SchemeHTTPS), ProxyDelegate: d, ClientSocketFactory: origin})
 	session.SpdySessionPool = origin
 	origin.runner = session.Runner
 	defer session.Close()
@@ -87,11 +89,11 @@ type failFirstHandshake struct {
 	failPreamble atomic.Bool
 }
 
-func (t *failFirstHandshake) ConnectSSL(ctx context.Context, state *socket.ConnectState, client *ssl.ClientContext, params socket.SSLSocketParams, done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
+func (t *failFirstHandshake) NewSSLConnectJob(ctx context.Context, client *ssl.ClientContext, params socket.SSLSocketParams) *socket.ConnectJob {
 	if _, seen := t.seen.LoadOrStore(params.NetworkAnonymizationKey, struct{}{}); !seen && t.failPreamble.Load() {
-		return nil, base.ERR_FAILED
+		return originJob(ctx, client.Runner, nil, base.ERR_FAILED)
 	}
-	return t.testOrigin.ConnectSSL(ctx, state, client, params, done)
+	return t.testOrigin.NewSSLConnectJob(ctx, client, params)
 }
 
 func rotationTrace(s string) []string {
@@ -132,8 +134,8 @@ func rotationTrace(s string) []string {
 		if flags&1 != 0 {
 			index := int(p.nextID) % p.concurrency
 			var prev *preambleGetter
-			if t := p.tunnels[index]; t != nil {
-				prev = t.urlGetter
+			if index < len(p.tunnels) {
+				prev = p.tunnels[index].urlGetter
 			}
 			transport.failPreamble.Store(flags&2 != 0)
 			tcp, err := p.DialContext(ctx, target)

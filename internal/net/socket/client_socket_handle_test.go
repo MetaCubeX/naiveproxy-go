@@ -3,15 +3,16 @@ package socket
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 func (r *poolRequest) init(p *Pool, port int, connect blockingConnect) error {
-	return r.start(p, preamble(port), spdy.Highest, true, connect)
+	return r.start(p, preamble(port), base.Highest, true, connect)
 }
 
 func TestReinitPendingHandle(t *testing.T) {
@@ -21,7 +22,7 @@ func TestReinitPendingHandle(t *testing.T) {
 	finish := make(chan struct{})
 	s := new(poolSocket)
 	s.idle.Store(true)
-	if rv := r.init(p, 1, func(ctx context.Context, _ *ConnectState) (StreamSocket, error) {
+	if rv := r.init(p, 1, func(ctx context.Context, _ *testutil.ConnectJob) (StreamSocket, error) {
 		select {
 		case <-finish:
 			return s, nil
@@ -117,9 +118,12 @@ func TestImmediateHandleCompletion(t *testing.T) {
 	} {
 		p.runner.Call(func() {
 			var h ClientSocketHandle
-			rv := h.Init(context.Background(), p, preamble(1), spdy.Highest, true,
-				func(context.Context, *ConnectState, ConnectCallback) (StreamSocket, error) {
-					return tc.socket, tc.result
+			rv := h.Init(context.Background(), p, preamble(1), base.Highest, true,
+				func(ctx context.Context) *ConnectJob {
+					return testPoolJob(ctx, func(j *ConnectJob) error {
+						j.SetSocket(tc.socket)
+						return tc.result
+					})
 				}, func(error) { t.Error("callback on synchronous completion") })
 			if rv != tc.result || h.Socket != tc.socket || h.initialized != (tc.socket != nil) {
 				t.Errorf("immediate result %v, socket %v, initialized %t", rv, h.Socket, h.initialized)
@@ -138,7 +142,7 @@ func TestFailedHandleCompletion(t *testing.T) {
 	var r poolRequest
 	s := new(poolSocket)
 	for _, sock := range []StreamSocket{nil, s} {
-		if rv := r.init(p, 1, func(context.Context, *ConnectState) (StreamSocket, error) {
+		if rv := r.init(p, 1, func(context.Context, *testutil.ConnectJob) (StreamSocket, error) {
 			return sock, base.ERR_CONNECTION_CLOSED
 		}); rv != base.ERR_IO_PENDING {
 			t.Fatal(rv)
@@ -167,7 +171,7 @@ func TestCancelHandleDuringCompletion(t *testing.T) {
 			result = base.ERR_CONNECTION_CLOSED
 		}
 		arrived := make(chan struct{})
-		if rv := r.init(p, 1, func(context.Context, *ConnectState) (StreamSocket, error) {
+		if rv := r.init(p, 1, func(context.Context, *testutil.ConnectJob) (StreamSocket, error) {
 			close(arrived)
 			if i%4 == 0 {
 				return nil, result
@@ -181,7 +185,7 @@ func TestCancelHandleDuringCompletion(t *testing.T) {
 			r.wait(t, result)
 		}
 		r.Reset()
-		p.jobs.Wait()
+		r.jobs.Wait()
 		if len(r.done) != 0 || r.pool != nil || (s.closed.Load() == 1) != (i%4 != 0) {
 			t.Fatal("completion and cancellation disagreed about socket ownership")
 		}
@@ -203,7 +207,6 @@ func TestUsedIdleTimeoutIsPerPool(t *testing.T) {
 		before := p.idleSocketCount
 		p.cleanupIdleSocketsInGroup(false, g, expiry)
 		at := p.idleSocketCount
-		p.closeRetiredSockets()
 		if before != 1 || at != 0 || s.closed.Load() != 1 {
 			t.Errorf("idle sockets before and at %s: %d, %d", limit, before, at)
 		}
@@ -212,14 +215,38 @@ func TestUsedIdleTimeoutIsPerPool(t *testing.T) {
 	}
 }
 
-type blockingConnect func(context.Context, *ConnectState) (StreamSocket, error)
+func testPoolJob(ctx context.Context, start func(*ConnectJob) error) *ConnectJob {
+	job := &ConnectJob{Context: ctx}
+	job.ConnectJobImpl = &testutil.ConnectJob{
+		Start:     func() error { return start(job) },
+		LoadState: base.LoadStateResolvingHost,
+	}
+	return job
+}
 
-func (f blockingConnect) async(p *Pool) ConnectFunc {
-	return func(ctx context.Context, state *ConnectState, done ConnectCallback) (StreamSocket, error) {
-		go func() {
-			socket, err := f(ctx, state)
-			p.runner.PostTask(func() { done(socket, err) })
-		}()
-		return nil, base.ERR_IO_PENDING
+type blockingConnect func(context.Context, *testutil.ConnectJob) (StreamSocket, error)
+
+func (f blockingConnect) async(p *Pool, jobs *sync.WaitGroup) ConnectJobFactory {
+	return func(ctx context.Context) *ConnectJob {
+		return testPoolJob(ctx, func(job *ConnectJob) error {
+			jobs.Add(1)
+			p.runner.RunBlocking(func() {
+				defer jobs.Done()
+				socket, err := f(ctx, job.ConnectJobImpl.(*testutil.ConnectJob))
+				if !p.runner.Call(func() {
+					if job.Delegate == nil {
+						if socket != nil {
+							_ = socket.Close()
+						}
+						return
+					}
+					job.SetSocket(socket)
+					job.NotifyDelegateOfCompletion(err)
+				}) && socket != nil {
+					_ = socket.Close()
+				}
+			})
+			return base.ERR_IO_PENDING
+		})
 	}
 }

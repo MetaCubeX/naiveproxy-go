@@ -35,6 +35,8 @@ type ByteReader struct{ data Input }
 
 func NewByteReader(in Input) ByteReader { return ByteReader{in} }
 
+// ReadOctet is ByteReader::ReadByte. Its output parameter and boolean
+// return differ from Go's io.ByteReader contract.
 func (r *ByteReader) ReadOctet(out *byte) bool {
 	if !r.HasMore() {
 		return false

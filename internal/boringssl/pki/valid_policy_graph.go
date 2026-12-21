@@ -12,8 +12,6 @@ import (
 // PolicySet stores the DER value of each OID, excluding its tag and length.
 type PolicySet map[string]struct{}
 
-func AnyPolicySet() PolicySet { return PolicySet{kAnyPolicyOid: {}} }
-
 type policyNode struct {
 	parentPolicies    []string
 	mapped, reachable bool
@@ -71,7 +69,7 @@ func (g *validPolicyGraph) getUserConstrainedPolicySet(initial PolicySet) Policy
 	_, any := initial[kAnyPolicyOid]
 	if g.currentLevel.hasAnyPolicy {
 		if any {
-			return AnyPolicySet()
+			return PolicySet{kAnyPolicyOid: {}}
 		}
 		for oid := range initial {
 			result[oid] = struct{}{}

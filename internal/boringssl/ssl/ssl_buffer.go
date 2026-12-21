@@ -86,7 +86,7 @@ func (b *sslBuffer) discardConsumed() {
 	}
 }
 
-func (c *connection) tlsReadBufferExtendTo(size int) error {
+func (c *Conn) tlsReadBufferExtendTo(size int) error {
 	buf := &c.readBuffer
 	if size > cap(buf.data) {
 		return SSL_R_BUFFER_TOO_SMALL
@@ -114,7 +114,7 @@ func (c *connection) tlsReadBufferExtendTo(size int) error {
 	return nil
 }
 
-func (c *connection) readBufferExtendTo(size int) error {
+func (c *Conn) readBufferExtendTo(size int) error {
 	c.readBuffer.discardConsumed()
 	if err := c.readBuffer.ensureCap(size); err != nil {
 		return err
@@ -132,7 +132,7 @@ func (c *connection) readBufferExtendTo(size int) error {
 // handleOpenRecord returns whether to retry with the next or extended
 // record. A successful open lends its storage to pendingAppData until
 // SSL_read consumes it.
-func (c *connection) handleOpenRecord(ret openRecordResult, consumed int, alert byte, err error) (bool, error) {
+func (c *Conn) handleOpenRecord(ret openRecordResult, consumed int, alert byte, err error) (bool, error) {
 	if ret != openRecordPartial {
 		c.readBuffer.consume(consumed)
 	}
@@ -159,7 +159,7 @@ func (c *connection) handleOpenRecord(ret openRecordResult, consumed int, alert 
 	return false, err
 }
 
-func (c *connection) tlsWriteBufferFlush() error {
+func (c *Conn) tlsWriteBufferFlush() error {
 	buf := &c.writeBuffer
 	for len(buf.data) != 0 {
 		n, err := c.transport.Write(buf.data[:len(buf.data):len(buf.data)])
@@ -175,7 +175,7 @@ func (c *connection) tlsWriteBufferFlush() error {
 	return nil
 }
 
-func (c *connection) writeBufferFlush() error {
+func (c *Conn) writeBufferFlush() error {
 	if c.transport == nil {
 		return SSL_R_BIO_NOT_SET
 	}

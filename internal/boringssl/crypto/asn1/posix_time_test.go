@@ -23,7 +23,7 @@ func TestLimits(t *testing.T) {
 		if GMTime(tc.sec, &out) != &out || out != tc.tm || !TimeGM(&out, &sec) || sec != tc.sec {
 			t.Fatalf("failed %v, got %v %d", tc, out, sec)
 		}
-		if TimeGM32(&out, &n) != (tc.sec <= math.MaxInt32 && tc.sec >= math.MinInt32) {
+		if TimeGM(&out, &n) != (tc.sec <= math.MaxInt32 && tc.sec >= math.MinInt32) {
 			t.Fatal("32 bit time overflow")
 		}
 	}

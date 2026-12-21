@@ -63,9 +63,8 @@ func scanHostname(host string) (hasNonASCII, hasEscaped bool) {
 func doSimpleHost[I string | []uint16, O byte | uint16](host I, output *[]O, hasNonASCII *bool) bool {
 	*hasNonASCII = false
 	success := true
-	narrow, wide := codeUnits(host)
 	for i := 0; i < len(host); i++ {
-		source := codeUnitAt(narrow, wide, i)
+		source := codeUnitAt(host, i)
 		if source == '%' {
 			var decoded byte
 			if !decodeEscaped(host, &i, &decoded) {

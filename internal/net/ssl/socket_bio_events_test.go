@@ -46,13 +46,13 @@ func TestSocketBIOBufferedRead(t *testing.T) {
 		t.Fatal("transport state check missed or consumed buffered input")
 	}
 	var out [12]byte
-	if n, err := c.bio.Read(out[:5]); n != 5 || err != nil || c.bio.reading {
+	if n, err := c.bio.Read(out[:5]); n != 5 || err != nil || c.bio.readResult == int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 	if c.IsConnectedAndIdle() || raw.Buffered() != 0 {
 		t.Fatal("BIO data was not considered after draining the host buffer")
 	}
-	if n, err := c.bio.Read(out[5:]); n != 7 || err != nil || c.bio.reading {
+	if n, err := c.bio.Read(out[5:]); n != 7 || err != nil || c.bio.readResult == int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 	if string(out[:]) != "cached-input" || len(raw.requests) != 1 || raw.requests[0] != len(out) {
@@ -80,12 +80,12 @@ func TestSocketBIOReadIfReadyEOF(t *testing.T) {
 	raw := new(pendingThenEOFSocket)
 	c := newSocket(t, raw)
 	var buf [1]byte
-	if n, err := c.bio.Read(buf[:]); n != 0 || err != bssl.ErrWantRead || !c.bio.reading {
+	if n, err := c.bio.Read(buf[:]); n != 0 || err != bssl.ErrWantRead || c.bio.readResult != int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 	raw.ready(nil)
 	c.syncEvents()
-	if n, err := c.bio.Read(buf[:]); n != 0 || err != io.EOF || c.bio.reading {
+	if n, err := c.bio.Read(buf[:]); n != 0 || err != io.EOF || c.bio.readResult == int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 }
@@ -173,8 +173,8 @@ func TestSocketBIOWriteRing(t *testing.T) {
 			c.syncEvents()
 			current = pendingSocketWrite{}
 		}
-		if a.writeUsed != len(queued) || a.writing != (len(queued) > 0) {
-			t.Fatalf("step %d: used=%d writing=%v, want %d", step, a.writeUsed, a.writing, len(queued))
+		if a.writeUsed != len(queued) || (a.writeErr == base.ERR_IO_PENDING) != (len(queued) > 0) {
+			t.Fatalf("step %d: used=%d writing=%v, want %d", step, a.writeUsed, a.writeErr == base.ERR_IO_PENDING, len(queued))
 		}
 		if len(queued) == 0 {
 			if a.writeBuffer != nil || a.writeOffset != 0 {
@@ -214,7 +214,7 @@ func TestSocketBIOLateWriteFailure(t *testing.T) {
 		if _, err := a.Read(data[:]); err != bssl.ErrWantRead {
 			t.Fatal(err)
 		}
-		if a.readBuffer != nil || !a.reading {
+		if a.readBuffer != nil || a.readResult != int(base.ERR_IO_PENDING) {
 			t.Fatal("ReadIfReady must not retain the read buffer")
 		}
 		if synchronous {
@@ -271,7 +271,7 @@ func TestSocketBIOFailureInNextWrite(t *testing.T) {
 		if called := len(notified) != 0; called != (size == defaultOpenSSLBufferSize) {
 			t.Fatalf("ring usage %d, read notification delivered %t", size, called)
 		}
-		if a.writeErr != io.ErrClosedPipe || a.writeBuffer != nil || !a.reading {
+		if a.writeErr != io.ErrClosedPipe || a.writeBuffer != nil || a.readResult != int(base.ERR_IO_PENDING) {
 			t.Fatalf("ring usage %d, missing synchronous write failure or outstanding read", size)
 		}
 		waitSocketEvent(t, raw.readable)(io.EOF)
@@ -288,7 +288,7 @@ func TestSocketBIOFailureInNextWrite(t *testing.T) {
 
 func TestSocketBIOWriteEOFDuringRead(t *testing.T) {
 	for _, writeErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
-		a := &socketBIOAdapter{reading: true, writeErr: writeErr}
+		a := &socketBIOAdapter{readResult: int(base.ERR_IO_PENDING), writeErr: writeErr}
 		var data [1]byte
 		if n, err := a.Read(data[:]); n != 0 || err != base.ERR_CONNECTION_CLOSED {
 			t.Fatalf("write-side %v reached TLS input as %d, %v", writeErr, n, err)
@@ -298,7 +298,8 @@ func TestSocketBIOWriteEOFDuringRead(t *testing.T) {
 		}
 		buf := new(socketBuffer)
 		buf[0] = 42
-		a.handleSocketReadResult(buf, 1, 1, io.EOF)
+		a.readBuffer = buf
+		a.handleSocketReadResult(1, io.EOF)
 		if n, err := a.Read(data[:]); n != 1 || err != nil || data[0] != 42 {
 			t.Fatalf("lost pending input: %d, %v, %d", n, err, data[0])
 		}
@@ -315,7 +316,8 @@ func TestSocketBIOReadBeforeWriteError(t *testing.T) {
 	a := c.bio
 	buf := new(socketBuffer)
 	copy(buf[:], "input")
-	a.handleSocketReadResult(buf, len(buf), 5, nil)
+	a.readBuffer = buf
+	a.handleSocketReadResult(5, nil)
 	if _, err := a.Write([]byte("out")); err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ import (
 )
 
 type aeadContext struct {
-	suite                         *cipherSuite
+	cipher                        *Cipher
 	aead                          aead.Context
 	fixedNonce                    []byte
 	variableNonceLen              int
@@ -24,19 +24,19 @@ type aeadContext struct {
 	adIsHeader                    bool
 }
 
-func createAEAD(direction aead.Direction, version uint16, suite *cipherSuite, encKey, macKey, fixedIV []byte) (aeadContext, error) {
-	algorithm, expectedMACKeyLen, expectedFixedIVLen := suite.getEVPAEAD(version)
+func createAEAD(direction aead.Direction, version uint16, cipher *Cipher, encKey, macKey, fixedIV []byte) (aeadContext, error) {
+	algorithm, expectedMACKeyLen, expectedFixedIVLen := cipher.getEVPAEAD(version)
 	if algorithm == nil ||
 		expectedFixedIVLen != len(fixedIV) ||
 		expectedMACKeyLen != len(macKey) {
 		return aeadContext{}, ERR_R_INTERNAL_ERROR
 	}
 
-	aeadCtx := aeadContext{suite: suite}
+	aeadCtx := aeadContext{cipher: cipher}
 	aeadCtx.variableNonceLen = algorithm.NonceLength()
 	if len(macKey) == 0 {
 		aeadCtx.fixedNonce = append([]byte(nil), fixedIV...)
-		if version >= TLS13 || suite.enc&chacha20Poly1305 != 0 {
+		if version >= TLS13 || cipher.algorithmEnc&chacha20Poly1305 != 0 {
 			aeadCtx.xorFixedNonce = true
 			aeadCtx.variableNonceLen = 8
 		} else {
@@ -68,11 +68,11 @@ func createAEAD(direction aead.Direction, version uint16, suite *cipherSuite, en
 	return aeadCtx, nil
 }
 
-func createPlaceholderForQUIC(suite *cipherSuite) aeadContext {
-	return aeadContext{suite: suite}
+func createPlaceholderForQUIC(cipher *Cipher) aeadContext {
+	return aeadContext{cipher: cipher}
 }
 
-func (a *aeadContext) isNull() bool { return a.suite == nil }
+func (a *aeadContext) isNull() bool { return a.cipher == nil }
 
 func (a *aeadContext) explicitNonceLen() int {
 	if a.variableNonceIncludedInRecord {
@@ -161,7 +161,7 @@ func (a *aeadContext) open(typ byte, version uint16, seq uint64, header, in []by
 			nonce[i] ^= b
 		}
 	}
-	return aead.OpenInPlace(a.aead, nonce[:nonceLen], in, ad)
+	return aead.OpenInto(a.aead, in, nonce[:nonceLen], in, ad)
 }
 
 // sealScatter writes the prefix, body and tag to consecutive slices of out.

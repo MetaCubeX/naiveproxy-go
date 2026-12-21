@@ -21,8 +21,8 @@ func (s *NetworkSession) configureALPN(endpoint url.SchemeHostPort, networkAnony
 	}
 }
 
-func makeSSLSocketParams(hostAndPort base.HostPortPair, sslConfig ssl.SocketConfig, networkAnonymizationKey base.NetworkAnonymizationKey) socket.SSLSocketParams {
-	return socket.SSLSocketParams{
+func makeSSLSocketParams(hostAndPort base.HostPortPair, sslConfig ssl.SocketConfig, networkAnonymizationKey base.NetworkAnonymizationKey) *socket.SSLSocketParams {
+	return &socket.SSLSocketParams{
 		HostAndPort:             hostAndPort,
 		SSLConfig:               sslConfig,
 		NetworkAnonymizationKey: networkAnonymizationKey,
@@ -35,18 +35,18 @@ func (s *NetworkSession) createProxyParams(hostPortPair base.HostPortPair, proxy
 	proxyServer := s.Chain.GetProxyServer(proxyChainIndex)
 	var proxyServerSSLConfig ssl.SocketConfig
 	if proxyServer.IsSecureHTTPLike() {
+		// Certificate fetches would themselves have to traverse this proxy.
+		proxyServerSSLConfig.DisableCertVerificationNetworkFetches = true
 		pair := proxyServer.HostPortPair()
-		s.configureALPN(url.CheckedHTTPSOrigin(pair.Host, pair.Port), networkAnonymizationKey, &proxyServerSSLConfig)
+		s.configureALPN(url.NewSchemeHostPort("https", pair.Host, pair.Port), networkAnonymizationKey, &proxyServerSSLConfig)
 	}
 
-	// The host supplies the transport to our only proxy. QUIC takes
-	// no nested job and uses fixed privacy and verification flags.
-	var params socket.SSLSocketParams
+	var params *socket.SSLSocketParams
 	if proxyServer.IsQUIC() {
-		return newHTTPProxySocketParams(params, hostPortPair, s.Chain, proxyChainIndex, networkAnonymizationKey)
+		return newHTTPProxySocketParams(nil, &proxyServerSSLConfig, hostPortPair, s.Chain, proxyChainIndex, networkAnonymizationKey)
 	}
 	if proxyServer.IsSecureHTTPLike() {
 		params = makeSSLSocketParams(proxyServer.HostPortPair(), proxyServerSSLConfig, networkAnonymizationKey)
 	}
-	return newHTTPProxySocketParams(params, hostPortPair, s.Chain, proxyChainIndex, networkAnonymizationKey)
+	return newHTTPProxySocketParams(params, nil, hostPortPair, s.Chain, proxyChainIndex, networkAnonymizationKey)
 }

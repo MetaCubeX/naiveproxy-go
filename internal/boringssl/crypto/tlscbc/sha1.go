@@ -23,32 +23,7 @@ func (s *sha1Context) init() {
 }
 
 func (s *sha1Context) transform(block []byte) {
-	a, b, c, d, e := s.h[0], s.h[1], s.h[2], s.h[3], s.h[4]
-	var x [16]uint32
-	for i := 0; i < 80; i++ {
-		if i < 16 {
-			x[i] = binary.BigEndian.Uint32(block[4*i:])
-		} else {
-			x[i&15] = bits.RotateLeft32(x[i&15]^x[(i+2)&15]^x[(i+8)&15]^x[(i+13)&15], 1)
-		}
-		t := x[i&15]
-		switch {
-		case i < 20:
-			t += e + 0x5a827999 + bits.RotateLeft32(a, 5) + (((c ^ d) & b) ^ d)
-		case i < 40:
-			t += e + 0x6ed9eba1 + bits.RotateLeft32(a, 5) + (b ^ c ^ d)
-		case i < 60:
-			t += e + 0x8f1bbcdc + bits.RotateLeft32(a, 5) + ((b & c) | ((b | c) & d))
-		default:
-			t += e + 0xca62c1d6 + bits.RotateLeft32(a, 5) + (b ^ c ^ d)
-		}
-		a, b, c, d, e = t, a, bits.RotateLeft32(b, 30), c, d
-	}
-	s.h[0] += a
-	s.h[1] += b
-	s.h[2] += c
-	s.h[3] += d
-	s.h[4] += e
+	sha1BlockDataOrder(&s.h, block, 1)
 }
 
 func (s *sha1Context) update(in []byte) { s.md32Update(in) }
@@ -64,4 +39,38 @@ func (s *sha1Context) outputState(out *[20]byte) {
 func (s *sha1Context) final(out *[20]byte) {
 	s.md32Final()
 	s.outputState(out)
+}
+
+// sha1BlockDataOrder follows sha1_block_data_order_nohw. The BODY_* macros
+// rotate the five working words at each round.
+func sha1BlockDataOrder(state *[5]uint32, data []byte, num int) {
+	for ; num > 0; num-- {
+		a, b, c, d, e := state[0], state[1], state[2], state[3], state[4]
+		var x [16]uint32
+		for i := 0; i < 80; i++ {
+			if i < 16 {
+				x[i] = binary.BigEndian.Uint32(data[4*i:])
+			} else {
+				x[i&15] = bits.RotateLeft32(x[i&15]^x[(i+2)&15]^x[(i+8)&15]^x[(i+13)&15], 1)
+			}
+			t := x[i&15]
+			switch {
+			case i < 20:
+				t += e + 0x5a827999 + bits.RotateLeft32(a, 5) + (((c ^ d) & b) ^ d)
+			case i < 40:
+				t += e + 0x6ed9eba1 + bits.RotateLeft32(a, 5) + (b ^ c ^ d)
+			case i < 60:
+				t += e + 0x8f1bbcdc + bits.RotateLeft32(a, 5) + ((b & c) | ((b | c) & d))
+			default:
+				t += e + 0xca62c1d6 + bits.RotateLeft32(a, 5) + (b ^ c ^ d)
+			}
+			a, b, c, d, e = t, a, bits.RotateLeft32(b, 30), c, d
+		}
+		state[0] += a
+		state[1] += b
+		state[2] += c
+		state[3] += d
+		state[4] += e
+		data = data[64:]
+	}
 }

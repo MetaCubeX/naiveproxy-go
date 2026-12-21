@@ -17,7 +17,7 @@ import (
 type testOptions struct {
 	Config
 	Now                                                    func() time.Time
-	NewSession                                             func(*Session)
+	NewSessionCallback                                     func(*Conn, *Session)
 	CertCompression                                        []CertCompression
 	SessionTimeout                                         uint32
 	ServerName                                             string
@@ -25,14 +25,14 @@ type testOptions struct {
 	LegacyServerConnect, EnableFalseStart, EnableEarlyData bool
 }
 
-func testClientConnection(config *testOptions, transport net.Conn, quic QUICMethod) *connection {
+func testClientConnection(config *testOptions, transport net.Conn, quic QUICMethod) *Conn {
 	c, err := newTestClientWithOptions(config, quic)
 	if err != nil {
 		panic(err)
 	}
 	c.transport = transport
 	c.SetConnectState()
-	return c.connection
+	return c
 }
 
 func TestSSLErrorDescriptionsAndReasons(t *testing.T) {
@@ -151,38 +151,38 @@ func TestSetGroupIDsAndClientKeyShares(t *testing.T) {
 	var cfg Config
 	groups := []uint16{GroupX25519, GroupP256, GroupP384}
 	shares := []uint16{GroupX25519, GroupP384}
-	if !cfg.SetGroupIDs(groups) || !cfg.SetClientKeyShares(shares) {
+	if cfg.SetGroupIDs(groups) != nil || cfg.SetClientKeyShares(shares) != nil {
 		t.Fatal("valid ordered subsequence rejected")
 	}
 	groups[0], shares[0] = 0, 0
 	if cfg.Groups[0] != GroupX25519 || cfg.KeyShares[0] != GroupX25519 {
 		t.Fatal("borrowed support list")
 	}
-	if cfg.SetGroupIDs([]uint16{GroupX25519, GroupX25519}) ||
-		cfg.SetClientKeyShares([]uint16{GroupP256, GroupX25519}) ||
+	if cfg.SetGroupIDs([]uint16{GroupX25519, GroupX25519}) != SSL_R_DUPLICATE_GROUP ||
+		cfg.SetClientKeyShares([]uint16{GroupP256, GroupX25519}) == nil ||
 		len(cfg.Groups) != 3 || len(cfg.KeyShares) != 2 {
 		t.Fatal("rejected list changed the previous selection")
 	}
-	if !cfg.SetGroupIDs([]uint16{GroupX25519, GroupP384}) || len(cfg.KeyShares) != 2 {
+	if cfg.SetGroupIDs([]uint16{GroupX25519, GroupP384}) != nil || len(cfg.KeyShares) != 2 {
 		t.Fatal("still-valid shares cleared")
 	}
-	if !cfg.SetGroupIDs([]uint16{GroupP384, GroupX25519}) || cfg.KeyShares != nil {
+	if cfg.SetGroupIDs([]uint16{GroupP384, GroupX25519}) != nil || cfg.KeyShares != nil {
 		t.Fatal("invalidated selection survived group reordering")
 	}
-	if !cfg.SetClientKeyShares(nil) || !cfg.SetGroupIDs(nil) || cfg.KeyShares == nil ||
+	if cfg.SetClientKeyShares(nil) != nil || cfg.SetGroupIDs(nil) != nil || cfg.KeyShares == nil ||
 		len(cfg.KeyShares) != 0 || len(cfg.Groups) != len(DefaultSupportedGroupIDs()) {
 		t.Fatal("explicit empty selection or default groups lost")
 	}
 }
 
 func TestSetTLSExtHostName(t *testing.T) {
-	var cfg connection
+	var cfg Conn
 	maxName := strings.Repeat("a", 255)
 	for _, invalid := range []string{"", maxName + "a", "proxy\x00.test"} {
-		if !cfg.SetTLSExtHostName(maxName) || cfg.ServerName() != maxName {
+		if cfg.SetTLSExtHostName(maxName) != nil || cfg.ServerName() != maxName {
 			t.Fatal("maximum-length SNI rejected")
 		}
-		if cfg.SetTLSExtHostName(invalid) || cfg.ServerName() != "" {
+		if cfg.SetTLSExtHostName(invalid) != SSL_R_SSL3_EXT_INVALID_SERVERNAME || cfg.ServerName() != "" {
 			t.Fatalf("invalid SNI did not reset the old name: %q", invalid)
 		}
 	}
@@ -191,18 +191,18 @@ func TestSetTLSExtHostName(t *testing.T) {
 func TestSetRequestedTrustAnchors(t *testing.T) {
 	var cfg Config
 	ids := []byte{1, 7, 2, 3, 4}
-	if !cfg.SetRequestedTrustAnchors(ids) {
+	if cfg.SetRequestedTrustAnchors(ids) != nil {
 		t.Fatal("valid trust anchor IDs rejected")
 	}
 	saved := bytes.Clone(ids)
 	ids[1] = 0
 	for _, invalid := range [][]byte{{0}, {1}, {1, 7, 2, 8}} {
-		if cfg.SetRequestedTrustAnchors(invalid) || !bytes.Equal(cfg.RequestedTrustAnchors, saved) {
+		if cfg.SetRequestedTrustAnchors(invalid) != SSL_R_INVALID_TRUST_ANCHOR_LIST || !bytes.Equal(cfg.RequestedTrustAnchors, saved) {
 			t.Fatalf("bad IDs accepted or original value changed: %x", invalid)
 		}
 	}
 	for _, empty := range [][]byte{nil, {}} {
-		if !cfg.SetRequestedTrustAnchors(empty) || cfg.RequestedTrustAnchors == nil || len(cfg.RequestedTrustAnchors) != 0 {
+		if cfg.SetRequestedTrustAnchors(empty) != nil || cfg.RequestedTrustAnchors == nil || len(cfg.RequestedTrustAnchors) != 0 {
 			t.Fatal("explicit empty trust anchor extension lost")
 		}
 	}
@@ -629,7 +629,7 @@ func TestCancelWhileSettingFatalDeadline(t *testing.T) {
 func TestFlushPreservesRecordAndFlightOrder(t *testing.T) {
 	for _, stop := range []int{0, 1, 2, 4, 5, 7} {
 		transport := &timeoutConn{stop: stop}
-		c := &connection{transport: transport}
+		c := &Conn{transport: transport}
 		if err := c.writeBuffer.ensureCap(2); err != nil {
 			t.Fatal(err)
 		}
@@ -658,7 +658,7 @@ func TestFlushPreservesRecordAndFlightOrder(t *testing.T) {
 func TestTLSWriteWithPartialFlight(t *testing.T) {
 	for _, failSeal := range []bool{false, true} {
 		transport := &timeoutConn{stop: 2}
-		c := &connection{transport: transport}
+		c := &Conn{transport: transport}
 		c.pendingFlight = []byte("abcde")
 		if err := c.flush(); !errors.Is(err, os.ErrDeadlineExceeded) || c.pendingFlightOffset != 2 {
 			t.Fatal("partial flight", err)
@@ -681,14 +681,14 @@ func TestTLSWriteWithPartialFlight(t *testing.T) {
 }
 
 func TestFailedSealRetainsEarlierFlight(t *testing.T) {
-	c := &connection{ssl3State: ssl3State{pendingFlight: []byte("earlier"), writeSeq: ^uint64(0)}}
+	c := &Conn{ssl3State: ssl3State{pendingFlight: []byte("earlier"), writeSeq: ^uint64(0)}}
 	if err := c.addRecordToFlight(recordHandshake, []byte("next")); err == nil || string(c.pendingFlight) != "earlier" {
 		t.Fatalf("pending=%q err=%v", c.pendingFlight, err)
 	}
 }
 
 func TestMissingTLSBIO(t *testing.T) {
-	c := new(connection)
+	c := new(Conn)
 	if err := c.readBufferExtendTo(recordHeaderLength); err != SSL_R_BIO_NOT_SET {
 		t.Fatal("missing read BIO", err)
 	}
@@ -704,7 +704,7 @@ func TestMissingTLSBIO(t *testing.T) {
 }
 
 func TestTLSWriteBeforeBIO(t *testing.T) {
-	c := new(connection)
+	c := new(Conn)
 	c.pendingFlight = []byte("abc")
 	c.pendingFlightOffset = 1
 	c.keyUpdatePending = true
@@ -724,15 +724,20 @@ func TestTLSWriteBeforeBIO(t *testing.T) {
 	if _, err := c.doTLSWrite(recordApplicationData, []byte("x")); err != errBadWriteRetry {
 		t.Fatal("wrong retry length", err)
 	}
-	if _, err := c.doTLSWrite(recordAlert, []byte("xy")); err != errBadWriteRetry {
+	if _, err := c.doTLSWrite(recordAlert, c.pendingWrite); err != errBadWriteRetry {
 		t.Fatal("wrong retry type", err)
 	}
-	if _, err := c.doTLSWrite(recordApplicationData, []byte("xy")); err != SSL_R_BIO_NOT_SET {
+	moved := bytes.Clone(c.pendingWrite)
+	if _, err := c.doTLSWrite(recordApplicationData, moved); err != errBadWriteRetry {
+		t.Fatal("accepted a moved buffer by default", err)
+	}
+	if _, err := c.doTLSWrite(recordApplicationData, c.pendingWrite); err != SSL_R_BIO_NOT_SET {
 		t.Fatal("valid retry without BIO", err)
 	}
 	bio := &timeoutConn{stop: -1}
 	c.transport = bio
-	if n, err := c.doTLSWrite(recordApplicationData, []byte("xy")); n != 2 || err != nil || bio.buf.String() != "record" {
+	c.SetMode(SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER)
+	if n, err := c.doTLSWrite(recordApplicationData, moved); n != 2 || err != nil || bio.buf.String() != "record" {
 		t.Fatalf("retry after attaching BIO: %d, %v, %q", n, err, bio.buf.String())
 	}
 	if n, err := c.doTLSWrite(recordApplicationData, nil); n != 0 || err != nil || bio.buf.String() != "recordbc" || c.keyUpdatePending {
@@ -790,22 +795,23 @@ func TestQUICSetConnectState(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := new(quicTestCallbacks)
-	q, config, err := NewQUICClient(ctx, rec)
+	ctx.SetQUICMethod(rec)
+	q, config, err := NewSSL(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer q.Close()
-	if !config.SetQUICTransportParams([]byte{1}) || config.SetALPNProtos([]byte{2, 'h', '3'}) != 0 {
+	defer q.CloseQUIC()
+	if !config.SetQUICTransportParams([]byte{1}) || config.SetALPNProtos([]byte{2, 'h', '3'}) != nil {
 		t.Fatal("QUIC options")
 	}
-	if err := q.Init(context.Background()); err != nil {
+	if err := q.InitQUIC(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.DoHandshake(); err != SSL_R_CONNECTION_TYPE_NOT_SET || q.readErr != nil || len(rec.flight) != 0 {
+	if err := q.Handshake(); err != SSL_R_CONNECTION_TYPE_NOT_SET || q.readErr != nil || len(rec.flight) != 0 {
 		t.Fatalf("handshake before SSL_set_connect_state: %v", err)
 	}
 	q.SetConnectState()
-	if err := q.DoHandshake(); err != ErrWantRead || len(rec.flight) == 0 {
+	if err := q.Handshake(); err != ErrWantRead || len(rec.flight) == 0 {
 		t.Fatalf("handshake after SSL_set_connect_state: %v", err)
 	}
 }
@@ -890,7 +896,7 @@ func TestRecordAlertRestoresReadError(t *testing.T) {
 }
 
 func TestReadErrorBeforeRecordDispatch(t *testing.T) {
-	c := new(connection)
+	c := new(Conn)
 	saved := decodeError("earlier record")
 	c.setReadError(saved)
 	in := []byte{recordAlert, 3, 3, 0, 2, alertWarning, SSL_AD_CLOSE_NOTIFY}
@@ -908,7 +914,7 @@ func TestReadErrorBeforeRecordDispatch(t *testing.T) {
 
 func TestQUICPostHandshakeChecksStateBeforeSavedReadError(t *testing.T) {
 	q := newTestQUICClient(&testOptions{}, nil, &quicTestCallbacks{})
-	defer q.Close()
+	defer q.CloseQUIC()
 	saved := decodeError("earlier record")
 	q.setReadError(saved)
 	if err := q.ProcessQUICPostHandshake(); err != ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED {
@@ -922,20 +928,18 @@ func TestQUICPostHandshakeChecksStateBeforeSavedReadError(t *testing.T) {
 
 type observeQUICAlert struct {
 	quicTestCallbacks
-	conn         *QUICConn
 	readShutdown shutdownState
 }
 
-func (cb *observeQUICAlert) SendAlert(level EncryptionLevel, code byte) error {
-	cb.readShutdown = cb.conn.readShutdown
-	return cb.quicTestCallbacks.SendAlert(level, code)
+func (cb *observeQUICAlert) SendAlert(conn *Conn, level EncryptionLevel, code byte) bool {
+	cb.readShutdown = conn.readShutdown
+	return cb.quicTestCallbacks.SendAlert(conn, level, code)
 }
 
 func TestQUICPostHandshakeReadErrorRestored(t *testing.T) {
 	callbacks := &observeQUICAlert{}
 	q := newTestQUICClient(&testOptions{}, nil, callbacks)
-	callbacks.conn = q
-	if err := q.Init(context.Background()); err != nil {
+	if err := q.InitQUIC(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	q.version, q.hs = TLS13, nil
@@ -972,14 +976,14 @@ func TestFalseStart(t *testing.T) {
 		name := fmt.Sprintf("%04x/enable=%t/alpn=%t", tc.suite, tc.enable, tc.alpn)
 		t.Run(name, func(t *testing.T) {
 			bio := &fragmentedBIO{Conn: &boundedBIO{out: io.Discard, credit: 65536}}
-			c := &Conn{testClientConnection(&testOptions{EnableFalseStart: tc.enable}, bio, nil)}
+			c := testClientConnection(&testOptions{EnableFalseStart: tc.enable}, bio, nil)
 			c.SetRenegotiateMode(RenegotiateExplicit)
 			c.SetShedHandshakeConfig(true)
 			h := c.hs
 			c.version = TLS12
 			h.getNewSession()
 			h.newCipher = GetCipherByValue(tc.suite)
-			h.newSession.suite = h.newCipher
+			h.newSession.cipher = h.newCipher
 			h.transcript.initHash(h.newCipher)
 			if tc.alpn {
 				c.alpn = "h2"
@@ -1046,7 +1050,7 @@ func TestHandshakePayloadCloseNotify(t *testing.T) {
 	} {
 		for _, write := range []bool{false, true} {
 			bio := parseTransport{Conn: &boundedBIO{out: io.Discard, credit: 65536}, data: bytes.NewReader(tc.wire)}
-			c := &Conn{testClientConnection(&testOptions{ServerName: "proxy.test"}, bio, nil)}
+			c := testClientConnection(&testOptions{ServerName: "proxy.test"}, bio, nil)
 			var err error
 			if write {
 				_, err = c.Write([]byte{'q'})
@@ -1152,7 +1156,7 @@ func TestContextDefaultsAndNewConnection(t *testing.T) {
 		if err := ctx.SetMaxProtoVersion(0xffff); err != SSL_R_UNKNOWN_SSL_VERSION || ctx.MaxVersion != TLS13 {
 			t.Fatalf("invalid max version: %v", err)
 		}
-		if ctx.SetALPNProtos([]byte{2, 'h', '2'}) != 0 || !ctx.SetRequestedTrustAnchors([]byte{1, 9}) ||
+		if ctx.SetALPNProtos([]byte{2, 'h', '2'}) != nil || ctx.SetRequestedTrustAnchors([]byte{1, 9}) != nil ||
 			ctx.SetVerifyAlgorithmPrefs([]uint16{SignMLDSA44}) != nil {
 			t.Fatal("configuring context")
 		}
@@ -1160,14 +1164,15 @@ func TestContextDefaultsAndNewConnection(t *testing.T) {
 		if !ctx.AddCertCompressionAlg(CertCompression{ID: 2}) {
 			t.Fatal("compression")
 		}
-		c, cfg, err := NewQUICClient(ctx, callbacks)
+		ctx.SetQUICMethod(callbacks)
+		c, cfg, err := NewSSL(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c.hs == nil || c.hs.config != cfg || c.config != cfg || c.hs.ssl != c.connection || !c.readAEAD.isNull() || !c.writeAEAD.isNull() {
+		if c.hs == nil || c.hs.config != cfg || c.config != cfg || c.hs.ssl != c || !c.readAEAD.isNull() || !c.writeAEAD.isNull() {
 			t.Fatal("incomplete TLS state")
 		}
-		if c.quic != callbacks || c.ctx != ctx {
+		if c.quicMethod != callbacks || c.ctx != ctx {
 			t.Fatal("SSL_new did not bind the context QUIC method to SSL")
 		}
 		firstGroup := ctx.Groups[0]
@@ -1226,9 +1231,10 @@ func newTestClientWithOptions(options *testOptions, quic QUICMethod) (*Conn, err
 	if err := ctx.SetMaxProtoVersion(options.MaxVersion); err != nil {
 		return nil, err
 	}
-	ctx.VerifyPeer = options.VerifyPeer
+	ctx.CustomVerifyCallback = options.CustomVerifyCallback
 	ctx.Now = options.Now
-	ctx.ClientCertRequested = options.ClientCertRequested
+	ctx.NewSessionCallback = options.NewSessionCallback
+	ctx.CertCallback = options.CertCallback
 	ctx.GreaseEnabled = options.GreaseEnabled
 	ctx.GreaseSigAlgs = options.GreaseSigAlgs
 	ctx.ReverifyOnResume = options.ReverifyOnResume
@@ -1241,23 +1247,23 @@ func newTestClientWithOptions(options *testOptions, quic QUICMethod) (*Conn, err
 			return nil, errors.New("TLS: duplicate certificate compression algorithm")
 		}
 	}
-	c, _, err := newSSL(ctx, quic)
+	ctx.SetQUICMethod(quic)
+	c, _, err := NewSSL(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c.NewSession = options.NewSession
 	if err := c.applyTestOptions(options); err != nil {
 		return nil, err
 	}
-	return &Conn{c}, nil
+	return c, nil
 }
 
 // Reapply setters for options which may have been populated directly on
 // the Go struct. Each mutable input is owned by the new SSL_CONFIG.
-func (c *connection) applyTestOptions(options *testOptions) error {
+func (c *Conn) applyTestOptions(options *testOptions) error {
 	cfg := c.config
 	if options.ServerName != "" {
-		if err := c.setTLSExtHostName(options.ServerName); err != nil {
+		if err := c.SetTLSExtHostName(options.ServerName); err != nil {
 			return err
 		}
 	}
@@ -1267,19 +1273,23 @@ func (c *connection) applyTestOptions(options *testOptions) error {
 		}
 	}
 	if options.KeyShares != nil {
-		if err := cfg.setClientKeyShares(options.KeyShares); err != nil {
+		if err := cfg.SetClientKeyShares(options.KeyShares); err != nil {
 			return err
 		}
 	}
-	c.LegacyServerConnect = options.LegacyServerConnect
-	c.EnableFalseStart = options.EnableFalseStart
+	if !options.LegacyServerConnect {
+		c.ClearOptions(SSL_OP_LEGACY_SERVER_CONNECT)
+	}
+	if options.EnableFalseStart {
+		c.SetMode(SSL_MODE_ENABLE_FALSE_START)
+	}
 	if options.VerifySigAlgs != nil {
 		if err := cfg.SetVerifyAlgorithmPrefs(options.VerifySigAlgs); err != nil {
 			return err
 		}
 	}
 	cfg.UseNewALPSCodepoint = options.UseNewALPSCodepoint
-	if err := cfg.setALPNProtos(options.alpnClientProtoList); err != nil {
+	if err := cfg.SetALPNProtos(options.alpnClientProtoList); err != nil {
 		return err
 	}
 	for _, alps := range options.alpsConfigs {
@@ -1292,7 +1302,7 @@ func (c *connection) applyTestOptions(options *testOptions) error {
 	cfg.EnableECHGrease = options.EnableECHGrease
 	cfg.PermuteExtensions = options.PermuteExtensions
 	if options.RequestedTrustAnchors != nil {
-		if err := cfg.setRequestedTrustAnchors(options.RequestedTrustAnchors); err != nil {
+		if err := cfg.SetRequestedTrustAnchors(options.RequestedTrustAnchors); err != nil {
 			return err
 		}
 	}
@@ -1384,7 +1394,7 @@ func (b *blockingHandshakeBIO) Write(p []byte) (int, error) {
 }
 
 func TestTLSNewRejectsMissingConfig(t *testing.T) {
-	c := &connection{}
+	c := &Conn{}
 	c.version = TLS13
 	if err := tlsNew(c); err == nil || c.hs != nil || c.version != TLS13 {
 		t.Fatal("tls_new published SSL3_STATE without a handshake config")
@@ -1394,7 +1404,7 @@ func TestTLSNewRejectsMissingConfig(t *testing.T) {
 func TestRecordStateQUICLevels(t *testing.T) {
 	for _, method := range []QUICMethod{nil, new(quicTestCallbacks)} {
 		c := testClientConnection(&testOptions{}, nil, method)
-		ctx := aeadContext{suite: GetCipherByValue(0x1301)}
+		ctx := aeadContext{cipher: GetCipherByValue(0x1301)}
 		c.readSeq, c.writeSeq = 4, 7
 		want := EncryptionInitial
 		if method != nil {
@@ -1402,7 +1412,7 @@ func TestRecordStateQUICLevels(t *testing.T) {
 			if err := c.setWriteState(EncryptionEarlyData, ctx, nil); err != nil {
 				t.Fatal(err)
 			}
-			if c.writeLevel != EncryptionInitial || c.writeSeq != 7 || c.writeAEAD.suite != nil {
+			if c.writeLevel != EncryptionInitial || c.writeSeq != 7 || c.writeAEAD.cipher != nil {
 				t.Fatal("0-RTT changed the record state")
 			}
 			want = EncryptionHandshake
@@ -1416,7 +1426,7 @@ func TestRecordStateQUICLevels(t *testing.T) {
 		if c.readLevel != want || c.writeLevel != want {
 			t.Errorf("QUIC=%v, read/write levels %d/%d, want %d", method != nil, c.readLevel, c.writeLevel, want)
 		}
-		if c.readSeq != 0 || c.writeSeq != 0 || c.readAEAD.suite != ctx.suite || c.writeAEAD.suite != ctx.suite {
+		if c.readSeq != 0 || c.writeSeq != 0 || c.readAEAD.cipher != ctx.cipher || c.writeAEAD.cipher != ctx.cipher {
 			t.Fatal("handshake keys did not replace the record state")
 		}
 	}
@@ -1427,10 +1437,13 @@ func TestSharedContextOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ctx.LegacyServerConnect || ctx.EnableFalseStart || ctx.EnableEarlyData {
+	ctx.NewSessionCallback = func(owner *Conn, ticket *Session) {
+		*owner.GetExData().(**Session) = ticket
+	}
+	if ctx.options != SSL_OP_ALL || ctx.GetMode() != SSL_MODE_NO_AUTO_CHAIN || ctx.EnableEarlyData {
 		t.Fatal("unexpected SSL_CTX default options")
 	}
-	ctx.EnableFalseStart = true
+	ctx.mode |= SSL_MODE_ENABLE_FALSE_START
 	ctx.EnableEarlyData = true
 	ctx.Now = func() time.Time { return time.Unix(1010, 0) }
 	ctx.AddCertCompressionAlg(CertCompression{ID: CertCompressionBrotli})
@@ -1438,28 +1451,29 @@ func TestSharedContextOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, qcfg, err := NewQUICClient(ctx, new(quicTestCallbacks))
+	ctx.SetQUICMethod(new(quicTestCallbacks))
+	q, qcfg, err := NewSSL(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.LegacyServerConnect || !c.EnableFalseStart || !c.EnableEarlyData {
+	if c.GetOptions() != SSL_OP_ALL || c.GetMode() != SSL_MODE_NO_AUTO_CHAIN|SSL_MODE_ENABLE_FALSE_START || !c.EnableEarlyData {
 		t.Error("SSL_new did not inherit the context options and mode")
 	}
 	if c.ctx != ctx || q.ctx != ctx || cfg == qcfg || cfg == &ctx.Config {
 		t.Fatal("expected two independent SSL_CONFIGs sharing one SSL_CTX")
 	}
 	c.EnableEarlyData = false
-	q.EnableFalseStart = false
-	if !ctx.EnableEarlyData || !q.EnableEarlyData || !ctx.EnableFalseStart || !c.EnableFalseStart {
+	q.ClearMode(SSL_MODE_ENABLE_FALSE_START)
+	if !ctx.EnableEarlyData || !q.EnableEarlyData || ctx.GetMode()&SSL_MODE_ENABLE_FALSE_START == 0 || c.GetMode() != ctx.GetMode() || q.GetMode() != SSL_MODE_NO_AUTO_CHAIN {
 		t.Fatal("connection option changed a context default")
 	}
-	if !c.SetTLSExtHostName("first.example") || !q.SetTLSExtHostName("second.example") {
+	if c.SetTLSExtHostName("first.example") != nil || q.SetTLSExtHostName("second.example") != nil {
 		t.Fatal("failed to set SNI")
 	}
 	var tcpTicket, quicTicket *Session
-	c.NewSession = func(ticket *Session) { tcpTicket = ticket }
-	q.NewSession = func(ticket *Session) { quicTicket = ticket }
-	for _, s := range []*connection{c.connection, q.connection} {
+	c.SetExData(&tcpTicket)
+	q.SetExData(&quicTicket)
+	for _, s := range []*Conn{c, q} {
 		s.established = testPSK()
 		s.established.isQUIC = s.isQUIC()
 		s.SetShedHandshakeConfig(true)
@@ -1476,7 +1490,7 @@ func TestSharedContextOptions(t *testing.T) {
 	if c.ServerName() != "first.example" || q.ServerName() != "second.example" {
 		t.Fatal("releasing SSL_CONFIG discarded the connection's SNI")
 	}
-	if !c.SetTLSExtHostName("third.example") || q.ServerName() != "second.example" {
+	if c.SetTLSExtHostName("third.example") != nil || q.ServerName() != "second.example" {
 		t.Fatal("SNI setter after releasing SSL_CONFIG affected another SSL")
 	}
 	ticket := messageForTest(mtNewSessionTicket, ticketForTest(90, []byte{12, 34, 56})...)
@@ -1484,14 +1498,14 @@ func TestSharedContextOptions(t *testing.T) {
 		t.Fatalf("ticket reached the wrong callback: %v", err)
 	}
 	c.Abort()
-	if c.ctx != nil || c.NewSession != nil || q.ctx != ctx {
+	if c.ctx != nil || c.GetExData() != nil || q.ctx != ctx || q.GetExData() != &quicTicket {
 		t.Fatal("releasing TCP connection also released QUIC's context")
 	}
 	if err := q.processNewSessionTicket(ticket); err != nil || quicTicket == nil || !quicTicket.isQUIC || tcpTicket.isQUIC {
 		t.Fatalf("closing TCP affected QUIC ticket processing: %v", err)
 	}
-	q.Close()
-	if q.ctx != nil || q.NewSession != nil {
+	q.CloseQUIC()
+	if q.ctx != nil || q.GetExData() != nil {
 		t.Fatal("QUIC connection retained SSL_CTX after close")
 	}
 }

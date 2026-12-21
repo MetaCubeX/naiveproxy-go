@@ -3,27 +3,27 @@ package hkdf
 import (
 	"bytes"
 	"crypto/sha256"
-	"crypto/sha512"
 	"fmt"
-	"hash"
 	"math/rand"
 	"os"
 	"os/exec"
 	"testing"
+
+	md "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 )
 
 func TestHKDFReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(154))
 	var input, output bytes.Buffer
 
-	for id, digest := range []func() hash.Hash{sha256.New, sha512.New384} {
-		if Expand(digest, nil, nil, 255*digest().Size()+1) != nil {
+	for id, digest := range []*md.MD{md.SHA256(), md.SHA384()} {
+		if Expand(digest, nil, nil, 255*md.Size(digest)+1) != nil {
 			t.Fatal("oversize expansion accepted")
 		}
 		if ExpandLabel(digest, nil, string(make([]byte, 250)), nil, 1) != nil || ExpandLabel(digest, nil, "", make([]byte, 256), 1) != nil {
 			t.Fatal("oversize label accepted")
 		}
-		for _, n := range []int{0, 1, 12, 16, 20, 32, 33, 48, 49, 64, 80, 121, 255, 1024, 255 * digest().Size()} {
+		for _, n := range []int{0, 1, 12, 16, 20, 32, 33, 48, 49, 64, 80, 121, 255, 1024, 255 * md.Size(digest)} {
 			for i := 0; i < 16; i++ {
 				input.WriteByte('K')
 				secret, salt, info := make([]byte, 8*i), make([]byte, i*4), make([]byte, i*17)
@@ -71,12 +71,12 @@ func TestExpandLabelBounds(t *testing.T) {
 	encoded = append(encoded, label...)
 	encoded = append(encoded, 255)
 	encoded = append(encoded, context...)
-	want := Expand(sha256.New, secret, encoded, 32)
-	if got := ExpandLabel(sha256.New, secret, string(label), context, 32); len(got) != 32 || !bytes.Equal(got, want) {
+	want := Expand(md.SHA256(), secret, encoded, 32)
+	if got := ExpandLabel(md.SHA256(), secret, string(label), context, 32); len(got) != 32 || !bytes.Equal(got, want) {
 		t.Fatal("maximum length label and context")
 	}
 	for _, n := range []int{-1, 255*sha256.Size + 1, 65536} {
-		if ExpandLabel(sha256.New, secret, "", nil, n) != nil {
+		if ExpandLabel(md.SHA256(), secret, "", nil, n) != nil {
 			t.Fatalf("accepted output length %d", n)
 		}
 	}

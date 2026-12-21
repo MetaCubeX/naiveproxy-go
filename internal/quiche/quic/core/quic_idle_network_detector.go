@@ -30,17 +30,20 @@ func newIdleNetworkDetector(delegate *quicConnection, now time.Time) idleNetwork
 	}
 }
 
-func (d *idleNetworkDetector) onAlarm(now time.Time) error {
+func (d *idleNetworkDetector) onAlarm(now time.Time) {
 	if d.handshakeTimeout == infiniteDuration {
-		return d.delegate.onIdleNetworkDetected(now)
+		d.delegate.onIdleNetworkDetected(now)
+		return
 	}
 	if d.idleNetworkTimeout == infiniteDuration {
-		return d.delegate.onHandshakeTimeout(now)
+		d.delegate.onHandshakeTimeout(now)
+		return
 	}
 	if d.lastNetworkActivityTime().Add(d.idleNetworkTimeout).After(d.startTime.Add(d.handshakeTimeout)) {
-		return d.delegate.onHandshakeTimeout(now)
+		d.delegate.onHandshakeTimeout(now)
+		return
 	}
-	return d.delegate.onIdleNetworkDetected(now)
+	d.delegate.onIdleNetworkDetected(now)
 }
 
 func (d *idleNetworkDetector) setTimeouts(handshakeTimeout, idleNetworkTimeout time.Duration) {

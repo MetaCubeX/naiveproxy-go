@@ -14,7 +14,7 @@ import (
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 )
 
-func newHandshake(c *connection) (*handshake, error) {
+func newHandshake(c *Conn) (*handshake, error) {
 	h := &handshake{ssl: c, wait: hsOK}
 	if _, err := rand.Read(h.greaseSeed[:]); err != nil {
 		return nil, err
@@ -27,14 +27,22 @@ func newHandshake(c *connection) (*handshake, error) {
 	return h, nil
 }
 
-func (c *connection) checkMessageType(msg message, want byte) error {
+func (c *Conn) checkMessageType(msg message, want byte) error {
 	if msg.typ != want {
 		return c.sendFatal(SSL_AD_UNEXPECTED_MESSAGE, fmt.Errorf("%w: got type %d, wanted type %d", SSL_R_UNEXPECTED_MESSAGE, msg.typ, want))
 	}
 	return nil
 }
 
-func (c *connection) maxHandshakeMessageLen() int {
+func (c *Conn) addMessageCBB(cbb *bs.CBB) error {
+	var msg []byte
+	if !finishMessage(cbb, &msg) {
+		return errors.New("TLS: could not finish TLS message")
+	}
+	return c.addMessage(msg)
+}
+
+func (c *Conn) maxHandshakeMessageLen() int {
 	const maxMessageLen = 16384
 	if c.InInit() {
 		if maxMessageLen < MaxCertList {
@@ -51,24 +59,28 @@ func (c *connection) maxHandshakeMessageLen() int {
 	return maxMessageLen
 }
 
-type extension struct {
-	typ              uint16
-	allowed, present bool
-	data             bs.CBS
-	offset           int // Start of data relative to the extension block.
+type sslExtension struct {
+	typ     uint16
+	allowed bool
+	present bool
+	data    bs.CBS
+	offset  int // Start of data relative to the extension block.
 }
 
-func wantExtension(typ uint16) *extension { return &extension{typ: typ, allowed: true} }
+func newSSLExtension(typ uint16, allowed bool) sslExtension {
+	return sslExtension{typ: typ, allowed: allowed}
+}
 
 func unexpectedExtension(typ uint16) error {
 	return fail(SSL_AD_UNSUPPORTED_EXTENSION, fmt.Errorf("%w: extension %d", SSL_R_UNEXPECTED_EXTENSION, typ))
 }
 
-func parseExtensions(in bs.CBS, outAlert *byte, ignoreUnknown bool, extensions ...*extension) error {
+func parseExtensions(in bs.CBS, outAlert *byte, extensions []*sslExtension, ignoreUnknown bool) error {
 	total := in.Len()
 	for _, ext := range extensions {
 		ext.present = false
 		ext.data.Init(nil)
+		ext.offset = 0
 	}
 	for in.Len() > 0 {
 		var typ uint16
@@ -77,7 +89,7 @@ func parseExtensions(in bs.CBS, outAlert *byte, ignoreUnknown bool, extensions .
 			*outAlert = SSL_AD_DECODE_ERROR
 			return fail(*outAlert, SSL_R_PARSE_TLSEXT)
 		}
-		var found *extension
+		var found *sslExtension
 		for _, ext := range extensions {
 			if typ == ext.typ && ext.allowed {
 				found = ext
@@ -148,7 +160,7 @@ func (h *handshake) sendFinished() error {
 	if !initMessage(&cbb, &body, mtFinished) || !body.AddBytes(finished) {
 		return ERR_R_INTERNAL_ERROR
 	}
-	return c.finishAndAddMessage(&cbb)
+	return c.addMessageCBB(&cbb)
 }
 
 func (h *handshake) sendTLS12Certificate() error {
@@ -158,7 +170,7 @@ func (h *handshake) sendTLS12Certificate() error {
 		return ERR_R_INTERNAL_ERROR
 	}
 	// No client credential has been installed.
-	return h.ssl.finishAndAddMessage(&cbb)
+	return h.ssl.addMessageCBB(&cbb)
 }
 
 func (h *handshake) session() *Session {

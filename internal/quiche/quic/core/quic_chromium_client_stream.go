@@ -1,75 +1,31 @@
 // Copyright The Chromium Authors. All rights reserved.
 // Use of this source code is governed by BSD-style licenses in LICENSE and licenses/quiche.txt.
-// Go translation of net/quic/quic_chromium_client_stream.cc,
-// net/quic/quic_proxy_client_socket.cc, net/quic/quic_chromium_client_session.cc
-// and quiche/quic/core/quic_stream_sequencer.cc
+// Go virtual method bindings for quiche/quic/core/quic_stream.cc,
+// quiche/quic/core/http/quic_spdy_stream.cc and net/quic/quic_chromium_client_stream.cc
 // in NaiveProxy v154.0.8037.49-5.
 
 package core
 
-// AttachProxyHandle keeps an outgoing HTTP/3 proxy request readable until
-// Disconnect. QuicProxyClientSocket::Read uses Handle::ReadBody, which
-// observes EOF without calling Handle::OnFinRead.
-// Stream allocation and registration run on the same network sequence,
-// before the next frame can reach this stream.
-func (st *Stream) AttachProxyHandle(onDataAvailable func() error, onCanWrite func()) {
-	if st.typ != bidirectional || !isOutgoingStreamID(st.id) {
-		return
-	}
-	st.proxyHandle = true
-	st.onDataAvailable = onDataAvailable
-	st.handleCanWrite = onCanWrite
+import "github.com/metacubex/naiveproxy-go/internal/quiche/common"
+
+// ClientStream supplies the virtual methods of the HTTP/3 request stream.
+// A GOAWAY may detach its handle while the stream still decodes peer data.
+type ClientStream interface {
+	streamFrameHandler
+	onDatagramReceived(*common.DataReader)
+	OnError(error)
+	MaybeSendPriorityUpdateFrame()
 }
 
-// MaybeCloseStream notifies the decoder. MarkConsumed can make the final
-// offset readable while PeekRegion is waiting for the body to drain.
-func (st *Stream) onFinAvailable() {
-	// HTTP/3 control and QPACK streams can inherit FIN from PendingStream.
-	// Their decoders consume bytes without invoking OnFinRead.
-	if st.isStatic {
-		return
+func (st *Stream) SetClientStream(stream ClientStream) {
+	if st.typ == bidirectional && isOutgoingStreamID(st.id) {
+		st.sequencer.stream = stream
 	}
-	if st.proxyHandle {
-		return
-	}
-	st.closeReadSide()
 }
 
-// DetachHandle implements the handle side of
-// QuicChromiumClientSession::OnHttp3GoAway. Stop write callbacks and
-// reject new writes, leaving already queued bytes and acknowledgements
-// with the transport. The HTTP/3 decoder remains attached to process
-// a later QPACK insertion, trailers or RESET_STREAM.
-func (st *Stream) DetachHandle(err error) {
-	if st.handleErr != nil || err == nil {
-		return
-	}
-	st.handleErr = err
-	st.handleCanWrite = nil
-}
-
-// QuicChromiumClientStream::OnCanWrite runs after QuicStream has returned.
-// The packet pump resumes a suspended WriteBufferedData in the same place.
-func (st *Stream) onHandleCanWrite() {
-	if st.HasBufferedData() || st.handleCanWrite == nil || st.writeErr != nil || st.session.err != nil {
-		return
-	}
-	st.handleCanWrite()
-}
-
-// STOP_SENDING closes the transport's write side. The Chromium proxy
-// handle stays attached until OnClose, so an outstanding write callback
-// must not turn this half-close into a failure of the response body.
-func (st *Stream) proxyWriteStopped() bool {
-	if !st.proxyHandle || !st.rstSent || st.readSideClosed || st.handleErr != nil || st.session.err != nil {
-		return false
-	}
-	e, ok := st.writeErr.(*StreamError)
-	return ok && e.Remote
-}
-
-// HasCleanFin takes one snapshot of the four fields checked by
-// QuicChromiumClientStream::Handle::OnClose and HandleIOComplete.
-func (st *Stream) HasCleanFin() bool {
-	return st.streamError.ok() && st.connectionError == qNoError && st.finSent && st.finReceived
+// ClientStream is the Chromium request stream, when one is attached.
+// A transport stream may outlive its handle after GOAWAY.
+func (st *Stream) ClientStream() ClientStream {
+	client, _ := st.sequencer.stream.(ClientStream)
+	return client
 }

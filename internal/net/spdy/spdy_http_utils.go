@@ -4,6 +4,8 @@
 
 package spdy
 
-func (priority Priority) SpdyPriority() uint8 {
-	return uint8(MaximumPriority - priority + v3HighestPriority)
+import "github.com/metacubex/naiveproxy-go/internal/net/base"
+
+func ConvertRequestPriorityToSpdyPriority(priority base.RequestPriority) uint8 {
+	return uint8(base.MaximumPriority - priority + v3HighestPriority)
 }

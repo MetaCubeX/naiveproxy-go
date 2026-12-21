@@ -5,6 +5,7 @@
 package socket
 
 import (
+	"context"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
@@ -49,16 +50,16 @@ func (id GroupID) less(other GroupID) bool {
 	return id.networkAnonymizationKey.Less(other.networkAnonymizationKey)
 }
 
-// Naive requests a tunnel through one fixed proxy. The ConnectFunc binds
-// its endpoint, network anonymization key, proxy parameters and delegate.
-func (p *Pool) createConnectJob(request *Request, delegate *group) *poolConnectJob {
-	job := &poolConnectJob{
-		ConnectJob:  ConnectJob[StreamSocket]{Runner: p.runner, Context: JobValues{request.ctx}},
-		priority:    request.priority,
-		connectFunc: request.connect,
-		pool:        p,
+// The group owns a job independently of the request that created it.
+// Keep host context values, but let only the pool cancel the attempt.
+func (p *Pool) createConnectJob(request *Request, delegate *group) *ConnectJob {
+	ctx, cancel := context.WithCancel(JobValues{request.ctx})
+	job := request.createJob(ctx)
+	job.cancelJob = cancel
+	job.priority = request.priority
+	job.Delegate = func(result error) {
+		delegate.onConnectJobComplete(result, job)
 	}
-	job.Delegate = func(result error) { delegate.onConnectJobComplete(result, job) }
 	return job
 }
 

@@ -35,7 +35,7 @@ type InstructionEncoder struct {
 }
 
 func NewInstructionEncoder(huffmanEncoding HuffmanEncoding) InstructionEncoder {
-	return InstructionEncoder{huffmanEncoding: huffmanEncoding}
+	return InstructionEncoder{huffmanEncoding: huffmanEncoding, state: encodeOpcode}
 }
 
 func (e *InstructionEncoder) Encode(instructionWithValues InstructionWithValues, output *[]byte) {

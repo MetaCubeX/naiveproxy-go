@@ -70,14 +70,14 @@ func TestFlowController(t *testing.T) {
 		ok := false
 		switch action {
 		case 0:
-			n = minBytes(n*3, minBytes(f.receiveWindowOffset-f.bytesConsumed, session.receiveWindowOffset-session.bytesConsumed))
+			n = min(n*3, min(f.receiveWindowOffset-f.bytesConsumed, session.receiveWindowOffset-session.bytesConsumed))
 			f.addBytesConsumed(n, time.UnixMicro(now))
 			session.addBytesConsumed(n, time.UnixMicro(now))
 		case 1:
 			n = f.receiveWindowOffset - n + 150000
 			ok = f.updateHighestReceivedOffset(n)
 		case 2:
-			n = minBytes(f.sendWindowSize(), n*2)
+			n = min(f.sendWindowSize(), n*2)
 			f.addBytesSent(n)
 			if s.err != nil {
 				t.Fatal(s.err)
@@ -93,7 +93,7 @@ func TestFlowController(t *testing.T) {
 			f.maybeSendBlocked()
 		}
 		for _, fr := range ctrl.testFrames() {
-			if fr.typ == fMaxData || fr.typ == fMaxStreamData {
+			if fr.typ == frameWindowUpdate {
 				updates++
 			} else {
 				blocks++
@@ -130,7 +130,7 @@ func TestControlFrameManager(t *testing.T) {
 	var rc referenceCases
 	rng := rand.New(rand.NewSource(4127))
 	m := newControlFrameManager(&Session{})
-	sent := make(map[uint32]frameRecord)
+	sent := make(map[uint32]quicFrame)
 	for i := 0; i < 5000; i++ {
 		action := rng.Intn(4)
 		id := uint32(4 * rng.Intn(8))
@@ -164,17 +164,17 @@ func TestControlFrameManager(t *testing.T) {
 				t.Fatal("missing frame")
 			}
 			id = f.controlID
-			sent[id] = frameRecord{typ: f.typ, id: f.id, controlID: id}
+			sent[id] = f
 			m.onControlFrameSent(f)
 		case 5:
 			acked = m.onControlFrameAcked(sent[id])
 		case 6:
-			m.onControlFrameLost(id)
+			m.onControlFrameLost(sent[id])
 		}
 		if m.delegate.err != nil {
 			t.Fatal(m.delegate.err)
 		}
-		rc.check(input, id, bit(acked), m.leastUnacked, m.leastUnsent, m.controlFrames.Size(), m.pendingRetransmissions.size(), m.numBufferedMaxStreamFrames, len(m.windowUpdateFrames), bit(m.willingToWrite()))
+		rc.check(input, id, bit(acked), m.leastUnacked, m.leastUnsent, m.controlFrames.Size(), m.pendingRetransmissions.Size(), m.numBufferedMaxStreamFrames, len(m.windowUpdateFrames), bit(m.willingToWrite()))
 	}
 	rc.run(t, "bcf60e46b729c9f720fdb2f240f27a280cab83a0e5b421e92f00c6296656e1d0")
 }
@@ -207,62 +207,63 @@ func TestControlFrameManagerSendAndRetransmit(t *testing.T) {
 	m.writeOrBufferMaxStreams(5, false)
 	m.writeOrBufferBlocked(0, 100)
 	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
-	p := f.packetAtLevel(application)
-	if p == nil {
+	p := &s.packetCreator
+	if p.packet.encryptionLevel != application {
 		t.Fatal("packet")
 	}
 	s.cryptoStream.encryptionEstablished = false
 	m.onCanWrite()
-	if m.leastUnsent != 1 || len(p.retransmittableFrames) != 0 {
+	if m.leastUnsent != 1 || len(p.packet.retransmittableFrames) != 0 {
 		t.Fatal("sent before encryption")
 	}
 	s.cryptoStream.encryptionEstablished = true
 	m.onCanWrite()
-	if m.leastUnsent != 4 || m.numBufferedMaxStreams() != 1 || len(p.retransmittableFrames) != 3 {
-		t.Fatal("initial send", s.err, p.retransmittableFrames)
+	if m.leastUnsent != 4 || m.numBufferedMaxStreams() != 1 || len(p.packet.retransmittableFrames) != 3 {
+		t.Fatal("initial send", s.err, p.packet.retransmittableFrames)
 	}
-	previous := p.retransmittableFrames[0]
-	maxStreams := p.retransmittableFrames[1]
+	previous := p.packet.retransmittableFrames[0]
+	maxStreams := p.packet.retransmittableFrames[1]
+	third := p.packet.retransmittableFrames[2]
 	f.clear()
-	m.onControlFrameLost(3)
-	m.onControlFrameLost(1)
-	m.onControlFrameLost(3)
-	m.onControlFrameLost(2)
-	if m.pendingRetransmissions.size() != 3 || m.nextPendingRetransmission().controlID != 3 {
+	m.onControlFrameLost(third)
+	m.onControlFrameLost(previous)
+	m.onControlFrameLost(third)
+	m.onControlFrameLost(maxStreams)
+	if m.pendingRetransmissions.Size() != 3 || m.nextPendingRetransmission().controlID != 3 {
 		t.Fatal("lost frame ordering")
 	}
 
 	// A newer update for the same stream retires the older frame, even
 	// when it was already in the pending retransmission list.
 	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
-	if f.packetAtLevel(application) == nil {
+	if s.packetCreator.packet.encryptionLevel != application {
 		t.Fatal("missing control packet")
 	}
 	m.writeOrBufferWindowUpdate(4, 1000)
-	if len(f.current.retransmittableFrames) != 1 || f.current.retransmittableFrames[0].controlID != 4 {
+	if len(f.conn.packetCreator.packet.retransmittableFrames) != 1 || f.conn.packetCreator.packet.retransmittableFrames[0].controlID != 4 {
 		t.Fatal("update queued despite active packet")
 	}
 	f.clear()
-	if m.pendingRetransmissions.size() != 2 || m.leastUnacked != 2 || m.onControlFrameAcked(previous) || m.windowUpdateFrames[4] != 4 {
+	if m.pendingRetransmissions.Size() != 2 || m.leastUnacked != 2 || m.onControlFrameAcked(previous) || m.windowUpdateFrames[4] != 4 {
 		t.Fatal("window update replacement", s.err)
 	}
 	m.writeOrBufferBlocked(4, 500)
 	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
 	defer f.clear()
-	p = f.packetAtLevel(application)
-	if p == nil {
+	p = &s.packetCreator
+	if p.packet.encryptionLevel != application {
 		t.Fatal("missing retransmission packet")
 	}
 	m.onCanWrite()
 	if m.hasPendingRetransmission() || !m.hasBufferedFrames() || m.leastUnsent != 5 ||
-		len(p.retransmittableFrames) != 2 || p.retransmittableFrames[0].controlID != 3 || p.retransmittableFrames[1].controlID != 2 {
-		t.Fatal("retransmissions must be sent in loss order before new frames", s.err, p.retransmittableFrames)
+		len(p.packet.retransmittableFrames) != 2 || p.packet.retransmittableFrames[0].controlID != 3 || p.packet.retransmittableFrames[1].controlID != 2 {
+		t.Fatal("retransmissions must be sent in loss order before new frames", s.err, p.packet.retransmittableFrames)
 	}
 	if !m.onControlFrameAcked(maxStreams) || m.onControlFrameAcked(maxStreams) || m.numBufferedMaxStreams() != 0 {
 		t.Fatal("MAX_STREAMS tracking")
 	}
 	m.onCanWrite()
 	if m.willingToWrite() || m.leastUnsent != 6 || s.err != nil {
-		t.Fatal("pending unsent frame", s.err, p.retransmittableFrames)
+		t.Fatal("pending unsent frame", s.err, p.packet.retransmittableFrames)
 	}
 }

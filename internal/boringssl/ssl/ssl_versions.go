@@ -7,7 +7,7 @@ package ssl
 
 import bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 
-// Naive's TLS method enables TLS 1.2 and 1.3 and has no per-version disable bits.
+// Chromium accepts TLS 1.2 and later. Advertise the newest version first.
 var methodVersions = [...]uint16{TLS13, TLS12}
 
 func methodSupportsVersion(version uint16) bool {
@@ -43,7 +43,17 @@ func setMaxVersion(out *uint16, version uint16) error {
 	return setVersionBound(out, version)
 }
 
+// Walk the enabled range from the lowest protocol version upwards.
+var kProtocolVersions = [...]struct {
+	version uint16
+	flag    uint32
+}{
+	{TLS12, SSL_OP_NO_TLSv1_2},
+	{TLS13, SSL_OP_NO_TLSv1_3},
+}
+
 func (h *handshake) getVersionRange() error {
+	options := h.ssl.options
 	minVersion, maxVersion := h.config.MinVersion, h.config.MaxVersion
 	if !methodSupportsVersion(minVersion) || !methodSupportsVersion(maxVersion) {
 		return ERR_R_INTERNAL_ERROR
@@ -51,7 +61,27 @@ func (h *handshake) getVersionRange() error {
 	if h.ssl.isQUIC() && minVersion < TLS13 {
 		minVersion = TLS13
 	}
-	if minVersion > maxVersion {
+	anyEnabled := false
+	for i, protocol := range kProtocolVersions {
+		if minVersion > protocol.version {
+			continue
+		}
+		if maxVersion < protocol.version {
+			break
+		}
+		if options&protocol.flag == 0 {
+			if !anyEnabled {
+				anyEnabled = true
+				minVersion = protocol.version
+			}
+			continue
+		}
+		if anyEnabled {
+			maxVersion = kProtocolVersions[i-1].version
+			break
+		}
+	}
+	if !anyEnabled {
 		return SSL_R_NO_SUPPORTED_VERSIONS_ENABLED
 	}
 	h.minVersion, h.maxVersion = minVersion, maxVersion
@@ -60,7 +90,7 @@ func (h *handshake) getVersionRange() error {
 
 // SSL_version reports the predicted version until a 0-RTT rejection has
 // been acknowledged. Early data is enabled only on the QUIC sequence.
-func (c *connection) Version() uint16 {
+func (c *Conn) Version() uint16 {
 	if c.InEarlyData() {
 		return c.hs.earlySession.version
 	}

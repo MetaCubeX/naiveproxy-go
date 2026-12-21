@@ -22,7 +22,7 @@ func (s *sha1Context) md32Update(in []byte) {
 	if n != 0 {
 		if len(in) >= blockSize || len(in)+n >= blockSize {
 			copy(s.data[n:], in[:blockSize-n])
-			s.transform(s.data[:])
+			sha1BlockDataOrder(&s.h, s.data[:], 1)
 			in = in[blockSize-n:]
 			s.num = 0
 			s.data = [blockSize]byte{}
@@ -34,9 +34,7 @@ func (s *sha1Context) md32Update(in []byte) {
 	}
 	n = len(in) / blockSize
 	if n > 0 {
-		for i := 0; i < n; i++ {
-			s.transform(in[i*blockSize:])
-		}
+		sha1BlockDataOrder(&s.h, in, n)
 		in = in[n*blockSize:]
 	}
 	if len(in) != 0 {
@@ -55,14 +53,14 @@ func (s *sha1Context) md32Final() {
 			s.data[i] = 0
 		}
 		n = 0
-		s.transform(s.data[:])
+		sha1BlockDataOrder(&s.h, s.data[:], 1)
 	}
 	for i := n; i < blockSize-8; i++ {
 		s.data[i] = 0
 	}
 	binary.BigEndian.PutUint32(s.data[blockSize-8:], s.nh)
 	binary.BigEndian.PutUint32(s.data[blockSize-4:], s.nl)
-	s.transform(s.data[:])
+	sha1BlockDataOrder(&s.h, s.data[:], 1)
 	s.num = 0
 	s.data = [blockSize]byte{}
 }

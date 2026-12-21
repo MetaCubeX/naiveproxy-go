@@ -70,6 +70,7 @@ func certBuffersFromCertAndIntermediates(certBuffer []byte, intermediates [][]by
 	return result
 }
 
+// CreateFromBufferUnsafeOptions with the default parsing options.
 func createFromBuffer(certBuffer []byte, intermediates [][]byte) *X509Certificate {
 	var parsed parsedFields
 	if !parsed.initialize(certBuffer) {
@@ -81,7 +82,8 @@ func createFromBuffer(certBuffer []byte, intermediates [][]byte) *X509Certificat
 	}
 }
 
-// CreateFromDERCertChain creates owned buffers from QUIC's DER views.
+// CreateFromDERCertChain uses CreateFromDERCertChainUnsafeOptions with the
+// default parsing options and takes ownership of copies of the DER views.
 func CreateFromDERCertChain(chain [][]byte) *X509Certificate {
 	if len(chain) == 0 {
 		return nil
@@ -223,7 +225,7 @@ func VerifyHostname(hostname string, certSANDNSNames []string, certSANIPAddrs []
 		if certSANDNSName == "" || strings.IndexByte(certSANDNSName, 0) >= 0 {
 			continue
 		}
-		presentedName := strings.TrimSuffix(base.LowerASCII(certSANDNSName), ".")
+		presentedName := strings.TrimSuffix(base.ToLowerASCII(certSANDNSName), ".")
 		if len(presentedName) > len(referenceName) {
 			continue
 		}

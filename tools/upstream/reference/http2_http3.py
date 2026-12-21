@@ -380,7 +380,7 @@ def http3_flow_source(dest):
             ]
         ),
     }
-    dependencies = [BASE / "quic/core/http/testdata/control_flow.h"]
+    dependencies = [BASE / "quic/core/testdata/control_flow.h"]
     for name, source in sources.items():
         path = dest / name
         if not path.exists() or path.read_text() != source:
@@ -416,7 +416,7 @@ def build(root, dest):
     compile_peer(
         dest,
         http3_sources(dest),
-        BASE / "quic/core/http/testdata/frames.cc",
+        BASE / "quic/core/testdata/frames.cc",
         "http3",
         http3_flow_source(dest),
     )

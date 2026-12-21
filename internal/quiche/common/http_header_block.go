@@ -19,7 +19,10 @@ func separatorForKey(key string) string {
 }
 
 type headerValue struct {
-	fragments     []string
+	// Fragments is an InlinedVector<string_view, 1>. Only repeated
+	// fields need a separate slice.
+	inline        [1]string
+	multiple      []string
 	consolidated  string
 	key           string
 	size          int
@@ -29,28 +32,36 @@ type headerValue struct {
 func newHeaderValue(key, initialValue string) headerValue {
 	return headerValue{
 		key:           key,
-		fragments:     []string{initialValue},
+		inline:        [1]string{initialValue},
 		size:          len(initialValue),
 		separatorSize: len(separatorForKey(key)),
 	}
 }
 
+func (h *headerValue) fragments() []string {
+	if h.multiple != nil {
+		return h.multiple
+	}
+	return h.inline[:]
+}
+
 func (h *headerValue) consolidatedValue() string {
-	if len(h.fragments) == 0 {
+	fragments := h.fragments()
+	if len(fragments) == 0 {
 		return ""
 	}
-	if len(h.fragments) == 1 && h.consolidated == "" {
-		h.consolidated = h.fragments[0]
+	if len(fragments) == 1 && h.consolidated == "" {
+		h.consolidated = fragments[0]
 	}
-	if len(h.fragments) > 1 && h.consolidated == "" {
-		h.consolidated = writeFragments(h.fragments, separatorForKey(h.key))
+	if len(fragments) > 1 && h.consolidated == "" {
+		h.consolidated = writeFragments(fragments, separatorForKey(h.key))
 	}
 	return h.consolidated
 }
 
 func (h *headerValue) append(fragment string) {
 	h.size += len(fragment) + h.separatorSize
-	h.fragments = append(h.fragments, fragment)
+	h.multiple = append(h.fragments(), fragment)
 	h.consolidated = ""
 }
 
@@ -63,19 +74,16 @@ func (h *headerValue) asPair() Header {
 // HeaderBlockIterator dereferences one ordered entry at a time. Repeated
 // values are joined on first access, as in HttpHeaderBlock::iterator.
 type HeaderBlockIterator struct {
-	block *HttpHeaderBlock
-	it    int
+	entry *linkedHashMapEntry[string, headerValue]
 }
 
-func (it HeaderBlockIterator) Header() Header { return it.block.entries[it.it].asPair() }
-func (it *HeaderBlockIterator) Next()         { it.it++ }
+func (it HeaderBlockIterator) Header() Header { return it.entry.value.asPair() }
+func (it *HeaderBlockIterator) Next()         { it.entry = it.entry.Next() }
 
-// HttpHeaderBlock stores the ordered entries and case-insensitive index of
-// QUICHE's linked hash map. Reading consolidated values can populate the
-// cache. The session owns the block until it publishes the field lines.
+// HttpHeaderBlock uses folded keys for lookup and keeps the original
+// spelling in HeaderValue. Iterators remain valid across insertions.
 type HttpHeaderBlock struct {
-	entries            []headerValue
-	index              map[string]int
+	headers            QuicheLinkedHashMap[string, headerValue]
 	keySize, valueSize int
 }
 
@@ -90,23 +98,19 @@ func (b *HttpHeaderBlock) Clone() *HttpHeaderBlock {
 	return clone
 }
 
-func (b *HttpHeaderBlock) Begin() HeaderBlockIterator { return HeaderBlockIterator{block: b} }
-func (b *HttpHeaderBlock) End() HeaderBlockIterator {
-	return HeaderBlockIterator{block: b, it: len(b.entries)}
-}
+func (b *HttpHeaderBlock) Begin() HeaderBlockIterator { return HeaderBlockIterator{b.headers.Begin()} }
+func (b *HttpHeaderBlock) End() HeaderBlockIterator   { return HeaderBlockIterator{} }
+func (b *HttpHeaderBlock) Len() int                   { return b.headers.Size() }
+func (b *HttpHeaderBlock) TotalBytesUsed() int        { return b.keySize + b.valueSize }
 
-func (b *HttpHeaderBlock) Len() int            { return len(b.entries) }
-func (b *HttpHeaderBlock) TotalBytesUsed() int { return b.keySize + b.valueSize }
-
-// Find returns nil for end(). Use the entry before modifying the block.
-// Finding an entry does not join its fragments.
+// Find returns nil for end(). Looking up a key does not join its fragments.
 func (b *HttpHeaderBlock) Find(key string) *headerValue {
 	var hash StringPieceCaseHash
-	i, ok := b.index[string(hash.Key(key))]
-	if !ok {
+	it := b.headers.Find(string(hash.Key(key)))
+	if it == nil {
 		return nil
 	}
-	return &b.entries[i]
+	return &it.value
 }
 
 func (b *HttpHeaderBlock) Contains(key string) bool { return b.Find(key) != nil }
@@ -114,8 +118,7 @@ func (b *HttpHeaderBlock) Contains(key string) bool { return b.Find(key) != nil 
 func (b *HttpHeaderBlock) Clear() {
 	b.keySize = 0
 	b.valueSize = 0
-	b.entries = nil
-	b.index = nil
+	b.headers.Clear()
 }
 
 // Insert returns true for a new key, false for a replacement.
@@ -132,9 +135,9 @@ func (b *HttpHeaderBlock) Insert(key, value string) bool {
 }
 
 func (b *HttpHeaderBlock) ForEach(fn func(name, value string)) {
-	for i := range b.entries {
-		headerValue := &b.entries[i]
-		for _, value := range headerValue.fragments {
+	for it := b.headers.Begin(); it != nil; it = it.Next() {
+		headerValue := &it.value
+		for _, value := range headerValue.fragments() {
 			fn(headerValue.key, value)
 		}
 	}
@@ -153,12 +156,11 @@ func (b *HttpHeaderBlock) AppendValueOrAddHeader(key, value string) {
 
 func (b *HttpHeaderBlock) appendHeader(key, value string) {
 	backedKey := b.writeKey(key)
-	if b.index == nil {
-		b.index = make(map[string]int, initialMapBuckets)
+	if b.headers.Empty() {
+		b.headers = newQuicheLinkedHashMap[string, headerValue](initialMapBuckets)
 	}
 	var hash StringPieceCaseHash
-	b.index[string(hash.Key(backedKey))] = len(b.entries)
-	b.entries = append(b.entries, newHeaderValue(backedKey, value))
+	b.headers.Insert(string(hash.Key(backedKey)), newHeaderValue(backedKey, value))
 }
 
 func (b *HttpHeaderBlock) writeKey(key string) string {

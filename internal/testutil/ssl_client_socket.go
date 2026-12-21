@@ -15,6 +15,7 @@ type SSLClientSocket struct {
 	Runner *chromium.SingleThreadTaskRunner
 }
 
+func (s *SSLClientSocket) IsConnectedAndIdle() bool        { return false }
 func (s *SSLClientSocket) IsConnected() bool               { return true }
 func (s *SSLClientSocket) NegotiatedProtocol() string      { return "h2" }
 func (s *SSLClientSocket) PeerApplicationSettings() []byte { return s.ALPS }

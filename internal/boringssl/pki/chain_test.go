@@ -1,10 +1,10 @@
 package pki
 
 import (
+	"bytes"
 	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/binary"
-	"hash/maphash"
 	"math/big"
 	"sort"
 	"testing"
@@ -83,7 +83,7 @@ func (t *trace) chain(kind byte, data der.Input) {
 		n := int(binary.BigEndian.Uint16(data[pos+1:]))
 		pos += 3
 		var errors CertErrors
-		c := CreateParsedCertificateFromDER(data[pos:pos+n], ParseCertificateOptions{}, &errors)
+		c := CreateParsedCertificateFromBuffer(bytes.Clone(data[pos:pos+n]), ParseCertificateOptions{}, &errors)
 		if c == nil {
 			panic(errors.ToDebugString())
 		}
@@ -378,17 +378,15 @@ func TestPolicyMappingPathReference(t *testing.T) {
 	comparePKI(t, cases, "db70178104f7282357c9f86ccd3e95ce56d6cf9afe8f0191d359899089c4b931")
 }
 
-func TestIssuerSetCollision(t *testing.T) {
-	it := newCertIssuersIter(nil, nil, nil)
-	derCert := der.Input{0x30, 1, 2}
-	// Reserve the first slot for a different DER to exercise a collision.
-	slot := maphash.Bytes(it.issuerSeed, derCert)
-	it.presentIssuers[slot] = der.Input{0x30, 1, 3}
-	if !it.rememberIssuer(derCert) || it.rememberIssuer(append(der.Input(nil), derCert...)) {
-		t.Fatal("issuer deduplication must compare all DER bytes")
-	}
-	if len(it.presentIssuers) != 2 || &it.presentIssuers[slot+1][0] != &derCert[0] {
-		t.Fatal("issuer set did not preserve both borrowed inputs")
+func TestIssuerSetUsesCompleteDER(t *testing.T) {
+	it := newCertIssuersIter(new(ParsedCertificate), nil, new(TrustStoreInMemory))
+	first := &ParsedCertificate{Cert: der.Input{0x30, 1, 2}}
+	duplicate := &ParsedCertificate{Cert: der.Input{0x30, 1, 2}}
+	other := &ParsedCertificate{Cert: der.Input{0x30, 1, 3}}
+	it.addIssuers(ParsedCertificateList{first, duplicate, other})
+	it.addIssuers(ParsedCertificateList{duplicate})
+	if len(it.issuers) != 2 || it.issuers[0].cert != first || it.issuers[1].cert != other {
+		t.Fatal("issuer deduplication changed the first occurrence or insertion order")
 	}
 }
 

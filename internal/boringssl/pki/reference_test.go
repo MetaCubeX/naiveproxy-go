@@ -193,7 +193,7 @@ func (t *trace) algorithm(data der.Input) {
 	t.num(int(nid))
 	t.num(c.Len())
 	if nid != digest.Undef {
-		for _, f := range []func(*bs.CBB, digest.NID) bool{digest.MarshalDigestAlgorithm, digest.MarshalDigestAlgorithmNoParams} {
+		for _, f := range []func(*bs.CBB, *digest.MD) bool{digest.MarshalDigestAlgorithm, digest.MarshalDigestAlgorithmNoParams} {
 			var b bs.CBB
 			if !b.Init(0) || !f(&b, digest.GetDigestByNID(nid)) {
 				panic("digest marshal failed")
@@ -428,7 +428,7 @@ func TestPKIExternalBundle(t *testing.T) {
 	for _, token := range PEMDecode(string(bundle), []string{"CERTIFICATE"}) {
 		policy = append(policy, pkiCase{'D', der.Input(token.Data)})
 		cases = append(cases, pkiCase{'C', der.Input(token.Data)}, pkiCase{'c', der.Input(token.Data)})
-		if cert := CreateParsedCertificateFromDER([]byte(token.Data), ParseCertificateOptions{AllowInvalidSerialNumbers: true}, nil); cert != nil {
+		if cert := CreateParsedCertificateFromBuffer([]byte(token.Data), ParseCertificateOptions{AllowInvalidSerialNumbers: true}, nil); cert != nil {
 			keys = append(keys, pkiCase{'K', cert.TBS.SPKITLV})
 			if cert.SignatureAlgorithm != nil && cert.SignatureValue.UnusedBits() == 0 {
 				sigs = append(sigs, signatureCase(*cert.SignatureAlgorithm, cert.TBS.SPKITLV, cert.SignatureValue.Bytes(), cert.TbsCertificateTLV))

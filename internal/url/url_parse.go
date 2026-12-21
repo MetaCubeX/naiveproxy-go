@@ -99,7 +99,7 @@ func parseServerInfo(spec string, serverInfo Component, hostname, portNum *Compo
 	}
 }
 
-func ParseAuthority(spec string, auth Component, parserMode ParserMode, username, password, hostname, portNum *Component) {
+func doParseAuthority(spec string, auth Component, parserMode ParserMode, username, password, hostname, portNum *Component) {
 	if auth.Len == 0 {
 		username.reset()
 		password.reset()
@@ -191,7 +191,7 @@ func doParseAfterSpecialScheme(spec string, afterScheme int, parsed *Parsed) {
 	}
 	authority := makeRange(afterSlashes, endAuth)
 	fullPath := makeRange(endAuth, len(spec))
-	ParseAuthority(spec, authority, SpecialURL, &parsed.username, &parsed.password, &parsed.host, &parsed.port)
+	doParseAuthority(spec, authority, SpecialURL, &parsed.username, &parsed.password, &parsed.host, &parsed.port)
 	parsePath(spec, fullPath, &parsed.path, &parsed.query, &parsed.ref)
 }
 
@@ -218,7 +218,7 @@ func doParseAfterNonSpecialScheme(spec string, afterScheme int, parsed *Parsed) 
 		afterSlashes := afterScheme + 2
 		endAuth := findNextAuthorityTerminator(spec, afterSlashes, NonSpecialURL)
 		authority := makeRange(afterSlashes, endAuth)
-		ParseAuthority(spec, authority, NonSpecialURL, &parsed.username, &parsed.password, &parsed.host, &parsed.port)
+		doParseAuthority(spec, authority, NonSpecialURL, &parsed.username, &parsed.password, &parsed.host, &parsed.port)
 		fullPath := makeRange(endAuth, specLen)
 		parsePath(spec, fullPath, &parsed.path, &parsed.query, &parsed.ref)
 		return
@@ -399,6 +399,10 @@ func (p *Parsed) countCharactersBefore(kind componentType, includeDelimiter bool
 		return p.ref.Begin - 1
 	}
 	return cur
+}
+
+func ParseAuthority(spec string, auth Component, parserMode ParserMode, username, password, hostname, portNum *Component) {
+	doParseAuthority(spec, auth, parserMode, username, password, hostname, portNum)
 }
 
 func isAuthorityTerminator(ch byte, parserMode ParserMode) bool {

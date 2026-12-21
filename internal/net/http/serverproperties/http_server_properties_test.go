@@ -10,7 +10,7 @@ import (
 
 func TestHTTP11RequiredCapacity(t *testing.T) {
 	props := NewServerProperties()
-	origin := url.CheckedHTTPSOrigin("proxy.test", 443)
+	origin := url.NewSchemeHostPort("https", "proxy.test", 443)
 	keys := make([]base.NetworkAnonymizationKey, maxServersRequiringHTTP11Entries)
 	for i := range keys {
 		keys[i] = base.CreateTransient()
@@ -24,7 +24,7 @@ func TestHTTP11RequiredCapacity(t *testing.T) {
 	if !props.RequiresHTTP11(origin, keys[0]) || props.RequiresHTTP11(origin, keys[1]) || !props.RequiresHTTP11(origin, keys[2]) {
 		t.Fatal("lookups and updates must both refresh recency")
 	}
-	if props.RequiresHTTP11(url.CheckedHTTPSOrigin("proxy.test", 444), keys[0]) {
+	if props.RequiresHTTP11(url.NewSchemeHostPort("https", "proxy.test", 444), keys[0]) {
 		t.Fatal("mixed different origins")
 	}
 }
@@ -33,8 +33,8 @@ func TestNormalizeSchemeHostPort(t *testing.T) {
 	p := NewServerProperties()
 	key := base.CreateTransient()
 	for _, pair := range [][2]string{{"ws", "http"}, {"wss", "https"}} {
-		ws := url.NewSchemeHostPort(pair[0], "proxy.test", 8443, url.CheckCanonicalization)
-		http := url.NewSchemeHostPort(pair[1], "proxy.test", 8443, url.CheckCanonicalization)
+		ws := url.NewSchemeHostPort(pair[0], "proxy.test", 8443)
+		http := url.NewSchemeHostPort(pair[1], "proxy.test", 8443)
 		if p.RequiresHTTP11(ws, key) {
 			t.Fatalf("unexpected fallback for %s", ws.Scheme)
 		}
@@ -57,7 +57,7 @@ func TestNormalizeSchemeHostPort(t *testing.T) {
 func TestHTTP11RequiredInvalidOrigin(t *testing.T) {
 	p := NewServerProperties()
 	key := base.CreateTransient()
-	invalid := url.CheckedHTTPSOrigin("2001:db8::1", 443)
+	invalid := url.NewSchemeHostPort("https", "2001:db8::1", 443)
 	p.SetHTTP11Required(invalid, key)
 	if !p.serversRequiringHTTP11.Empty() || p.RequiresHTTP11(invalid, key) {
 		t.Fatal("noncanonical origin was recorded")
@@ -66,8 +66,8 @@ func TestHTTP11RequiredInvalidOrigin(t *testing.T) {
 
 func TestNetworkStatsRecencyAndClear(t *testing.T) {
 	p := NewServerProperties()
-	server := url.CheckedHTTPSOrigin("proxy.test", 443)
-	other := url.CheckedHTTPSOrigin("proxy.test", 8443)
+	server := url.NewSchemeHostPort("https", "proxy.test", 443)
+	other := url.NewSchemeHostPort("https", "proxy.test", 8443)
 	keys := make([]base.NetworkAnonymizationKey, 500)
 	stats := ServerNetworkStats{SRTT: 39 * time.Millisecond, BandwidthEstimate: 100000}
 	for i := range keys {

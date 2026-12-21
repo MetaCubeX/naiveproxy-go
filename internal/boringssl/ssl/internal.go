@@ -133,14 +133,15 @@ const (
 	EncryptionApplication
 )
 
-// QUICMethod carries the SSL_QUIC_METHOD callbacks. Callers copy any borrowed
-// buffers that need to live beyond the callback.
+// QUICMethod is the SSL_QUIC_METHOD table. A context can share it across
+// connections. Each call identifies its SSL and lends its buffers only for
+// the duration of the callback. False reports failure to the record layer.
 type QUICMethod interface {
-	SetReadSecret(level EncryptionLevel, suite uint16, secret []byte) error
-	SetWriteSecret(level EncryptionLevel, suite uint16, secret []byte) error
-	AddHandshakeData(level EncryptionLevel, data []byte) error
-	FlushFlight() error
-	SendAlert(level EncryptionLevel, alert uint8) error
+	SetReadSecret(conn *Conn, level EncryptionLevel, cipher *Cipher, secret []byte) bool
+	SetWriteSecret(conn *Conn, level EncryptionLevel, cipher *Cipher, secret []byte) bool
+	AddHandshakeData(conn *Conn, level EncryptionLevel, data []byte) bool
+	FlushFlight(conn *Conn) bool
+	SendAlert(conn *Conn, level EncryptionLevel, alert uint8) bool
 }
 
 // AlertError records a terminating alert and the underlying diagnostic.

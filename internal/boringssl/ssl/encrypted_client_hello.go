@@ -9,14 +9,29 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"math/bits"
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/curve25519"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hpke"
 )
 
-func selectECHCipherSuite(outAEAD *uint16, cipherSuites []byte, noAESHardware bool) bool {
-	var aead uint16
+var supportedAEADs = [...]func() *hpke.AEAD{
+	hpke.AES128GCM, hpke.AES256GCM, hpke.ChaCha20Poly1305,
+}
+
+func getECHAEAD(aeadID uint16) *hpke.AEAD {
+	for _, aeadFunc := range supportedAEADs {
+		aead := aeadFunc()
+		if aeadID == aead.ID() {
+			return aead
+		}
+	}
+	return nil
+}
+
+func selectECHCipherSuite(outKDF **hpke.KDF, outAEAD **hpke.AEAD, cipherSuites []byte, noAESHardware bool) bool {
+	var aead *hpke.AEAD
 	var cbs bs.CBS
 	cbs.Init(cipherSuites)
 	for cbs.Len() != 0 {
@@ -24,17 +39,18 @@ func selectECHCipherSuite(outAEAD *uint16, cipherSuites []byte, noAESHardware bo
 		if !cbs.GetU16(&kdfID) || !cbs.GetU16(&aeadID) {
 			return false
 		}
-		candidate := hpke.AEAD(aeadID)
-		if kdfID != hpke.HKDFSHA256 || candidate == nil {
+		candidate := getECHAEAD(aeadID)
+		if kdfID != hpke.HKDFSHA256ID || candidate == nil {
 			continue
 		}
-		if aead == 0 || (noAESHardware && aeadID == hpke.ChaCha20Poly1305) {
-			aead = aeadID
+		if aead == nil || (noAESHardware && aeadID == hpke.ChaCha20Poly1305ID) {
+			aead = candidate
 		}
 	}
-	if aead == 0 {
+	if aead == nil {
 		return false
 	}
+	*outKDF = hpke.HKDFSHA256()
 	*outAEAD = aead
 	return true
 }
@@ -58,9 +74,11 @@ func (h *handshake) selectECHConfig() ([]byte, error) {
 			if err := parseECHConfig(&child, &config, &supported, false); err != nil {
 				return nil, err
 			}
-			var aead uint16
+			kem := hpke.X25519HKDFSHA256()
+			var kdf *hpke.KDF
+			var aead *hpke.AEAD
 			if supported && config.kemID == hpke.DHKEMX25519HKDFSHA256 &&
-				selectECHCipherSuite(&aead, config.cipherSuites, h.config.NoAESHardware) {
+				selectECHCipherSuite(&kdf, &aead, config.cipherSuites, h.config.NoAESHardware) {
 				var info bs.CBB
 				const infoLabel = "tls ech\x00" // Includes the trailing NUL.
 				if !info.Init(len(infoLabel)+len(config.raw)) ||
@@ -69,7 +87,7 @@ func (h *handshake) selectECHConfig() ([]byte, error) {
 				}
 
 				h.echHPKECtx = new(hpke.Context)
-				enc, err := h.echHPKECtx.SetupSender(aead, config.publicKey, info.Data())
+				enc, err := h.echHPKECtx.SetupSender(kem, kdf, aead, config.publicKey, info.Data())
 				if err != nil {
 					return nil, err
 				}
@@ -86,12 +104,16 @@ func (h *handshake) selectECHConfig() ([]byte, error) {
 }
 
 func randomSize(min, max int) (int, error) {
-	// size_t is 64 bits on the target build.
+	// RAND_bytes fills a size_t. Leave the unused high bytes zero on 32-bit hosts.
 	var value [8]byte
-	if _, err := rand.Read(value[:]); err != nil {
+	if _, err := rand.Read(value[:bits.UintSize/8]); err != nil {
 		return 0, err
 	}
 	return int(binary.LittleEndian.Uint64(value[:])%uint64(max-min+1)) + min, nil
+}
+
+func aeadOverhead(aead *hpke.AEAD) int {
+	return aead.AEAD().MaxOverhead()
 }
 
 // setupECHGrease is used when the resolver has no HTTPS RR with ECHConfigList.
@@ -99,10 +121,10 @@ func (h *handshake) setupECHGrease() error {
 	if h.maxVersion < TLS13 || !h.config.EnableECHGrease {
 		return nil
 	}
-	const kdfID = hpke.HKDFSHA256
-	aeadID := uint16(hpke.AES128GCM)
+	const kdfID = hpke.HKDFSHA256ID
+	aead := hpke.AES128GCM()
 	if h.config.NoAESHardware {
-		aeadID = hpke.ChaCha20Poly1305
+		aead = hpke.ChaCha20Poly1305()
 	}
 	configID := h.greaseSeed[greaseECHConfigID]
 	var enc [curve25519.PublicValueLen]byte
@@ -114,12 +136,12 @@ func (h *handshake) setupECHGrease() error {
 	if err != nil {
 		return err
 	}
-	payloadLen := 32*size + 16 // Both HPKE AEADs have a 16-byte tag.
+	payloadLen := 32*size + aeadOverhead(aead)
 	var cbb, encCBB, payloadCBB bs.CBB
 	var payload []byte
 	if !cbb.Init(256) ||
 		!cbb.AddU16(kdfID) ||
-		!cbb.AddU16(aeadID) ||
+		!cbb.AddU16(aead.ID()) ||
 		!cbb.AddU8(configID) ||
 		!cbb.AddU16LengthPrefixed(&encCBB) ||
 		!encCBB.AddBytes(enc[:]) ||
@@ -153,7 +175,7 @@ func (h *handshake) encryptClientHello(enc []byte) error {
 	if err := h.addClientHelloExtensions(&body, &encodedCBB, clientHelloInner); err != nil {
 		return err
 	}
-	if !cbb.FinishArray(&helloInner) || !h.innerTranscript.update(helloInner) {
+	if !finishMessage(&cbb, &helloInner) || !h.innerTranscript.update(helloInner) {
 		return ERR_R_INTERNAL_ERROR
 	}
 
@@ -173,10 +195,12 @@ func (h *handshake) encryptClientHello(enc []byte) error {
 	}
 
 	// ClientHelloOuterAAD carries a zero-filled payload of the same length.
-	payloadLen := len(encoded) + h.echHPKECtx.MaxOverhead()
+	kdf := h.echHPKECtx.KDF()
+	aead := h.echHPKECtx.AEAD()
+	payloadLen := len(encoded) + aeadOverhead(aead)
 	var encCBB, payloadCBB bs.CBB
-	if !cbb.Init(256) || !cbb.AddU16(hpke.HKDFSHA256) ||
-		!cbb.AddU16(h.echHPKECtx.AEADID()) ||
+	if !cbb.Init(256) || !cbb.AddU16(kdf.ID()) ||
+		!cbb.AddU16(aead.ID()) ||
 		!cbb.AddU8(h.selectedECHConfig.configID) ||
 		!cbb.AddU16LengthPrefixed(&encCBB) || !encCBB.AddBytes(enc) ||
 		!cbb.AddU16LengthPrefixed(&payloadCBB) || !payloadCBB.AddZeros(payloadLen) ||
@@ -214,7 +238,7 @@ func (cfg *Config) SetECHConfigList(list []byte) bool {
 	return true
 }
 
-func (c *connection) GetECHNameOverride() string {
+func (c *Conn) GetECHNameOverride() string {
 	if c.hs != nil && c.echStatus == echRejected {
 		return string(c.hs.selectedECHConfig.publicName)
 	}
@@ -222,14 +246,14 @@ func (c *connection) GetECHNameOverride() string {
 }
 
 // Only release retry configs after authenticating the public name and Finished.
-func (c *connection) GetECHRetryConfigs() []byte {
+func (c *Conn) GetECHRetryConfigs() []byte {
 	if c.hs == nil || !c.hs.echAuthenticatedReject {
 		return []byte{byte(extECH >> 8), byte(extECH & 0xff), 0xff, 0xff, 0xff}
 	}
 	return c.hs.echRetryConfigs
 }
 
-func (c *connection) ECHAccepted() bool {
+func (c *Conn) ECHAccepted() bool {
 	if c.InEarlyData() {
 		return c.hs.selectedECHConfig != nil
 	}

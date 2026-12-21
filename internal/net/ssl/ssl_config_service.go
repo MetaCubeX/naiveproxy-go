@@ -43,7 +43,7 @@ func (cfg sslContextConfig) clone() sslContextConfig {
 	return cfg
 }
 
-func (cfg *sslContextConfig) getSupportedGroups(keySharesOnly bool) []uint16 {
+func (cfg *sslContextConfig) GetSupportedGroups(keySharesOnly bool) []uint16 {
 	groupsOut := make([]uint16, 0, len(cfg.supportedNamedGroups))
 	for _, group := range cfg.supportedNamedGroups {
 		if !keySharesOnly || group.sendKeyShare {

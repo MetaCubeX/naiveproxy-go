@@ -142,14 +142,14 @@ func (m *streamIDManager) isAvailableStream(id uint32) bool {
 
 func (m *streamIDManager) getFirstOutgoingStreamID() uint32 {
 	if m.unidirectional {
-		return 2
+		return getFirstUnidirectionalStreamID(IsClient)
 	}
-	return 0
+	return getFirstBidirectionalStreamID(IsClient)
 }
 
 func (m *streamIDManager) getFirstIncomingStreamID() uint32 {
 	if m.unidirectional {
-		return 3
+		return getFirstUnidirectionalStreamID(IsServer)
 	}
-	return 1
+	return getFirstBidirectionalStreamID(IsServer)
 }

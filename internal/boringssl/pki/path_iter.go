@@ -5,11 +5,10 @@
 package pki
 
 import (
-	"bytes"
 	"crypto/sha256"
-	"hash/maphash"
 	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
@@ -114,6 +113,13 @@ func trustAndKeyIdentifierMatchToOrder(target, issuer *ParsedCertificate, issuer
 	panic("invalid issuer trust or key identifier match")
 }
 
+// BytesAsStringView in include/openssl/span.h. Use only the immutable
+// DER owned by ParsedCertificate. The issuer and path sets retain these
+// views until their respective certificates leave the search.
+func bytesAsStringView(in der.Input) string {
+	return unsafe.String(unsafe.SliceData(in), len(in))
+}
+
 type certIssuersIter struct {
 	cert                                 *ParsedCertificate
 	sources                              *[]CertIssuerSource
@@ -121,8 +127,7 @@ type certIssuersIter struct {
 	issuers                              []issuerEntry
 	curIssuer, skippedIssuerCount        int
 	issuersNeedSort                      bool
-	issuerSeed                           maphash.Seed
-	presentIssuers                       map[uint64]der.Input
+	presentIssuers                       map[string]struct{}
 	didInitialQuery, didAsyncIssuerQuery bool
 	curAsyncRequest                      int
 	pendingAsyncRequests                 []IssuerRequest
@@ -133,8 +138,7 @@ func newCertIssuersIter(cert *ParsedCertificate, sources *[]CertIssuerSource, st
 		cert:           cert,
 		sources:        sources,
 		store:          store,
-		issuerSeed:     maphash.MakeSeed(),
-		presentIssuers: make(map[uint64]der.Input),
+		presentIssuers: make(map[string]struct{}),
 	}
 }
 
@@ -178,26 +182,13 @@ func (it *certIssuersIter) getNextIssuer() issuerEntry {
 	return issuerEntry{}
 }
 
-// The set borrows each issuer's DER. Entries are never removed, so a
-// collision can advance to the next slot without breaking later lookups.
-func (it *certIssuersIter) rememberIssuer(cert der.Input) bool {
-	for slot := maphash.Bytes(it.issuerSeed, cert); ; slot++ {
-		old, ok := it.presentIssuers[slot]
-		if !ok {
-			it.presentIssuers[slot] = cert
-			return true
-		}
-		if old.Equal(cert) {
-			return false
-		}
-	}
-}
-
 func (it *certIssuersIter) addIssuers(newIssuers ParsedCertificateList) {
 	for _, issuer := range newIssuers {
-		if !it.rememberIssuer(issuer.Cert) {
+		derCert := bytesAsStringView(issuer.Cert)
+		if _, present := it.presentIssuers[derCert]; present {
 			continue
 		}
+		it.presentIssuers[derCert] = struct{}{}
 		var entry issuerEntry
 		entry.cert = issuer
 		entry.trust = TrustAnchor{Trust: it.store.GetTrust(entry.cert)}
@@ -213,7 +204,7 @@ func (it *certIssuersIter) maybeAddMTCIssuer() {
 		return
 	}
 	trustAnchorCert := mtcTrustAnchor.AsCert()
-	it.rememberIssuer(trustAnchorCert.Cert)
+	it.presentIssuers[bytesAsStringView(trustAnchorCert.Cert)] = struct{}{}
 	var entry issuerEntry
 	entry.cert = trustAnchorCert
 	entry.trust = TrustAnchor{mtcTrustAnchor.CertTrust(), mtcTrustAnchor}
@@ -263,59 +254,42 @@ func (it *certIssuersIter) sortRemainingIssuers() {
 }
 
 type certPathKey struct {
-	subject   string
-	san, spki der.Input
+	subject, san, spki string
 }
 
 func getKey(cert *ParsedCertificate) certPathKey {
-	return certPathKey{cert.NormalizedSubject, cert.SubjectAltNamesExtension.Value, cert.TBS.SPKITLV}
+	return certPathKey{
+		cert.NormalizedSubject,
+		bytesAsStringView(cert.SubjectAltNamesExtension.Value),
+		bytesAsStringView(cert.TBS.SPKITLV),
+	}
 }
 
 type certIssuerIterPath struct {
 	curPath      []*certIssuersIter
-	presentCerts ParsedCertificateList
+	presentCerts map[certPathKey]struct{}
 }
 
-// The path owns every span in this ordered set. Compare the three views
-// in tuple order, without copying the SAN and SPKI on each lookup.
-func (p *certIssuerIterPath) findKey(key certPathKey) (int, bool) {
-	return sort.Find(len(p.presentCerts), func(i int) int {
-		other := getKey(p.presentCerts[i])
-		if c := strings.Compare(key.subject, other.subject); c != 0 {
-			return c
-		}
-		if c := bytes.Compare(key.san, other.san); c != 0 {
-			return c
-		}
-		return bytes.Compare(key.spki, other.spki)
-	})
-}
-
-func (p *certIssuerIterPath) isPresent(c *ParsedCertificate) bool {
-	_, ok := p.findKey(getKey(c))
-	return ok
+func (p *certIssuerIterPath) isPresent(cert *ParsedCertificate) bool {
+	_, present := p.presentCerts[getKey(cert)]
+	return present
 }
 
 func (p *certIssuerIterPath) append(certIssuersIter *certIssuersIter) {
-	i, exists := p.findKey(getKey(certIssuersIter.cert))
-	if exists {
+	key := getKey(certIssuersIter.cert)
+	if _, exists := p.presentCerts[key]; exists {
 		panic("duplicate certificate on issuer path")
 	}
-	p.presentCerts = append(p.presentCerts, nil)
-	copy(p.presentCerts[i+1:], p.presentCerts[i:])
-	p.presentCerts[i] = certIssuersIter.cert
+	p.presentCerts[key] = struct{}{}
 	p.curPath = append(p.curPath, certIssuersIter)
 }
 
 func (p *certIssuerIterPath) pop() {
-	i, exists := p.findKey(getKey(p.back().cert))
-	if !exists {
+	key := getKey(p.back().cert)
+	if _, present := p.presentCerts[key]; !present {
 		panic("missing certificate on issuer path")
 	}
-	copy(p.presentCerts[i:], p.presentCerts[i+1:])
-	lastKey := len(p.presentCerts) - 1
-	p.presentCerts[lastKey] = nil
-	p.presentCerts = p.presentCerts[:lastKey]
+	delete(p.presentCerts, key)
 	last := len(p.curPath) - 1
 	p.curPath[last] = nil
 	p.curPath = p.curPath[:last]
@@ -356,6 +330,7 @@ type certPathIter struct {
 
 func newCertPathIter(cert *ParsedCertificate, store TrustStore) *certPathIter {
 	it := &certPathIter{store: store}
+	it.curPath.presentCerts = make(map[certPathKey]struct{})
 	it.nextIssuer.cert = cert
 	it.nextIssuer.trust = TrustAnchor{Trust: store.GetTrust(it.nextIssuer.cert)}
 	return it

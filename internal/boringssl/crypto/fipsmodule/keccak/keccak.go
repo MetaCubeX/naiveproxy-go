@@ -282,6 +282,7 @@ func SqueezeX2(ctx *[2]State, outs [2][]byte) {
 		finalizeX2(ctx)
 		s.phase = phaseSqueeze
 	}
+	optr := outs
 	for outLen > 0 {
 		if s.squeezeOffset == s.rateBytes {
 			keccakFX2(&s.state, &other.state)
@@ -293,8 +294,8 @@ func SqueezeX2(ctx *[2]State, outs [2][]byte) {
 			todo = remaining
 		}
 		for i := range ctx {
-			ctx[i].copyBytes(outs[i][:todo], s.squeezeOffset)
-			outs[i] = outs[i][todo:]
+			ctx[i].copyBytes(optr[i][:todo], s.squeezeOffset)
+			optr[i] = optr[i][todo:]
 		}
 		outLen -= todo
 		s.squeezeOffset += todo

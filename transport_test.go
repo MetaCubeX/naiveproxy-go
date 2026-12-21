@@ -29,7 +29,7 @@ func testSSLParams(c *Client) socket.SSLSocketParams {
 	return socket.SSLSocketParams{
 		NetworkAnonymizationKey: base.CreateTransient(),
 		HostAndPort:             c.settings.ProxyChain.Last().HostPortPair(),
-		SSLConfig:               ssl.SocketConfig{ALPNProtos: []string{"h2", "http/1.1"}, ApplicationSettings: map[string][]byte{"h2": {}}},
+		SSLConfig:               ssl.SocketConfig{DisableCertVerificationNetworkFetches: true, ALPNProtos: []string{"h2", "http/1.1"}, ApplicationSettings: map[string][]byte{"h2": {}}},
 	}
 }
 
@@ -60,7 +60,20 @@ func testSSLConnect(t *testing.T, ctx context.Context, c *Client) (*testSSLStrea
 	t.Cleanup(client.Runner.Close)
 	factory := c.networkSessionContext().ClientSocketFactory
 	conn, rv := testutil.Await(client.Runner, func(done func(ssl.ClientSocket, error)) (ssl.ClientSocket, error) {
-		return factory.ConnectSSL(ctx, nil, client, testSSLParams(c), done)
+		job := factory.NewSSLConnectJob(ctx, client, testSSLParams(c))
+		result := func(rv error) (ssl.ClientSocket, error) {
+			defer job.Close()
+			if rv != nil {
+				return nil, rv
+			}
+			return job.PassSocket().(ssl.ClientSocket), nil
+		}
+		job.Delegate = func(rv error) { done(result(rv)) }
+		rv := job.Connect()
+		if rv == base.ERR_IO_PENDING {
+			return nil, rv
+		}
+		return result(rv)
 	})
 	if rv != nil {
 		client.Runner.Close()

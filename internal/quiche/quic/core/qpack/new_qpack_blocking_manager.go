@@ -184,7 +184,9 @@ func (b *BlockingManager) SmallestBlockingIndex() uint64 {
 
 func (b *BlockingManager) KnownReceivedCount() uint64 { return b.knownReceivedCount }
 
-func requiredInsertCountForIndices(indices IndexSet) uint64 { return indices.RequiredInsertCount() }
+func RequiredInsertCount(indices IndexSet) uint64 {
+	return indices.RequiredInsertCount()
+}
 
 func (b *BlockingManager) incMinIndexReferenceCounts(minIndex uint64) {
 	counts := b.minIndexReferenceCounts

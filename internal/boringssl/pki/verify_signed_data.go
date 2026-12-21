@@ -88,55 +88,55 @@ func signatureVerifyCacheKey(algorithmName string, signedData, signatureValueByt
 func VerifySignedData(algorithm SignatureAlgorithm, signedData der.Input, signatureValue der.BitString,
 	publicKey *evp.PKey, cache SignatureVerifyCache) bool {
 	expectedPKeyID := evp.KeyID(1)
-	var md digest.NID
+	var md *digest.MD
 	var isRSAPSS bool
 	var cacheAlgorithmName string
 	switch algorithm {
 	case RsaPkcs1Sha1:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA1
+		md = digest.SHA1()
 		cacheAlgorithmName = "RsaPkcs1Sha1"
 	case RsaPkcs1Sha256:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA256
+		md = digest.SHA256()
 		cacheAlgorithmName = "RsaPkcs1Sha256"
 	case RsaPkcs1Sha384:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA384
+		md = digest.SHA384()
 		cacheAlgorithmName = "RsaPkcs1Sha384"
 	case RsaPkcs1Sha512:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA512
+		md = digest.SHA512()
 		cacheAlgorithmName = "RsaPkcs1Sha512"
 	case EcdsaSha1:
 		expectedPKeyID = evp.KeyEC
-		md = digest.SHA1
+		md = digest.SHA1()
 		cacheAlgorithmName = "EcdsaSha1"
 	case EcdsaSha256:
 		expectedPKeyID = evp.KeyEC
-		md = digest.SHA256
+		md = digest.SHA256()
 		cacheAlgorithmName = "EcdsaSha256"
 	case EcdsaSha384:
 		expectedPKeyID = evp.KeyEC
-		md = digest.SHA384
+		md = digest.SHA384()
 		cacheAlgorithmName = "EcdsaSha384"
 	case EcdsaSha512:
 		expectedPKeyID = evp.KeyEC
-		md = digest.SHA512
+		md = digest.SHA512()
 		cacheAlgorithmName = "EcdsaSha512"
 	case RsaPssSha256:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA256
+		md = digest.SHA256()
 		cacheAlgorithmName = "RsaPssSha256"
 		isRSAPSS = true
 	case RsaPssSha384:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA384
+		md = digest.SHA384()
 		cacheAlgorithmName = "RsaPssSha384"
 		isRSAPSS = true
 	case RsaPssSha512:
 		expectedPKeyID = evp.KeyRSA
-		md = digest.SHA512
+		md = digest.SHA512()
 		cacheAlgorithmName = "RsaPssSha512"
 		isRSAPSS = true
 	case MtcProofDraftPlants04:

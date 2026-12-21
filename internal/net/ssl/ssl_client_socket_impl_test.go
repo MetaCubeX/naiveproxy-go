@@ -85,8 +85,9 @@ func (c *Conn) CloseWrite() error {
 // These helpers reproduce the proxy connect-job inputs in socket-level tests.
 func (c *ClientContext) testSocketConfig(requireHTTP11 bool) SocketConfig {
 	cfg := SocketConfig{
-		ALPNProtos:          []string{"h2", "http/1.1"},
-		ApplicationSettings: map[string][]byte{"h2": {}},
+		DisableCertVerificationNetworkFetches: true,
+		ALPNProtos:                            []string{"h2", "http/1.1"},
+		ApplicationSettings:                   map[string][]byte{"h2": {}},
 	}
 	if requireHTTP11 {
 		cfg.ALPNProtos = []string{"http/1.1"}
@@ -182,7 +183,7 @@ func TestSSLClientSocketInit(t *testing.T) {
 	ctx = NewClientContext(nil, nil)
 	ctx.trustAnchorIDs = []byte{}
 	if ctx.tlsConfig(nil, "proxy.test", 443, false).RequestedTrustAnchors != nil ||
-		ctx.NewQUICCryptoConfig(nil).ForServer("proxy.test", 443).SSLConfig.TrustAnchorIDs != nil {
+		ctx.GetQUICSSLConfig("proxy.test", nil).TrustAnchorIDs != nil {
 		t.Fatal("empty trust anchor set was advertised")
 	}
 	ctx.trustAnchorIDs = []byte{2, 9}
@@ -197,19 +198,28 @@ func TestSSLClientSocketInit(t *testing.T) {
 type tlsFixture struct {
 	*bssl.Config
 	*Conn
-	onSession func(*bssl.Session)
 }
 
 func (c *ClientContext) tlsConfig(conn net.Conn, serverName string, port int, requireHTTP11 bool) *tlsFixture {
+	return c.tlsConfigWithContext(conn, serverName, port, requireHTTP11, clientSSLContext)
+}
+
+func (c *ClientContext) observeTestTickets(conn net.Conn, observe func(*bssl.Session)) *tlsFixture {
+	defaults := *clientSSLContext
+	defaults.NewSessionCallback = func(tls *bssl.Conn, session *bssl.Session) {
+		clientSSLContext.NewSessionCallback(tls, session)
+		observe(session)
+	}
+	return c.tlsConfigWithContext(conn, "proxy.example", 443, false, &defaults)
+}
+
+func (c *ClientContext) tlsConfigWithContext(conn net.Conn, serverName string, port int, requireHTTP11 bool, defaults *bssl.Context) *tlsFixture {
 	s := newSSLClientSocket(c, conn, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
-	f := &tlsFixture{onSession: s.newSessionCallback}
-	cfg, err := s.init(context.Background(), clientSSLContext)
+	cfg, err := s.init(context.Background(), defaults)
 	if err != nil {
 		panic(err)
 	}
-	s.tls.NewSession = func(session *bssl.Session) { f.onSession(session) }
-	f.Config, f.Conn = cfg, s
-	return f
+	return &tlsFixture{Config: cfg, Conn: s}
 }
 
 func newSocket(t *testing.T, conn net.Conn) *Conn {
@@ -603,7 +613,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			if err := waitSocketEvent(t, connected); err != nil {
 				t.Fatal(err)
 			}
-			if conn.peekComplete || conn.bio.reading {
+			if conn.peekComplete || conn.bio.readResult == int(base.ERR_IO_PENDING) {
 				t.Fatal("TLS peek ran before the nested proxy callback")
 			}
 			first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
@@ -655,7 +665,8 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			switch mode {
 			case "buffered_first":
 				buf := new(socketBuffer)
-				conn.bio.handleSocketReadResult(buf, len(buf), copy(buf[:], first), nil)
+				conn.bio.readBuffer = buf
+				conn.bio.handleSocketReadResult(copy(buf[:], first), nil)
 			case "ready_first":
 				raw.set(true, first)
 			case "posted_first":
@@ -969,16 +980,17 @@ func TestTCPSharedSSLContext(t *testing.T) {
 	first.Groups[0] = 0
 	first.KeyShares[0] = 0
 	first.VerifySigAlgs[0] = 0
-	first.tls.EnableFalseStart = false
+	first.tls.ClearMode(bssl.SSL_MODE_ENABLE_FALSE_START)
 	first.RequestedTrustAnchors[0] = 0
 	next := client.tlsConfig(nil, "two.example", 443, false)
 	if next.tls.ServerName() != "two.example" || first.tls.ServerName() != "one.example" || next.Groups[0] != bssl.GroupX25519MLKEM768 ||
 		next.KeyShares[0] != bssl.GroupX25519MLKEM768 || next.VerifySigAlgs[0] != bssl.SignMLDSA44 ||
-		!next.tls.EnableFalseStart || clientSSLContext.CertCompression[0].ID != bssl.CertCompressionBrotli || next.RequestedTrustAnchors[0] == 0 {
+		next.tls.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START == 0 || clientSSLContext.CertCompression[0].ID != bssl.CertCompressionBrotli || next.RequestedTrustAnchors[0] == 0 {
 		t.Fatal("a socket mutated the shared SSL context")
 	}
-	if clientSSLContext.VerifyPeer != nil ||
-		clientSSLContext.EnableFalseStart || len(clientSSLContext.VerifySigAlgs) != 0 {
+	if clientSSLContext.CustomVerifyCallback == nil || clientSSLContext.NewSessionCallback == nil ||
+		getClientSocketFromSSL(first.tls) != first.Conn || getClientSocketFromSSL(next.tls) != next.Conn ||
+		clientSSLContext.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START != 0 || len(clientSSLContext.VerifySigAlgs) != 0 {
 		t.Fatal("socket callbacks or settings leaked into the shared context")
 	}
 }
@@ -1030,11 +1042,11 @@ func TestTCPAndQUICConfigService(t *testing.T) {
 	if svc.lastHost != "tcp.example" || tcp.EnableECHGrease || !bytes.Equal(tcp.RequestedTrustAnchors, []byte{1, 5}) {
 		t.Fatalf("TCP host %q ECH GREASE %v IDs %x", svc.lastHost, tcp.EnableECHGrease, tcp.RequestedTrustAnchors)
 	}
-	quic := ctx.NewQUICCryptoConfig(nil).ForServer("quic.example", 443)
-	if svc.lastHost != "quic.example" || quic.SSLConfig.ECHGreaseEnabled || !bytes.Equal(quic.SSLConfig.TrustAnchorIDs, []byte{1, 6}) {
-		t.Fatalf("QUIC host %q config %+v", svc.lastHost, quic.SSLConfig)
+	quic := ctx.GetQUICSSLConfig("quic.example", nil)
+	if svc.lastHost != "quic.example" || quic.ECHGreaseEnabled || !bytes.Equal(quic.TrustAnchorIDs, []byte{1, 6}) {
+		t.Fatalf("QUIC host %q config %+v", svc.lastHost, quic)
 	}
-	quic.SSLConfig.TrustAnchorIDs[0] ^= 1
+	quic.TrustAnchorIDs[0] ^= 1
 	tcp.RequestedTrustAnchors[0] ^= 1
 	if svc.config.trustAnchorIDs[0] != 1 || ctx.SelectAllTrustAnchorIDs()[0] != 1 {
 		t.Fatal("connection changed the service or context snapshot")
@@ -1060,7 +1072,7 @@ func TestProxyEarlyDataOverridesContext(t *testing.T) {
 	if _, err := socket.init(context.Background(), defaults); err != nil {
 		t.Fatal(err)
 	}
-	if socket.tls.EnableEarlyData || !socket.tls.EnableFalseStart || !defaults.EnableEarlyData {
+	if socket.tls.EnableEarlyData || socket.tls.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START == 0 || !defaults.EnableEarlyData {
 		t.Fatal("proxy SSLConfig must disable TCP early data per socket and preserve False Start")
 	}
 }

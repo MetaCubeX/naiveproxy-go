@@ -15,7 +15,7 @@ import (
 )
 
 type BufferedFramerVisitor interface {
-	OnError(http2.FramerError)
+	OnError(http2.SpdyFramerError)
 	OnStreamError(streamID uint32, description string)
 	OnHeaders(streamID uint32, hasPriority bool, weight int, parentStreamID uint32, exclusive, fin bool, headers *common.HttpHeaderBlock, recvFirstByteTime time.Time)
 	OnDataFrameHeader(streamID uint32, length int, fin bool)
@@ -84,7 +84,7 @@ func (b *BufferedFramer) SetVisitor(visitor BufferedFramerVisitor) {
 	b.deframer.SetVisitor(b)
 }
 
-func (b *BufferedFramer) OnError(spdyFramerError http2.FramerError, _ string) {
+func (b *BufferedFramer) OnError(spdyFramerError http2.SpdyFramerError, _ string) {
 	b.visitor.OnError(spdyFramerError)
 }
 
@@ -210,9 +210,9 @@ func (b *BufferedFramer) UpdateHeaderDecoderTableSize(value uint32) {
 	b.deframer.HpackDecoder().ApplyHeaderTableSizeSetting(value)
 }
 
-func (b *BufferedFramer) FramerError() http2.FramerError { return b.deframer.FramerError() }
-func (b *BufferedFramer) State() http2.SpdyState         { return b.deframer.State() }
-func (b *BufferedFramer) HasError() bool                 { return b.deframer.HasError() }
+func (b *BufferedFramer) SpdyFramerError() http2.SpdyFramerError { return b.deframer.SpdyFramerError() }
+func (b *BufferedFramer) State() http2.SpdyState                 { return b.deframer.State() }
+func (b *BufferedFramer) HasError() bool                         { return b.deframer.HasError() }
 
 func (b *BufferedFramer) CreateRstStream(streamID uint32, errorCode decoder.ErrorCode) []byte {
 	rstIR := http2.NewRstStreamIR(streamID, errorCode)

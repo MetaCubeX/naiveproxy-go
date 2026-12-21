@@ -51,11 +51,11 @@ func MarshalCurveName(b *bs.CBB, g *Group) bool {
 	return b.AddASN1Element(bs.Object, []byte(g.OID))
 }
 
-func PointToCBB(b *bs.CBB, key *PublicKey) bool {
-	n := pointToOct(key, nil)
+func PointToCBB(b *bs.CBB, key *PublicKey, form byte) bool {
+	n := pointToOct(key, form, nil)
 	if n == 0 {
 		return false
 	}
 	var p []byte
-	return b.AddSpace(&p, n) && pointToOct(key, p) == n
+	return b.AddSpace(&p, n) && pointToOct(key, form, p) == n
 }

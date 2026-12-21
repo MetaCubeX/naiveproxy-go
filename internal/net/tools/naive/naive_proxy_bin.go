@@ -11,24 +11,24 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
 const (
 	defaultMaxSocketsPerPool  = 256
 	defaultMaxSocketsPerGroup = 255
 	expectedMaxUsers          = 8
-	maxSocketsPerGroup        = defaultMaxSocketsPerGroup * expectedMaxUsers
-	maxSocketsPerProxy        = defaultMaxSocketsPerPool * expectedMaxUsers
 )
 
 // The standalone client sets these before building its request context.
 func normalSocketPoolLimits() socket.PoolLimits {
 	return socket.PoolLimits{
 		SocketSoftCapPerPool:    defaultMaxSocketsPerPool * expectedMaxUsers,
-		MaxSocketsPerProxyChain: maxSocketsPerProxy,
-		MaxSocketsPerGroup:      maxSocketsPerGroup,
+		MaxSocketsPerProxyChain: defaultMaxSocketsPerPool * expectedMaxUsers,
+		MaxSocketsPerGroup:      defaultMaxSocketsPerGroup * expectedMaxUsers,
 		UsedIdleSocketTimeout:   60 * time.Second,
 	}
 }
@@ -41,18 +41,37 @@ type urlRequestContext struct {
 }
 
 func buildURLRequestContext(config Config, limits socket.PoolLimits, context http.NetworkSessionContext) urlRequestContext {
-	chain := config.ProxyChain
-	if !chain.IsValid() {
-		chain = base.DirectProxyChain()
+	// WINDOW_UPDATE is sent after half the window is unacknowledged.
+	// Override the HTTP/2 defaults for high bandwidth-delay products.
+	const maxBandwidthMBps = 125
+	const typicalRTTSecond = 0.256
+	const maxBDPMB = int(maxBandwidthMBps * typicalRTTSecond)
+	const typicalWindow = maxBDPMB * 2 * 1024 * 1024
+	params := http.NewNetworkSessionParams()
+	params.SpdySessionMaxRecvWindowSize = typicalWindow * 2
+	params.HTTP2Settings[decoder.InitialWindowSize] = uint32(typicalWindow)
+	params.SocketPoolLimits = limits
+
+	if !config.ProxyChain.IsValid() {
+		context.Chain = base.DirectProxyChain()
+	} else {
+		context.Chain = config.ProxyChain
 	}
+
+	// The host supplies the resolver and validates its root set before
+	// starting the network sequence.
 	delegate := newProxyDelegate(config.extraHeaders, []paddingType{paddingVariant1, paddingNone})
-	context.Chain = chain
 	context.ProxyDelegate = delegate
 	if context.SSLConfigService == nil {
 		context.SSLConfigService = ssl.NewNaiveConfigService()
 	}
-	context.OriginsToForceQUICOn = config.proxyConfig.originsToForceQUICOn
-	session := http.NewNetworkSession(limits, context)
+
+	quicParams := quic.NewParams()
+	quicParams.AdditionalProxyPacketLength = 0
+	quicParams.OriginsToForceQUICOn = config.proxyConfig.originsToForceQUICOn
+	context.QuicParams = quicParams
+
+	session := http.NewNetworkSession(params, context)
 
 	for k, v := range config.proxyConfig.authStore {
 		authCache := session.HTTPAuthCache

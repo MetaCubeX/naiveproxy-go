@@ -65,7 +65,7 @@ func (c *flowController) updateHighestReceivedOffset(newOffset uint64) bool {
 func (c *flowController) addBytesSent(bytesSent uint64) {
 	if c.bytesSent+bytesSent > c.sendWindowOffset {
 		c.bytesSent = c.sendWindowOffset
-		c.session.fail(newConnectionCloseFrame(qFlowControlSentTooMuchData, 0, fmt.Sprintf("%dbytes over send window offset", c.sendWindowOffset-(c.bytesSent+bytesSent)), fStream), false)
+		c.session.closeConnection(qFlowControlSentTooMuchData, fmt.Sprintf("%dbytes over send window offset", c.sendWindowOffset-(c.bytesSent+bytesSent)), sendConnectionClosePacket)
 		return
 	}
 	c.bytesSent += bytesSent
@@ -109,7 +109,7 @@ func (c *flowController) maybeIncreaseMaxWindowSize(now time.Time) {
 
 func (c *flowController) increaseWindowSize() {
 	c.receiveWindowSize *= 2
-	c.receiveWindowSize = minBytes(c.receiveWindowSize, c.receiveWindowSizeLimit)
+	c.receiveWindowSize = min(c.receiveWindowSize, c.receiveWindowSizeLimit)
 }
 
 func (c *flowController) windowUpdateThreshold() uint64 {

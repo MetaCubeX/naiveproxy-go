@@ -130,19 +130,26 @@ def check_mappings(repo):
             if key in seen:
                 raise SystemExit(f"mappings.tsv:{entries.line_num}: duplicate entry")
             seen.add(key)
+            # clang-format may wrap nested class names after a scope operator.
+            name = r"::\s*".join(map(re.escape, symbol.split("::")))
             pattern = (
-                r"^[ \t]*(?:\[\[nodiscard\]\] )?(?:[\w:<>,*& ]+[\s*])?"
-                + re.escape(symbol)
+                r"^[ \t]*(?:\[\[nodiscard\]\] )?(?:[\w:<>,*& ]+[\s*&])?"
+                + name
                 + r"\s*\("
             )
             definition = (
-                r"^(?:[a-zA-Z_][^;\n{}]*[\s*])?"
-                + re.escape(symbol)
+                r"^(?:[a-zA-Z_][^;\n{}]*[\s*&])?"
+                + name
                 + r"\([^;{}]*?\)[^;{}]*\{"
             )
+            # BoringSSL defines the EVP digest accessors with this macro.
+            method_function = (
+                r"^DEFINE_METHOD_FUNCTION\(\w+,\s*" + re.escape(symbol) + r"\)\s*\{"
+            )
             code = upstream(unit)
-            if not re.search(definition, code, re.MULTILINE) and not re.search(
-                pattern, code, re.MULTILINE
+            if not any(
+                re.search(expr, code, re.MULTILINE)
+                for expr in (definition, pattern, method_function)
             ):
                 raise SystemExit(f"{unit}: missing source symbol {symbol}")
             if method not in methods(target):

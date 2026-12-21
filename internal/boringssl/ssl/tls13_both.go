@@ -123,12 +123,12 @@ func (h *handshake) processCertificate(msg message) error {
 
 		certs = append(certs, bytes.Clone(certificate.Data()))
 
-		statusRequest := extension{typ: extStatusRequest, allowed: h.config.EnableOCSP}
-		sct := extension{typ: extSCT, allowed: h.config.EnableSCT}
-		trustAnchors := extension{typ: extTrustAnchors, allowed: isFirstEntry && h.config.RequestedTrustAnchors != nil}
+		statusRequest := newSSLExtension(extStatusRequest, h.config.EnableOCSP)
+		sct := newSSLExtension(extSCT, h.config.EnableSCT)
+		trustAnchors := newSSLExtension(extTrustAnchors, isFirstEntry && h.config.RequestedTrustAnchors != nil)
 
 		alert := SSL_AD_DECODE_ERROR
-		if err := parseExtensions(extensions, &alert, false, &statusRequest, &sct, &trustAnchors); err != nil {
+		if err := parseExtensions(extensions, &alert, []*sslExtension{&statusRequest, &sct, &trustAnchors}, false); err != nil {
 			ssl.sendAlert(alertFatal, alert)
 			return err
 		}
@@ -221,7 +221,7 @@ func (h *handshake) tls13AddCertificate() error {
 	if !initMessage(&cbb, &body, mtCertificate) || !body.AddU8(0) || !body.AddU24LengthPrefixed(&certificateList) {
 		return ERR_R_INTERNAL_ERROR
 	}
-	return h.ssl.finishAndAddMessage(&cbb)
+	return h.ssl.addMessageCBB(&cbb)
 }
 
 func (h *handshake) tls13AddFinished() error {
@@ -233,7 +233,7 @@ func (h *handshake) tls13AddFinished() error {
 	if !initMessage(&cbb, &body, mtFinished) || !body.AddBytes(verifyData) {
 		return ERR_R_INTERNAL_ERROR
 	}
-	return h.ssl.finishAndAddMessage(&cbb)
+	return h.ssl.addMessageCBB(&cbb)
 }
 
 const (
@@ -241,7 +241,7 @@ const (
 	keyUpdateRequested    = 1
 )
 
-func (c *connection) addKeyUpdate(requestType byte) error {
+func (c *Conn) addKeyUpdate(requestType byte) error {
 	if c.keyUpdatePending {
 		return nil
 	}
@@ -249,7 +249,7 @@ func (c *connection) addKeyUpdate(requestType byte) error {
 	if !initMessage(&cbb, &body, mtKeyUpdate) || !body.AddU8(requestType) {
 		return ERR_R_INTERNAL_ERROR
 	}
-	if err := c.finishAndAddMessage(&cbb); err != nil {
+	if err := c.addMessageCBB(&cbb); err != nil {
 		return err
 	}
 	if err := c.rotateTrafficKey(aead.Seal); err != nil {
@@ -259,7 +259,7 @@ func (c *connection) addKeyUpdate(requestType byte) error {
 	return nil
 }
 
-func (c *connection) receiveKeyUpdate(msg message) error {
+func (c *Conn) receiveKeyUpdate(msg message) error {
 	body := msg.body
 	var keyUpdateRequest byte
 	if !body.GetU8(&keyUpdateRequest) || body.Len() != 0 ||
@@ -276,7 +276,7 @@ func (c *connection) receiveKeyUpdate(msg message) error {
 	return nil
 }
 
-func (c *connection) tls13PostHandshake(msg message) error {
+func (c *Conn) tls13PostHandshake(msg message) error {
 	if msg.typ == mtNewSessionTicket {
 		return c.processNewSessionTicket(msg)
 	}

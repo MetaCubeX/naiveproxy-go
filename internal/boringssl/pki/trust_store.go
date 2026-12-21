@@ -282,7 +282,7 @@ func (a *MTCAnchor) createSyntheticCert(id []byte) {
 		!cert.AddASN1(&sig, bs.BitString) || !sig.AddU8(0) || !b.Flush() {
 		panic("failed to finish synthetic certificate")
 	}
-	a.syntheticCert = CreateParsedCertificateFromDER(b.Data(), ParseCertificateOptions{}, nil)
+	a.syntheticCert = CreateParsedCertificateFromBuffer(bytes.Clone(b.Data()), ParseCertificateOptions{}, nil)
 }
 
 type TrustAnchor struct {

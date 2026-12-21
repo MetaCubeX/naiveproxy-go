@@ -14,7 +14,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/filter"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
@@ -38,7 +37,7 @@ type preambleRequest struct {
 	path               string
 	ext                string
 	nextState          preambleState
-	serverSocketHandle http.ClientSocketHandle
+	serverSocketHandle socket.ClientSocketHandle
 	upstream           filter.SourceStream
 	readBuffer         []byte
 	lastContent        string
@@ -186,7 +185,7 @@ func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
 	req.nextState = preambleConnectServerComplete
 	// The delegate and callback keep the original index. SchemeHostPort
 	// narrows only the synthetic port passed to the proxy socket.
-	endpoint := url.NewSchemeHostPort("http", "preamble", uint16(preambleIndex), url.AlreadyCanonicalized)
+	endpoint := url.NewSchemeHostPortWithPolicy("http", "preamble", uint16(preambleIndex), url.AlreadyCanonicalized)
 	base.Check(endpoint.IsValid(), "invalid preamble endpoint")
 
 	req.callback = callback
@@ -199,12 +198,12 @@ func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
 	}
 	g.delegate.setPreambleRequestHeaders(g.proxyServer, preambleIndex, headers)
 
-	priority := spdy.Lowest
+	priority := netbase.Lowest
 	if req.path == "/" || req.ext == "css" {
-		priority = spdy.Highest
+		priority = netbase.Highest
 	} else if req.ext == ".js" {
 		// The pool check includes the dot in PreambleGetter::Start.
-		priority = spdy.Low
+		priority = netbase.Low
 	}
 
 	job := req.pending
@@ -231,9 +230,9 @@ func (g *preambleGetter) doConnectServerComplete(preambleIndex int, result error
 	if preambleIndex == 0 {
 		types := filter.GetContentEncodingTypes(headers)
 		req.upstream = filter.CreateDecodingSourceStream(
-			&preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}, types)
+			&preambleGetterSourceStream{socket: req.serverSocketHandle.Socket}, types)
 	} else {
-		req.upstream = &preambleGetterSourceStream{socket: req.serverSocketHandle.Conn()}
+		req.upstream = &preambleGetterSourceStream{socket: req.serverSocketHandle.Socket}
 	}
 	req.nextState = preambleRead
 	return nil
@@ -304,7 +303,7 @@ func consumeAttrValue(input string, i *int) (string, bool) {
 }
 
 func startsWithTag(tag, name string) bool {
-	return base.StartsWithCaseInsensitiveASCII(tag, name)
+	return base.StartsWith(tag, name, base.InsensitiveASCII)
 }
 
 func extractLinkAndScriptURLs(html string) []string {

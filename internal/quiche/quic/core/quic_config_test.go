@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"net"
 	"testing"
 	"time"
@@ -24,8 +23,10 @@ func TestConfigSendTransportParameters(t *testing.T) {
 	c.minAckDelayMSDraft10.setSendValue(10)
 	c.connectionMigrationDisabled.setSendValue(1)
 	c.activeConnectionIDLimit.setSendValue(3)
-	params := newTransportParameters(false)
-	c.fillTransportParameters(params)
+	params := newTransportParameters(IsClient)
+	if !c.fillTransportParameters(params) {
+		t.Fatal("failed to fill transport parameters")
+	}
 	if params.initialMaxStreamDataBidiLocal.value != maxVarInt || params.initialMaxStreamDataBidiRemote.value != 0 ||
 		params.initialMaxStreamDataUni.value != minimumFlowControlSendWindow || params.initialMaxData.value != minimumFlowControlSendWindow {
 		t.Fatal("directional send window defaults and overrides", params)
@@ -36,11 +37,29 @@ func TestConfigSendTransportParameters(t *testing.T) {
 	}
 }
 
+func TestConfigInvalidTransportParameters(t *testing.T) {
+	c := initializeQuicConfig()
+	p := newTransportParameters(IsServer)
+	p.statelessResetToken = []byte{1}
+	if code, details := c.processTransportParameters(p, false); code != qInternalError || details != "Bad stateless reset token length" {
+		t.Fatal(code, details)
+	}
+	p.statelessResetToken = nil
+	delay := p.maxAckDelay.value*numMicrosPerMilli + 1
+	p.minAckDelayUSDraft10 = &delay
+	if code, details := c.processTransportParameters(p, false); code != qProtocolViolation || details != "MinAckDelay is greater than MaxAckDelay." {
+		t.Fatal(code, details)
+	}
+	if c.negotiated || c.minAckDelayMSDraft10.hasReceiveValue {
+		t.Fatal("invalid min_ack_delay applied")
+	}
+}
+
 func TestConfigReceiveTransportParameters(t *testing.T) {
 	c := initializeQuicConfig()
 	original, initialID, retry := connectionID("original"), connectionID("initial"), connectionID("retry")
 	delay := uint64(12345)
-	p := newTransportParameters(true)
+	p := newTransportParameters(IsServer)
 	p.originalDestinationConnectionID = &original
 	p.initialSourceConnectionID = &initialID
 	p.retrySourceConnectionID = &retry
@@ -57,8 +76,8 @@ func TestConfigReceiveTransportParameters(t *testing.T) {
 	p.ackDelayExponent.value = 5
 	p.minAckDelayUSDraft10 = &delay
 	p.preferredAddress = &preferredAddress{connectionID: "alternate"}
-	if err := c.processTransportParameters(p, true); err != nil {
-		t.Fatal(err)
+	if code, details := c.processTransportParameters(p, true); code != qNoError {
+		t.Fatal(code, details)
 	}
 	if c.negotiated || c.maxAckDelayMS.hasReceiveValue || c.ackDelayExponent.hasReceiveValue ||
 		c.minAckDelayMSDraft10.hasReceiveValue || c.receivedStatelessResetToken != nil || c.receivedOriginalDestinationConnectionID != nil ||
@@ -75,8 +94,8 @@ func TestConfigReceiveTransportParameters(t *testing.T) {
 		t.Fatal("clamped the cached parameter in place")
 	}
 	p.maxIdleTimeoutMS.value = 0
-	if err := c.processTransportParameters(p, false); err != nil {
-		t.Fatal(err)
+	if code, details := c.processTransportParameters(p, false); code != qNoError {
+		t.Fatal(code, details)
 	}
 	p.statelessResetToken[0] = 42
 	p.preferredAddress.connectionID = "changed"
@@ -99,19 +118,19 @@ func TestConfigTransportParameterOwnership(t *testing.T) {
 	c.sconePacketInterval = time.Second
 	c.parseSconePackets = true
 	c.discardLengthToSend = 7
-	out := newTransportParameters(false)
+	out := newTransportParameters(IsClient)
 	c.fillTransportParameters(out)
 	if out.discardLength != 7 || !out.sconeSupported {
 		t.Fatal("outgoing extension parameters", out)
 	}
-	p := newTransportParameters(true)
+	p := newTransportParameters(IsServer)
 	p.preferredAddress = &preferredAddress{ipv6Address: [16]byte{15: 1}, ipv6Port: 443, ipv4Address: [4]byte{192, 0, 2, 1}, ipv4Port: 8443}
 	p.googleConnectionOptions = []uint32{1, 2}
-	p.customParameters = map[uint64][]byte{1234: {3}}
+	p.customParameters = parameterMap{1234: {3}}
 	p.sconeSupported = true
 	p.discardLength = 123
-	if err := c.processTransportParameters(p, true); err != nil {
-		t.Fatal(err)
+	if code, details := c.processTransportParameters(p, true); code != qNoError {
+		t.Fatal(code, details)
 	}
 	p.googleConnectionOptions[0] = 5
 	p.customParameters[1234][0] = 6
@@ -125,8 +144,8 @@ func TestConfigTransportParameterOwnership(t *testing.T) {
 	p.googleConnectionOptions = nil
 	p.sconeSupported = false
 	p.discardLength = -1
-	if err := c.processTransportParameters(p, false); err != nil {
-		t.Fatal(err)
+	if code, details := c.processTransportParameters(p, false); code != qNoError {
+		t.Fatal(code, details)
 	}
 	if c.receivedAlternateServerAddressIPv6.String() != "[::1]:443" || c.receivedAlternateServerAddressIPv4.String() != "192.0.2.1:8443" || c.preferredAddressConnectionIDAndToken != nil {
 		t.Fatal("preferred address independent of CID", c)
@@ -156,7 +175,7 @@ func TestReceivedPreferredAddressAndDatagramSize(t *testing.T) {
 	} {
 		a, b := net.Pipe()
 		t.Cleanup(func() { a.Close(); b.Close() })
-		s, err := newSession(a, nil, quic.SessionKey{}, false, testClientConfig())
+		s, err := newSession(a, nil, SessionKey{}, false, testClientConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,10 +184,11 @@ func TestReceivedPreferredAddressAndDatagramSize(t *testing.T) {
 		if got := s.maxPacketLength(); got != tc.maxPacket {
 			t.Errorf("local %s: maximum packet length %d, want %d", s.local, got, tc.maxPacket)
 		}
-		if err := s.processUDPPacket([]byte{0}, s.stats.start, s.stats.start); err != nil {
-			t.Fatal(err)
+		s.processUDPPacket(s.reader, []byte{0}, s.stats.start, s.stats.start)
+		if s.err != nil {
+			t.Fatal(s.err)
 		}
-		p := newTransportParameters(true)
+		p := newTransportParameters(IsServer)
 		p.initialSourceConnectionID = &s.packetCreator.serverConnectionID
 		p.originalDestinationConnectionID = &s.packetCreator.serverConnectionID
 		p.disableActiveMigration = true
@@ -178,11 +198,12 @@ func TestReceivedPreferredAddressAndDatagramSize(t *testing.T) {
 			ipv6Address: [16]byte{0x20, 1, 0xd, 0xb8, 15: 1}, ipv6Port: 443,
 			connectionID: "alternate",
 		}
-		if err := s.processTransportParameters(p, false); err != nil {
-			t.Fatal(err)
+		if code, details := s.processTransportParameters(p, false); code != qNoError {
+			t.Fatal(code, details)
 		}
-		if err := s.setFromConfig(s.config()); err != nil {
-			t.Fatal(err)
+		s.setFromConfig(s.config())
+		if s.err != nil {
+			t.Fatal(s.err)
 		}
 		if !s.activeMigrationDisabled || s.receivedServerPreferredAddress.String() != tc.preferred ||
 			s.packetCreator.maxDatagramFrameSize != tc.limit || s.reader.socket != a {
@@ -195,7 +216,7 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	local, peer := net.Pipe()
 	defer local.Close()
 	defer peer.Close()
-	s, err := newSession(local, nil, quic.SessionKey{}, false, testClientConfig())
+	s, err := newSession(local, nil, SessionKey{}, false, testClientConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,17 +236,18 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	if initialID.connectionID != "new" {
 		t.Fatal(initialID)
 	}
-	p := newTransportParameters(true)
+	p := newTransportParameters(IsServer)
 	p.initialSourceConnectionID = &s.packetCreator.serverConnectionID
 	p.originalDestinationConnectionID = s.originalDestinationConnectionID
 	p.maxAckDelay.value = 42
 	p.ackDelayExponent.value = 5
 	p.preferredAddress = &preferredAddress{connectionID: "alternate"}
-	if err := s.processTransportParameters(p, false); err != nil {
-		t.Fatal(err)
+	if code, details := s.processTransportParameters(p, false); code != qNoError {
+		t.Fatal(code, details)
 	}
-	if err := s.setFromConfig(s.config()); err != nil {
-		t.Fatal(err)
+	s.setFromConfig(s.config())
+	if s.err != nil {
+		t.Fatal(s.err)
 	}
 	if len(s.peerIssuedCIDManager.activeConnectionIDData) != 1 || &s.peerIssuedCIDManager.activeConnectionIDData[0] != initialID || len(s.peerIssuedCIDManager.unusedConnectionIDData) != 1 || s.peerIssuedCIDManager.unusedConnectionIDData[0].sequenceNumber != 1 {
 		t.Fatal("negotiation reset the CID manager", s.peerIssuedCIDManager)
@@ -236,9 +258,11 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	}
 	s.replaceInitialServerConnectionID("")
 	s.config().receivedInitialSourceConnectionID = &s.packetCreator.serverConnectionID
-	err = s.setFromConfig(s.config())
+	s.framer.currentFrameType = fCrypto
+	s.setFromConfig(s.config())
+	err = s.err
 	var close *ConnectionError
-	if !errors.As(err, &close) || close.internal != qProtocolViolation || close.Reason != "Receives NEW_CONNECTION_ID while peer uses zero length connection ID" {
+	if !errors.As(err, &close) || close.internal != qProtocolViolation || close.FrameType != fCrypto || close.Reason != "Receives NEW_CONNECTION_ID while peer uses zero length connection ID" {
 		t.Fatal("accepted preferred address with zero-length server CID", err)
 	}
 }

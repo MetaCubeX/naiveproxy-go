@@ -6,10 +6,7 @@
 
 package aead
 
-import (
-	"crypto/cipher"
-	"errors"
-)
+import "errors"
 
 const MaxKeyLength = 80
 const MaxNonceLength = 24
@@ -21,24 +18,45 @@ const (
 	Seal
 )
 
-// Algorithm describes the EVP_AEAD methods used by TLS. The only tag
-// length requested by SSLAEADContext::Create is EVP_AEAD_DEFAULT_TAG_LENGTH.
+// Algorithm describes the EVP_AEAD methods. TLS, QUIC and HPKE request
+// EVP_AEAD_DEFAULT_TAG_LENGTH.
 type Algorithm struct {
-	keyLen, nonceLen  int
-	init              func(key []byte) (Context, error)
-	initWithDirection func(key []byte, direction Direction) (Context, error)
+	keyLen, nonceLen, overhead int
+	init                       func(key []byte) (Context, error)
+	initWithDirection          func(key []byte, direction Direction) (Context, error)
 }
 
 func (a *Algorithm) KeyLength() int   { return a.keyLen }
 func (a *Algorithm) NonceLength() int { return a.nonceLen }
+func (a *Algorithm) MaxOverhead() int { return a.overhead }
 
-// Context owns one TLS traffic key. The record layer serializes seals on
-// that key. A key update installs a fresh context, including nonce state.
+// Context holds the state for a single key, including any nonce state.
 type Context interface {
 	NonceSize() int
 	Overhead() int
-	Open(dst, nonce, in, ad []byte) ([]byte, error)
-	SealInto(out, nonce, in, ad []byte) (int, error)
+	// The client needs one payload and at most one extra vector. Passing
+	// both by value keeps the descriptors on the stack at the method call.
+	sealV(v, extra ioVec, outTag, nonce, ad []byte) (int, error)
+}
+
+// EVP_AEAD provides openv_detached for a fixed tag and openv for a
+// variable-length tag. Only the latter needs a tag_len callback.
+type fixedTagContext interface {
+	Context
+	openVDetached(v ioVec, nonce, inTag, ad []byte) bool
+}
+
+type variableTagContext interface {
+	Context
+	TagLen(int) int
+	openV(v ioVec, nonce, ad []byte) (int, bool)
+}
+
+func (a *Algorithm) Init(key []byte) (Context, error) {
+	if a.init == nil {
+		return nil, errors.New("AEAD: no direction set")
+	}
+	return a.InitWithDirection(key, Open)
 }
 
 func (a *Algorithm) InitWithDirection(key []byte, direction Direction) (Context, error) {
@@ -58,6 +76,26 @@ func (a *Algorithm) InitWithDirection(key []byte, direction Direction) (Context,
 	return ctx, nil
 }
 
+// EVP_AEAD_CTX_seal. The input and tag occupy adjacent output spans.
+func SealInto(ctx Context, out, nonce, in, ad []byte) (written int, err error) {
+	defer func() {
+		if err != nil {
+			for i := range out {
+				out[i] = 0
+			}
+		}
+	}()
+	if len(out) < len(in) {
+		return 0, errors.New("AEAD: output too small")
+	}
+	v := ioVec{in: in, out: out[:len(in)]}
+	n, err := ctx.sealV(v, ioVec{}, out[len(in):], nonce, ad)
+	if err != nil {
+		return 0, err
+	}
+	return len(in) + n, nil
+}
+
 // TLS uses adjacent output vectors. A TLS 1.3 content type in extra
 // occupies the start of the suffix, followed by the authentication tag.
 func SealScatter(ctx Context, out, nonce, in, extra, ad []byte) (suffixLen int, err error) {
@@ -68,68 +106,71 @@ func SealScatter(ctx Context, out, nonce, in, extra, ad []byte) (suffixLen int, 
 			}
 		}
 	}()
-	n := len(in)
-	if n > len(out) || len(extra) > len(out)-n {
+	if len(out) < len(in) {
 		return 0, errors.New("AEAD: output too small")
 	}
-	if len(extra) != 0 {
-		if v, ok := ctx.(interface {
-			SealScatter(out, nonce, in, extra, ad []byte) (int, error)
-		}); ok {
-			return v.SealScatter(out, nonce, in, extra, ad)
-		}
-		// Go's AES-GCM primitive takes one contiguous input.
-		copy(out, in)
-		copy(out[n:], extra)
-		in = out[:n+len(extra)]
+	outTag := out[len(in):]
+	if len(outTag) < len(extra) {
+		return 0, errors.New("AEAD: output too small")
 	}
-	written, err := ctx.SealInto(out, nonce, in, ad)
+	extraOut, tagOnlyOut := outTag[:len(extra)], outTag[len(extra):]
+	v := ioVec{in: in, out: out[:len(in)]}
+	extraVec := ioVec{in: extra, out: extraOut}
+	n, err := ctx.sealV(v, extraVec, tagOnlyOut, nonce, ad)
 	if err != nil {
 		return 0, err
 	}
-	return written - n, nil
+	return len(extra) + n, nil
 }
 
-// SSLAEADContext::Open supplies one in-place vector with max_out_len
-// equal to in_len. On error cleanup includes the tag bytes.
-func OpenInPlace(ctx Context, nonce, in, ad []byte) ([]byte, error) {
-	var out []byte
-	var err error
-	if _, dynamic := ctx.(interface{ TagLen(int) int }); !dynamic && len(in) < ctx.Overhead() {
-		err = errors.New("AEAD: bad decrypt")
-	} else if len(nonce) != ctx.NonceSize() {
-		err = errors.New("AEAD: invalid nonce size")
-	} else {
-		out, err = ctx.Open(in[:0], nonce, in, ad)
-	}
-	if err != nil {
-		for i := range in {
-			in[i] = 0
+var errBadDecrypt = errors.New("AEAD: bad decrypt")
+
+// EVP_AEAD_CTX_open. The record layer opens in place. QUIC supplies a
+// separate plaintext buffer. On failure both clear the entire output.
+func OpenInto(ctx Context, out, nonce, in, ad []byte) (plaintext []byte, err error) {
+	defer func() {
+		if err != nil {
+			for i := range out {
+				out[i] = 0
+			}
 		}
-		return nil, err
+	}()
+	if fixed, ok := ctx.(fixedTagContext); ok {
+		tagLen := ctx.Overhead()
+		if len(in) < tagLen {
+			return nil, errBadDecrypt
+		}
+		plaintextLen := len(in) - tagLen
+		if len(out) < plaintextLen {
+			return nil, errors.New("AEAD: output too small")
+		}
+		v := ioVec{in: in[:plaintextLen], out: out[:plaintextLen]}
+		if !fixed.openVDetached(v, nonce, in[plaintextLen:], ad) {
+			return nil, errBadDecrypt
+		}
+		return out[:plaintextLen], nil
 	}
-	return out, nil
-}
-
-// primitive connects the contiguous input and output to cipher.AEAD.
-type primitive struct{ cipher.AEAD }
-
-func (p primitive) SealInto(out, nonce, in, ad []byte) (int, error) {
-	if len(in) > len(out) || p.Overhead() > len(out)-len(in) {
-		return 0, errors.New("AEAD: output too small")
+	if len(out) < len(in) {
+		return nil, errors.New("AEAD: output too small")
 	}
-	if len(nonce) != p.NonceSize() {
-		return 0, errors.New("AEAD: invalid nonce size")
+	// Only TLS CBC uses a variable-length suffix.
+	v := ioVec{in: in, out: out[:len(in)]}
+	dynamic, ok := ctx.(variableTagContext)
+	if !ok {
+		return nil, errBadDecrypt
 	}
-	sealed := p.Seal(out[:0], nonce, in, ad)
-	return len(sealed), nil
+	n, ok := dynamic.openV(v, nonce, ad)
+	if !ok {
+		return nil, errBadDecrypt
+	}
+	return out[:n], nil
 }
 
 // CBC has a variable-length tag. The extra input occupies the start of
 // the output tag buffer even when the authentication tag has fixed size.
 func TagLength(ctx Context, inLen, extraInLen int) (int, bool) {
 	var n int
-	if dynamic, ok := ctx.(interface{ TagLen(int) int }); ok {
+	if dynamic, ok := ctx.(variableTagContext); ok {
 		if inLen+extraInLen < inLen {
 			return 0, false
 		}

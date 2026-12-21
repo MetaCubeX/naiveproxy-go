@@ -128,7 +128,7 @@ func decompose(v float64) (uint64, int) {
 // WriteBareItem handles the sign and rounds to thousandths first. Its
 // magnitude is zero or in [0.001, 1e12), so the exponent after Decompose
 // is always in [-62, -13]. FormatF only needs the uint64_t fractional path.
-func formatStructuredDecimal(dst *[17]byte, value float64) []byte {
-	mantissa, exp := decompose(value)
+func floatToSink(v float64, dst *[17]byte) []byte {
+	mantissa, exp := decompose(v)
 	return formatFFast(mantissa, exp, dst[:])
 }

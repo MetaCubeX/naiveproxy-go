@@ -33,7 +33,7 @@ func myProxyURIToProxyServer(uri string) netbase.ProxyServer {
 }
 
 type perProxyConfig struct {
-	originsToForceQUICOn map[url.SchemeHostPort]struct{}
+	originsToForceQUICOn base.OrderedSet[url.SchemeHostPort]
 	authStore            map[url.SchemeHostPort]netbase.AuthCredentials
 }
 
@@ -114,10 +114,7 @@ func (c *Config) Parse(value Options) error {
 			if seenTCP {
 				return errors.New("naive: QUIC proxy cannot follow TCP-based proxies")
 			}
-			if proxyConfig.originsToForceQUICOn == nil {
-				proxyConfig.originsToForceQUICOn = make(map[url.SchemeHostPort]struct{})
-			}
-			proxyConfig.originsToForceQUICOn[url.SchemeHostPortFromURL(proxyURL)] = struct{}{}
+			proxyConfig.originsToForceQUICOn.Insert(url.SchemeHostPortFromURL(proxyURL))
 		} else if last.IsHTTPS() || last.IsHTTP() {
 			seenTCP = true
 		} else {

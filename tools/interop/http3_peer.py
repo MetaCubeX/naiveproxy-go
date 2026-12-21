@@ -37,6 +37,7 @@ class Proxy(QuicConnectionProtocol):
         self.resume_on_data = {}
         self.goaway_monitor = None
         self.reply_before_goaway = None
+        self.posted_reply = None
         self.pending_unknown = {}
         self.reset_encoder_after_ack = False
         self.fin_on_control_type = fin_on_control_type
@@ -52,6 +53,19 @@ class Proxy(QuicConnectionProtocol):
             if self._quic._streams[sid].sender._buffer_start:
                 self.reset_encoder_after_ack = False
                 self._quic.reset_stream(sid, 0x104)
+        # The first CONNECT may share a packet with the client's SETTINGS.
+        # aioquic then queues a QPACK capacity update on stream 7. Wait for
+        # all startup bytes to be acknowledged before building the two-frame
+        # packet whose exact stream order is checked by trace-posted.
+        if self.posted_reply is not None and self.h3.received_settings is not None:
+            streams = (
+                self.h3._local_control_stream_id,
+                self.h3._local_encoder_stream_id,
+                self.h3._local_decoder_stream_id,
+            )
+            if all(not self._quic._streams[sid].sender._buffer for sid in streams):
+                event, self.posted_reply = self.posted_reply, None
+                self.reply_and_goaway(event)
         super().transmit()
 
     def quic_event_received(self, event):
@@ -259,23 +273,25 @@ class Proxy(QuicConnectionProtocol):
         else:
             raise ValueError(command)
 
+    def reply_and_goaway(self, event):
+        stream = event.stream_id
+        if event.data == b"hints":
+            _, block = pylsqpack.Encoder().encode(stream, [(b":status", b"103")])
+            self._quic.send_stream_data(stream, encode_frame(1, block))
+        self.h3.send_headers(stream, [(b":status", b"200")])
+        accepted = event.data in (b"accept", b"accept-close")
+        self.send_control(7, encode_uint_var(stream + 4 if accepted else stream))
+        if event.data.endswith(b"-close"):
+            # Duplicate SETTINGS closes the connection in this read,
+            # before the transport yields to the task runner.
+            self.send_control(4, b"")
+        self._quic._streams_queue.sort(key=lambda s: s.stream_id != stream)
+
     def data(self, event):
         if event.stream_id == self.reply_before_goaway:
-            # Wait for the client to register a pending ReadInitialHeaders.
-            # Place the request STREAM ahead of the control STREAM in the
-            # same 1-RTT packet. The trace check below verifies wire order.
-            stream = event.stream_id
-            if event.data == b"hints":
-                _, block = pylsqpack.Encoder().encode(stream, [(b":status", b"103")])
-                self._quic.send_stream_data(stream, encode_frame(1, block))
-            self.h3.send_headers(stream, [(b":status", b"200")])
-            accepted = event.data in (b"accept", b"accept-close")
-            self.send_control(7, encode_uint_var(stream + 4 if accepted else stream))
-            if event.data.endswith(b"-close"):
-                # Duplicate SETTINGS closes the connection in this read,
-                # before the transport yields to the task runner.
-                self.send_control(4, b"")
-            self._quic._streams_queue.sort(key=lambda s: s.stream_id != stream)
+            # The client registers a pending ReadInitialHeaders before
+            # sending the DATA that triggers this response.
+            self.posted_reply = event
             return
         if event.stream_id == self.goaway_monitor:
             for command in event.data:
@@ -463,16 +479,14 @@ async def main(errors):
             peer.transmit()
     server.close()
     if mode == "trace-posted":
-        for trace in config.quic_logger.to_dict()["traces"]:
-            assert any(
-                [
-                    f["stream_id"]
-                    for f in event["data"]["frames"]
-                    if f["frame_type"] == "stream"
-                ] == [0, 3]
-                for event in trace["events"]
-                if event["name"].endswith(":packet_sent")
-            ), "expected response and GOAWAY, in order, inside one packet"
+        traces = config.quic_logger.to_dict()["traces"]
+        assert len(traces) == 1
+        packets = [
+            [f["stream_id"] for f in event["data"]["frames"] if f["frame_type"] == "stream"]
+            for event in traces[0]["events"]
+            if event["name"].endswith(":packet_sent")
+        ]
+        assert [0, 3] in packets, f"expected response then GOAWAY in one packet, got {packets}"
     elif config.quic_logger is not None:
         check_reset_frames(config.quic_logger, mode)
 

@@ -12,8 +12,12 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-func doVerifyOnWorkerThread(ctx context.Context, v *Verifier, params RequestParams, flags uint32, now func() time.Time) (CertVerifyResult, error) {
-	return v.verify(ctx, params.certificate, params.hostname, params.ocspResponse, params.sctList, flags, now)
+type multiThreadedCertVerifier struct {
+	verifyProc *certVerifyProcBuiltin
+}
+
+func doVerifyOnWorkerThread(ctx context.Context, verifyProc *certVerifyProcBuiltin, params RequestParams, flags uint32, now func() time.Time) (CertVerifyResult, error) {
+	return verifyProc.verify(ctx, params.certificate, params.hostname, params.ocspResponse, params.sctList, flags, now)
 }
 
 // MultiThreadedCertVerifier::InternalRequest. A worker can outlive the
@@ -33,16 +37,16 @@ func (r *internalRequest) detach() {
 	r.stop = nil
 }
 
-func (r *internalRequest) start(v *Verifier, runner *chromium.SingleThreadTaskRunner, params RequestParams, now func() time.Time) {
+func (r *internalRequest) start(verifyProc *certVerifyProcBuiltin, runner *chromium.SingleThreadTaskRunner, params RequestParams, now func() time.Time) {
 	var flags uint32
-	if params.flags&verifyDisableNetworkFetches != 0 {
+	if params.flags&VerifyDisableNetworkFetches != 0 {
 		flags |= procVerifyDisableNetworkFetches
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stop = cancel
 	// PostTaskAndReplyWithResult returns to the sequence that called Verify.
 	runner.RunBlocking(func() {
-		result, err := doVerifyOnWorkerThread(ctx, v, params, flags, now)
+		result, err := doVerifyOnWorkerThread(ctx, verifyProc, params, flags, now)
 		runner.PostTask(func() { r.onJobComplete(result, err) })
 	})
 }
@@ -59,12 +63,12 @@ func (r *internalRequest) onJobComplete(result CertVerifyResult, err error) {
 
 // The verifier configuration is immutable, so there
 // is no separate list of requests to disconnect on verifier replacement.
-func (v *Verifier) verifyMultiThreaded(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult, callback func(error), now func() time.Time) (*internalRequest, error) {
+func (v *multiThreadedCertVerifier) verify(runner *chromium.SingleThreadTaskRunner, params RequestParams, result *CertVerifyResult, callback func(error), now func() time.Time) (*internalRequest, error) {
 	chromium.Check(params.certificate != nil, "missing certificate in verification request")
 	if callback == nil || result == nil || params.hostname == "" {
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	request := &internalRequest{callback: callback, callerResult: result}
-	request.start(v, runner, params, now)
+	request.start(v.verifyProc, runner, params, now)
 	return request, base.ERR_IO_PENDING
 }

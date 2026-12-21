@@ -82,7 +82,7 @@ func (h *handshake) parseRenegotiationInfo(outAlert *byte, contents *bs.CBS) err
 		return fail(*outAlert, SSL_R_RENEGOTIATION_MISMATCH)
 	}
 	if contents == nil {
-		if !h.ssl.LegacyServerConnect {
+		if h.ssl.options&SSL_OP_LEGACY_SERVER_CONNECT == 0 {
 			*outAlert = SSL_AD_HANDSHAKE_FAILURE
 			return fail(*outAlert, SSL_R_UNSAFE_LEGACY_RENEGOTIATION_DISABLED)
 		}

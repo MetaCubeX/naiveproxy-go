@@ -6,7 +6,7 @@
 package ssl
 
 // tls_new installs both null ciphers and the initial handshake as a unit.
-func tlsNew(c *connection) error {
+func tlsNew(c *Conn) error {
 	var readAEAD, writeAEAD aeadContext
 	hs, err := newHandshake(c)
 	if err != nil {

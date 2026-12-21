@@ -69,7 +69,7 @@ func (m *uberQuicStreamIDManager) onStreamClosed(id uint32) {
 }
 
 func (m *uberQuicStreamIDManager) onStreamsBlockedFrame(frame quicFrame) (bool, string) {
-	if frame.typ == fStreamsBlockedUnidirectional {
+	if frame.unidirectional {
 		return m.unidirectional.onStreamsBlockedFrame(frame)
 	}
 	return m.bidirectional.onStreamsBlockedFrame(frame)

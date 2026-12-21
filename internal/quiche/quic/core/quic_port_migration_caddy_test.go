@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
-	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
@@ -56,7 +55,7 @@ https://:%d {
 }
 `, port)
 	})
-	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: ssl.NewClientContext(ssl.NewNaiveConfigService(), v).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}, "another.example": {}}), port: port}
+	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: testClientConfigWithVerifier(v), port: port}
 }
 
 func expectSourcePort(t *testing.T, s *Session, st *Stream, port uint16) {

@@ -11,7 +11,7 @@ import (
 	"encoding/binary"
 )
 
-func removePadding(in []byte) (ok int, length int) {
+func RemovePadding(in []byte) (ok int, length int) {
 	const overhead = 1 + sha1.Size
 	if len(in) < overhead {
 		return 0, 0
@@ -32,7 +32,7 @@ func removePadding(in []byte) (ok int, length int) {
 	return ok, len(in) - paddingLength
 }
 
-func copyMAC(in []byte, lenWithoutPadding int) (out [sha1.Size]byte) {
+func CopyMAC(in []byte, lenWithoutPadding int) (out [sha1.Size]byte) {
 	var a, b [sha1.Size]byte
 	rotated, tmp := &a, &b
 	macEnd := lenWithoutPadding
@@ -113,7 +113,7 @@ func sha1FinalWithSecretSuffix(s *sha1Context, out *[sha1.Size]byte, in []byte, 
 	return true
 }
 
-func digestRecordSHA1(length [2]byte, ad, body, trailer []byte, trailerLength int, macSecret *[sha1.Size]byte) []byte {
+func DigestRecordSHA1(length [2]byte, ad, body, trailer []byte, trailerLength int, macSecret *[sha1.Size]byte) []byte {
 	var pad [64]byte
 	copy(pad[:], macSecret[:])
 	for i := range pad {

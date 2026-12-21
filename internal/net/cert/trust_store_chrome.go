@@ -7,7 +7,9 @@ package cert
 import (
 	"bytes"
 	_ "embed"
+	"errors"
 	"sort"
+	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
@@ -126,6 +128,27 @@ type trustStoreChrome struct {
 	anchors         pki.TrustStoreInMemory
 	anchorExtraData []anchorExtraDataEntry
 	version         int64
+}
+
+var compiledChrome struct {
+	once  sync.Once
+	store trustStoreChrome
+	err   error
+}
+
+// The default TrustStoreChrome constructor reads the same static anchors
+// for every client. Share the read-only result, keeping local roots and
+// all verification state with the client.
+func compiledTrustStoreChrome() (*trustStoreChrome, error) {
+	compiledChrome.once.Do(func() {
+		var data chromeRootStoreData
+		if !data.createFromCompiledRootStore() {
+			compiledChrome.err = errors.New("naive: cannot load embedded certificate authorities")
+			return
+		}
+		compiledChrome.store.init(&data)
+	})
+	return &compiledChrome.store, compiledChrome.err
 }
 
 func (s *trustStoreChrome) init(rootStoreData *chromeRootStoreData) {

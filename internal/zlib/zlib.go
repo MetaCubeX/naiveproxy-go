@@ -17,6 +17,12 @@ type Stream struct {
 
 const deflated = 8
 
+// zconf.h and zutil.h use a 32 KiB window by default.
+const (
+	MaxWBits = 15
+	defWBits = MaxWBits
+)
+
 // Chromium uses inflateInit for deflate, inflateInit2(-MAX_WBITS) after
 // parsing the HTTP gzip header itself, and Z_NO_FLUSH in both cases.
 const (

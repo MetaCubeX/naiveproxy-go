@@ -16,14 +16,13 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
-	"github.com/metacubex/naiveproxy-go/internal/net/quic"
-	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
+	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
 type interopServer struct {
 	pool *QuicSessionPool
-	key  quic.SessionKey
-	c    *ssl.QUICCryptoConfig
+	key  SessionKey
+	c    *CryptoClientConfig
 	port int
 }
 
@@ -67,7 +66,7 @@ func echoServer(t *testing.T, options ...string) *interopServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: ssl.NewClientContext(ssl.NewNaiveConfigService(), v).NewQUICCryptoConfig(map[string]struct{}{"proxy.example": {}, "another.example": {}}), port: port}
+	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: testClientConfigWithVerifier(v), port: port}
 }
 
 func (p *interopServer) newTransport(t *testing.T, wrap func(net.Conn) net.Conn) *Session {
@@ -79,7 +78,7 @@ func (p *interopServer) newTransport(t *testing.T, wrap func(net.Conn) net.Conn)
 	if wrap != nil {
 		udp = wrap(udp)
 	}
-	s, err := p.pool.newTestTransport(udp, p.key, p.recentlyBroken(), p.c.ForServer("proxy.example", p.port))
+	s, err := p.pool.newTestTransport(udp, p.key, p.recentlyBroken(), p.c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +208,7 @@ func TestQUICInteropEarlyData(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := echoServer(t, mode)
 			s := p.dial(t, nil)
-			s.onTestSequence(func() { s.SetApplicationState([]byte("encoded settings")) })
+			s.onTestSequence(func() { s.cryptoStream.SetServerApplicationStateForResumption([]byte("encoded settings")) })
 			p.echo(t, s, []byte("ticket"))
 			s.Close()
 			srtt := p.pool.getServerNetworkStatsSmoothedRTT(p.key).Microseconds()
@@ -246,7 +245,7 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := echoServer(t, mode)
 			first := p.dial(t, nil)
-			first.onTestSequence(func() { first.SetApplicationState([]byte("settings")) })
+			first.onTestSequence(func() { first.cryptoStream.SetServerApplicationStateForResumption([]byte("settings")) })
 			p.echo(t, first, []byte("ticket"))
 			_ = first.Close()
 
@@ -370,7 +369,7 @@ func TestQUICInteropFlowControl(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.onTestSequence(func() { st.SetPriority(HttpStreamPriority{int32(i % 8), i%2 == 1}, nil) })
+		s.onTestSequence(func() { st.SetPriority(HttpStreamPriority{int32(i % 8), i%2 == 1}) })
 		go func(st *Stream, size int) {
 			b := make([]byte, size)
 			rand.New(rand.NewSource(int64(size))).Read(b)
@@ -462,7 +461,7 @@ func TestQUICInteropControls(t *testing.T) {
 	}
 	got := peekTestMessage(t, r, len(data))
 
-	if !bytes.Equal(data, got) || !testResult(s, r.ReadState).FinReceived {
+	if !bytes.Equal(data, got) || !testResult(s, r.FinReceived) {
 		t.Fatal("bad uni echo")
 	}
 	consumed := testResult(s, func() uint64 { return r.flowController.bytesConsumed })
@@ -470,8 +469,8 @@ func TestQUICInteropControls(t *testing.T) {
 		t.Fatal("premature consumption", consumed)
 	}
 	s.onTestSequence(func() {
-		r.MarkConsumed(103)
-		r.MarkConsumed(uint64(len(data) - 103))
+		r.sequencer.MarkConsumed(103)
+		r.sequencer.MarkConsumed(uint64(len(data) - 103))
 		consumed = r.flowController.bytesConsumed
 	})
 	if consumed != uint64(len(data)) {
@@ -503,9 +502,11 @@ func TestQUICInteropControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	var se *StreamError
-	if !errors.As(w.WriteErr(), &se) || se.Code != 0x112 || !se.Remote {
-		t.Fatal("stop", w.WriteErr())
-	}
+	s.onTestSequence(func() {
+		if !w.rstSent || w.streamError != resetErrorFromIETF(0x112) {
+			t.Error("stop", w.streamError)
+		}
+	})
 	st, err := s.OpenStream(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -527,7 +528,9 @@ func TestQUICInteropPeerVerification(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	s, err := dialTestClient(t, ctx, udp, p.c.ForServer("another.example", p.port))
+	key := p.key
+	key.ServerID = qcrypto.NewServerID("another.example", uint16(p.port))
+	s, err := dialTestClient(t, ctx, udp, key, p.c)
 	if s != nil {
 		s.Close()
 		t.Fatal("accepted wrong proxy certificate")
@@ -594,13 +597,13 @@ func TestQUICInteropBlockedWriteShutdown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("waiting for datagram")
 	}
-	s.onTestSequence(func() { s.fail(newConnectionCloseFrame(qInternalError, 0, "test", 0), false) })
+	s.onTestSequence(func() { s.closeConnection(qInternalError, "test", sendConnectionClosePacket) })
 	select {
 	case <-s.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("blocked UDP write hung shutdown")
 	}
-	if err := st.WriteErr(); err == nil {
+	if err := st.testWrite([]byte{1}, false); err == nil {
 		t.Fatal("transport error lost during shutdown")
 	}
 }

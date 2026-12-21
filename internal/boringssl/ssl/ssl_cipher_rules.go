@@ -22,17 +22,17 @@ const (
 )
 
 type cipherOrderEntry struct {
-	cipher          *cipherSuite
+	cipher          *Cipher
 	active, inGroup bool
 	next, prev      *cipherOrderEntry
 }
 
 type cipherAlias struct {
 	name              string
-	mkey              keyExchange
-	auth              authType
-	enc               cipherType
-	mac               cipherMAC
+	algorithmMKey     keyExchange
+	algorithmAuth     authType
+	algorithmEnc      cipherType
+	algorithmMAC      cipherMAC
 	minVersion        uint16
 	includeDeprecated bool
 }
@@ -124,11 +124,11 @@ func (order *cipherOrderList) appendHead(curr *cipherOrderEntry) {
 }
 
 type cipherPreferenceList struct {
-	ciphers      []*cipherSuite
+	ciphers      []*Cipher
 	inGroupFlags []bool
 }
 
-func (list *cipherPreferenceList) init(ciphers []*cipherSuite, inGroupFlags []bool) bool {
+func (list *cipherPreferenceList) init(ciphers []*Cipher, inGroupFlags []bool) bool {
 	if len(ciphers) != len(inGroupFlags) {
 		return false
 	}
@@ -144,7 +144,7 @@ func (list *cipherPreferenceList) initIDs(cipherIDs []uint16, inGroupFlags []boo
 	if len(cipherIDs) != len(inGroupFlags) {
 		return false
 	}
-	ciphers := make([]*cipherSuite, 0, len(cipherIDs))
+	ciphers := make([]*Cipher, 0, len(cipherIDs))
 	for _, cipherID := range cipherIDs {
 		cipher := GetCipherByValue(cipherID)
 		if cipher == nil {
@@ -157,29 +157,29 @@ func (list *cipherPreferenceList) initIDs(cipherIDs []uint16, inGroupFlags []boo
 }
 
 func (list *cipherPreferenceList) copyFrom(other *cipherPreferenceList) bool {
-	ciphers := append([]*cipherSuite(nil), other.ciphers...)
+	ciphers := append([]*Cipher(nil), other.ciphers...)
 	flags := append([]bool(nil), other.inGroupFlags...)
 	return list.init(ciphers, flags)
 }
 
 func (list *cipherPreferenceList) contains(cipherID uint16) bool {
 	for _, cipher := range list.ciphers {
-		if cipher.id == cipherID {
+		if cipher.protocolID == cipherID {
 			return true
 		}
 	}
 	return false
 }
 
-func (c *cipherSuite) isDeprecated() bool {
-	return c.id == 0xc023 ||
-		c.id == 0xc027 ||
-		c.enc == tripleDES
+func (c *Cipher) isDeprecated() bool {
+	return c.protocolID == SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 ||
+		c.protocolID == SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA256 ||
+		c.algorithmEnc == tripleDES
 }
 
 func (order *cipherOrderList) applyRule(cipherID uint16, alias *cipherAlias, rule cipherRule, strengthBits int, inGroup bool) {
 	if cipherID == 0 && strengthBits == -1 && alias.minVersion == 0 &&
-		(alias.mkey == 0 || alias.auth == 0 || alias.enc == 0 || alias.mac == 0) {
+		(alias.algorithmMKey == 0 || alias.algorithmAuth == 0 || alias.algorithmEnc == 0 || alias.algorithmMAC == 0) {
 		return
 	}
 	reverse := rule == cipherDelete
@@ -200,17 +200,17 @@ func (order *cipherOrderList) applyRule(cipherID uint16, alias *cipherAlias, rul
 		}
 		cp := curr.cipher
 		if cipherID != 0 {
-			if cipherID != cp.id {
+			if cipherID != cp.protocolID {
 				continue
 			}
 		} else if strengthBits >= 0 {
 			if strengthBits != cp.bits() {
 				continue
 			}
-		} else if alias.mkey&cp.mkey == 0 ||
-			alias.auth&cp.auth == 0 ||
-			alias.enc&cp.enc == 0 ||
-			alias.mac&cp.mac == 0 ||
+		} else if alias.algorithmMKey&cp.algorithmMKey == 0 ||
+			alias.algorithmAuth&cp.algorithmAuth == 0 ||
+			alias.algorithmEnc&cp.algorithmEnc == 0 ||
+			alias.algorithmMAC&cp.algorithmMAC == 0 ||
 			(alias.minVersion != 0 && cp.minVersion() != alias.minVersion) ||
 			(!alias.includeDeprecated && cp.isDeprecated()) {
 			continue
@@ -334,7 +334,7 @@ func (order *cipherOrderList) processRuleString(rules string, strict bool) error
 		}
 		multi := false
 		var cipherID uint16
-		alias := cipherAlias{mkey: anyMKey, auth: anyAuth, enc: anyEnc, mac: anyMAC}
+		alias := cipherAlias{algorithmMKey: anyMKey, algorithmAuth: anyAuth, algorithmEnc: anyEnc, algorithmMAC: anyMAC}
 		skipRule := false
 		alias.includeDeprecated = rule != cipherAdd
 		var token string
@@ -356,7 +356,7 @@ func (order *cipherOrderList) processRuleString(rules string, strict bool) error
 				for i := range ciphers {
 					cipher := &ciphers[i]
 					if cipher.name == token || cipher.standardName == token {
-						cipherID = cipher.id
+						cipherID = cipher.protocolID
 						break
 					}
 				}
@@ -367,10 +367,10 @@ func (order *cipherOrderList) processRuleString(rules string, strict bool) error
 					if a.name != token {
 						continue
 					}
-					alias.mkey &= a.mkey
-					alias.auth &= a.auth
-					alias.enc &= a.enc
-					alias.mac &= a.mac
+					alias.algorithmMKey &= a.algorithmMKey
+					alias.algorithmAuth &= a.algorithmAuth
+					alias.algorithmEnc &= a.algorithmEnc
+					alias.algorithmMAC &= a.algorithmMAC
 					alias.includeDeprecated = alias.includeDeprecated || a.includeDeprecated
 					if alias.minVersion != 0 && alias.minVersion != a.minVersion {
 						skipRule = true
@@ -417,11 +417,33 @@ func createCipherList(outCipherList *cipherPreferenceList, ruleStr string, hasAE
 	if outCipherList == nil {
 		return errors.New("TLS: missing cipher list output")
 	}
-	aesCiphers := [...]uint16{0xc02b, 0xc02f, 0xc02c, 0xc030}
-	chaChaCiphers := [...]uint16{0xcca9, 0xcca8, 0xccac}
+	aesCiphers := [...]uint16{
+		SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+		SSL_CIPHER_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		SSL_CIPHER_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		SSL_CIPHER_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+	}
+	chaChaCiphers := [...]uint16{
+		SSL_CIPHER_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+		SSL_CIPHER_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+		SSL_CIPHER_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+	}
 	legacyCiphers := [...]uint16{
-		0xc009, 0xc013, 0xc035, 0xc00a, 0xc014, 0xc036,
-		0xc023, 0xc027, 0x009c, 0x009d, 0x002f, 0x008c, 0x0035, 0x008d, 0x000a,
+		SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+		SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+		SSL_CIPHER_ECDHE_PSK_WITH_AES_128_CBC_SHA,
+		SSL_CIPHER_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+		SSL_CIPHER_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+		SSL_CIPHER_ECDHE_PSK_WITH_AES_256_CBC_SHA,
+		SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+		SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+		SSL_CIPHER_RSA_WITH_AES_128_GCM_SHA256,
+		SSL_CIPHER_RSA_WITH_AES_256_GCM_SHA384,
+		SSL_CIPHER_RSA_WITH_AES_128_CBC_SHA,
+		SSL_CIPHER_PSK_WITH_AES_128_CBC_SHA,
+		SSL_CIPHER_RSA_WITH_AES_256_CBC_SHA,
+		SSL_CIPHER_PSK_WITH_AES_256_CBC_SHA,
+		SSL_CIPHER_RSA_WITH_3DES_EDE_CBC_SHA,
 	}
 
 	var coList [len(aesCiphers) + len(chaChaCiphers) + len(legacyCiphers)]cipherOrderEntry
@@ -473,7 +495,7 @@ func createCipherList(outCipherList *cipherPreferenceList, ruleStr string, hasAE
 		}
 	}
 
-	cipherStack := make([]*cipherSuite, 0, len(coList))
+	cipherStack := make([]*Cipher, 0, len(coList))
 	inGroupFlags := make([]bool, 0, len(coList))
 	for curr := order.head; curr != nil; curr = curr.next {
 		if curr.active {
@@ -492,9 +514,17 @@ func createCipherList(outCipherList *cipherPreferenceList, ruleStr string, hasAE
 }
 
 func createDefaultTLS13CipherList(outCipherList *cipherPreferenceList, hasAESHW bool) bool {
-	ciphersAESHardware := []uint16{0x1301, 0x1302, 0x1303}
+	ciphersAESHardware := []uint16{
+		SSL_CIPHER_AES_128_GCM_SHA256,
+		SSL_CIPHER_AES_256_GCM_SHA384,
+		SSL_CIPHER_CHACHA20_POLY1305_SHA256,
+	}
 	inGroupFlagsAESHardware := []bool{true, true, false}
-	ciphersNoAESHardware := []uint16{0x1303, 0x1301, 0x1302}
+	ciphersNoAESHardware := []uint16{
+		SSL_CIPHER_CHACHA20_POLY1305_SHA256,
+		SSL_CIPHER_AES_128_GCM_SHA256,
+		SSL_CIPHER_AES_256_GCM_SHA384,
+	}
 	inGroupFlagsNoAESHardware := []bool{false, true, false}
 
 	ciphers, inGroupFlags := ciphersAESHardware, inGroupFlagsAESHardware

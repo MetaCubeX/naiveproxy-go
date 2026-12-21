@@ -16,9 +16,9 @@ type Stream struct {
 	session         *Session
 	priority        HttpStreamPriority
 	streamBytesRead uint64
-	streamError     resetStreamError
+	streamError     ResetStreamError
 	id              uint32
-	connectionError quicErrorCode
+	connectionError QuicErrorCode
 	flowController  flowController
 	sendBuffer      streamSendBufferInlining
 	creationTime    time.Time
@@ -38,18 +38,25 @@ type Stream struct {
 	stopSendingSent                 bool
 	isStatic                        bool
 	wasDraining                     bool
+}
 
-	// QuicSpdyStream and the HTTP/3 static stream subtype.
-	ackListener                streamAckListener
-	unackedFrameHeadersOffsets intervalSet
-	staticType                 uint64
+// A QuicStream and its sequencer share one receiver for virtual calls.
+// PendingStream and CRYPTO implement only sequencedStream. A pending
+// stream is rebound before it enters the session's stream map.
+type streamFrameHandler interface {
+	sequencedStream
+	onStopSending(ResetStreamError) bool
+	onStreamReset(quicFrame)
+	onNewDataAcked(offset, dataLength, newlyAckedLength uint64, receiveTimestamp time.Time, ackDelayTime time.Duration, isRetransmission bool)
+	onStreamFrameRetransmitted(offset, dataLength uint64, finRetransmitted bool)
+	OnCanWrite()
+	CloseReadSide()
+	OnClose()
+	destroy()
+}
 
-	// The Go write continuation and the stream handle.
-	directWrite     bool
-	onDataAvailable func() error
-	proxyHandle     bool
-	handleCanWrite  func()
-	streamIO
+func (st *Stream) frameHandler() streamFrameHandler {
+	return st.sequencer.stream.(streamFrameHandler)
 }
 
 // The outbound only negotiates IETF QUIC. A missing peer limit defaults to zero.
@@ -106,65 +113,65 @@ func newPendingStream(id uint32, session *Session) *pendingStream {
 	pending.session = session
 	pending.typ = getStreamType(id, true)
 	pending.flowController = streamFlowController(id, session)
-	pending.sequencer = newStreamSequencer()
+	pending.sequencer = newStreamSequencer(pending)
 	pending.creationTime = time.Now()
 	return pending
 }
 
-func (pending *pendingStream) onStreamFrame(frame quicFrame) error {
-	isStreamTooLong := frame.offset > maxStreamLength || maxStreamLength-frame.offset < uint64(len(frame.data))
+func (pending *pendingStream) onStreamFrame(frame quicFrame) {
+	isStreamTooLong := frame.offset > maxStreamLength || maxStreamLength-frame.offset < uint64(frame.dataLength)
 	if isStreamTooLong {
-		return newConnectionCloseFrame(qStreamLengthOverflow, 0, "Peer sends more data than allowed on this stream.", fStream)
+		pending.onUnrecoverableError(qStreamLengthOverflow, "Peer sends more data than allowed on this stream.")
+		return
 	}
-	if frame.offset+uint64(len(frame.data)) > pending.sequencer.closeOffset {
-		return newConnectionCloseFrame(qStreamDataBeyondCloseOffset, 0, fmt.Sprintf("Stream %d received data with offset: %d, which is beyond close offset: %d", pending.id, frame.offset+uint64(len(frame.data)), pending.sequencer.closeOffset), fStream)
+	if frame.offset+uint64(frame.dataLength) > pending.sequencer.closeOffset {
+		pending.onUnrecoverableError(qStreamDataBeyondCloseOffset, fmt.Sprintf("Stream %d received data with offset: %d, which is beyond close offset: %d", pending.id, frame.offset+uint64(frame.dataLength), pending.sequencer.closeOffset))
+		return
 	}
 	if frame.fin {
 		pending.finReceived = true
 	}
-	framePayloadSize := uint64(len(frame.data))
+	framePayloadSize := uint64(frame.dataLength)
 	pending.streamBytesRead += framePayloadSize
 	if framePayloadSize > 0 && pending.maybeIncreaseHighestReceivedOffset(frame.offset+framePayloadSize) {
 		if pending.flowController.flowControlViolation() || pending.session.flowController.flowControlViolation() {
-			return newConnectionCloseFrame(qFlowControlReceivedTooMuchData, 0, "Flow control violation after increasing offset", fStream)
+			pending.onUnrecoverableError(qFlowControlReceivedTooMuchData, "Flow control violation after increasing offset")
+			return
 		}
 	}
-	flushed, _, err := pending.sequencer.onStreamFrame(frame)
-	if err != nil {
-		return err
-	}
-	if flushed != 0 {
-		pending.addBytesConsumed(flushed, time.Now())
-	}
-	return nil
+	pending.sequencer.onStreamFrame(frame)
 }
 
-func (pending *pendingStream) onRSTStreamFrame(frame quicFrame) error {
+func (pending *pendingStream) onRSTStreamFrame(frame quicFrame) {
 	if frame.offset > maxStreamLength {
-		return newConnectionCloseFrame(qStreamLengthOverflow, 0, "Reset frame stream offset overflow.", fRSTStream)
+		pending.onUnrecoverableError(qStreamLengthOverflow, "Reset frame stream offset overflow.")
+		return
 	}
 	if pending.sequencer.closeOffset != ^uint64(0) && frame.offset != pending.sequencer.closeOffset {
-		return newConnectionCloseFrame(qStreamMultipleOffset, 0, fmt.Sprintf("Stream %d received new final offset: %d, which is different from close offset: %d", pending.id, frame.offset, pending.sequencer.closeOffset), fRSTStream)
+		pending.onUnrecoverableError(qStreamMultipleOffset, fmt.Sprintf("Stream %d received new final offset: %d, which is different from close offset: %d", pending.id, frame.offset, pending.sequencer.closeOffset))
+		return
 	}
 	pending.maybeIncreaseHighestReceivedOffset(frame.offset)
 	if pending.flowController.flowControlViolation() || pending.session.flowController.flowControlViolation() {
-		return newConnectionCloseFrame(qFlowControlReceivedTooMuchData, 0, "Flow control violation after increasing offset", fRSTStream)
-	}
-	return nil
-}
-
-func (pending *pendingStream) markConsumed(numBytes uint64) {
-	if pending.sequencer.markConsumed(numBytes) {
-		pending.addBytesConsumed(numBytes, time.Now())
+		pending.onUnrecoverableError(qFlowControlReceivedTooMuchData, "Flow control violation after increasing offset")
+		return
 	}
 }
 
-func (pending *pendingStream) stopReading() {
-	pending.addBytesConsumed(pending.sequencer.stopReading(), time.Now())
+// Leave the type and payload in the sequencer for ProcessPendingStream.
+func (pending *pendingStream) OnDataAvailable() {}
+func (pending *pendingStream) onFinRead()       {}
+
+// A pending stream is read-unidirectional and cannot send RESET_STREAM.
+func (pending *pendingStream) ResetWithError(ResetStreamError) {}
+
+func (pending *pendingStream) addBytesConsumed(n uint64) {
+	now := time.Now()
+	pending.flowController.addBytesConsumed(n, now)
+	pending.session.flowController.addBytesConsumed(n, now)
 }
 
-// Move the pending sequencer and flow controller in place. The HTTP/3
-// stream decoder already holds this Go address when the type is known.
+// Move the pending stream's sequencer and flow controller in place.
 func newStreamFromPending(pending *pendingStream, isStatic bool) *Stream {
 	st := &pending.Stream
 	// ApproximateNow returns monotonic microsecond ticks. Sample each
@@ -172,6 +179,7 @@ func newStreamFromPending(pending *pendingStream, isStatic bool) *Stream {
 	start := st.session.stats.start
 	elapsed := time.Since(start).Microseconds() - pending.creationTime.Sub(start).Microseconds()
 	st.initializeStream(isStatic, microseconds(elapsed))
+	st.sequencer.stream = st
 	return st
 }
 
@@ -179,13 +187,15 @@ func newStream(id uint32, session *Session, isStatic bool) *Stream {
 	st := &Stream{
 		id:             id,
 		session:        session,
-		sequencer:      newStreamSequencer(),
 		flowController: streamFlowController(id, session),
 	}
+	st.sequencer = newStreamSequencer(st)
 	st.initializeStream(isStatic, 0)
 	return st
 }
 
+// Shared QuicStream constructor after the new or pending stream has
+// supplied the sequencer and flow controller.
 func (st *Stream) initializeStream(isStatic bool, pendingDuration time.Duration) {
 	st.streamError = noResetError()
 	st.creationTime = time.Now()
@@ -195,7 +205,7 @@ func (st *Stream) initializeStream(isStatic bool, pendingDuration time.Duration)
 	st.priority = HttpStreamPriority{DefaultUrgency, DefaultIncremental}
 	if st.typ == writeUnidirectional {
 		st.finReceived = true
-		st.closeReadSide()
+		st.CloseReadSide()
 	} else if st.typ == readUnidirectional {
 		st.finSent = true
 		st.closeWriteSide()
@@ -205,19 +215,34 @@ func (st *Stream) initializeStream(isStatic bool, pendingDuration time.Duration)
 
 func (st *Stream) ID() uint64 { return uint64(st.id) }
 
+func (st *Stream) StreamError() RstStreamErrorCode { return st.streamError.InternalCode() }
+func (st *Stream) ConnectionError() QuicErrorCode  { return st.connectionError }
+
+func (st *Stream) ReadingStopped() bool {
+	return st.sequencer.ignoreReadData || st.readSideClosed
+}
+
+// FIN can arrive before the body at its final offset is consumed.
+// Neither event closes the read side of a proxy stream on its own.
+func (st *Stream) FinSent() bool         { return st.finSent }
+func (st *Stream) FinReceived() bool     { return st.finReceived }
+func (st *Stream) SequencerClosed() bool { return st.sequencer.isClosed() }
+func (st *Stream) ReadSideClosed() bool  { return st.readSideClosed }
+
+// WriteSideClosed observes the stream itself after a GOAWAY has
+// detached its handle. Handle errors alone do not close this direction.
+func (st *Stream) WriteSideClosed() bool {
+	return st.writeSideClosed
+}
+
 // SetPriority updates the stream before invoking QuicSpdyStream's virtual
 // hook. Sending the priority update may reenter the transport.
-func (st *Stream) SetPriority(priority HttpStreamPriority, maybeSendPriorityUpdateFrame func(HttpStreamPriority) error) error {
-	s := st.session
+func (st *Stream) SetPriority(priority HttpStreamPriority) {
 	st.priority = priority
-
-	var err error
-	if maybeSendPriorityUpdateFrame != nil {
-		err = maybeSendPriorityUpdateFrame(priority)
+	if client := st.ClientStream(); client != nil {
+		client.MaybeSendPriorityUpdateFrame()
 	}
-
-	s.updateStreamPriority(st.id, priority)
-	return err
+	st.session.updateStreamPriority(st.id, priority)
 }
 
 func (st *Stream) destroy() {
@@ -225,89 +250,86 @@ func (st *Stream) destroy() {
 	st.releaseTransportState()
 }
 
-func (st *Stream) onStreamFrame(f quicFrame) error {
-	if f.fin && st.isStatic {
-		return newConnectionCloseFrame(qInvalidStreamID, 0, "Attempt to close a static stream", fStream)
+func (st *Stream) OnStreamFrame(frame quicFrame) {
+	if frame.fin && st.isStatic {
+		st.onUnrecoverableError(qInvalidStreamID, "Attempt to close a static stream")
+		return
 	}
 	if st.typ == writeUnidirectional {
-		return newConnectionCloseFrame(qDataReceivedOnWriteUnidirectionalStream, 0, "Data received on write unidirectional stream", fStream)
+		st.onUnrecoverableError(qDataReceivedOnWriteUnidirectionalStream, "Data received on write unidirectional stream")
+		return
 	}
-	length := uint64(len(f.data))
-	if f.offset > maxStreamLength || maxStreamLength-f.offset < length {
-		return newConnectionCloseFrame(qStreamLengthOverflow, 0, fmt.Sprintf("Peer sends more data than allowed on stream %d. frame: offset = %d, length = %d. %s", st.id, f.offset, length, st.sequencer.debugString()), fStream)
+	isStreamTooLong := frame.offset > maxStreamLength || maxStreamLength-frame.offset < uint64(frame.dataLength)
+	if isStreamTooLong {
+		st.onUnrecoverableError(qStreamLengthOverflow, fmt.Sprintf("Peer sends more data than allowed on stream %d. frame: offset = %d, length = %d. %s", st.id, frame.offset, frame.dataLength, st.sequencer.debugString()))
+		return
 	}
-	end := f.offset + length
-	if end > st.sequencer.closeOffset {
-		return newConnectionCloseFrame(qStreamDataBeyondCloseOffset, 0, fmt.Sprintf("Stream %d received data with offset: %d, which is beyond close offset: %d", st.id, end, st.sequencer.closeOffset), fStream)
+	if frame.offset+uint64(frame.dataLength) > st.sequencer.closeOffset {
+		st.onUnrecoverableError(qStreamDataBeyondCloseOffset, fmt.Sprintf("Stream %d received data with offset: %d, which is beyond close offset: %d", st.id, frame.offset+uint64(frame.dataLength), st.sequencer.closeOffset))
+		return
 	}
-	if f.fin && !st.finReceived {
+	if frame.fin && !st.finReceived {
 		st.finReceived = true
-		// Incoming unidirectional streams stay pending until their type is read.
 		if st.finSent {
-			st.session.streamDraining(st)
+			st.session.streamDraining(st.id)
+			st.wasDraining = true
 		}
 	}
 	if st.readSideClosed {
-		return nil
+		return
 	}
-	st.streamBytesRead += length
-	if length > 0 && st.maybeIncreaseHighestReceivedOffset(end) {
+	framePayloadSize := uint64(frame.dataLength)
+	st.streamBytesRead += framePayloadSize
+	if framePayloadSize > 0 && st.maybeIncreaseHighestReceivedOffset(frame.offset+framePayloadSize) {
 		if st.flowController.flowControlViolation() || st.session.flowController.flowControlViolation() {
-			return newConnectionCloseFrame(qFlowControlReceivedTooMuchData, 0, "Flow control violation after increasing offset", fStream)
+			st.onUnrecoverableError(qFlowControlReceivedTooMuchData, "Flow control violation after increasing offset")
+			return
 		}
 	}
-
-	flushed, dataAvailable, err := st.sequencer.onStreamFrame(f)
-	if err != nil {
-		return err
-	}
-	if st.sequencer.ignoreReadData {
-		if flushed != 0 {
-			st.addBytesConsumed(flushed, time.Now())
-		}
-		if st.sequencer.isClosed() {
-			st.closeReadSide()
-		}
-		return nil
-	}
-	if dataAvailable && st.onDataAvailable != nil {
-		return st.notifyDataAvailable()
-	}
-	return nil
+	st.sequencer.onStreamFrame(frame)
 }
 
-func (st *Stream) onStopSending(code resetStreamError) error {
+func (st *Stream) OnDataAvailable() {}
+
+func (st *Stream) onFinRead() {
+	st.finReceived = true
+	st.frameHandler().CloseReadSide()
+}
+
+func (st *Stream) onStopSending(code ResetStreamError) bool {
 	if st.writeSideClosed && !st.isWaitingForAcks() {
-		return nil
+		return false
+	}
+	if st.isStatic {
+		st.onUnrecoverableError(qInvalidStreamID, "Received STOP_SENDING for a static stream")
+		return false
 	}
 	st.streamError = code
-	st.maybeSendRSTStream(code, true)
-	if st.session.err != nil {
-		return st.session.err
-	}
+	st.maybeSendRSTStream(code)
 	if st.readSideClosed && st.writeSideClosed && !st.isWaitingForAcks() {
 		st.session.maybeCloseZombieStream(st.id)
 	}
-	return nil
+	return true
 }
 
-func (st *Stream) onStreamReset(f quicFrame) error {
+func (st *Stream) onStreamReset(frame quicFrame) {
 	st.rstReceived = true
-	if f.offset > maxStreamLength {
-		return newConnectionCloseFrame(qStreamLengthOverflow, 0, "Reset frame stream offset overflow.", fRSTStream)
+	if frame.offset > maxStreamLength {
+		st.onUnrecoverableError(qStreamLengthOverflow, "Reset frame stream offset overflow.")
+		return
 	}
-	if st.sequencer.closeOffset != ^uint64(0) && st.sequencer.closeOffset != f.offset {
-		return newConnectionCloseFrame(qStreamMultipleOffset, 0, fmt.Sprintf("Stream %d received new final offset: %d, which is different from close offset: %d", st.id, f.offset, st.sequencer.closeOffset), fRSTStream)
+	if st.sequencer.closeOffset != ^uint64(0) && st.sequencer.closeOffset != frame.offset {
+		st.onUnrecoverableError(qStreamMultipleOffset, fmt.Sprintf("Stream %d received new final offset: %d, which is different from close offset: %d", st.id, frame.offset, st.sequencer.closeOffset))
+		return
 	}
-	st.maybeIncreaseHighestReceivedOffset(f.offset)
+	st.maybeIncreaseHighestReceivedOffset(frame.offset)
 	if st.flowController.flowControlViolation() || st.session.flowController.flowControlViolation() {
-		return newConnectionCloseFrame(qFlowControlReceivedTooMuchData, 0, "Flow control violation after increasing offset", fRSTStream)
+		st.onUnrecoverableError(qFlowControlReceivedTooMuchData, "Flow control violation after increasing offset")
+		return
 	}
 
-	st.streamError = f.resetStreamError()
-	st.readErr = &StreamError{ID: st.ID(), Code: f.value, Remote: true}
-	st.closeReadSide()
-	return st.session.err
+	st.streamError = frame.resetStreamError()
+	st.frameHandler().CloseReadSide()
 }
 
 func (st *Stream) onConnectionClosed() {
@@ -316,64 +338,42 @@ func (st *Stream) onConnectionClosed() {
 			st.streamError = resetErrorFromInternal(rStreamConnectionError)
 			st.connectionError = frame.internal
 		}
-		if !st.writeSideClosed {
-			st.writeErr = st.session.err
-		}
-		// A FIN whose payload is still buffered cannot become a
-		// successful EOF when the connection discards that payload.
-		if !st.readSideClosed && (!st.finReceived || !st.sequencer.isClosed()) {
-			st.readErr = st.session.err
-		}
 		st.closeWriteSide()
-		st.closeReadSide()
+		st.frameHandler().CloseReadSide()
 	}
 	st.session.maybeCloseZombieStream(st.id)
 }
 
-// Go callers may retain a handle after the connection is gone. Drop
-// references while keeping any already borrowed region valid.
-func (st *Stream) releaseTransportState() {
-	if !st.writeSideClosed {
-		st.writeSideClosed, st.writeErr = true, st.session.err
-	}
-	if !st.readSideClosed {
-		st.readSideClosed, st.readErr = true, st.session.err
-	}
-	st.pendingConsumed = 0
-	st.sequencer.releaseBuffer()
-	st.sendBuffer = streamSendBufferInlining{}
-	st.unackedFrameHeadersOffsets = nil
-	st.ackListener = nil
-	st.onDataAvailable = nil
-	st.handleCanWrite = nil
-	st.directWrite = false
-	st.finOutstanding, st.finLost = false, false
+// Reset dispatches to the same stream as the receive sequencer, including
+// the QPACK cancellation in QuicSpdyStream::ResetWithError.
+func (st *Stream) Reset(code RstStreamErrorCode) {
+	st.sequencer.stream.ResetWithError(resetErrorFromInternal(code))
 }
 
-func (st *Stream) resetWithError(code resetStreamError) {
+func (st *Stream) ResetWithError(code ResetStreamError) {
 	s := st.session
-	if s.streamMap[st.id] != st {
+	if s.streamMap[st.id] != st || st.isZombie() {
 		return
 	}
 	st.streamError = code
 	defer s.ScopedPacketFlusher()()
 	st.maybeSendStopSending(code)
-	st.maybeSendRSTStream(code, false)
+	st.maybeSendRSTStream(code)
 	if st.readSideClosed && st.writeSideClosed && !st.isWaitingForAcks() {
 		s.maybeCloseZombieStream(st.id)
 	}
 	s.signal()
 }
 
-func (st *Stream) resetWriteSide(code resetStreamError) {
+func (st *Stream) resetWriteSide(code ResetStreamError) {
 	st.streamError = code
-	st.maybeSendRSTStream(code, false)
+	st.maybeSendRSTStream(code)
 	if st.readSideClosed && st.writeSideClosed && !st.isWaitingForAcks() {
 		st.session.maybeCloseZombieStream(st.id)
 	}
 }
 
-func (st *Stream) sendStopSending(code resetStreamError) {
+func (st *Stream) sendStopSending(code ResetStreamError) {
 	st.streamError = code
 	st.maybeSendStopSending(code)
 	if st.readSideClosed && st.writeSideClosed && !st.isWaitingForAcks() {
@@ -381,25 +381,19 @@ func (st *Stream) sendStopSending(code resetStreamError) {
 	}
 }
 
-func (st *Stream) cancelRead(code uint64) {
-	st.readErr = &StreamError{ID: st.ID(), Code: code}
-	st.closeReadSide()
-}
-
 func (st *Stream) isStreamFrameOutstanding(offset, dataLength uint64, fin bool) bool {
 	return st.sendBuffer.isStreamDataOutstanding(offset, dataLength) || (fin && st.finOutstanding)
 }
 
-func (st *Stream) closeReadSide() {
+func (st *Stream) CloseReadSide() {
 	if st.readSideClosed {
 		return
 	}
 	st.readSideClosed = true
-	st.pendingConsumed = 0
 	st.sequencer.releaseBuffer()
 	if st.writeSideClosed {
 		st.session.onStreamClosed(st.id)
-		st.onClose()
+		st.frameHandler().OnClose()
 	}
 }
 
@@ -410,58 +404,55 @@ func (st *Stream) closeWriteSide() {
 	st.writeSideClosed = true
 	if st.readSideClosed {
 		st.session.onStreamClosed(st.id)
-		st.onClose()
+		st.frameHandler().OnClose()
 	}
 }
 
-func (st *Stream) maybeSendStopSending(code resetStreamError) {
+func (st *Stream) maybeSendStopSending(code ResetStreamError) {
 	if st.stopSendingSent {
 		return
 	}
 	st.session.maybeSendStopSendingFrame(st.id, code)
 	st.stopSendingSent = true
-	if !st.readSideClosed {
-		st.cancelRead(code.ietfApplicationCode)
-	}
+	st.frameHandler().CloseReadSide()
 }
 
-func (st *Stream) maybeSendRSTStream(code resetStreamError, remote bool) {
+func (st *Stream) maybeSendRSTStream(code ResetStreamError) {
 	if st.rstSent {
 		return
 	}
-	s := st.session
-	// Bundling QPACK instructions can flush queued writes. Stop writes
-	// before fixing the final size in RESET_STREAM.
+	// The packet builder can reenter a writer while bundling QPACK data.
+	// Freeze the final offset before handing it to the control stream.
 	st.rstSent = true
-	if s.err == nil {
-		st.writeErr = &StreamError{ID: st.ID(), Code: code.ietfApplicationCode, Remote: remote}
-	}
-	st.directWrite = false
-	s.maybeSendRSTStreamFrame(st.id, code, st.sendBuffer.streamBytesWritten)
+	st.session.maybeSendRSTStreamFrame(st.id, code, st.sendBuffer.streamBytesWritten)
 	st.closeWriteSide()
-	s.signal()
+	st.session.signal()
 }
 
-func (st *Stream) onClose() {
+func (st *Stream) onUnrecoverableError(code QuicErrorCode, details string) {
+	st.session.onStreamError(code, details)
+}
+
+func (st *Stream) OnClose() {
 	if !st.finSent && !st.rstSent {
-		st.maybeSendRSTStream(resetErrorFromInternal(rRSTAcknowledgement), false)
+		st.maybeSendRSTStream(resetErrorFromInternal(rRSTAcknowledgement))
 		st.session.maybeCloseZombieStream(st.id)
 	}
 	if st.flowController.flowControlViolation() || st.session.flowController.flowControlViolation() {
 		return
 	}
 	bytesToConsume := st.flowController.highestReceivedByteOffset - st.flowController.bytesConsumed
-	st.addBytesConsumed(bytesToConsume, time.Now())
+	st.addBytesConsumed(bytesToConsume)
 }
 
-func (st *Stream) onWindowUpdateFrame(frame quicFrame) error {
+func (st *Stream) onWindowUpdateFrame(frame quicFrame) {
 	if st.typ == readUnidirectional {
-		return newConnectionCloseFrame(qWindowUpdateReceivedOnReadUnidirectionalStream, 0, "WindowUpdateFrame received on READ_UNIDIRECTIONAL stream.", frame.typ)
+		st.onUnrecoverableError(qWindowUpdateReceivedOnReadUnidirectionalStream, "WindowUpdateFrame received on READ_UNIDIRECTIONAL stream.")
+		return
 	}
 	if st.flowController.updateSendWindowOffset(frame.offset) {
 		st.session.markConnectionLevelWriteBlocked(st.id)
 	}
-	return nil
 }
 
 func (st *Stream) maybeIncreaseHighestReceivedOffset(newOffset uint64) bool {
@@ -474,24 +465,35 @@ func (st *Stream) maybeIncreaseHighestReceivedOffset(newOffset uint64) bool {
 	return true
 }
 
-func (st *Stream) addBytesConsumed(n uint64, now time.Time) {
+func (st *Stream) addBytesConsumed(n uint64) {
+	now := time.Now()
 	if !st.readSideClosed {
 		st.flowController.addBytesConsumed(n, now)
 	}
 	st.session.flowController.addBytesConsumed(n, now)
 }
 
-func (st *Stream) maybeConfigSendWindowOffset(offset uint64, rejected bool) error {
-	if offset < st.flowController.sendWindowOffset {
-		if rejected && offset < st.flowController.bytesSent {
-			return newConnectionCloseFrame(qZeroRTTUnretransmittable, 0, fmt.Sprintf("Server rejected 0-RTT, aborting because new stream max data %d for stream %d is less than currently used: %d", offset, st.id, st.flowController.bytesSent), 0)
+func (st *Stream) maybeConfigSendWindowOffset(newOffset uint64, wasZeroRTTRejected bool) bool {
+	if newOffset < st.flowController.sendWindowOffset {
+		if wasZeroRTTRejected && newOffset < st.flowController.bytesSent {
+			st.onUnrecoverableError(qZeroRTTUnretransmittable, fmt.Sprintf(
+				"Server rejected 0-RTT, aborting because new stream max data %d for stream %d is less than currently used: %d",
+				newOffset, st.id, st.flowController.bytesSent))
+			return false
 		}
-		return zeroRTTLimitReduced(rejected, fmt.Sprintf("new stream max data %d decreases current limit: %d", offset, st.flowController.sendWindowOffset))
+		errorCode := qZeroRTTResumptionLimitReduced
+		errorDetails := fmt.Sprintf("new stream max data %d decreases current limit: %d", newOffset, st.flowController.sendWindowOffset)
+		if wasZeroRTTRejected {
+			errorCode = qZeroRTTRejectionLimitReduced
+			errorDetails = "Server rejected 0-RTT, aborting because " + errorDetails
+		}
+		st.onUnrecoverableError(errorCode, errorDetails)
+		return false
 	}
-	if st.flowController.updateSendWindowOffset(offset) {
+	if st.flowController.updateSendWindowOffset(newOffset) {
 		st.session.markConnectionLevelWriteBlocked(st.id)
 	}
-	return nil
+	return true
 }
 
 func (st *Stream) onStreamFrameAcked(offset, dataLength uint64, finAcked bool, ackDelayTime time.Duration, receiveTimestamp time.Time, newlyAckedLength *uint64, isRetransmission bool) bool {
@@ -499,11 +501,11 @@ func (st *Stream) onStreamFrameAcked(offset, dataLength uint64, finAcked bool, a
 	var ok bool
 	*newlyAckedLength, ok = st.sendBuffer.onStreamDataAcked(offset, dataLength)
 	if !ok {
-		st.session.fail(newConnectionCloseFrame(qInternalError, 0, "Trying to ack unsent data.", st.session.framer.currentFrameType), false)
+		st.onUnrecoverableError(qInternalError, "Trying to ack unsent data.")
 		return false
 	}
 	if !st.finSent && finAcked {
-		st.session.fail(newConnectionCloseFrame(qInternalError, 0, "Trying to ack unsent fin.", st.session.framer.currentFrameType), false)
+		st.onUnrecoverableError(qInternalError, "Trying to ack unsent fin.")
 		return false
 	}
 	newDataAcked := *newlyAckedLength > 0 || (finAcked && st.finOutstanding)
@@ -515,8 +517,9 @@ func (st *Stream) onStreamFrameAcked(offset, dataLength uint64, finAcked bool, a
 		// The client has no WebTransport visitor or RESET_STREAM_AT.
 		st.writeSideDataRecvdStateNotified = true
 	}
-	if newDataAcked && st.typ == bidirectional {
-		st.onNewDataAcked(offset, dataLength, *newlyAckedLength, receiveTimestamp, ackDelayTime, isRetransmission)
+	// quic_notify_ack_listener_earlier is enabled.
+	if newDataAcked {
+		st.frameHandler().onNewDataAcked(offset, dataLength, *newlyAckedLength, receiveTimestamp, ackDelayTime, isRetransmission)
 	}
 	if !st.isWaitingForAcks() && st.readSideClosed && st.writeSideClosed {
 		st.session.maybeCloseZombieStream(st.id)
@@ -524,21 +527,20 @@ func (st *Stream) onStreamFrameAcked(offset, dataLength uint64, finAcked bool, a
 	return newDataAcked
 }
 
+func (st *Stream) onNewDataAcked(uint64, uint64, uint64, time.Time, time.Duration, bool) {}
+
 func (st *Stream) onStreamFrameRetransmitted(offset, dataLength uint64, finRetransmitted bool) {
 	st.sendBuffer.onStreamDataRetransmitted(offset, dataLength)
 	if finRetransmitted {
 		st.finLost = false
 	}
-	if st.typ == bidirectional {
-		st.onSpdyStreamFrameRetransmitted(offset, dataLength)
-	}
 }
 
-func (st *Stream) onStreamFrameLost(f frameRecord) {
-	if f.length > 0 {
-		st.sendBuffer.onStreamDataLost(f.offset, f.length)
+func (st *Stream) onStreamFrameLost(offset, dataLength uint64, finLost bool) {
+	if dataLength > 0 {
+		st.sendBuffer.onStreamDataLost(offset, dataLength)
 	}
-	if f.fin && st.finOutstanding {
+	if finLost && st.finOutstanding {
 		st.finLost = true
 	}
 }
@@ -560,11 +562,6 @@ func (st *Stream) isWaitingForAcks() bool {
 		(st.sendBuffer.streamBytesOutstanding > 0 || st.finOutstanding)
 }
 
-func (st *Stream) onStreamCreatedFromPendingStream() error {
-	// PendingStream already processed the type frame, including its FIN.
-	// Only a later QuicStream::OnStreamFrame applies the static FIN check.
-	if st.sequencer.setUnblocked() {
-		return st.notifyDataAvailable()
-	}
-	return nil
+func (st *Stream) onStreamCreatedFromPendingStream() {
+	st.sequencer.setUnblocked()
 }

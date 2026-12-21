@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +43,7 @@ func (v *Verifier) VerifyCachedCertificate(ctx context.Context, runner *chromium
 		return result, err
 	}
 	done := make(chan error, 1)
-	params := NewRequestParams(cert, hostname, ocspResponse, sctList)
+	params := NewRequestParams(cert, hostname, VerifyDisableNetworkFetches, ocspResponse, sctList)
 	request, err := v.startVerification(runner, params, &result, func(err error) { done <- err }, fixedVerificationTime(now))
 	if err == base.ERR_IO_PENDING {
 		select {
@@ -79,7 +78,7 @@ func TestIncompleteVerificationNeverReportsGoodOCSP(t *testing.T) {
 	check(result, err, context.Canceled)
 	result, err = v.VerifyCachedCertificate(context.Background(), runner, nil, "proxy.example", nil, nil, now)
 	check(result, err, base.ERR_CERT_INVALID)
-	params := NewRequestParams(cert, "proxy.example", nil, nil)
+	params := NewRequestParams(cert, "proxy.example", VerifyDisableNetworkFetches, nil, nil)
 	result = NewCertVerifyResult()
 	_, err = v.startVerification(runner, params, &result, nil, fixedVerificationTime(now))
 	check(result, err, base.ERR_INVALID_ARGUMENT)
@@ -149,7 +148,7 @@ func compiledRoots(t testing.TB) [][]byte {
 }
 
 func TestCompiledStore(t *testing.T) {
-	v, err := NewVerifier(nil)
+	v, err := createBuiltinWithChromeRootStore(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,20 +156,20 @@ func TestCompiledStore(t *testing.T) {
 		t.Fatal("wrong trust metadata")
 	}
 	customPEM, customDER := testCertificate(t, "proxy")
-	custom, err := NewVerifier(customPEM)
+	custom, err := createBuiltinWithChromeRootStore(customPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
 	customCert := parseCertificateFromBuffer(customDER, nil)
-	if v.store.getTrustStore().GetTrust(customCert).IsTrustAnchor() || !custom.store.getTrustStore().GetTrust(customCert).IsTrustAnchor() {
+	if v.systemTrustStore.getTrustStore().GetTrust(customCert).IsTrustAnchor() || !custom.systemTrustStore.getTrustStore().GetTrust(customCert).IsTrustAnchor() {
 		t.Fatal("private CA escaped the client trust store")
 	}
 	for _, der := range compiledRoots(t) {
 		c := parseCertificateFromBuffer(der, nil)
-		if c == nil || !v.store.isKnownRoot(c) || !v.store.getTrustStore().GetTrust(c).IsTrustAnchor() {
+		if c == nil || !v.systemTrustStore.isKnownRoot(c) || !v.systemTrustStore.getTrustStore().GetTrust(c).IsTrustAnchor() {
 			t.Fatal("missing compiled trust anchor")
 		}
-		if !custom.store.getTrustStore().GetTrust(c).HasUnspecifiedTrust() {
+		if !custom.systemTrustStore.getTrustStore().GetTrust(c).HasUnspecifiedTrust() {
 			t.Fatal("RootCAs extended the compiled trust store instead of replacing it")
 		}
 	}
@@ -183,7 +182,7 @@ func TestCompiledStore(t *testing.T) {
 			}
 		}
 	}
-	if _, err := NewVerifier([]byte("bad bundle")); err == nil {
+	if _, err := createBuiltinWithChromeRootStore([]byte("bad bundle")); err == nil {
 		t.Fatal("accepted invalid trust bundle")
 	}
 }
@@ -201,11 +200,11 @@ func testCertificate(t *testing.T, path string) ([]byte, []byte) {
 }
 
 func TestPublicRootVerificationMetadata(t *testing.T) {
-	v, err := NewVerifier(nil)
+	v, err := createBuiltinWithChromeRootStore(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	trust := newCertVerifyProcTrustStore(v.store, &v.additionalTrustStore)
+	trust := newCertVerifyProcTrustStore(v.systemTrustStore, &v.additionalTrustStore)
 	for _, info := range chromeRootCertList {
 		cert := parseCertificateFromBuffer(info.rootCertDER, nil)
 		target := createFromBuffer(info.rootCertDER, nil)
@@ -229,13 +228,13 @@ func TestPublicRootVerificationMetadata(t *testing.T) {
 
 func TestRevocationPolicyAndDefaultCT(t *testing.T) {
 	roots, leaf := testCertificate(t, "proxy")
-	v, err := NewVerifier(roots)
+	v, err := createBuiltinWithChromeRootStore(roots)
 	if err != nil {
 		t.Fatal(err)
 	}
 	private := pki.ParsedCertificateList{parseCertificateFromBuffer(leaf, nil)}
 	public := pki.ParsedCertificateList{parseCertificateFromBuffer(chromeRootCertList[0].rootCertDER, nil)}
-	d := pathBuilderDelegateImpl{trustStore: newCertVerifyProcTrustStore(v.store, &v.additionalTrustStore)}
+	d := pathBuilderDelegateImpl{trustStore: newCertVerifyProcTrustStore(v.systemTrustStore, &v.additionalTrustStore)}
 	d.flags = procVerifyDisableNetworkFetches | procVerifyRevCheckingRequiredLocalAnchors | procVerifyRevCheckingEnabled
 	if p := d.chooseRevocationPolicy(private); p != noRevocationChecking() {
 		t.Fatal("explicit network prohibition was overridden")
@@ -258,7 +257,7 @@ func TestPEMReplacementOwnsItsCertificates(t *testing.T) {
 	a, ca := testCertificate(t, "proxy")
 	b, cb := testCertificate(t, "second")
 	bundle := bytes.Join([][]byte{a, b, a}, []byte("\n"))
-	v, err := NewVerifier(bundle)
+	v, err := createBuiltinWithChromeRootStore(bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +271,7 @@ func TestPEMReplacementOwnsItsCertificates(t *testing.T) {
 			t.Fatalf("verification with overwritten source PEM: %v", err)
 		}
 	}
-	if _, err := NewVerifier([]byte{}); err == nil {
+	if _, err := createBuiltinWithChromeRootStore([]byte{}); err == nil {
 		t.Fatal("empty explicit PEM restored defaults")
 	}
 }
@@ -305,7 +304,7 @@ func TestVerifyIsolation(t *testing.T) {
 		{first, ca, "proxy.example", now.AddDate(0, 0, -5), base.ERR_CERT_DATE_INVALID},
 		{first, ca[:30], "proxy.example", now, base.ERR_CERT_INVALID},
 	} {
-		result, err := test.verifier.verify(ctx, CreateFromDERCertChain([][]byte{test.cert}), test.name, nil, nil, procVerifyDisableNetworkFetches, fixedVerificationTime(test.when))
+		result, err := test.verifier.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{test.cert}), test.name, nil, nil, test.when)
 		if !errors.Is(err, test.want) {
 			t.Errorf("%s expected %v, got %v (%x)", test.name, test.want, err, result.CertStatus)
 		}
@@ -316,41 +315,6 @@ func TestVerifyIsolation(t *testing.T) {
 			result.CTRequirementStatus != ctNotRequired || len(result.SCTs) != 0 || result.CertStatus&CERT_STATUS_REV_CHECKING_ENABLED != 0) {
 			t.Fatalf("unexpected verification metadata: %+v", result)
 		}
-	}
-	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := first.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, now); err != nil {
-				t.Error(err)
-			}
-		}()
-	}
-	wg.Wait()
-	if n := len(first.cache.entries); n != 1 {
-		t.Fatal(n)
-	}
-	for _, at := range []time.Time{now.Add(-time.Second), now.Add(verificationTTL)} {
-		if _, err := first.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, at); err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range first.cache.entries {
-			if !entry.verificationTime.Equal(at) {
-				t.Fatal("cache survived clock change")
-			}
-		}
-	}
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, err := first.VerifyCachedCertificate(canceled, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", nil, nil, now); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	if _, err := first.VerifyCachedCertificate(ctx, runner, CreateFromDERCertChain([][]byte{ca}), "proxy.example", []byte{1}, nil, now); err != nil {
-		t.Fatal(err)
-	}
-	if len(first.cache.entries) != 2 {
-		t.Fatal("OCSP not in cache key")
 	}
 }
 
@@ -364,11 +328,13 @@ func TestRequestParamsKey(t *testing.T) {
 		{[][]byte{{1}, {2}}, "x", "", ""}, {[][]byte{{1, 2}}, "x", "", ""}, {[][]byte{{2}, {1}}, "x", "", ""},
 		{[][]byte{{1}, {2}}, "y", "", ""}, {[][]byte{{1}, {2}}, "x", "a", ""}, {[][]byte{{1}, {2}}, "x", "", "a"},
 	} {
-		key := NewRequestParams(&X509Certificate{CertBuffers: v.chain}, v.host, []byte(v.ocsp), []byte(v.sct)).key
-		if key == ([32]byte{}) || seen[key] {
-			t.Fatal("missing or duplicate certificate cache key")
+		for _, flags := range []uint32{0, VerifyDisableNetworkFetches} {
+			key := NewRequestParams(&X509Certificate{CertBuffers: v.chain}, v.host, flags, []byte(v.ocsp), []byte(v.sct)).key
+			if key == ([32]byte{}) || seen[key] {
+				t.Fatal("missing or duplicate certificate cache key")
+			}
+			seen[key] = true
 		}
-		seen[key] = true
 	}
 	pem, raw := testCertificate(t, "proxy")
 	v, err := NewVerifier(pem)

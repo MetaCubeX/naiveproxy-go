@@ -65,17 +65,8 @@ func (r *SingleThreadTaskRunner) RunBlocking(f func()) {
 // Stop refuses new work and discards future wake-ups. Already runnable
 // tasks drain so a host Call waiting for completion cannot be stranded.
 func (r *SingleThreadTaskRunner) Stop() {
-	q := r.taskQueue
-	q.mu.Lock()
-	q.unregistered = true
-	for _, pending := range q.delayedIncomingQueue {
-		if h := pending.delayedTaskHandle; h != nil {
-			h.valid = false
-			h.heapHandle = -1
-		}
-	}
-	q.delayedIncomingQueue = nil
-	q.mu.Unlock()
+	q := r.taskPoster.outer
+	q.unregisterTaskQueue()
 	q.sequenceManager.controller.scheduleWork()
 }
 

@@ -4,6 +4,7 @@
 #include "pki/cert_issuer_source_static.h"
 #include "pki/path_builder.h"
 #include "pki/merkle_tree.h"
+#include <string_view>
 #include <unordered_map>
 
 static void tree(Input data) {
@@ -38,6 +39,35 @@ static void policy_set(const std::set<Input>& policies) {
   num(policies.size());
   for (auto& p : policies) dump(p);
 }
+// Chromium's libc++ appends equivalent keys. A host STL may instead insert
+// before or after the first equivalent key, depending on key type and table
+// size. Replay each source's actual insertions to learn its equal_range order.
+// Only permute registrations within a normalized subject. The PKI library
+// still performs every lookup, trust decision and path comparison.
+static std::vector<size_t> registration_order(
+    const ParsedCertificateList &certs, std::vector<size_t> indices,
+    bool trust_store) {
+  std::unordered_multimap<std::string_view, size_t> positions;
+  std::unordered_map<std::string_view, std::vector<size_t>> subjects;
+  for (size_t i = 0; i < indices.size(); ++i) {
+    auto key = BytesAsStringView(certs[indices[i]]->normalized_subject());
+    if (trust_store) {
+      positions.emplace(key, i);
+    } else {
+      positions.insert(std::make_pair(key, i));
+    }
+    subjects[key].push_back(indices[i]);
+  }
+  for (const auto &[key, entries] : subjects) {
+    auto it = positions.equal_range(key).first;
+    for (size_t index : entries) {
+      indices[it->second] = index;
+      ++it;
+    }
+  }
+  return indices;
+}
+
 static void chain(char kind, Input data) {
   CertificateTrust trust;
   trust.type = CertificateTrustType(data[0]);
@@ -72,24 +102,19 @@ static void chain(char kind, Input data) {
     if (!cert) abort();
     certs.push_back(cert);
   }
-  // Chromium's libc++ appends equivalent keys. Some hosts (libstdc++)
-  // prepend them. Register in reverse on those hosts so equal_range, the
-  // first matching trust record and stable path sorting all see libc++ order.
-  static const bool prepends = [] {
-    std::unordered_multimap<int, int> probe;
-    probe.emplace(0, 1);
-    probe.emplace(0, 2);
-    return probe.equal_range(0).first->second == 2;
-  }();
+  std::vector<size_t> trusted, intermediates;
   for (size_t i = 0; i < certs.size(); ++i) {
-    const size_t j = prepends ? certs.size() - i - 1 : i;
-    const auto &cert = certs[j];
-    const uint8_t role = roles[j];
-    if (role==1) store.AddCertificate(cert,trust);
-    if (role==2) store.AddCertificateWithUnspecifiedTrust(cert);
-    if (role==3) store.AddDistrustedCertificateForTest(cert);
-    if (role==4 || role==5) issuers.AddCert(cert);
-    if (role==5) issuers.AddCert(cert);
+    if (roles[i] >= 1 && roles[i] <= 3) trusted.push_back(i);
+    if (roles[i] == 4 || roles[i] == 5) intermediates.push_back(i);
+    if (roles[i] == 5) intermediates.push_back(i);
+  }
+  for (size_t i : registration_order(certs, std::move(trusted), true)) {
+    if (roles[i] == 1) store.AddCertificate(certs[i], trust);
+    if (roles[i] == 2) store.AddCertificateWithUnspecifiedTrust(certs[i]);
+    if (roles[i] == 3) store.AddDistrustedCertificateForTest(certs[i]);
+  }
+  for (size_t i : registration_order(certs, std::move(intermediates), false)) {
+    issuers.AddCert(certs[i]);
   }
   if (kind=='T') {
     TrustStoreCollection stores;

@@ -55,7 +55,10 @@ The [verification cache](../../internal/net/cert/caching_cert_verifier.go)
 is shared by one client's partitions. It caches both successful and failed
 results for 1800 seconds from the start of verification. An entry can
 outlive the certificate's expiration time. Resumption runs verification
-again and can use the cache.
+again and can use the cache. At 256 entries, inserting a new key first
+[removes expired entries](../../internal/net/base/expiring_cache.go).
+If the cache is still full, it evicts the smallest request digest in
+byte order.
 
 [Concurrent checks](../../internal/net/cert/coalescing_cert_verifier.go)
 for identical inputs share one job. Each socket owns a request until the
@@ -82,9 +85,18 @@ creates a [TLS client context](../../internal/net/ssl/ssl_client_context.go).
 The [configuration service](../../internal/net/ssl/naive_proxy_bin.go)
 supplies supported groups, initial key shares, non-MTC trust anchor IDs and
 the ECH policy. TCP takes a configuration snapshot when it constructs the
-context. QUIC [requests settings](../../internal/net/ssl/quic_session_pool.go)
-for each handshake. Mutating a connection's settings leaves other
-connections unaffected.
+context. Each QUIC [pool partition](../../internal/net/quic/quic_session_pool_crypto.go)
+owns its group preferences, verifier and ticket cache. Each connection
+[selects ECH and trust anchors](../../internal/net/ssl/quic_chromium_client_session.go)
+using its own hostname and endpoint metadata.
+
+The [TCP](../../internal/net/ssl/ssl_client_socket_impl.go) and
+[QUIC](../../internal/quiche/quic/core/tls_client_connection.go) contexts
+register verification and ticket callbacks. Each SSL stores its owner in
+a single [ex_data slot](../../internal/boringssl/ssl/ssl_lib.go). The
+callbacks read the peer chain, stapled response and SCT list from the
+current session. Ticket callbacks can still reach the owner after the
+handshake configuration has been released.
 
 | Transport | TLS and application protocols |
 | --- | --- |
@@ -105,7 +117,7 @@ selection suppresses real initial shares but can retain a GREASE entry.
 The [handshake](../../internal/boringssl/ssl/handshake.go) reuses its
 GREASE seed across retries within the same handshake.
 
-[Cipher ordering](../../internal/net/ssl/ssl_client_context.go) and ECH
+[Cipher ordering](../../internal/boringssl/crypto/aead/e_aes.go) and ECH
 algorithm selection depend on AES acceleration. Upstream checks CPU
 features at runtime. The Go client assumes acceleration on x86 and ARM
 and uses the software preference elsewhere. A processor without the
@@ -207,6 +219,12 @@ five-byte header before the declared record body. `SSL_peek` and partial
 acknowledges bytes copied into the ring. Buffers held by the transport
 stay allocated until its callback returns.
 
+On `WANT_WRITE` the [record layer](../../internal/boringssl/ssl/s3_pkt.go)
+requires the same input buffer on retry. A timeout from a Go BIO returns
+ownership to its caller. The [Go adapter](../../internal/boringssl/ssl/ssl_lib_io.go)
+copies the pending plaintext so the next write can resume with the same
+bytes at a new address. Further `WANT_WRITE` retries use that address.
+
 While ClientHello is still being written, the BIO can read an early alert
 or EOF. If a transport write fails while a read is pending, the adapter
 signals read readiness. The BIO delivers buffered input before reporting
@@ -225,7 +243,7 @@ current task to return.
   succeeds synchronously.
 - HTTP/2 [checks the pool again](../../internal/net/http/http_proxy_connect_job.go)
   and closes a redundant TLS connection before its peek runs. A new
-  [session](../../internal/net/http2/spdy_session.go) queues the preface
+  [session](../../internal/net/http/spdy_session.go) queues the preface
   write and then the first read. The connection job applies ALPS and
   requests a stream before yielding. The queued tasks then run in order,
   starting with the TLS peek. A pending write leaves the read loop free

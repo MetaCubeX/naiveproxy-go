@@ -101,7 +101,10 @@ func (g *preambleGetter) finishJob(req *preambleRequest) {
 	req.pending = nil
 	if req.serverSocketHandle.Socket != nil && job.ctx.Err() == nil {
 		// The request holds its pool slot even after the stream ends.
-		req.serverSocketHandle.HoldPreambleSocket()
+		if idle, ok := req.serverSocketHandle.Socket.(interface{ ObserveIdleTransport() }); ok {
+			idle.ObserveIdleTransport()
+		}
+		req.releaseClosedStream()
 	}
 	job.cancel()
 }
@@ -110,21 +113,23 @@ func (g *preambleGetter) cancelJob(req *preambleRequest, cancelConnectJob bool) 
 	req.pending.cancel()
 	req.pending = nil
 	req.upstream, req.readBuffer, req.callback = nil, nil, nil
-	if !req.serverSocketHandle.CancelRequest(cancelConnectJob) {
-		g.resetHandle(req)
+	h := &req.serverSocketHandle
+	if !cancelConnectJob && h.CancelRequest(false) {
+		return
 	}
+	h.ResetAndCloseSocket()
 }
 
-func (g *preambleGetter) resetHandle(req *preambleRequest) {
-	h := &req.serverSocketHandle
-	h.Disconnect()
-	h.Reset()
+func (req *preambleRequest) releaseClosedStream() {
+	if socket := req.serverSocketHandle.Socket; socket != nil && !socket.IsConnected() {
+		_ = socket.Close()
+	}
 }
 
 func (g *preambleGetter) releaseClosedStreams() {
 	for _, req := range g.requests {
 		if req.pending == nil {
-			req.serverSocketHandle.ReleaseClosedStream()
+			req.releaseClosedStream()
 		}
 	}
 }
@@ -138,7 +143,7 @@ func (g *preambleGetter) reset(disconnect bool) {
 		if req.pending != nil {
 			g.cancelJob(req, disconnect)
 		} else if disconnect {
-			g.resetHandle(req)
+			req.serverSocketHandle.ResetAndCloseSocket()
 		} else {
 			req.serverSocketHandle.Reset()
 		}

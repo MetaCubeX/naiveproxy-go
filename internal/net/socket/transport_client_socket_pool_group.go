@@ -9,7 +9,6 @@ import (
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
 
 // Group has neither preconnect jobs nor requests bound by interactive
@@ -18,8 +17,8 @@ type group struct {
 	id                GroupID
 	clientSocketPool  *Pool
 	idleSockets       list.List // *idleSocket
-	jobs              list.List // *poolConnectJob
-	unassignedJobs    list.List // *poolConnectJob
+	jobs              list.List // *ConnectJob
+	unassignedJobs    list.List // *ConnectJob
 	unboundRequests   base.PriorityQueue[*Request]
 	activeSocketCount int
 	backupJobTimer    chromium.OneShotTimer
@@ -29,11 +28,11 @@ func newGroup(id GroupID, clientSocketPool *Pool) *group {
 	return &group{
 		id:               id,
 		clientSocketPool: clientSocketPool,
-		unboundRequests:  base.NewPriorityQueue[*Request](uint32(spdy.MaximumPriority + 1)),
+		unboundRequests:  base.NewPriorityQueue[*Request](uint32(base.NumPriorities)),
 	}
 }
 
-func (g *group) onConnectJobComplete(result error, job *poolConnectJob) {
+func (g *group) onConnectJobComplete(result error, job *ConnectJob) {
 	g.clientSocketPool.onConnectJobComplete(g, result, job)
 }
 
@@ -53,7 +52,7 @@ func (g *group) canUseAdditionalSocketSlot(maxSocketsPerGroup int) bool {
 	return g.hasAvailableSocketSlot(maxSocketsPerGroup) && g.unboundRequests.Size() > g.jobs.Len()
 }
 
-func (g *group) topPendingPriority() spdy.Priority {
+func (g *group) topPendingPriority() base.RequestPriority {
 	return g.unboundRequests.FirstMax().Value().priority
 }
 
@@ -71,16 +70,12 @@ func (g *group) backupJobTimerIsRunning() bool {
 	return g.backupJobTimer.IsRunning()
 }
 
-func (g *group) stopBackupJobTimer() {
-	g.backupJobTimer.Stop()
-}
-
-func (g *group) addJob(job *poolConnectJob) {
+func (g *group) addJob(job *ConnectJob) {
 	g.jobs.PushBack(job)
-	g.tryToAssignUnassignedJob(g.jobs.Back().Value.(*poolConnectJob))
+	g.tryToAssignUnassignedJob(g.jobs.Back().Value.(*ConnectJob))
 }
 
-func (g *group) removeUnboundJob(job *poolConnectJob) *poolConnectJob {
+func (g *group) removeUnboundJob(job *ConnectJob) *ConnectJob {
 	it := findJob(&g.jobs, job)
 	chromium.Check(it != nil, "connect job not in group")
 	it2 := findJob(&g.unassignedJobs, job)
@@ -91,22 +86,22 @@ func (g *group) removeUnboundJob(job *poolConnectJob) *poolConnectJob {
 		requestWithJob.Value().releaseJob()
 		g.tryToAssignJobToRequest(requestWithJob)
 	}
-	ownedJob := it.Value.(*poolConnectJob)
+	ownedJob := it.Value.(*ConnectJob)
 	g.jobs.Remove(it)
 	if g.jobs.Len() == 0 {
-		g.stopBackupJobTimer()
+		g.backupJobTimer.Stop()
 	}
 	return ownedJob
 }
 
 func (g *group) onBackupJobTimerFired() {
 	chromium.Check(g.jobs.Len() != 0, "backup timer fired without a pending connect job")
-	state, established := g.jobs.Front().Value.(*poolConnectJob).state.snapshot()
-	if established {
+	job := g.jobs.Front().Value.(*ConnectJob)
+	if job.HasEstablishedConnection() {
 		return
 	}
 	p := g.clientSocketPool
-	if p.expandability() == capped || !g.hasAvailableSocketSlot(p.maxSocketsPerGroup) || state == base.LoadStateResolvingHost {
+	if p.expandability() == capped || !g.hasAvailableSocketSlot(p.maxSocketsPerGroup) || job.GetLoadState() == base.LoadStateResolvingHost {
 		g.startBackupJobTimer()
 		return
 	}
@@ -117,10 +112,9 @@ func (g *group) onBackupJobTimerFired() {
 	backupJob := p.createConnectJob(request, g)
 	g.addJob(backupJob)
 	p.connectingSocketCount++
-	rv := backupJob.Connect(backupJob.connectInternal)
+	rv := backupJob.Connect()
 	if rv != base.ERR_IO_PENDING {
 		p.onConnectJobComplete(g, rv, backupJob)
-		p.closeRetiredSockets()
 	}
 }
 
@@ -132,12 +126,10 @@ func (g *group) removeAllUnboundJobs() {
 	}
 	g.unassignedJobs.Init()
 	for it := g.jobs.Front(); it != nil; it = it.Next() {
-		job := it.Value.(*poolConnectJob)
-		job.Delegate = nil
-		job.cancelJob()
+		it.Value.(*ConnectJob).Close()
 	}
 	g.jobs.Init()
-	g.stopBackupJobTimer()
+	g.backupJobTimer.Stop()
 }
 
 func (g *group) insertUnboundRequest(request *Request) {
@@ -180,12 +172,12 @@ func (g *group) removeUnboundRequest(pointer base.PriorityQueuePointer[*Request]
 		g.tryToAssignUnassignedJob(request.releaseJob())
 	}
 	if g.unboundRequests.Empty() {
-		g.stopBackupJobTimer()
+		g.backupJobTimer.Stop()
 	}
 	return request
 }
 
-func (g *group) findUnboundRequestWithJob(job *poolConnectJob) base.PriorityQueuePointer[*Request] {
+func (g *group) findUnboundRequestWithJob(job *ConnectJob) base.PriorityQueuePointer[*Request] {
 	for pointer := g.unboundRequests.FirstMax(); !pointer.IsNull() && pointer.Value().job != nil; pointer = g.unboundRequests.GetNextTowardsLastMin(pointer) {
 		if pointer.Value().job == job {
 			return pointer
@@ -202,12 +194,12 @@ func (g *group) getFirstRequestWithoutJob() base.PriorityQueuePointer[*Request] 
 	return pointer
 }
 
-func (g *group) tryToAssignUnassignedJob(job *poolConnectJob) {
+func (g *group) tryToAssignUnassignedJob(job *ConnectJob) {
 	g.unassignedJobs.PushBack(job)
 	firstRequestWithoutJob := g.getFirstRequestWithoutJob()
 	if !firstRequestWithoutJob.IsNull() {
 		last := g.unassignedJobs.Back()
-		firstRequestWithoutJob.Value().assignJob(last.Value.(*poolConnectJob))
+		firstRequestWithoutJob.Value().assignJob(last.Value.(*ConnectJob))
 		g.unassignedJobs.Remove(last)
 	}
 }
@@ -215,7 +207,7 @@ func (g *group) tryToAssignUnassignedJob(job *poolConnectJob) {
 func (g *group) tryToAssignJobToRequest(requestPointer base.PriorityQueuePointer[*Request]) {
 	if g.unassignedJobs.Len() != 0 {
 		first := g.unassignedJobs.Front()
-		requestPointer.Value().assignJob(first.Value.(*poolConnectJob))
+		requestPointer.Value().assignJob(first.Value.(*ConnectJob))
 		g.unassignedJobs.Remove(first)
 		return
 	}
@@ -237,7 +229,7 @@ func (g *group) transferJobBetweenRequests(source, dest *Request) {
 }
 
 // std::ranges::find on the owning and unassigned job lists.
-func findJob(jobs *list.List, job *poolConnectJob) *list.Element {
+func findJob(jobs *list.List, job *ConnectJob) *list.Element {
 	for it := jobs.Front(); it != nil; it = it.Next() {
 		if it.Value == job {
 			return it

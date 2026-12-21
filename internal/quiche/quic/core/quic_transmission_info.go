@@ -9,7 +9,7 @@ import "time"
 // Frames are immutable, owned descriptors. A connected client UDP
 // endpoint does not supply or send ECN marks.
 type transmissionInfo struct {
-	retransmittableFrames []frameRecord
+	retransmittableFrames []quicFrame
 	sentTime              time.Time
 	bytesSent             uint16
 	encryptionLevel       encryptionLevel

@@ -6,10 +6,19 @@ package core
 
 import "fmt"
 
-// Stream and the CRYPTO reader return consumed byte counts to the caller
-// for AddBytesConsumed.
+// StreamInterface in quic_stream_sequencer.h. All callbacks run inline
+// on the connection's network sequence.
+type sequencedStream interface {
+	ID() uint64
+	OnDataAvailable()
+	onUnrecoverableError(QuicErrorCode, string)
+	onFinRead()
+	addBytesConsumed(uint64)
+	ResetWithError(ResetStreamError)
+}
+
 type streamSequencer struct {
-	streamID                   uint32
+	stream                     sequencedStream
 	bufferedFrames             streamSequencerBuffer
 	highestOffset              uint64
 	closeOffset                uint64
@@ -21,107 +30,112 @@ type streamSequencer struct {
 	levelTriggered             bool
 }
 
-func newStreamSequencer() streamSequencer {
+func newStreamSequencer(stream sequencedStream) streamSequencer {
 	return streamSequencer{
+		stream:         stream,
 		bufferedFrames: newStreamSequencerBuffer(streamReceiveWindowLimit),
 		closeOffset:    ^uint64(0),
 	}
 }
 
-func (s *streamSequencer) onStreamFrame(f quicFrame) (flushed uint64, dataAvailable bool, err error) {
-	s.streamID = f.id
+func (s *streamSequencer) onStreamFrame(frame quicFrame) {
 	s.numFramesReceived++
-	dataLen := uint64(len(f.data))
-	if f.fin {
-		dataAvailable, err = s.closeStreamAtOffset(f.offset + dataLen)
-		if err != nil || dataLen == 0 {
-			return 0, dataAvailable, err
-		}
+	byteOffset := frame.offset
+	dataLen := frame.dataLength
+	if frame.fin && (!s.closeStreamAtOffset(frame.offset+uint64(dataLen)) || dataLen == 0) {
+		return
 	}
 	if dataLen == 0 {
-		return 0, false, nil
+		return
 	}
-	flushed, notify, err := s.onFrameData(f.offset, f.data, f.typ)
-	return flushed, dataAvailable || notify, err
+	s.onFrameData(byteOffset, frame.data[:dataLen])
 }
 
-func (s *streamSequencer) onCryptoFrame(f quicFrame) (dataAvailable bool, err error) {
-	s.streamID = maxQuicStreamID
+func (s *streamSequencer) onCryptoFrame(frame quicFrame) {
 	s.numFramesReceived++
-	if len(f.data) == 0 {
-		return false, nil
+	if frame.dataLength == 0 {
+		return
 	}
-	_, dataAvailable, err = s.onFrameData(f.offset, f.data, fCrypto)
-	return dataAvailable, err
+	s.onFrameData(frame.offset, frame.data[:frame.dataLength])
 }
 
 func (s *streamSequencer) onReliableReset(reliableSize uint64) {
 	s.reliableOffset = reliableSize
 }
 
-func (s *streamSequencer) onFrameData(byteOffset uint64, dataBuffer []byte, frameType uint64) (flushed uint64, dataAvailable bool, err error) {
-	s.highestOffset = maxBytes(s.highestOffset, byteOffset+uint64(len(dataBuffer)))
+func (s *streamSequencer) onFrameData(byteOffset uint64, dataBuffer []byte) {
+	s.highestOffset = max(s.highestOffset, byteOffset+uint64(len(dataBuffer)))
 	previousReadableBytes := s.bufferedFrames.readableBytes()
-	bytesWritten, streamErr := s.bufferedFrames.onStreamData(byteOffset, dataBuffer)
-	if streamErr != nil {
-		streamErr.FrameType = frameType
-		streamErr.Reason = fmt.Sprintf("Stream %d: %s: %s", s.streamID, quicErrorCodeToString(streamErr.internal), streamErr.Reason)
-		return 0, false, streamErr
+	bytesWritten, result, errorDetails := s.bufferedFrames.onStreamData(byteOffset, dataBuffer)
+	if result != qNoError {
+		details := fmt.Sprintf("Stream %d: %s: %s", s.stream.ID(), quicErrorCodeToString(result), errorDetails)
+		s.stream.onUnrecoverableError(result, details)
+		return
 	}
 	if bytesWritten == 0 {
 		s.numDuplicateFramesReceived++
-		return 0, false, nil
+		return
 	}
 	if s.blocked {
-		return 0, false, nil
+		return
 	}
 	if s.levelTriggered {
 		if s.bufferedFrames.readableBytes() > previousReadableBytes {
 			if s.ignoreReadData {
-				return s.flushBufferedFrames(), false, nil
+				s.flushBufferedFrames()
+			} else {
+				s.stream.OnDataAvailable()
 			}
-			return 0, true, nil
 		}
-		return 0, false, nil
+		return
 	}
 	streamUnblocked := previousReadableBytes == 0 && s.bufferedFrames.readableBytes() > 0
 	if streamUnblocked {
 		if s.ignoreReadData {
-			return s.flushBufferedFrames(), false, nil
+			s.flushBufferedFrames()
+		} else {
+			s.stream.OnDataAvailable()
 		}
-		return 0, true, nil
 	}
-	return 0, false, nil
 }
 
-func (s *streamSequencer) closeStreamAtOffset(offset uint64) (dataAvailable bool, err error) {
+func (s *streamSequencer) closeStreamAtOffset(offset uint64) bool {
 	if s.closeOffset != ^uint64(0) && offset != s.closeOffset {
-		return false, newConnectionCloseFrame(qStreamSequencerInvalidState, 0, fmt.Sprintf("Stream %d received new final offset: %d, which is different from close offset: %d", s.streamID, offset, s.closeOffset), fStream)
-	}
-	if offset < s.highestOffset {
-		return false, newConnectionCloseFrame(qStreamSequencerInvalidState, 0, fmt.Sprintf("Stream %d received fin with offset: %d, which reduces current highest offset: %d", s.streamID, offset, s.highestOffset), fStream)
-	}
-	if offset < s.reliableOffset {
-		return false, newConnectionCloseFrame(qStreamMultipleOffset, 0, fmt.Sprintf("Stream %d received fin with offset: %d, which reduces current reliable offset: %d", s.streamID, offset, s.reliableOffset), fStream)
-	}
-	s.closeOffset = offset
-	return s.maybeCloseStream(), nil
-}
-
-func (s *streamSequencer) maybeCloseStream() (dataAvailable bool) {
-	if s.blocked || !s.isClosed() {
+		s.stream.onUnrecoverableError(qStreamSequencerInvalidState, fmt.Sprintf("Stream %d received new final offset: %d, which is different from close offset: %d", s.stream.ID(), offset, s.closeOffset))
 		return false
 	}
-	dataAvailable = !s.ignoreReadData
+	if offset < s.highestOffset {
+		s.stream.onUnrecoverableError(qStreamSequencerInvalidState, fmt.Sprintf("Stream %d received fin with offset: %d, which reduces current highest offset: %d", s.stream.ID(), offset, s.highestOffset))
+		return false
+	}
+	if offset < s.reliableOffset {
+		s.stream.onUnrecoverableError(qStreamMultipleOffset, fmt.Sprintf("Stream %d received fin with offset: %d, which reduces current reliable offset: %d", s.stream.ID(), offset, s.reliableOffset))
+		return false
+	}
+	s.closeOffset = offset
+	s.maybeCloseStream()
+	return true
+}
+
+func (s *streamSequencer) maybeCloseStream() {
+	if s.blocked || !s.isClosed() {
+		return
+	}
+	if s.ignoreReadData {
+		s.stream.onFinRead()
+	} else {
+		s.stream.OnDataAvailable()
+	}
 	s.bufferedFrames.clear()
-	return dataAvailable
 }
 
 func (s *streamSequencer) getReadableRegions(iov [][]byte) int {
 	return s.bufferedFrames.getReadableRegions(iov)
 }
 
-func (s *streamSequencer) getReadableRegion() []byte {
+// GetReadableRegion lends a contiguous span to the control and QPACK
+// decoders until they advance the read cursor with MarkConsumed.
+func (s *streamSequencer) GetReadableRegion() []byte {
 	return s.bufferedFrames.getReadableRegion()
 }
 
@@ -129,37 +143,46 @@ func (s *streamSequencer) peekRegion(offset uint64) []byte {
 	return s.bufferedFrames.peekRegion(offset)
 }
 
-func (s *streamSequencer) readv(iov ...[]byte) (int, *ConnectionError) {
-	bytesRead, err := s.bufferedFrames.readv(iov...)
-	if err != nil {
-		err.Reason = fmt.Sprintf("Stream %d: %s", s.streamID, err.Reason)
+func (s *streamSequencer) readv(iov ...[]byte) int {
+	bytesRead, readError, errorDetails := s.bufferedFrames.readv(iov...)
+	if readError != qNoError {
+		details := fmt.Sprintf("Stream %d: %s", s.stream.ID(), errorDetails)
+		s.stream.onUnrecoverableError(readError, details)
+		return bytesRead
 	}
-	return bytesRead, err
+	s.stream.addBytesConsumed(uint64(bytesRead))
+	return bytesRead
 }
 
 func (s *streamSequencer) hasBytesToRead() bool  { return s.bufferedFrames.hasBytesToRead() }
 func (s *streamSequencer) readableBytes() uint64 { return s.bufferedFrames.readableBytes() }
 func (s *streamSequencer) isClosed() bool        { return s.bufferedFrames.bytesConsumed() >= s.closeOffset }
 
-func (s *streamSequencer) markConsumed(numBytesConsumed uint64) bool {
-	return s.bufferedFrames.markConsumed(numBytesConsumed)
+func (s *streamSequencer) MarkConsumed(numBytesConsumed uint64) {
+	if !s.bufferedFrames.markConsumed(numBytesConsumed) {
+		s.stream.ResetWithError(resetErrorFromInternal(rErrorProcessingStream))
+		return
+	}
+	s.stream.addBytesConsumed(numBytesConsumed)
 }
 
 func (s *streamSequencer) setBlockedUntilFlush() {
 	s.blocked = true
 }
 
-func (s *streamSequencer) setUnblocked() bool {
+func (s *streamSequencer) setUnblocked() {
 	s.blocked = false
-	return s.isClosed() || s.hasBytesToRead()
+	if s.isClosed() || s.hasBytesToRead() {
+		s.stream.OnDataAvailable()
+	}
 }
 
-func (s *streamSequencer) stopReading() uint64 {
+func (s *streamSequencer) stopReading() {
 	if s.ignoreReadData {
-		return 0
+		return
 	}
 	s.ignoreReadData = true
-	return s.flushBufferedFrames()
+	s.flushBufferedFrames()
 }
 
 func (s *streamSequencer) releaseBuffer() { s.bufferedFrames.releaseWholeBuffer() }
@@ -170,10 +193,10 @@ func (s *streamSequencer) releaseBufferIfEmpty() {
 	}
 }
 
-func (s *streamSequencer) flushBufferedFrames() uint64 {
+func (s *streamSequencer) flushBufferedFrames() {
 	bytesFlushed := s.bufferedFrames.flushBufferedFrames()
+	s.stream.addBytesConsumed(bytesFlushed)
 	s.maybeCloseStream()
-	return bytesFlushed
 }
 
 func (s *streamSequencer) numBytesBuffered() uint64 { return s.bufferedFrames.bytesBuffered() }

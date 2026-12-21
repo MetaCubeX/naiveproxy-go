@@ -33,7 +33,7 @@ func ecKeyPubEncode(out *bs.CBB, key *PKey) bool {
 		!ec.MarshalCurveName(&algorithm, key.EC.Group) ||
 		!spki.AddASN1(&keyBitstring, bs.BitString) ||
 		!keyBitstring.AddU8(0) ||
-		!ec.PointToCBB(&keyBitstring, key.EC) ||
+		!ec.PointToCBB(&keyBitstring, key.EC, ec.PointConversionUncompressed) ||
 		!out.Flush() {
 		return false
 	}
@@ -78,12 +78,13 @@ func (p *PKeyContext) pkeyECVerify(sig, tbs []byte) bool {
 	return ecdsa.Verify(tbs, sig, p.key.EC)
 }
 
-func (p *PKeyContext) pkeyECCtrl(cmd pkeyControl, _ int, md digest.NID) bool {
+func (p *PKeyContext) pkeyECCtrl(cmd pkeyControl, _ int, md *digest.MD) bool {
 	if cmd != ctrlMD {
 		return false
 	}
-	if md != digest.SHA1 && md != digest.SHA224 && md != digest.SHA256 &&
-		md != digest.SHA384 && md != digest.SHA512 {
+	mdType := md.Type()
+	if mdType != digest.NIDSHA1 && mdType != digest.NIDSHA224 && mdType != digest.NIDSHA256 &&
+		mdType != digest.NIDSHA384 && mdType != digest.NIDSHA512 {
 		return false
 	}
 	p.md = md

@@ -10,33 +10,31 @@ import (
 	"context"
 	"net"
 	"sort"
-	"sync"
 	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
 
 // Assigning a job changes the priority of work in progress. A completed
 // socket still goes to the first request in the queue.
 type Request struct {
 	handle        *ClientSocketHandle
-	priority      spdy.Priority
+	priority      base.RequestPriority
 	respectLimits bool
 	ctx           context.Context
-	connect       ConnectFunc
-	job           *poolConnectJob
+	createJob     ConnectJobFactory
+	job           *ConnectJob
 }
 
-func (r *Request) assignJob(job *poolConnectJob) {
+func (r *Request) assignJob(job *ConnectJob) {
 	r.job = job
 	if r.job.priority != r.priority {
 		r.job.changePriority(r.priority)
 	}
 }
 
-func (r *Request) releaseJob() *poolConnectJob {
+func (r *Request) releaseJob() *ConnectJob {
 	job := r.job
 	r.job = nil
 	return job
@@ -67,9 +65,7 @@ type Pool struct {
 	maxSocketsPerGroup    int
 	usedIdleSocketTimeout time.Duration
 
-	jobs    sync.WaitGroup
-	closed  bool
-	toClose []StreamSocket
+	closed bool
 }
 
 func newPool(runner *chromium.SingleThreadTaskRunner, socketSoftCap, maxSocketsPerGroup int, usedIdleTimeout time.Duration) *Pool {
@@ -132,7 +128,7 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
 	}
 	g = p.getOrCreateGroup(id)
 	connectJob := p.createConnectJob(request, g)
-	rv := connectJob.Connect(connectJob.connectInternal)
+	rv := connectJob.Connect()
 	if rv == base.ERR_IO_PENDING {
 		if g.isEmpty() {
 			g.startBackupJobTimer()
@@ -143,6 +139,7 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
 	}
 
 	socket := connectJob.PassSocket()
+	connectJob.Close()
 	if socket != nil {
 		p.handOutSocket(socket, handle, g)
 	}
@@ -159,7 +156,8 @@ func (p *Pool) assignIdleSocketToRequest(request *Request, g *group) bool {
 	var idleSocketIt *list.Element
 	for it := idleSockets.Front(); it != nil; {
 		if !it.Value.(*idleSocket).isUsable() {
-			it = p.closeIdleSocket(g, it)
+			p.idleSocketCount--
+			it = g.eraseIdleSocket(it)
 			continue
 		}
 		idleSocketIt = it
@@ -195,7 +193,7 @@ func (p *Pool) cancelRequest(handle *ClientSocketHandle, cancelConnectJob bool) 
 	}
 	reachedLimit := p.expandability() == capped
 	if g.jobs.Len() > g.unboundRequests.Size() && (cancelConnectJob || reachedLimit) {
-		p.removeConnectJob(g.jobs.Front().Value.(*poolConnectJob), g)
+		p.removeConnectJob(g.jobs.Front().Value.(*ConnectJob), g)
 		if g.isEmpty() {
 			p.removeGroup(g)
 		}
@@ -212,7 +210,6 @@ func (p *Pool) cancelRequest(handle *ClientSocketHandle, cancelConnectJob bool) 
 
 func (p *Pool) CloseIdleSockets() {
 	p.cleanupIdleSockets(true)
-	p.closeRetiredSockets()
 }
 
 func (p *Pool) socketsInUse() int {
@@ -271,7 +268,7 @@ func (p *Pool) releaseSocket(g *group, socket StreamSocket, disconnect bool) {
 		if g.isEmpty() && !p.closed {
 			p.removeGroup(g)
 		}
-		p.toClose = append(p.toClose, socket)
+		_ = socket.Close()
 	}
 	p.checkForStalledSocketGroups()
 }
@@ -312,16 +309,14 @@ func (p *Pool) findTopStalledGroup() *group {
 // and no later allocation needs a new group generation.
 func (p *Pool) flushWithError(err error) {
 	p.cancelAllConnectJobs()
-	p.cleanupIdleSockets(true)
+	p.CloseIdleSockets()
 	p.cancelAllRequestsWithError(err)
 	p.resetExpandability()
 }
 
-func (p *Pool) removeConnectJob(job *poolConnectJob, g *group) {
+func (p *Pool) removeConnectJob(job *ConnectJob, g *group) {
 	p.connectingSocketCount--
-	ownedJob := g.removeUnboundJob(job)
-	ownedJob.Delegate = nil
-	ownedJob.cancelJob()
+	g.removeUnboundJob(job).Close()
 }
 
 func (p *Pool) onAvailableSocketSlot(g *group) {
@@ -387,7 +382,7 @@ func (p *Pool) cancelAllRequestsWithError(err error) {
 
 // Neither PreambleGetter nor NaiveConnection supplies a proxy auth
 // callback, so no request can be bound to an individual connect job.
-func (p *Pool) onConnectJobComplete(g *group, result error, job *poolConnectJob) {
+func (p *Pool) onConnectJobComplete(g *group, result error, job *ConnectJob) {
 	request := g.popNextUnboundRequest()
 	if request == nil {
 		if result == nil {
@@ -401,7 +396,7 @@ func (p *Pool) onConnectJobComplete(g *group, result error, job *poolConnectJob)
 		p.checkForStalledSocketGroups()
 		return
 	}
-	if job.socket != nil {
+	if job.Socket() != nil {
 		p.handOutSocket(job.PassSocket(), request.handle, g)
 	}
 	p.invokeUserCallbackLater(request.handle, result)

@@ -59,68 +59,98 @@ const (
 
 const ssl3Version uint16 = 0x0300
 
-type cipherSuite struct {
+// TLS cipher protocol IDs from include/openssl/ssl.h.
+const (
+	SSL_CIPHER_AES_128_GCM_SHA256                        = 0x1301
+	SSL_CIPHER_AES_256_GCM_SHA384                        = 0x1302
+	SSL_CIPHER_CHACHA20_POLY1305_SHA256                  = 0x1303
+	SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256       = 0xc02b
+	SSL_CIPHER_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384       = 0xc02c
+	SSL_CIPHER_ECDHE_RSA_WITH_AES_128_GCM_SHA256         = 0xc02f
+	SSL_CIPHER_ECDHE_RSA_WITH_AES_256_GCM_SHA384         = 0xc030
+	SSL_CIPHER_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256   = 0xcca8
+	SSL_CIPHER_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 = 0xcca9
+	SSL_CIPHER_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256   = 0xccac
+	SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA          = 0xc009
+	SSL_CIPHER_ECDHE_ECDSA_WITH_AES_256_CBC_SHA          = 0xc00a
+	SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA            = 0xc013
+	SSL_CIPHER_ECDHE_RSA_WITH_AES_256_CBC_SHA            = 0xc014
+	SSL_CIPHER_ECDHE_PSK_WITH_AES_128_CBC_SHA            = 0xc035
+	SSL_CIPHER_ECDHE_PSK_WITH_AES_256_CBC_SHA            = 0xc036
+	SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256       = 0xc023
+	SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA256         = 0xc027
+	SSL_CIPHER_RSA_WITH_AES_128_GCM_SHA256               = 0x009c
+	SSL_CIPHER_RSA_WITH_AES_256_GCM_SHA384               = 0x009d
+	SSL_CIPHER_RSA_WITH_AES_128_CBC_SHA                  = 0x002f
+	SSL_CIPHER_RSA_WITH_AES_256_CBC_SHA                  = 0x0035
+	SSL_CIPHER_PSK_WITH_AES_128_CBC_SHA                  = 0x008c
+	SSL_CIPHER_PSK_WITH_AES_256_CBC_SHA                  = 0x008d
+	SSL_CIPHER_RSA_WITH_3DES_EDE_CBC_SHA                 = 0x000a
+)
+
+// Cipher is the read-only SSL_CIPHER shared by a session and its QUIC callbacks.
+type Cipher struct {
 	name, standardName string
-	id                 uint16
-	mkey               keyExchange
-	auth               authType
-	enc                cipherType
-	mac                cipherMAC
-	prf                handshakeMAC
+	protocolID         uint16
+	algorithmMKey      keyExchange
+	algorithmAuth      authType
+	algorithmEnc       cipherType
+	algorithmMAC       cipherMAC
+	algorithmPRF       handshakeMAC
 }
 
 // kCiphers is ordered by wire ID for SSL_get_cipher_by_value. Chromium's
 // strict cipher command operates on the full list before sending ClientHello.
-var ciphers = [...]cipherSuite{
-	{"DES-CBC3-SHA", "TLS_RSA_WITH_3DES_EDE_CBC_SHA", 0x000a, kRSA, aRSADecrypt, tripleDES, macSHA1, prfDefault},
-	{"AES128-SHA", "TLS_RSA_WITH_AES_128_CBC_SHA", 0x002f, kRSA, aRSADecrypt, aes128CBC, macSHA1, prfDefault},
-	{"AES256-SHA", "TLS_RSA_WITH_AES_256_CBC_SHA", 0x0035, kRSA, aRSADecrypt, aes256CBC, macSHA1, prfDefault},
-	{"PSK-AES128-CBC-SHA", "TLS_PSK_WITH_AES_128_CBC_SHA", 0x008c, kPSK, aPSK, aes128CBC, macSHA1, prfDefault},
-	{"PSK-AES256-CBC-SHA", "TLS_PSK_WITH_AES_256_CBC_SHA", 0x008d, kPSK, aPSK, aes256CBC, macSHA1, prfDefault},
-	{"AES128-GCM-SHA256", "TLS_RSA_WITH_AES_128_GCM_SHA256", 0x009c, kRSA, aRSADecrypt, aes128GCM, macAEAD, prfSHA256},
-	{"AES256-GCM-SHA384", "TLS_RSA_WITH_AES_256_GCM_SHA384", 0x009d, kRSA, aRSADecrypt, aes256GCM, macAEAD, prfSHA384},
-	{"TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256", 0x1301, kGeneric, aGeneric, aes128GCM, macAEAD, prfSHA256},
-	{"TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384", 0x1302, kGeneric, aGeneric, aes256GCM, macAEAD, prfSHA384},
-	{"TLS_CHACHA20_POLY1305_SHA256", "TLS_CHACHA20_POLY1305_SHA256", 0x1303, kGeneric, aGeneric, chacha20Poly1305, macAEAD, prfSHA256},
-	{"ECDHE-ECDSA-AES128-SHA", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", 0xc009, kECDHE, aECDSA, aes128CBC, macSHA1, prfDefault},
-	{"ECDHE-ECDSA-AES256-SHA", "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", 0xc00a, kECDHE, aECDSA, aes256CBC, macSHA1, prfDefault},
-	{"ECDHE-RSA-AES128-SHA", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", 0xc013, kECDHE, aRSASign, aes128CBC, macSHA1, prfDefault},
-	{"ECDHE-RSA-AES256-SHA", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", 0xc014, kECDHE, aRSASign, aes256CBC, macSHA1, prfDefault},
-	{"ECDHE-ECDSA-AES128-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256", 0xc023, kECDHE, aECDSA, aes128CBC, macSHA256, prfSHA256},
-	{"ECDHE-RSA-AES128-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", 0xc027, kECDHE, aRSASign, aes128CBC, macSHA256, prfSHA256},
-	{"ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", 0xc02b, kECDHE, aECDSA, aes128GCM, macAEAD, prfSHA256},
-	{"ECDHE-ECDSA-AES256-GCM-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", 0xc02c, kECDHE, aECDSA, aes256GCM, macAEAD, prfSHA384},
-	{"ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", 0xc02f, kECDHE, aRSASign, aes128GCM, macAEAD, prfSHA256},
-	{"ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", 0xc030, kECDHE, aRSASign, aes256GCM, macAEAD, prfSHA384},
-	{"ECDHE-PSK-AES128-CBC-SHA", "TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA", 0xc035, kECDHE, aPSK, aes128CBC, macSHA1, prfDefault},
-	{"ECDHE-PSK-AES256-CBC-SHA", "TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA", 0xc036, kECDHE, aPSK, aes256CBC, macSHA1, prfDefault},
-	{"ECDHE-RSA-CHACHA20-POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", 0xcca8, kECDHE, aRSASign, chacha20Poly1305, macAEAD, prfSHA256},
-	{"ECDHE-ECDSA-CHACHA20-POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", 0xcca9, kECDHE, aECDSA, chacha20Poly1305, macAEAD, prfSHA256},
-	{"ECDHE-PSK-CHACHA20-POLY1305", "TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256", 0xccac, kECDHE, aPSK, chacha20Poly1305, macAEAD, prfSHA256},
+var ciphers = [...]Cipher{
+	{"DES-CBC3-SHA", "TLS_RSA_WITH_3DES_EDE_CBC_SHA", SSL_CIPHER_RSA_WITH_3DES_EDE_CBC_SHA, kRSA, aRSADecrypt, tripleDES, macSHA1, prfDefault},
+	{"AES128-SHA", "TLS_RSA_WITH_AES_128_CBC_SHA", SSL_CIPHER_RSA_WITH_AES_128_CBC_SHA, kRSA, aRSADecrypt, aes128CBC, macSHA1, prfDefault},
+	{"AES256-SHA", "TLS_RSA_WITH_AES_256_CBC_SHA", SSL_CIPHER_RSA_WITH_AES_256_CBC_SHA, kRSA, aRSADecrypt, aes256CBC, macSHA1, prfDefault},
+	{"PSK-AES128-CBC-SHA", "TLS_PSK_WITH_AES_128_CBC_SHA", SSL_CIPHER_PSK_WITH_AES_128_CBC_SHA, kPSK, aPSK, aes128CBC, macSHA1, prfDefault},
+	{"PSK-AES256-CBC-SHA", "TLS_PSK_WITH_AES_256_CBC_SHA", SSL_CIPHER_PSK_WITH_AES_256_CBC_SHA, kPSK, aPSK, aes256CBC, macSHA1, prfDefault},
+	{"AES128-GCM-SHA256", "TLS_RSA_WITH_AES_128_GCM_SHA256", SSL_CIPHER_RSA_WITH_AES_128_GCM_SHA256, kRSA, aRSADecrypt, aes128GCM, macAEAD, prfSHA256},
+	{"AES256-GCM-SHA384", "TLS_RSA_WITH_AES_256_GCM_SHA384", SSL_CIPHER_RSA_WITH_AES_256_GCM_SHA384, kRSA, aRSADecrypt, aes256GCM, macAEAD, prfSHA384},
+	{"TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256", SSL_CIPHER_AES_128_GCM_SHA256, kGeneric, aGeneric, aes128GCM, macAEAD, prfSHA256},
+	{"TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384", SSL_CIPHER_AES_256_GCM_SHA384, kGeneric, aGeneric, aes256GCM, macAEAD, prfSHA384},
+	{"TLS_CHACHA20_POLY1305_SHA256", "TLS_CHACHA20_POLY1305_SHA256", SSL_CIPHER_CHACHA20_POLY1305_SHA256, kGeneric, aGeneric, chacha20Poly1305, macAEAD, prfSHA256},
+	{"ECDHE-ECDSA-AES128-SHA", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, kECDHE, aECDSA, aes128CBC, macSHA1, prfDefault},
+	{"ECDHE-ECDSA-AES256-SHA", "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", SSL_CIPHER_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, kECDHE, aECDSA, aes256CBC, macSHA1, prfDefault},
+	{"ECDHE-RSA-AES128-SHA", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA", SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA, kECDHE, aRSASign, aes128CBC, macSHA1, prfDefault},
+	{"ECDHE-RSA-AES256-SHA", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", SSL_CIPHER_ECDHE_RSA_WITH_AES_256_CBC_SHA, kECDHE, aRSASign, aes256CBC, macSHA1, prfDefault},
+	{"ECDHE-ECDSA-AES128-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256", SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, kECDHE, aECDSA, aes128CBC, macSHA256, prfSHA256},
+	{"ECDHE-RSA-AES128-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA256, kECDHE, aRSASign, aes128CBC, macSHA256, prfSHA256},
+	{"ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", SSL_CIPHER_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, kECDHE, aECDSA, aes128GCM, macAEAD, prfSHA256},
+	{"ECDHE-ECDSA-AES256-GCM-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", SSL_CIPHER_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, kECDHE, aECDSA, aes256GCM, macAEAD, prfSHA384},
+	{"ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", SSL_CIPHER_ECDHE_RSA_WITH_AES_128_GCM_SHA256, kECDHE, aRSASign, aes128GCM, macAEAD, prfSHA256},
+	{"ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", SSL_CIPHER_ECDHE_RSA_WITH_AES_256_GCM_SHA384, kECDHE, aRSASign, aes256GCM, macAEAD, prfSHA384},
+	{"ECDHE-PSK-AES128-CBC-SHA", "TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA", SSL_CIPHER_ECDHE_PSK_WITH_AES_128_CBC_SHA, kECDHE, aPSK, aes128CBC, macSHA1, prfDefault},
+	{"ECDHE-PSK-AES256-CBC-SHA", "TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA", SSL_CIPHER_ECDHE_PSK_WITH_AES_256_CBC_SHA, kECDHE, aPSK, aes256CBC, macSHA1, prfDefault},
+	{"ECDHE-RSA-CHACHA20-POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", SSL_CIPHER_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, kECDHE, aRSASign, chacha20Poly1305, macAEAD, prfSHA256},
+	{"ECDHE-ECDSA-CHACHA20-POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", SSL_CIPHER_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, kECDHE, aECDSA, chacha20Poly1305, macAEAD, prfSHA256},
+	{"ECDHE-PSK-CHACHA20-POLY1305", "TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256", SSL_CIPHER_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, kECDHE, aPSK, chacha20Poly1305, macAEAD, prfSHA256},
 }
 
 // TLS 1.0 implicit IVs, 3DES and CBC-SHA256 are outside the client cipher list.
-func (c *cipherSuite) getEVPAEAD(version uint16) (algorithm *aead.Algorithm, macSecretLen, fixedIVLen int) {
+func (c *Cipher) getEVPAEAD(version uint16) (algorithm *aead.Algorithm, macSecretLen, fixedIVLen int) {
 	if c == nil || !methodSupportsVersion(version) || version < c.minVersion() || version > c.maxVersion() {
 		return nil, 0, 0
 	}
 
-	if c.mac == macAEAD {
-		if c.enc == aes128GCM {
+	if c.algorithmMAC == macAEAD {
+		if c.algorithmEnc == aes128GCM {
 			if version < TLS13 {
 				algorithm = aead.AES128GCMTLS12()
 			} else {
 				algorithm = aead.AES128GCMTLS13()
 			}
 			fixedIVLen = 4
-		} else if c.enc == aes256GCM {
+		} else if c.algorithmEnc == aes256GCM {
 			if version < TLS13 {
 				algorithm = aead.AES256GCMTLS12()
 			} else {
 				algorithm = aead.AES256GCMTLS13()
 			}
 			fixedIVLen = 4
-		} else if c.enc == chacha20Poly1305 {
+		} else if c.algorithmEnc == chacha20Poly1305 {
 			algorithm = aead.ChaCha20Poly1305()
 			fixedIVLen = 12
 		} else {
@@ -129,10 +159,10 @@ func (c *cipherSuite) getEVPAEAD(version uint16) (algorithm *aead.Algorithm, mac
 		if version >= TLS13 {
 			fixedIVLen = algorithm.NonceLength()
 		}
-	} else if c.mac == macSHA1 {
-		if c.enc == aes128CBC {
+	} else if c.algorithmMAC == macSHA1 {
+		if c.algorithmEnc == aes128CBC {
 			algorithm = aead.AES128CBCSHA1TLS()
-		} else if c.enc == aes256CBC {
+		} else if c.algorithmEnc == aes256CBC {
 			algorithm = aead.AES256CBCSHA1TLS()
 		} else {
 			return nil, 0, 0
@@ -144,14 +174,24 @@ func (c *cipherSuite) getEVPAEAD(version uint16) (algorithm *aead.Algorithm, mac
 	return algorithm, macSecretLen, fixedIVLen
 }
 
-func (c *cipherSuite) handshakeDigest() digest.NID {
-	switch c.prf {
-	case prfDefault, prfSHA256: // The proxy minimum is TLS 1.2.
-		return digest.SHA256
+// ssl_get_handshake_digest resolves the default PRF for TLS 1.2 and later.
+func (c *Cipher) handshakeDigest() *digest.MD {
+	if c.algorithmPRF == prfDefault {
+		return digest.SHA256()
+	}
+	return c.HandshakeDigest()
+}
+
+// HandshakeDigest is SSL_CIPHER_get_handshake_digest for the explicit
+// PRFs used by TLS 1.3. The legacy MD5/SHA-1 digest is not supported.
+func (c *Cipher) HandshakeDigest() *digest.MD {
+	switch c.algorithmPRF {
+	case prfSHA256:
+		return digest.SHA256()
 	case prfSHA384:
-		return digest.SHA384
+		return digest.SHA384()
 	default:
-		return digest.Undef
+		return nil
 	}
 }
 
@@ -170,21 +210,37 @@ func cipherAuthMaskForKey(key *evp.PKey, signOK bool) authType {
 	return 0
 }
 
-func (c *cipherSuite) usesCertificateAuth() bool       { return c.auth&aCert != 0 }
-func (c *cipherSuite) requiresServerKeyExchange() bool { return c.mkey&kECDHE != 0 }
+func (c *Cipher) usesCertificateAuth() bool       { return c.algorithmAuth&aCert != 0 }
+func (c *Cipher) requiresServerKeyExchange() bool { return c.algorithmMKey&kECDHE != 0 }
+
+func cipherIDCmp(a, b *Cipher) int {
+	if a.protocolID > b.protocolID {
+		return 1
+	}
+	if a.protocolID < b.protocolID {
+		return -1
+	}
+	return 0
+}
 
 // GetCipherByValue returns the read-only cipher entry for a protocol ID.
-func GetCipherByValue(id uint16) *cipherSuite {
-	i := sort.Search(len(ciphers), func(i int) bool { return ciphers[i].id >= id })
-	if i == len(ciphers) || ciphers[i].id != id {
+func GetCipherByValue(value uint16) *Cipher {
+	c := Cipher{protocolID: value}
+	i, found := sort.Find(len(ciphers), func(i int) int {
+		return cipherIDCmp(&c, &ciphers[i])
+	})
+	if !found {
 		return nil
 	}
 	return &ciphers[i]
 }
 
-func (c *cipherSuite) ProtocolID() uint16 { return c.id }
+// ID includes the historical SSL 3 prefix. ProtocolID is the wire value.
+func (c *Cipher) ID() uint32 { return uint32(c.protocolID) | 0x03000000 }
 
-func (c *cipherSuite) IsAEAD() bool { return c.mac&macAEAD != 0 }
+func (c *Cipher) ProtocolID() uint16 { return c.protocolID }
+
+func (c *Cipher) IsAEAD() bool { return c.algorithmMAC&macAEAD != 0 }
 
 // Key exchange NIDs from include/openssl/nid.h.
 const (
@@ -194,8 +250,8 @@ const (
 	nidKXAny   = 957
 )
 
-func (c *cipherSuite) KeyExchangeNID() int {
-	switch c.mkey {
+func (c *Cipher) KeyExchangeNID() int {
+	switch c.algorithmMKey {
 	case kRSA:
 		return NIDKXRSA
 	case kECDHE:
@@ -208,28 +264,28 @@ func (c *cipherSuite) KeyExchangeNID() int {
 	return 0
 }
 
-func (c *cipherSuite) minVersion() uint16 {
-	if c.mkey == kGeneric || c.auth == aGeneric {
+func (c *Cipher) minVersion() uint16 {
+	if c.algorithmMKey == kGeneric || c.algorithmAuth == aGeneric {
 		return TLS13
 	}
-	if c.prf != prfDefault {
+	if c.algorithmPRF != prfDefault {
 		return TLS12
 	}
 	return ssl3Version
 }
 
-func (c *cipherSuite) maxVersion() uint16 {
-	if c.mkey == kGeneric || c.auth == aGeneric {
+func (c *Cipher) maxVersion() uint16 {
+	if c.algorithmMKey == kGeneric || c.algorithmAuth == aGeneric {
 		return TLS13
 	}
 	return TLS12
 }
 
-func (c *cipherSuite) bits() int {
+func (c *Cipher) bits() int {
 	if c == nil {
 		return 0
 	}
-	switch c.enc {
+	switch c.algorithmEnc {
 	case aes128CBC, aes128GCM:
 		return 128
 	case aes256CBC, aes256GCM, chacha20Poly1305:

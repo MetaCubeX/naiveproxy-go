@@ -22,7 +22,7 @@ func TestVersionRange(t *testing.T) {
 			for _, max := range []uint16{TLS12, TLS13, 0xffff} {
 				c := testClientConnection(&testOptions{}, nil, nil)
 				if quic {
-					c.quic = &quicTestCallbacks{}
+					c.quicMethod = &quicTestCallbacks{}
 				}
 				h := c.hs
 				h.config.MinVersion, h.config.MaxVersion = min, max
@@ -50,6 +50,30 @@ func TestVersionRange(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestVersionOptions(t *testing.T) {
+	c := testClientConnection(&testOptions{LegacyServerConnect: true}, nil, nil)
+	h := c.hs
+	c.SetOptions(SSL_OP_NO_TLSv1_2)
+	if err := h.getVersionRange(); err != nil || h.minVersion != TLS13 || h.maxVersion != TLS13 {
+		t.Fatal("disabled TLS 1.2", err, h.minVersion, h.maxVersion)
+	}
+	c.SetOptions(SSL_OP_NO_TLSv1_3)
+	if err := h.getVersionRange(); err != SSL_R_NO_SUPPORTED_VERSIONS_ENABLED {
+		t.Fatal("disabled both versions", err)
+	}
+	c.ClearOptions(SSL_OP_NO_TLSv1_2)
+	if err := h.getVersionRange(); err != nil || h.minVersion != TLS12 || h.maxVersion != TLS12 {
+		t.Fatal("disabled TLS 1.3", err, h.minVersion, h.maxVersion)
+	}
+	c.quicMethod = &quicTestCallbacks{}
+	if err := h.getVersionRange(); err != SSL_R_NO_SUPPORTED_VERSIONS_ENABLED {
+		t.Fatal("QUIC with TLS 1.3 disabled", err)
+	}
+	if got := c.ClearOptions(SSL_OP_NO_TLSv1_3); got != SSL_OP_ALL {
+		t.Fatalf("unrelated options changed: %#x", got)
 	}
 }
 

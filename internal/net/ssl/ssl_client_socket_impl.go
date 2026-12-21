@@ -7,10 +7,12 @@ package ssl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
@@ -66,20 +68,24 @@ func hostIsIPAddressNoBrackets(host string) bool {
 }
 
 // SSLClientSocketImpl::SSLContext is shared for the lifetime of the process.
-// Init binds callbacks on the individual SSL, like SSL_set_ex_data.
-var clientSSLContext = newSSLContext(!defaultAESHardware())
+// Init stores the owning socket in each SSL for the context callbacks.
+var clientSSLContext = newSSLContext(!aead.HasAESHardware())
 
 func newSSLContext(noAESHardware bool) *bssl.Context {
 	config, err := bssl.NewContext(noAESHardware)
 	if err != nil {
 		return nil
 	}
-	config.ClientCertRequested = func() error { return bssl.ErrWantX509Lookup }
+	config.CertCallback = func(*bssl.Conn) error { return bssl.ErrWantX509Lookup }
 	config.ReverifyOnResume = true
+	config.CustomVerifyCallback = verifyCertCallback
+	config.NewSessionCallback = func(tls *bssl.Conn, session *bssl.Session) {
+		getClientSocketFromSSL(tls).newSessionCallback(session)
+	}
 	config.SetTimeout(60 * 60)
 	config.GreaseEnabled = true
 	config.GreaseSigAlgs = true
-	configureCertificateCompression(config)
+	ConfigureCertificateCompression(config)
 	return config
 }
 
@@ -283,20 +289,19 @@ func (c *Conn) init(ctx context.Context, defaults *bssl.Context) (*bssl.Config, 
 		return nil, base.ERR_UNEXPECTED
 	}
 	c.tls = tls
-	config.VerifyPeer = c.verifyCert
-	tls.NewSession = c.newSessionCallback
+	tls.SetExData(c)
 
 	hostIsIPAddress := hostIsIPAddressNoBrackets(c.hostAndPort.Host)
-	if !hostIsIPAddress && !tls.SetTLSExtHostName(c.hostAndPort.Host) {
+	if !hostIsIPAddress && tls.SetTLSExtHostName(c.hostAndPort.Host) != nil {
 		return nil, base.ERR_UNEXPECTED
 	}
 
-	supportedGroups := c.context.getSupportedGroups(false)
-	if !config.SetGroupIDs(supportedGroups) {
+	supportedGroups := c.context.GetSupportedGroups(false)
+	if config.SetGroupIDs(supportedGroups) != nil {
 		return nil, base.ERR_UNEXPECTED
 	}
-	keyShares := c.context.getSupportedGroups(true)
-	if len(keyShares) != 0 && !config.SetClientKeyShares(keyShares) {
+	keyShares := c.context.GetSupportedGroups(true)
+	if len(keyShares) != 0 && config.SetClientKeyShares(keyShares) != nil {
 		return nil, base.ERR_UNEXPECTED
 	}
 
@@ -326,8 +331,8 @@ func (c *Conn) init(ctx context.Context, defaults *bssl.Context) (*bssl.Config, 
 	// The HTTPS proxy's SSLConfig disables TCP early data, overriding
 	// SSL_CTX. TLS 1.2 False Start is configured independently.
 	tls.EnableEarlyData = false
-	tls.LegacyServerConnect = true
-	tls.EnableFalseStart = true
+	tls.SetOptions(bssl.SSL_OP_LEGACY_SERVER_CONNECT)
+	tls.SetMode(bssl.SSL_MODE_CBC_RECORD_SPLITTING | bssl.SSL_MODE_ENABLE_FALSE_START)
 	if !config.SetStrictCipherList("ALL:!aPSK:!ECDSA+SHA1:!3DES") {
 		return nil, base.ERR_UNEXPECTED
 	}
@@ -372,7 +377,7 @@ func (c *Conn) init(ctx context.Context, defaults *bssl.Context) (*bssl.Config, 
 	}
 	config.PermuteExtensions = true
 	if c.sslConfig.TrustAnchorIDs != nil {
-		if !config.SetRequestedTrustAnchors(c.sslConfig.TrustAnchorIDs) {
+		if config.SetRequestedTrustAnchors(c.sslConfig.TrustAnchorIDs) != nil {
 			return nil, base.ERR_UNEXPECTED
 		}
 	}
@@ -402,21 +407,27 @@ func (c *Conn) doWriteCallback(n int, err error) {
 }
 
 func (c *Conn) doHandshake() error {
-	err := c.tls.Handshake()
-	if err == bssl.ErrWantX509Lookup {
-		return ErrClientAuthCertNeeded
+	rv := c.tls.Handshake()
+	if rv != nil {
+		if rv == bssl.ErrWantX509Lookup {
+			return ErrClientAuthCertNeeded
+		}
+		if rv == bssl.ErrWantCertificateVerify {
+			c.nextHandshakeState = stateHandshake
+			return base.ERR_IO_PENDING
+		}
+		netError := mapLastOpenSSLError(rv)
+		if netError == base.ERR_IO_PENDING {
+			c.nextHandshakeState = stateHandshake
+			return base.ERR_IO_PENDING
+		}
+		// Keep the BoringSSL diagnostic alongside the result used by SSLConnectJob.
+		if netError != base.ERR_FAILED && netError != base.ERR_ABORTED && !errors.Is(rv, netError) {
+			rv = fmt.Errorf("%w: %w", netError, rv)
+		}
 	}
-	if err == bssl.ErrWantCertificateVerify {
-		c.nextHandshakeState = stateHandshake
-		return base.ERR_IO_PENDING
-	}
-	if err != nil && mapLastOpenSSLError(err) == base.ERR_IO_PENDING {
-		c.nextHandshakeState = stateHandshake
-		return base.ERR_IO_PENDING
-	}
-	// Keep the original error for finishHandshake to identify a local alert.
 	c.nextHandshakeState = stateHandshakeComplete
-	return err
+	return rv
 }
 
 func (c *Conn) doHandshakeComplete(result error) error {
@@ -441,7 +452,16 @@ func (c *Conn) doHandshakeComplete(result error) error {
 	return nil
 }
 
-func (c *Conn) verifyCert(ctx context.Context, chain [][]byte, ocsp, scts []byte) error {
+func getClientSocketFromSSL(tls *bssl.Conn) *Conn {
+	return tls.GetExData().(*Conn)
+}
+
+func verifyCertCallback(ctx context.Context, tls *bssl.Conn, _ *byte) error {
+	socket := getClientSocketFromSSL(tls)
+	return socket.verifyCert(ctx, tls.Get0PeerCertificates())
+}
+
+func (c *Conn) verifyCert(ctx context.Context, chain [][]byte) error {
 	// The request controls cancellation. The result controls callback
 	// re-entry, including another BIO wake-up while verification is pending.
 	if c.certVerificationResult != certVerifyPending {
@@ -467,7 +487,9 @@ func (c *Conn) verifyCert(ctx context.Context, chain [][]byte, ocsp, scts []byte
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	params := cert.NewRequestParams(c.serverCert, hostname, ocsp, scts)
+	ocspResponse := c.tls.Get0OCSPResponse()
+	sctList := c.tls.Get0SignedCertTimestampList()
+	params := cert.NewRequestParams(c.serverCert, hostname, c.sslConfig.GetCertVerifyFlags(), ocspResponse, sctList)
 	c.certVerifierRequest, c.certVerificationResult = c.context.verifier.Verify(
 		c.context.Runner, params, &c.serverCertVerifyResult, c.onVerifyComplete, c.context.certificateTime)
 	return c.handleVerifyResult()
@@ -581,9 +603,6 @@ func (c *Conn) doPayloadRead(buf []byte) (int, error) {
 }
 
 func (c *Conn) doPayloadWrite() (int, error) {
-	if c.closeWrite {
-		return c.flushCloseWrite()
-	}
 	rv, sslErr := c.tls.Write(c.userWriteBuf)
 	if sslErr == nil {
 		chromium.Check(rv <= len(c.userWriteBuf), "SSLClientSocketImpl: excess bytes written")
@@ -628,8 +647,10 @@ func (c *Conn) retryAllOperations() {
 	} else if c.userReadCallback != nil {
 		errRead = nil
 	}
-	if c.userWriteBuf != nil || c.closeWrite {
+	if c.userWriteBuf != nil {
 		rvWrite, errWrite = c.doPayloadWrite()
+	} else if c.closeWrite {
+		rvWrite, errWrite = c.flushCloseWrite()
 	}
 
 	if errRead != base.ERR_IO_PENDING {

@@ -135,7 +135,7 @@ func (h *handshake) doReadServerKeyExchange() (hsWait, error) {
 		return hsError, ERR_R_INTERNAL_ERROR
 	}
 
-	algK := h.newCipher.mkey
+	algK := h.newCipher.algorithmMKey
 	serverKeyExchange := msg.body
 
 	if algK&kECDHE != 0 {

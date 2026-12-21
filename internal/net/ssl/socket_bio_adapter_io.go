@@ -6,6 +6,7 @@ package ssl
 
 import (
 	"bufio"
+	"io"
 	"sync"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -46,7 +47,7 @@ func (a *socketBIOAdapter) isConnected() bool {
 	if socket, ok := a.socket.(interface{ IsConnected() bool }); ok {
 		return socket.IsConnected()
 	}
-	return a.socket != nil && a.readErr == nil && a.writeErr == nil
+	return a.socket != nil && a.readErr == nil && (a.writeErr == nil || a.writeErr == base.ERR_IO_PENDING)
 }
 
 func (a *socketBIOAdapter) isConnectedAndIdle() bool {
@@ -54,7 +55,7 @@ func (a *socketBIOAdapter) isConnectedAndIdle() bool {
 		return socket.IsConnectedAndIdle()
 	}
 	// Do not inspect a bufio.Reader while a blocking Read owns it.
-	return a.isConnected() && (a.reading || a.bufferedInput() == 0)
+	return a.isConnected() && (a.readResult == int(base.ERR_IO_PENDING) || a.bufferedInput() == 0)
 }
 
 func (a *socketBIOAdapter) bufferedInput() int {
@@ -82,54 +83,80 @@ func (a *socketBIOAdapter) readIfReady(out []byte) (int, error) {
 		return 0, base.ERR_READ_IF_READY_NOT_IMPLEMENTED
 	}
 	n, err := socket.ReadIfReady(out, func(err error) {
-		a.owner.context.Runner.PostTask(func() { a.onSocketReadIfReadyComplete(err) })
+		a.owner.context.Runner.PostTask(func() {
+			if !a.owner.closed {
+				a.onSocketReadIfReadyComplete(err)
+			}
+		})
 	})
 	if n == 0 && err == nil || err == base.ERR_IO_PENDING {
 		return 0, base.ERR_IO_PENDING
 	}
+	return socketReadResult(len(out), n, err)
+}
+
+func socketReadResult(size, n int, err error) (int, error) {
+	if n < 0 || n > size {
+		return 0, io.ErrUnexpectedEOF
+	}
 	return n, err
 }
 
-func (a *socketBIOAdapter) read(buf *socketBuffer, size int) (int, error) {
+func (a *socketBIOAdapter) read(out []byte) (int, error) {
 	if buffered := a.bufferedInput(); buffered != 0 {
 		// Preserve host accounting by reading through the socket.
-		if size > buffered {
-			size = buffered
+		if len(out) > buffered {
+			out = out[:buffered:buffered]
 		}
-		return a.socket.Read(buf[:size:size])
+		n, err := a.socket.Read(out)
+		return socketReadResult(len(out), n, err)
 	}
 	go func() {
-		n, err := a.socket.Read(buf[:size:size])
-		a.owner.context.Runner.PostTask(func() { a.onSocketReadComplete(buf, size, n, err) })
+		n, err := a.socket.Read(out)
+		a.owner.context.Runner.PostTask(func() {
+			if a.owner.closed {
+				a.discardReadBuffer()
+				return
+			}
+			a.onSocketReadComplete(socketReadResult(len(out), n, err))
+		})
 	}()
 	return 0, base.ERR_IO_PENDING
+}
+
+func socketWriteResult(size, n int, err error) (int, error) {
+	if n < 0 || n > size || n == 0 && err == nil {
+		return 0, io.ErrShortWrite
+	}
+	return n, err
 }
 
 // write transfers only the contiguous prefix to the transport. The BIO
 // owns the rest of the ring while this write is outstanding.
 func (a *socketBIOAdapter) write(in []byte) (int, error) {
 	size := len(in)
-	if socket, ok := a.socket.(asyncWriteSocket); ok {
-		written, err := socket.WriteAsync(in, func(n int, err error) {
-			a.owner.context.Runner.PostTask(func() { a.onSocketWriteComplete(size, n, err) })
+	complete := func(n int, err error) {
+		c := a.owner
+		c.context.Runner.PostTask(func() {
+			// A disconnected socket still owns the ring until Write returns.
+			if c.closed {
+				a.writeErr = nil
+				a.discardWriteBuffer()
+				return
+			}
+			a.onSocketWriteComplete(socketWriteResult(size, n, err))
+			if !c.closed && a.writeUsed == 0 {
+				c.onWriteDrained()
+			}
 		})
+	}
+	if socket, ok := a.socket.(asyncWriteSocket); ok {
+		written, err := socket.WriteAsync(in, complete)
 		if written == 0 && err == nil || err == base.ERR_IO_PENDING {
 			return 0, base.ERR_IO_PENDING
 		}
-		return written, err
+		return socketWriteResult(size, written, err)
 	}
-	go func() {
-		written, err := a.socket.Write(in)
-		a.owner.context.Runner.PostTask(func() { a.onSocketWriteComplete(size, written, err) })
-	}()
+	go func() { complete(a.socket.Write(in)) }()
 	return 0, base.ERR_IO_PENDING
-}
-
-// CloseWrite also waits on a non-full write ring. Draining it must not
-// signal read readiness.
-func (a *socketBIOAdapter) completeCloseWrite() {
-	c := a.owner
-	if n, err := c.flushCloseWrite(); err != base.ERR_IO_PENDING {
-		c.doWriteCallback(n, err)
-	}
 }

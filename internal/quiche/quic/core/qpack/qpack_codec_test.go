@@ -117,8 +117,8 @@ func (c *peerPair) reset(capacity, blocked uint64, huffman, cookie bool) {
 	}
 	c.e = NewQpackEncoder(&c.errors, encoding, crumbling)
 	c.d = NewQpackDecoder(capacity, blocked, &c.errors)
-	c.e.SetStreamSenderDelegate(&c.sendE)
-	c.d.SetStreamSenderDelegate(&c.sendD)
+	c.e.SetQpackStreamSenderDelegate(&c.sendE)
+	c.d.SetQpackStreamSenderDelegate(&c.sendD)
 	c.e.SetMaximumDynamicTableCapacity(capacity)
 	c.e.SetMaximumBlockedStreams(blocked)
 }

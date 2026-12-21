@@ -70,17 +70,22 @@ next to the decision they affect.
 | Upstream file | Go entry points |
 | --- | --- |
 | `base/task/single_thread_task_executor.cc` | [Executor setup](internal/base/single_thread_task_executor.go), [proxy startup](internal/net/tools/naive/naive_proxy_bin.go) |
-| `base/task/sequence_manager/` | [Task queue](internal/base/task_queue_impl.go), [selection](internal/base/task_queue_selector.go), [sequence manager](internal/base/sequence_manager_impl.go), [controller](internal/base/thread_controller_with_message_pump_impl.go) |
+| `base/task/sequence_manager/` | [Task queue](internal/base/task_queue_impl.go), [wake-ups](internal/base/wake_up_queue.go), [selection](internal/base/task_queue_selector.go), [sequence manager](internal/base/sequence_manager_impl.go), [controller](internal/base/thread_controller_with_message_pump_impl.go) |
 | `base/timer/timer.cc` | [One-shot and repeating timers](internal/base/timer.go) |
 | `net/tools/naive/naive_proxy_bin.cc` | [Session setup and credentials](internal/net/tools/naive/naive_proxy_bin.go), [TLS configuration service](internal/net/ssl/naive_proxy_bin.go) |
-| `net/quic/quic_session_pool.cc` | [HTTP/3 pool and aliases](internal/net/http3/quic_session_pool.go), [TLS configuration](internal/net/ssl/quic_session_pool.go), [transport setup](internal/quiche/quic/core/quic_session_pool.go) |
-| `net/quic/quic_chromium_client_session.cc` | [Streams and handles](internal/net/http3/quic_chromium_client_session.go), [handshake and stream limits](internal/quiche/quic/core/quic_chromium_client_session.go), [migration](internal/quiche/quic/core/quic_chromium_client_session_path.go), [TLS options](internal/net/ssl/quic_chromium_client_session.go) |
+| `net/spdy/` | [HTTP/2 session](internal/net/http/spdy_session.go), [stream](internal/net/http/spdy_stream.go), [proxy socket](internal/net/http/spdy_proxy_client_socket.go), [buffers and framer](internal/net/spdy) |
+| `net/quic/quic_session_pool.cc` | [HTTP/3 pool and aliases](internal/net/quic/quic_session_pool.go), [crypto configuration ownership](internal/net/quic/quic_session_pool_crypto.go), [transport setup](internal/quiche/quic/core/quic_session_pool.go), [socket creation and probes](internal/quiche/quic/core/quic_session_pool_io.go) |
+| `net/quic/quic_chromium_client_session.cc` | [Streams and handles](internal/net/quic/quic_chromium_client_session.go), [handshake and stream limits](internal/quiche/quic/core/quic_chromium_client_session.go), [migration](internal/quiche/quic/core/quic_chromium_client_session_path.go), [TLS options](internal/net/ssl/quic_chromium_client_session.go) |
+| `quiche/quic/core/http/` | [Session and static streams](internal/quiche/quic/core/quic_spdy_session.go), [request stream](internal/quiche/quic/core/quic_spdy_stream.go), [HTTP/3 decoder](internal/quiche/quic/core/http_decoder.go), [QPACK codecs](internal/quiche/quic/core/qpack), [encoder and decoder send streams](internal/quiche/quic/core/qpack_send_stream.go) and [receive streams](internal/quiche/quic/core/qpack_receive_stream.go) |
+| `third_party/boringssl/src/ssl/ssl_lib.cc` | [Connection setup and handshake](internal/boringssl/ssl/ssl_lib.go), [QUIC input](internal/boringssl/ssl/ssl_quic.go), [Go I/O and cancellation](internal/boringssl/ssl/ssl_lib_io.go) |
 
 The [symbol checker](tools/upstream/symbols.py) handles automatically matched
 names. [mappings.tsv](tools/upstream/mappings.tsv) records explicit matches
 as four tab-separated columns. Each row gives the upstream file and symbol,
-then the Go file and symbol. A match establishes a source location. Use protocol
-tests to check behavior.
+then the Go file and symbol. Keep each upstream file in one block, in source
+order. For example, `do_read_server_hello` occurs in both `handshake_client.cc`
+and `tls13_client.cc`. The latter maps to `handshake.doReadServerHelloTLS13`.
+A match establishes a source location. Use protocol tests to check behavior.
 
 ## Updating the upstream revision
 

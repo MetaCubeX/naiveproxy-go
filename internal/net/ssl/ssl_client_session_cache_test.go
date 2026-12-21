@@ -28,20 +28,30 @@ func TestSNIAndVerifyPolicy(t *testing.T) {
 	} {
 		tcp := c.tlsConfig(nil, tc.host, 443, false)
 		h := new(core.TLSClientHandshaker)
-		quicConfig := c.NewQUICCryptoConfig(map[string]struct{}{tc.host: {}}).ForServer(tc.host, 443)
-		quic, _, err := initQUICHandshake(h, quicConfig, []byte{4, 2, 0x40, 64}, new(quicRecording))
+		quicConfig := c.testQUICConfig(map[string]struct{}{tc.host: {}})
+		quic, _, err := initQUICHandshake(h, quicConfig, tc.host, c.GetQUICSSLConfig(tc.host, nil), []byte{4, 2, 0x40, 64}, new(quicRecording))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (tcp.tls.ServerName() != "") != tc.tcp || (h.ServerName() != "") != tc.quic {
-			t.Errorf("host %q TCP SNI %q QUIC SNI %q", tc.host, tcp.tls.ServerName(), h.ServerName())
+		if (tcp.tls.ServerName() != "") != tc.tcp || (h.SSL.ServerName() != "") != tc.quic {
+			t.Errorf("host %q TCP SNI %q QUIC SNI %q", tc.host, tcp.tls.ServerName(), h.SSL.ServerName())
 		}
-		if !clientSSLContext.ReverifyOnResume || !quicConfig.TLS.ReverifyOnResume || tcp.tls.EnableEarlyData || !h.EnableEarlyData || !tcp.tls.EnableFalseStart || h.EnableFalseStart {
+		const tcpModes = bssl.SSL_MODE_CBC_RECORD_SPLITTING | bssl.SSL_MODE_ENABLE_FALSE_START
+		if !clientSSLContext.ReverifyOnResume || !quicConfig.TLS.ReverifyOnResume || tcp.tls.EnableEarlyData || !h.SSL.EnableEarlyData ||
+			tcp.tls.GetMode()&tcpModes != tcpModes || h.SSL.GetMode()&tcpModes != 0 {
 			t.Fatal("wrong resumption policy")
 		}
-		for _, cfg := range []*bssl.Config{tcp.Config, quic} {
-			if cfg.VerifyPeer == nil || cfg.VerifyPeer(context.Background(), [][]byte{{1}}, nil, nil) == nil {
+		for cfg, conn := range map[*bssl.Config]*bssl.Conn{tcp.Config: tcp.tls, quic: h.SSL} {
+			alert := bssl.SSL_AD_CERTIFICATE_UNKNOWN
+			if cfg.CustomVerifyCallback == nil || cfg.CustomVerifyCallback(context.Background(), conn, &alert) == nil {
 				t.Fatal("missing verifier should fail closed")
+			}
+			want := bssl.SSL_AD_CERTIFICATE_UNKNOWN
+			if conn == h.SSL {
+				want = bssl.SSL_AD_INTERNAL_ERROR
+			}
+			if alert != want {
+				t.Fatalf("no peer chain: alert %d, want %d", alert, want)
 			}
 		}
 		h.Close()
@@ -135,13 +145,10 @@ func TestSessionCacheTicketOrderReference(t *testing.T) {
 	c := client.cache
 	c.insert(0, testCacheKey(0), new(bssl.Session))
 	raw := server.dial(t)
-	cfg := client.tlsConfig(raw, "proxy.example", 443, false)
 	var tickets []*bssl.Session
-	insert := cfg.onSession
-	cfg.onSession = func(ticket *bssl.Session) {
+	cfg := client.observeTestTickets(raw, func(ticket *bssl.Session) {
 		tickets = append(tickets, ticket)
-		insert(ticket)
-	}
+	})
 	conn := cfg.Conn
 	if err := conn.connectAndWait(context.Background()); err != nil {
 		t.Fatal(err)
@@ -187,10 +194,9 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 		first == bind(netbase.NetworkAnonymizationKey{}).getSessionCacheKey("") {
 		t.Fatal("wrong session cache key")
 	}
-	owner := root.NewQUICCryptoConfig(map[string]struct{}{server.Host: {}})
-	qa := owner.ForServer(server.Host, int(server.Port))
-	qb := root.NewQUICCryptoConfig(map[string]struct{}{server.Host: {}}).ForServer(server.Host, int(server.Port))
-	if qa.SessionCache == qb.SessionCache || qa.SessionCache != owner.ForServer(server.Host, int(server.Port)).SessionCache {
+	qa := root.testQUICConfig(map[string]struct{}{server.Host: {}})
+	qb := root.testQUICConfig(map[string]struct{}{server.Host: {}})
+	if qa.SessionCache == qb.SessionCache || qa.ProofVerifier == qb.ProofVerifier {
 		t.Fatal("QUIC sessions must stay with one client")
 	}
 
@@ -244,8 +250,8 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 
 func TestConfigureCertificateCompressionPreservesOtherAlgorithms(t *testing.T) {
 	cfg := &bssl.Context{CertCompression: []bssl.CertCompression{{ID: 99}}}
-	configureCertificateCompression(cfg)
-	configureCertificateCompression(cfg)
+	ConfigureCertificateCompression(cfg)
+	ConfigureCertificateCompression(cfg)
 	if len(cfg.CertCompression) != 2 || cfg.CertCompression[0].ID != 99 || cfg.CertCompression[1].ID != bssl.CertCompressionBrotli || cfg.CertCompression[1].Decompress == nil {
 		t.Fatal("certificate compression algorithm replaced or duplicated")
 	}
@@ -254,41 +260,40 @@ func TestConfigureCertificateCompressionPreservesOtherAlgorithms(t *testing.T) {
 func TestQUICCryptoDefaultsArePerPartition(t *testing.T) {
 	c := NewClientContext(NewNaiveConfigService(), nil)
 	initial := c.SelectAllTrustAnchorIDs()
-	owner := c.NewQUICCryptoConfig(nil)
-	first := owner.ForServer("proxy.example", 443)
-	if owner == nil || len(first.TLS.CertCompression) == 0 || len(first.SSLConfig.TrustAnchorIDs) == 0 {
+	cfg := c.testQUICConfig(nil)
+	if cfg == nil || len(cfg.TLS.CertCompression) == 0 || len(initial) == 0 || cfg.TLS.CustomVerifyCallback == nil || cfg.ProofVerifier == nil {
 		t.Fatal("incomplete QUIC defaults")
 	}
-	if first.TLS.VerifyPeer != nil || first.VerifyPeerAsync == nil {
-		t.Fatal("proof verification must be bound by the QUIC handshaker")
+	for _, host := range []string{"proxy.example", "other.example"} {
+		h := new(core.TLSClientHandshaker)
+		options, _, err := initQUICHandshake(h, cfg, host, c.GetQUICSSLConfig(host, nil), []byte{4, 2, 0x40, 64}, new(quicRecording))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.SSL.ServerName() != host || options.Groups[0] != bssl.GroupX25519MLKEM768 ||
+			options.KeyShares[0] != bssl.GroupX25519MLKEM768 || !bytes.Equal(options.RequestedTrustAnchors, initial) {
+			t.Fatal("handshake state leaked into the QUIC crypto config")
+		}
+		options.Groups[0] = 0
+		options.KeyShares[0] = 0
+		options.RequestedTrustAnchors[0] ^= 1
+		h.Close()
 	}
-	first.PreferredGroups[0] = 0
-	first.ClientKeyShares[0] = 0
-	first.SSLConfig.TrustAnchorIDs[0] ^= 1
-	first.ServerID.Host = "changed.example"
-	second := owner.ForServer("other.example", 8443)
-	if owner.config.SessionCache != first.SessionCache || first.SessionCache != second.SessionCache || first.TLS != second.TLS || second.TLS != owner.config.TLS ||
-		second.PreferredGroups[0] != bssl.GroupX25519MLKEM768 || second.ClientKeyShares[0] != bssl.GroupX25519MLKEM768 ||
-		second.TLS.CertCompression[0].ID != bssl.CertCompressionBrotli || second.ServerID.Host != "other.example" ||
-		!bytes.Equal(second.SSLConfig.TrustAnchorIDs, initial) {
-		t.Fatal("handshake state leaked into the QUIC crypto config")
-	}
-	other := c.NewQUICCryptoConfig(nil)
-	next := other.ForServer("proxy.example", 443)
-	if other == owner || first.TLS == next.TLS || first.SessionCache == next.SessionCache || other.client.cache != c.cache {
-		t.Fatal("wrong lifetime for QUIC and TCP session caches")
+	other := c.testQUICConfig(nil)
+	if other.TLS == cfg.TLS || other.SessionCache == cfg.SessionCache || other.ProofVerifier == cfg.ProofVerifier {
+		t.Fatal("QUIC settings leaked across partitions")
 	}
 }
 
 func BenchmarkQUICClientInit(b *testing.B) {
-	owner := NewClientContext(NewNaiveConfigService(), nil).NewQUICCryptoConfig(nil)
+	client := NewClientContext(NewNaiveConfigService(), nil)
+	owner := client.testQUICConfig(nil)
 	params := []byte{4, 2, 0x40, 64}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		h := new(core.TLSClientHandshaker)
-		cfg := owner.ForServer("proxy.example", 443)
-		if _, _, err := initQUICHandshake(h, cfg, params, new(quicRecording)); err != nil {
+		if _, _, err := initQUICHandshake(h, owner, "proxy.example", client.GetQUICSSLConfig("proxy.example", nil), params, new(quicRecording)); err != nil {
 			b.Fatal(err)
 		}
 		h.Close()
@@ -302,7 +307,7 @@ func TestConcurrentSSLContextFlights(t *testing.T) {
 			t.Parallel()
 			// Clients share the process SSL_CTX but own their ticket caches.
 			client := NewClientContext(NewNaiveConfigService(), nil)
-			owner := client.NewQUICCryptoConfig(nil)
+			owner := client.testQUICConfig(nil)
 			originalAnchors := client.SelectAllTrustAnchorIDs()
 			ctx := context.Background()
 			tcp := client.tlsConfig(nil, name, 443, false)
@@ -314,18 +319,18 @@ func TestConcurrentSSLContextFlights(t *testing.T) {
 				t.Fatalf("first TCP flight: %v", err)
 			}
 
-			cfg := owner.ForServer(name, 443)
 			h := new(core.TLSClientHandshaker)
 			rec := new(quicRecording)
-			quic, _, err := initQUICHandshake(h, cfg, []byte{4, 2, 0x40, 64}, rec)
+			quic, _, err := initQUICHandshake(h, owner, name, client.GetQUICSSLConfig(name, nil), []byte{4, 2, 0x40, 64}, rec)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer h.Close()
-			if err := h.Start(ctx); err != nil {
+			h.AdvanceHandshake()
+			if err := h.Err(); err != nil {
 				t.Fatal(err)
 			}
-			if tcp.tls.ServerName() != name || h.ServerName() != name ||
+			if tcp.tls.ServerName() != name || h.SSL.ServerName() != name ||
 				!bytes.Contains(wire.output.Bytes(), []byte(name)) ||
 				!bytes.Contains(rec.flight[bssl.EncryptionInitial], []byte(name)) {
 				t.Fatal("ClientHello sent another connection's SNI")
@@ -339,8 +344,8 @@ func TestConcurrentSSLContextFlights(t *testing.T) {
 				options.KeyShares[0] = 0
 				options.RequestedTrustAnchors[0] ^= 1
 			}
-			if cfg.TLS != owner.config.TLS || cfg.TLS.VerifyPeer != nil ||
-				cfg.TLS.ClientCertRequested != nil || clientSSLContext.VerifyPeer != nil ||
+			if owner.TLS.CustomVerifyCallback == nil ||
+				owner.TLS.CertCallback == nil || clientSSLContext.CustomVerifyCallback == nil || getClientSocketFromSSL(tcp.tls) != tcp.Conn ||
 				!bytes.Equal(client.SelectAllTrustAnchorIDs(), originalAnchors) {
 				t.Fatal("private callbacks or trust anchors leaked into shared state")
 			}

@@ -1,6 +1,7 @@
 package pki
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/evp"
@@ -8,7 +9,7 @@ import (
 )
 
 func (t *trace) policy(data der.Input) {
-	c := CreateParsedCertificateFromDER(data, ParseCertificateOptions{AllowInvalidSerialNumbers: true}, nil)
+	c := CreateParsedCertificateFromBuffer(bytes.Clone(data), ParseCertificateOptions{AllowInvalidSerialNumbers: true}, nil)
 	t.flag(c != nil)
 	if c == nil {
 		return

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 )
@@ -59,7 +60,7 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	// An immediate reply leaves read_headers_pending_ disengaged.
 	s := setupSession()
 	client := testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
-	q := newQuicProxyClientSocket(testQUICStream{s.st}, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	q := newQuicProxyClientSocket(testQUICStream{s.st}, new(quic.SessionHandle), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	s.st.headers = reply
 	if err := q.connect(unexpectedCompletion); err != nil || q.readHeadersPending != optionalUnset || q.nextState != quicConnectComplete {
 		t.Fatalf("immediate QUIC reply: %v, pending %d, state %v", err, q.readHeadersPending, q.nextState)
@@ -67,7 +68,7 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	s.st.headers = nil
 	// The first asynchronous completion sets the contained bool to false.
 	// Another callback still sees the optional, even though its value is false.
-	q = newQuicProxyClientSocket(testQUICStream{s.st}, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	q = newQuicProxyClientSocket(testQUICStream{s.st}, new(quic.SessionHandle), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	if err := q.connect(unexpectedCompletion); err != nil || q.readHeadersPending != optionalTrue {
 		t.Fatalf("pending QUIC reply: %v, pending %d", err, q.readHeadersPending)
 	}
@@ -82,7 +83,7 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	s = setupSession()
 
 	client = testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
-	h2 := newSpdyProxyClientSocket(s.st, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	h2 := newSpdyProxyClientSocket(client.Runner, s.st, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	if err := s.st.runConnect(h2); err != nil || h2.readHeadersPending != optionalTrue {
 		t.Fatalf("pending SPDY reply: %v, pending %d", err, h2.readHeadersPending)
 	}
@@ -148,7 +149,7 @@ func TestSpdyProxyCloseBeforeHeaders(t *testing.T) {
 				socket.useFastOpen, socket.readHeadersPending = true, optionalTrue
 				socket.ReadAsync(make([]byte, 1), func(_ int, rv error) { got = rv })
 			} else {
-				socket.connectCallback = func(rv error) { got = rv }
+				socket.readCallback = func(_ int, rv error) { got = rv }
 			}
 			if tc.cancel {
 				socket.Close()
