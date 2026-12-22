@@ -7,22 +7,18 @@ package base
 // SingleThreadTaskExecutor binds the default queue to one client's IO
 // pump. The Go host runs the outer RunLoop on one goroutine.
 type SingleThreadTaskExecutor struct {
-	sequenceManager  sequenceManagerImpl
-	defaultTaskQueue taskQueueImpl
-	runner           SingleThreadTaskRunner
+	sequenceManager  *sequenceManagerImpl
+	defaultTaskQueue *taskQueueImpl
 }
 
 func NewSingleThreadTaskExecutor() *SingleThreadTaskExecutor {
-	e := &SingleThreadTaskExecutor{}
-	e.sequenceManager.nowTicks = TimeTicksNow
-	e.sequenceManager.nextSequenceNumber = 2 // EnqueueOrder::kFirst
-	e.sequenceManager.setDefaultTaskQueue(&e.defaultTaskQueue)
+	e := &SingleThreadTaskExecutor{sequenceManager: createUnboundSequenceManager()}
+	e.defaultTaskQueue = e.sequenceManager.createTaskQueue()
+	e.sequenceManager.setDefaultTaskQueue(e.defaultTaskQueue)
 	e.sequenceManager.bindToMessagePump(newMessagePump())
-	e.runner.taskPoster.outer = &e.defaultTaskQueue
-	e.runner.done = make(chan struct{})
 	return e
 }
 
 func (e *SingleThreadTaskExecutor) TaskRunner() *SingleThreadTaskRunner {
-	return &e.runner
+	return &e.defaultTaskQueue.defaultTaskRunner
 }

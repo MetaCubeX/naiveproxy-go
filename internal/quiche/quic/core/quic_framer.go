@@ -9,38 +9,55 @@ import (
 	"time"
 )
 
-// A false visitor result stops delivery of this packet. Parsing succeeded
-// unless an ACK callback rejected a range or the frame itself. The connection
-// owns its close reason independently of the framer's parse result.
+// QuicFramerVisitorInterface. Returning false stops delivery of the current
+// packet. Only an ACK callback can turn that into a parse failure. Pass the
+// immutable packet headers by value so the parser's scratch stays on the stack.
 type quicFramerVisitor interface {
-	onStreamFrame(quicFrame) bool
-	onCryptoFrame(quicFrame) bool
+	onError(*quicFramer)
+	onPacket()
+	onVersionNegotiationPacket(versionNegotiationPacket)
+	onRetryPacket(newConnectionID connectionID, retryToken, retryIntegrityTag, retryWithoutTag []byte)
+	onUnauthenticatedPublicHeader(packetHeader) bool
+	onUnauthenticatedHeader() bool
+	onDecryptedPacket(encryptionLevel)
+	onPacketHeader(packetHeader) bool
+	onCoalescedPacket([]byte)
+	onUndecryptablePacket(packet []byte, level encryptionLevel, hasDecryptionKey bool)
+	onStreamFrame(streamFrame) bool
+	onCryptoFrame(cryptoFrame) bool
 	onAckFrameStart(largestAcked uint64, ackDelayTime time.Duration) bool
 	onAckRange(start, end uint64) bool
 	onAckFrameEnd(start uint64, counts *ecnCounts) bool
-	onPaddingFrame(quicFrame) bool
-	onPingFrame(quicFrame) bool
-	onRSTStreamFrame(quicFrame) bool
-	onConnectionCloseFrame(quicFrame) bool
-	onStopSendingFrame(quicFrame) bool
-	onPathChallengeFrame(quicFrame) bool
-	onPathResponseFrame(quicFrame) bool
-	onWindowUpdateFrame(quicFrame) bool
-	onBlockedFrame(quicFrame) bool
-	onNewConnectionIDFrame(quicFrame) bool
-	onRetireConnectionIDFrame(quicFrame) bool
-	onNewTokenFrame(quicFrame) bool
-	onDatagramFrame(quicFrame) bool
-	onHandshakeDoneFrame(quicFrame) bool
-	onAckFrequencyFrame(quicFrame) bool
-	onImmediateAckFrame(quicFrame) bool
-	onMaxStreamsFrame(quicFrame) bool
-	onStreamsBlockedFrame(quicFrame) bool
+	onPaddingFrame(paddingFrame) bool
+	onPingFrame(pingFrame) bool
+	onRSTStreamFrame(rstStreamFrame) bool
+	onConnectionCloseFrame(ConnectionError) bool
+	onStopSendingFrame(stopSendingFrame) bool
+	onPathChallengeFrame(pathChallengeFrame) bool
+	onPathResponseFrame(pathResponseFrame) bool
+	onWindowUpdateFrame(windowUpdateFrame) bool
+	onBlockedFrame(blockedFrame) bool
+	onNewConnectionIDFrame(newConnectionIDFrame) bool
+	onRetireConnectionIDFrame(retireConnectionIDFrame) bool
+	onNewTokenFrame(newTokenFrame) bool
+	onDatagramFrame(datagramFrame) bool
+	onHandshakeDoneFrame(handshakeDoneFrame) bool
+	onAckFrequencyFrame(ackFrequencyFrame) bool
+	onImmediateAckFrame(immediateAckFrame) bool
+	onPacketComplete()
+	isValidStatelessResetToken([statelessResetTokenLength]byte) bool
+	onAuthenticatedIETFStatelessResetPacket()
+	onMaxStreamsFrame(maxStreamsFrame) bool
+	onStreamsBlockedFrame(streamsBlockedFrame) bool
+	onKeyUpdate()
+	onDecryptedFirstPacketInKeyPhase()
+	advanceKeysAndCreateCurrentOneRTTDecrypter() *quicCrypter
+	createCurrentOneRTTEncrypter() *quicCrypter
 }
 
 type quicFramer struct {
 	detailedError                 string
-	visitor                       *quicConnection
+	visitor                       quicFramerVisitor
 	errorCode                     QuicErrorCode
 	largestDecryptedPacketNumbers [spaceCount]uint64
 	version                       parsedQuicVersion
@@ -86,28 +103,6 @@ func newQuicFramer() *quicFramer {
 	return q
 }
 
-func (q *quicFramer) hasAnEncrypterForSpace(space packetNumberSpace) bool {
-	switch space {
-	case initialData:
-		return q.encrypter[initial] != nil
-	case handshakeData:
-		return q.encrypter[handshake] != nil
-	case applicationData:
-		return q.encrypter[earlyData] != nil || q.encrypter[application] != nil
-	}
-	return false
-}
-
-func (q *quicFramer) getEncryptionLevelToSendApplicationData() encryptionLevel {
-	if !q.hasAnEncrypterForSpace(applicationData) {
-		return levelCount
-	}
-	if q.encrypter[application] != nil {
-		return application
-	}
-	return earlyData
-}
-
 func (q *quicFramer) processPacket(packet []byte) bool {
 	q.isProcessingPacket = true
 	result := q.processPacketInternal(packet)
@@ -123,7 +118,7 @@ func (q *quicFramer) processPacketInternal(packet []byte) bool {
 	if !q.processIETFPacketHeader(&reader, &header) {
 		return q.raiseError(qInvalidPacketHeader)
 	}
-	if !q.visitor.onUnauthenticatedPublicHeader(&header) {
+	if !q.visitor.onUnauthenticatedPublicHeader(header) {
 		return true
 	}
 	if isVersionNegotiation(&header) {
@@ -158,7 +153,7 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 		}
 	}
 	if !q.maybeProcessIETFLength(encryptedReader, header) {
-		return q.raiseError(qInvalidPacketHeader)
+		return false
 	}
 
 	// Version negotiation and Retry have already been dispatched. All
@@ -234,17 +229,18 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 	}
 	reader := newReader(decrypted)
 	updateMaxPacketNumber(&q.largestDecryptedPacketNumbers[getPacketNumberSpace(decryptedLevel)], header.packetNumber)
-	if !q.visitor.onPacketHeader(header) {
+	if !q.visitor.onPacketHeader(*header) {
 		return true
 	}
 	q.currentFrameType = 0
 	q.previousFrameType = 0
-	processed := q.processIETFFrameData(&reader, header, decryptedLevel, q.visitor)
-	q.currentFrameType = 0
-	q.previousFrameType = 0
-	if !processed {
+	if !q.processIETFFrameData(&reader, header, decryptedLevel) {
+		q.currentFrameType = 0
+		q.previousFrameType = 0
 		return false
 	}
+	q.currentFrameType = 0
+	q.previousFrameType = 0
 	q.visitor.onPacketComplete()
 	return true
 }
@@ -252,7 +248,29 @@ func (q *quicFramer) processIETFDataPacket(encryptedReader *dataReader, header *
 func (q *quicFramer) isIETFStatelessResetPacket(header *packetHeader) bool {
 	return header.form == ietfShortHeaderPacket &&
 		header.hasPossibleStatelessResetToken &&
-		q.visitor.isValidStatelessResetToken(header.possibleStatelessResetToken[:])
+		q.visitor.isValidStatelessResetToken(header.possibleStatelessResetToken)
+}
+
+func (q *quicFramer) hasAnEncrypterForSpace(space packetNumberSpace) bool {
+	switch space {
+	case initialData:
+		return q.encrypter[initial] != nil
+	case handshakeData:
+		return q.encrypter[handshake] != nil
+	case applicationData:
+		return q.encrypter[earlyData] != nil || q.encrypter[application] != nil
+	}
+	return false
+}
+
+func (q *quicFramer) getEncryptionLevelToSendApplicationData() encryptionLevel {
+	if !q.hasAnEncrypterForSpace(applicationData) {
+		return levelCount
+	}
+	if q.encrypter[application] != nil {
+		return application
+	}
+	return earlyData
 }
 
 func (q *quicFramer) raiseError(code QuicErrorCode) bool {

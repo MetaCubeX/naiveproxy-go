@@ -97,7 +97,14 @@ static const SSL_QUIC_METHOD kQUICMethod = {
 
 static void quic_handshake(SSL *ssl, int index) {
   REQUIRE(SSL_set_quic_method(ssl, &kQUICMethod));
-  const uint8_t params[] = {0x04, 0x02, 0x60, 0x00};
+  // The CRYPTO-only peer does not exchange Initial packets. Use the
+  // fixture connection ID for both the original destination and source.
+  const uint8_t params[] = {
+      0x04, 0x02, 0x60, 0x00,  // initial_max_data
+      0x09, 0x01, 0x03,        // initial_max_streams_uni
+      0x00, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+      0x0f, 8, 1, 2, 3, 4, 5, 6, 7, 8,
+  };
   REQUIRE(SSL_set_quic_transport_params(ssl, params, sizeof(params)));
   if (has("early")) {
     SSL_set_early_data_enabled(ssl, !has("reject") || index == 0);
@@ -223,6 +230,18 @@ int main(int argc, char **argv) {
       }
       REQUIRE(result == 1);
       if (has("no-sni")) REQUIRE(SSL_get_servername(ssl.get(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    }
+    if (has("ech-retry")) {
+      // TLS 1.3 completes the outer handshake before the client reports
+      // ECH rejection. No application bytes may precede the fatal alert.
+      REQUIRE(!SSL_ech_accepted(ssl.get()));
+      uint8_t byte;
+      int n = SSL_read(ssl.get(), &byte, 1);
+      REQUIRE(n < 0 && SSL_get_error(ssl.get(), n) == SSL_ERROR_SSL);
+      REQUIRE(ERR_GET_REASON(ERR_peek_error()) == SSL_R_TLSV1_ALERT_ECH_REQUIRED);
+      ERR_clear_error();
+      close(fd);
+      continue;
     }
     if (has("ech")) {
       REQUIRE(SSL_ech_accepted(ssl.get()));

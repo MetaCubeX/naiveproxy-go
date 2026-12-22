@@ -33,6 +33,7 @@ func (c *helloSocket) Close() error                { return nil }
 func (c *helloSocket) Read([]byte) (int, error)    { return 0, io.EOF }
 func (c *helloSocket) Write(p []byte) (int, error) { return c.output.Write(p) }
 
+func (c *helloSocket) LocalAddr() net.Addr  { return nil }
 func (c *helloSocket) RemoteAddr() net.Addr { return nil }
 func (c *helloSocket) WriteAsync(p []byte, _ func(int, error)) (int, error) {
 	return c.Write(p)
@@ -57,9 +58,9 @@ func firstTCPFlight(t *testing.T, client *ClientContext, name string, http11, no
 		t.Fatal("unexpected SSL options")
 	}
 	opts.PermuteExtensions = permute
-	s.tls.SetBIO(ctx, socket)
-	s.tls.SetConnectState()
-	if err := s.tls.Handshake(); err != io.ErrUnexpectedEOF {
+	s.ssl.SetBIO(ctx, socket)
+	s.ssl.SetConnectState()
+	if err := s.ssl.Handshake(); err != io.ErrUnexpectedEOF {
 		t.Fatal(err)
 	}
 	return socket.output.Bytes()
@@ -75,18 +76,14 @@ func firstQUICFlight(t *testing.T, client *ClientContext, name string, noAES, pe
 		ConfigureCertificateCompression(cfg.TLS)
 	}
 	rec := new(quicRecording)
-	h := new(core.TLSClientHandshaker)
+	h, options, _ := initQUICHandshake(t, cfg, name, GetQUICSSLConfig(client.sslConfigService, client.getEchMode(name), echList), rec)
 	defer h.Close()
-	options, _, err := initQUICHandshake(h, cfg, name, client.GetQUICSSLConfig(name, echList), []byte{4, 2, 0x40, 64}, rec)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if !options.PermuteExtensions {
 		t.Fatal("QUICHE did not enable extension permutation")
 	}
 	options.PermuteExtensions = permute
 	h.AdvanceHandshake()
-	if err := h.Err(); err != nil {
+	if err := rec.session.Err(); err != nil {
 		t.Fatal(err)
 	}
 	return rec.flight[bssl.EncryptionInitial]
@@ -226,7 +223,7 @@ func TestNaiveClientHello(t *testing.T) {
 				}
 				captured = normalizedHello(t, raw, tc.quic, true, false)
 			}
-			client := NewClientContext(NewNaiveConfigService(), nil)
+			client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 			for i := 0; i < 16; i++ {
 				var flight []byte
 				switch {
@@ -257,7 +254,7 @@ func TestNaiveClientHello(t *testing.T) {
 
 func TestBoringSSLClientHello(t *testing.T) {
 	path := referenceDir(t)
-	context := NewClientContext(NewNaiveConfigService(), nil)
+	context := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	for _, mode := range []string{"http/1.1", "h2", "h3"} {
 		quic := mode == "h3"
 		for _, aes := range []int{0, 1} {
@@ -305,7 +302,7 @@ func TestBoringSSLClientHello(t *testing.T) {
 
 func TestBoringSSLECHClientHello(t *testing.T) {
 	path := referenceDir(t)
-	client := NewClientContext(NewNaiveConfigServiceWithECHMode(base.EchStrict), nil)
+	client := NewClientContext(NewNaiveConfigServiceWithECHMode(base.EchStrict), nil, NewClientSessionCache())
 	// X25519 public key from RFC 9180 A.1.1, AES-256-GCM then ChaCha20,
 	// maximum_name_length 64 and public_name "cover.example".
 	list, err := hex.DecodeString("0044fe0d00400700200020" +
@@ -356,7 +353,7 @@ func requiredHTTP11Digest(hasAES bool) string {
 
 func TestHTTP11RequiredClientHello(t *testing.T) {
 	want := requiredHTTP11Digest(aead.HasAESHardware())
-	client := NewClientContext(NewNaiveConfigService(), nil)
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	raw := new(helloSocket)
 	_, err := client.ConnectWithHTTP11(context.Background(), raw, "proxy.example", 443, true)
 	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, base.ERR_CONNECTION_CLOSED) {

@@ -6,9 +6,9 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/qpack"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 func TestHeaderAndBodyReference(t *testing.T) {
@@ -105,7 +105,7 @@ func TestInitialHeadersHaveIndependentStorage(t *testing.T) {
 	var headers qpack.QuicHeaderList
 	headers.OnHeader(":status", "200")
 	headers.OnHeaderBlockEnd(10, 3)
-	stream.OnInitialHeadersComplete(headers, 3)
+	stream.OnInitialHeadersComplete(3, headers)
 	headers.Headers[0].Value = "201"
 	if stream.headerList.Headers[0].Value != "200" || stream.headerList.UncompressedHeaderBytes != 10 || stream.headerList.CompressedHeaderBytes != 3 {
 		t.Fatalf("stream headers changed with caller: %+v", stream.headerList)

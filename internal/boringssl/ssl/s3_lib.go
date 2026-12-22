@@ -12,6 +12,6 @@ func tlsNew(c *Conn) error {
 	if err != nil {
 		return err
 	}
-	c.ssl3State = ssl3State{readAEAD: readAEAD, writeAEAD: writeAEAD, hs: hs}
+	c.ssl3State = ssl3State{aeadReadCtx: readAEAD, aeadWriteCtx: writeAEAD, hs: hs}
 	return nil
 }

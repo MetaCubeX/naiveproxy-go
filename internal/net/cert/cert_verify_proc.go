@@ -22,34 +22,6 @@ const (
 	procVerifyDisableNetworkFetches           uint32 = 1 << 2
 )
 
-func inspectSignatureAlgorithmForCert(cert der.Input) bool {
-	var certSequence, tbsSequence der.Input
-	if !extractSignatureAlgorithmsFromDERCert(cert, &certSequence, &tbsSequence) {
-		return false
-	}
-	certAlgorithm, certOK := pki.ParseSignatureAlgorithm(certSequence)
-	tbsAlgorithm, tbsOK := pki.ParseSignatureAlgorithm(tbsSequence)
-	if !certOK || !tbsOK || certAlgorithm != tbsAlgorithm {
-		return false
-	}
-	if certAlgorithm == pki.RsaPkcs1Sha1 || certAlgorithm == pki.EcdsaSha1 {
-		return false
-	}
-	return true
-}
-
-func inspectSignatureAlgorithmsInChain(cert *X509Certificate) bool {
-	if len(cert.CertBuffers) == 1 {
-		return true
-	}
-	for _, buf := range cert.CertBuffers[:len(cert.CertBuffers)-1] {
-		if !inspectSignatureAlgorithmForCert(buf) {
-			return false
-		}
-	}
-	return true
-}
-
 func isWeakKey(keyType publicKeyType, sizeBits int) bool {
 	switch keyType {
 	case publicKeyTypeRSA:
@@ -90,6 +62,118 @@ func bestEffortCheckOCSP(raw []byte, cert *X509Certificate, now func() time.Time
 	maxAge := maxRevocationLeafUpdateAge
 	result.RevocationStatus = pki.CheckOCSPWithDER(raw, certDER, issuerDER,
 		now().Unix(), &maxAge, &result.ResponseStatus)
+}
+
+func inspectSignatureAlgorithmForCert(cert der.Input) bool {
+	var certSequence, tbsSequence der.Input
+	if !extractSignatureAlgorithmsFromDERCert(cert, &certSequence, &tbsSequence) {
+		return false
+	}
+	certAlgorithm, certOK := pki.ParseSignatureAlgorithm(certSequence)
+	tbsAlgorithm, tbsOK := pki.ParseSignatureAlgorithm(tbsSequence)
+	if !certOK || !tbsOK || certAlgorithm != tbsAlgorithm {
+		return false
+	}
+	if certAlgorithm == pki.RsaPkcs1Sha1 || certAlgorithm == pki.EcdsaSha1 {
+		return false
+	}
+	return true
+}
+
+func inspectSignatureAlgorithmsInChain(cert *X509Certificate) bool {
+	if len(cert.CertBuffers) == 1 {
+		return true
+	}
+	for _, buf := range cert.CertBuffers[:len(cert.CertBuffers)-1] {
+		if !inspectSignatureAlgorithmForCert(buf) {
+			return false
+		}
+	}
+	return true
+}
+
+func createBuiltinWithChromeRootStore(roots []byte) (*certVerifyProcBuiltin, error) {
+	chromeRoot, err := compiledTrustStoreChrome()
+	if err != nil {
+		return nil, err
+	}
+	store, err := createSSLSystemTrustStoreChromeRoot(chromeRoot, roots)
+	if err != nil {
+		return nil, err
+	}
+	return &certVerifyProcBuiltin{systemTrustStore: store}, nil
+}
+
+// CertVerifyProc::Verify performs the offline server-auth checks for proxy TLS.
+// The caller supplies the peer's leaf first, followed by the intermediates.
+func (v *certVerifyProcBuiltin) verify(ctx context.Context, cert *X509Certificate, hostname string,
+	ocspResponse, sctList []byte, flags uint32, now func() time.Time) (CertVerifyResult, error) {
+	base.Check(cert != nil, "CertVerifyProc: missing certificate")
+	var verifyResult CertVerifyResult
+	verifyResult.reset()
+	verifyResult.VerifiedCert = cert
+	if err := ctx.Err(); err != nil {
+		return verifyResult, err
+	}
+	rv := v.verifyInternal(ctx, cert, hostname, ocspResponse, sctList, flags, now, &verifyResult)
+	if err := ctx.Err(); err != nil {
+		return verifyResult, err
+	}
+
+	base.Check(verifyResult.VerifiedCert != nil, "CertVerifyProc: missing verified certificate")
+	if rv == netbase.OK {
+		base.Check(len(verifyResult.VerifiedCert.CertBuffers) == len(verifyResult.PublicKeyHashes),
+			"CertVerifyProc: missing public key hash for verified chain")
+	}
+	if !inspectSignatureAlgorithmsInChain(verifyResult.VerifiedCert) {
+		verifyResult.CertStatus |= CERT_STATUS_INVALID
+		rv = MapCertStatusToNetError(verifyResult.CertStatus)
+	}
+	if !cert.VerifyNameMatch(hostname) {
+		verifyResult.CertStatus |= CERT_STATUS_COMMON_NAME_INVALID
+		rv = MapCertStatusToNetError(verifyResult.CertStatus)
+	}
+	if verifyResult.OCSPResult.ResponseStatus == pki.OCSPNotChecked {
+		bestEffortCheckOCSP(ocspResponse, verifyResult.VerifiedCert, now, &verifyResult.OCSPResult)
+	}
+	for _, hash := range verifyResult.PublicKeyHashes {
+		if !builtinCRLSet.isKnownInterceptionKey(hash) {
+			continue
+		}
+		if verifyResult.CertStatus&CERT_STATUS_REVOKED != 0 {
+			verifyResult.CertStatus |= CERT_STATUS_KNOWN_INTERCEPTION_BLOCKED
+			rv = MapCertStatusToNetError(verifyResult.CertStatus)
+		} else {
+			verifyResult.CertStatus |= CERT_STATUS_KNOWN_INTERCEPTION_DETECTED
+		}
+		break
+	}
+	dnsNames, ipAddrs := cert.GetSubjectAltName()
+	if hasNameConstraintsViolation(verifyResult.PublicKeyHashes, cert.Subject.CommonName, dnsNames, ipAddrs) {
+		verifyResult.CertStatus |= CERT_STATUS_NAME_CONSTRAINT_VIOLATION
+		rv = MapCertStatusToNetError(verifyResult.CertStatus)
+	}
+	weakKey := examinePublicKeys(verifyResult.VerifiedCert)
+	if weakKey {
+		verifyResult.CertStatus |= CERT_STATUS_WEAK_KEY
+		if rv == netbase.OK || netbase.IsCertificateError(rv) {
+			rv = MapCertStatusToNetError(verifyResult.CertStatus)
+		}
+	}
+	if verifyResult.IsIssuedByKnownRoot && hasTooLongValidity(cert) {
+		verifyResult.CertStatus |= CERT_STATUS_VALIDITY_TOO_LONG
+		if rv == netbase.OK {
+			rv = MapCertStatusToNetError(verifyResult.CertStatus)
+		}
+	}
+	if verifyResult.IsIssuedByKnownRoot && netbase.IsHostnameNonUnique(hostname) {
+		// build.sh sets is_cronet_build=true, so this flag does not replace rv.
+		verifyResult.CertStatus |= CERT_STATUS_NON_UNIQUE_NAME
+	}
+	if rv != netbase.OK {
+		return verifyResult, rv
+	}
+	return verifyResult, nil
 }
 
 func checkNameConstraints(dnsNames, domains []string) bool {
@@ -190,86 +274,4 @@ func hasTooLongValidity(cert *X509Certificate) bool {
 		return duration > 200*86400
 	}
 	return duration > 398*86400
-}
-
-func createBuiltinWithChromeRootStore(roots []byte) (*certVerifyProcBuiltin, error) {
-	chromeRoot, err := compiledTrustStoreChrome()
-	if err != nil {
-		return nil, err
-	}
-	store, err := createSSLSystemTrustStoreChromeRoot(chromeRoot, roots)
-	if err != nil {
-		return nil, err
-	}
-	return &certVerifyProcBuiltin{systemTrustStore: store}, nil
-}
-
-// CertVerifyProc::Verify performs the offline server-auth checks for proxy TLS.
-// The caller supplies the peer's leaf first, followed by the intermediates.
-func (v *certVerifyProcBuiltin) verify(ctx context.Context, cert *X509Certificate, hostname string,
-	ocspResponse, sctList []byte, flags uint32, now func() time.Time) (CertVerifyResult, error) {
-	var verifyResult CertVerifyResult
-	verifyResult.reset()
-	verifyResult.VerifiedCert = cert
-	if err := ctx.Err(); err != nil {
-		return verifyResult, err
-	}
-	if cert == nil || len(cert.CertBuffers) == 0 || hostname == "" {
-		verifyResult.CertStatus |= CERT_STATUS_INVALID
-		return verifyResult, netbase.ERR_CERT_INVALID
-	}
-	rv := v.verifyInternal(ctx, cert, hostname, ocspResponse, sctList, flags, now, &verifyResult)
-	if err := ctx.Err(); err != nil {
-		return verifyResult, err
-	}
-
-	if !inspectSignatureAlgorithmsInChain(verifyResult.VerifiedCert) {
-		verifyResult.CertStatus |= CERT_STATUS_INVALID
-		rv = MapCertStatusToNetError(verifyResult.CertStatus)
-	}
-	if !cert.VerifyNameMatch(hostname) {
-		verifyResult.CertStatus |= CERT_STATUS_COMMON_NAME_INVALID
-		rv = MapCertStatusToNetError(verifyResult.CertStatus)
-	}
-	if verifyResult.OCSPResult.ResponseStatus == pki.OCSPNotChecked {
-		bestEffortCheckOCSP(ocspResponse, verifyResult.VerifiedCert, now, &verifyResult.OCSPResult)
-	}
-	for _, hash := range verifyResult.PublicKeyHashes {
-		if !builtinCRLSet.isKnownInterceptionKey(hash) {
-			continue
-		}
-		if verifyResult.CertStatus&CERT_STATUS_REVOKED != 0 {
-			verifyResult.CertStatus |= CERT_STATUS_KNOWN_INTERCEPTION_BLOCKED
-			rv = MapCertStatusToNetError(verifyResult.CertStatus)
-		} else {
-			verifyResult.CertStatus |= CERT_STATUS_KNOWN_INTERCEPTION_DETECTED
-		}
-		break
-	}
-	dnsNames, ipAddrs := cert.GetSubjectAltName()
-	if hasNameConstraintsViolation(verifyResult.PublicKeyHashes, cert.Subject.CommonName, dnsNames, ipAddrs) {
-		verifyResult.CertStatus |= CERT_STATUS_NAME_CONSTRAINT_VIOLATION
-		rv = MapCertStatusToNetError(verifyResult.CertStatus)
-	}
-	weakKey := examinePublicKeys(verifyResult.VerifiedCert)
-	if weakKey {
-		verifyResult.CertStatus |= CERT_STATUS_WEAK_KEY
-		if rv == netbase.OK || netbase.IsCertificateError(rv) {
-			rv = MapCertStatusToNetError(verifyResult.CertStatus)
-		}
-	}
-	if verifyResult.IsIssuedByKnownRoot && hasTooLongValidity(cert) {
-		verifyResult.CertStatus |= CERT_STATUS_VALIDITY_TOO_LONG
-		if rv == netbase.OK {
-			rv = MapCertStatusToNetError(verifyResult.CertStatus)
-		}
-	}
-	if verifyResult.IsIssuedByKnownRoot && netbase.IsHostnameNonUnique(hostname) {
-		// build.sh sets is_cronet_build=true, so this flag does not replace rv.
-		verifyResult.CertStatus |= CERT_STATUS_NON_UNIQUE_NAME
-	}
-	if rv != netbase.OK {
-		return verifyResult, rv
-	}
-	return verifyResult, nil
 }

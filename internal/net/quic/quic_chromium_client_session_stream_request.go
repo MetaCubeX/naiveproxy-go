@@ -5,6 +5,8 @@
 package quic
 
 import (
+	"time"
+
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
@@ -20,13 +22,14 @@ const (
 	stateRequestStreamComplete
 )
 
-// The session handle owns this request until ReleaseStream. The transport
-// queues the same request when stream credit is exhausted.
+// The handle owns its StreamRequest until ReleaseStream. The session queues
+// the same request when stream credit is exhausted.
 type streamRequest struct {
-	session   *SessionHandle
-	stream    *streamHandle
-	nextState streamRequestState
-	callback  func(error)
+	session          *SessionHandle
+	stream           *streamHandle
+	nextState        streamRequestState
+	callback         func(error)
+	pendingStartTime time.Time
 }
 
 // StreamRequest::~StreamRequest. Cancel a stream acquired but not yet
@@ -62,22 +65,14 @@ func (r *streamRequest) releaseStream() *streamHandle {
 	return stream
 }
 
-// Bind the HTTP/3 handle to the stream allocated by the transport.
-// Synchronous admission stores the handle without invoking the callback.
-func (r *streamRequest) SetStream(raw *core.Stream) {
-	session := r.session.session
-	stream := newStream(session, raw)
-	r.stream = stream.createHandle()
-}
-
-func (r *streamRequest) OnRequestCompleteSuccess(raw *core.Stream) {
-	r.SetStream(raw)
+func (r *streamRequest) onRequestCompleteSuccess(stream *streamHandle) {
+	r.stream = stream
 	if r.callback != nil {
 		r.doCallback(nil)
 	}
 }
 
-func (r *streamRequest) OnRequestCompleteFailure(rv error) {
+func (r *streamRequest) onRequestCompleteFailure(rv error) {
 	if r.callback != nil {
 		// Avoid reentrancy into a closing session. Destruction clears
 		// the callback if its owner disconnects before the task runs.

@@ -6,8 +6,8 @@ package qpack
 
 type DecoderStreamDelegate interface {
 	OnInsertCountIncrement(increment uint64)
-	OnHeaderAcknowledgement(streamID uint64)
-	OnStreamCancellation(streamID uint64)
+	OnHeaderAcknowledgement(streamID uint32)
+	OnStreamCancellation(streamID uint32)
 	OnErrorDetected(errorCode ErrorCode, errorMessage string)
 }
 
@@ -38,10 +38,10 @@ func (r *DecoderStreamReceiver) OnInstructionDecoded(instruction *Instruction) b
 	}
 	// QUICHE's QuicStreamId is 32 bits.
 	if instruction == headerAcknowledgementInstruction {
-		r.delegate.OnHeaderAcknowledgement(uint64(uint32(r.instructionDecoder.varint)))
+		r.delegate.OnHeaderAcknowledgement(uint32(r.instructionDecoder.varint))
 		return true
 	}
-	r.delegate.OnStreamCancellation(uint64(uint32(r.instructionDecoder.varint)))
+	r.delegate.OnStreamCancellation(uint32(r.instructionDecoder.varint))
 	return true
 }
 

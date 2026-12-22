@@ -87,7 +87,7 @@ func TestSSLConnectJobHandshakeRetry(t *testing.T) {
 				},
 			}
 			params := SSLSocketParams{HostAndPort: base.HostPortPair{Host: "proxy.example", Port: 443}}
-			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil)
+			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), nil, ssl.NewClientSessionCache())
 			client.Runner = testRunner(t)
 			socket, err := runConnectJob(network.NewSSLConnectJob(context.Background(), client, params))
 			client.Runner.Close()

@@ -38,7 +38,7 @@ def normalized(name):
 
 def check_client(repo, go, unit, version):
     cpp = src(repo, unit)
-    go_states = (port / "state.go").read_text(encoding="utf-8")
+    go_states = (port / f"{unit}.go").read_text(encoding="utf-8")
     prefix = "state13" if version == 13 else "state"
     registry = re.search(r"enum (?:ssl_)?client_hs_state_t \{(.*?)\};", cpp, re.DOTALL)[
         1
@@ -87,7 +87,7 @@ def check_client(repo, go, unit, version):
                 body[1],
             )
         ]
-        lhs = r"h\.state13" if version == 13 else r"h\.state"
+        lhs = r"h\.tls13State" if version == 13 else r"h\.state"
         assign = lhs + r" = " + prefix + r"([A-Z]\w+)"
         g_retry = [
             (target, normalized(wait))
@@ -129,7 +129,7 @@ def check_extensions(repo):
         re.MULTILINE | re.DOTALL,
     )[1]
     names = re.findall(r"\bTLSEXT_TYPE_\w+", table)
-    header_go = (port / "internal.go").read_text(encoding="utf-8")
+    header_go = (port / "tls1.go").read_text(encoding="utf-8")
     values_go = dict(
         re.findall(r"^\s*(ext\w+)\s+uint16\s*=\s*(\w+)", header_go, re.MULTILINE)
     )

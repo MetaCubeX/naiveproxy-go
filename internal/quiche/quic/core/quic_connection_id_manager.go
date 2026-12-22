@@ -4,8 +4,6 @@
 
 package core
 
-import "time"
-
 type connectionIDData struct {
 	connectionID        connectionID
 	sequenceNumber      uint64
@@ -23,6 +21,7 @@ func findConnectionIDData(cidDataVector []connectionIDData, cid connectionID) in
 }
 
 type peerIssuedConnectionIDManager struct {
+	clock                                quicClock
 	activeConnectionIDLimit              uint
 	retireConnectionIDAlarm              quicChromeAlarm
 	activeConnectionIDData               []connectionIDData
@@ -32,7 +31,8 @@ type peerIssuedConnectionIDManager struct {
 	maxNewConnectionIDFrameRetirePriorTo uint64
 }
 
-func (m *peerIssuedConnectionIDManager) initialize(server connectionID, limit uint, factory quicChromiumAlarmFactory, onAlarm func()) {
+func (m *peerIssuedConnectionIDManager) initialize(server connectionID, limit uint, clock quicClock, factory quicChromiumAlarmFactory, onAlarm func()) {
+	m.clock = clock
 	m.activeConnectionIDLimit = limit
 	m.retireConnectionIDAlarm = factory.createAlarm(onAlarm)
 	m.activeConnectionIDData = append(m.activeConnectionIDData, connectionIDData{connectionID: server, sequenceNumber: 0})
@@ -60,7 +60,7 @@ func (m *peerIssuedConnectionIDManager) prepareToRetireConnectionIDPriorTo(retir
 		} else {
 			m.toBeRetiredConnectionIDData = append(m.toBeRetiredConnectionIDData, cidData)
 			if !m.retireConnectionIDAlarm.isSet() {
-				m.retireConnectionIDAlarm.set(time.Now())
+				m.retireConnectionIDAlarm.set(m.clock.approximateNow())
 			}
 		}
 	}
@@ -87,7 +87,7 @@ func (m *peerIssuedConnectionIDManager) onNewConnectionIDFrame(frame newConnecti
 		m.toBeRetiredConnectionIDData = append(m.toBeRetiredConnectionIDData,
 			connectionIDData{frame.connectionID, frame.sequenceNumber, frame.statelessResetToken})
 		if !m.retireConnectionIDAlarm.isSet() {
-			m.retireConnectionIDAlarm.set(time.Now())
+			m.retireConnectionIDAlarm.set(m.clock.approximateNow())
 		}
 		return qNoError, "", false
 	}
@@ -127,7 +127,7 @@ func (m *peerIssuedConnectionIDManager) prepareToRetireActiveConnectionID(cid co
 	m.activeConnectionIDData[last] = connectionIDData{}
 	m.activeConnectionIDData = m.activeConnectionIDData[:last]
 	if !m.retireConnectionIDAlarm.isSet() {
-		m.retireConnectionIDAlarm.set(time.Now())
+		m.retireConnectionIDAlarm.set(m.clock.approximateNow())
 	}
 }
 

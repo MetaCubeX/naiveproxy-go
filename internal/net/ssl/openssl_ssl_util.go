@@ -13,7 +13,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-func mapOpenSSLErrorSSL(reason bssl.Reason, err error) base.NetError {
+func mapOpenSSLErrorSSL(reason bssl.Reason, previous error) base.NetError {
 	switch reason {
 	case bssl.SSL_R_READ_TIMEOUT_EXPIRED:
 		return base.ERR_TIMED_OUT
@@ -54,8 +54,8 @@ func mapOpenSSLErrorSSL(reason bssl.Reason, err error) base.NetError {
 	case bssl.SSL_R_ECH_REJECTED:
 		return base.ERR_ECH_NOT_NEGOTIATED
 	case bssl.SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE:
-		// The handshake adds the ClientHello diagnostic after the alert.
-		if errors.Is(err, bssl.SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO) {
+		// ERR_peek_error examines only the next entry after the alert.
+		if previous == bssl.SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO {
 			return base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH
 		}
 		return base.ERR_SSL_PROTOCOL_ERROR
@@ -69,39 +69,26 @@ func mapOpenSSLErrorSSL(reason bssl.Reason, err error) base.NetError {
 // The second result is the SSL reason in OpenSSLErrorInfo, or zero if the
 // error is a retry, a net error, or a host transport failure.
 func mapOpenSSLErrorWithDetails(err error) (base.NetError, bssl.Reason) {
-	switch {
-	case err == nil:
+	if err == nil {
 		return base.OK, 0
-	case err == bssl.ErrWantRead || err == bssl.ErrWantWrite:
+	}
+	code, previous := openSSLErrorCodes(err)
+	switch code {
+	case bssl.ErrWantRead, bssl.ErrWantWrite:
 		return base.ERR_IO_PENDING, 0
-	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed):
-		return base.ERR_ABORTED, 0
-	case errors.Is(err, bssl.ErrEarlyDataRejected):
+	case bssl.ErrEarlyDataRejected:
 		return base.ERR_EARLY_DATA_REJECTED, 0
 	}
 
-	// Only walk the error chain after dispatching SSL_get_error results.
-	var code base.NetError
-	var alert *bssl.AlertError
-	var reason bssl.Reason
-	switch {
-	case errors.As(err, &code):
-		// Includes the net error saved by the certificate verifier.
+	// ERR_get_error_line stops at the first SSL or OpenSSLNetErrorLib entry.
+	switch code := code.(type) {
+	case bssl.Reason:
+		return mapOpenSSLErrorSSL(code, previous), code
+	case base.NetError:
 		return code, 0
-	case errors.As(err, &alert):
-		if errors.Is(err, context.DeadlineExceeded) {
-			return base.ERR_TIMED_OUT, 0
-		}
-		// Sending an alert does not add a peer alert to the error queue.
-		if alert.Remote {
-			reason = bssl.SSL_AD_REASON_OFFSET + bssl.Reason(alert.Alert)
-		} else {
-			errors.As(alert.Err, &reason)
-		}
-	case !errors.As(err, &reason):
+	default:
 		return base.MapSystemError(err), 0
 	}
-	return mapOpenSSLErrorSSL(reason, err), reason
 }
 
 func getNetSSLVersion(ssl *bssl.Conn) Version {
@@ -117,4 +104,52 @@ func getNetSSLVersion(ssl *bssl.Conn) Version {
 	default:
 		panic("GetNetSSLVersion: unknown TLS version")
 	}
+}
+
+// Go carries SSL_get_error and the error queue in the returned error.
+// Preserve the first two codes across wrappers and errors.Join.
+func openSSLErrorCodes(err error) (first, next error) {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch e := err.(type) {
+		case bssl.Reason, base.NetError:
+			return e, nil
+		case *bssl.AlertError:
+			first, next = openSSLErrorCodes(e.Err)
+			// Received alerts usually carry their reason as the first code.
+			// Sending an alert does not enqueue a peer alert reason.
+			if e.Remote {
+				if reason := bssl.SSL_AD_REASON_OFFSET + bssl.Reason(e.Alert); first != reason {
+					return reason, first
+				}
+			}
+			if first == nil {
+				return bssl.Reason(0), nil
+			}
+			return first, next
+		case interface{ Unwrap() []error }:
+			for _, cause := range e.Unwrap() {
+				code, following := openSSLErrorCodes(cause)
+				if code == nil {
+					continue
+				}
+				if first != nil {
+					return first, code
+				}
+				first, next = code, following
+				if next != nil {
+					break
+				}
+			}
+			return first, next
+		}
+		switch err {
+		case bssl.ErrWantRead, bssl.ErrWantWrite, bssl.ErrEarlyDataRejected:
+			return err, nil
+		case context.Canceled, net.ErrClosed:
+			return base.ERR_ABORTED, nil
+		case context.DeadlineExceeded:
+			return base.ERR_TIMED_OUT, nil
+		}
+	}
+	return nil, nil
 }

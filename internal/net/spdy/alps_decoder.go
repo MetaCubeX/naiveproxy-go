@@ -70,10 +70,9 @@ func (d *AlpsDecoder) Decode(data []byte) AlpsError {
 	return d.acceptCHParser.err
 }
 
-func (d *AlpsDecoder) SettingsFrameCount() int     { return d.settingsParser.settingsFrameCount }
-func (d *AlpsDecoder) Settings() http2.SettingsMap { return d.settingsParser.getSettings() }
-func (d *AlpsDecoder) AcceptCH() []AcceptCH        { return d.acceptCHParser.getAcceptCH() }
-func (d *AlpsDecoder) ErrorBypass() AlpsError      { return d.acceptCHParser.errorBypass }
+func (d *AlpsDecoder) SettingsFrameCount() int        { return d.settingsParser.settingsFrameCount }
+func (d *AlpsDecoder) GetSettings() http2.SettingsMap { return d.settingsParser.getSettings() }
+func (d *AlpsDecoder) GetAcceptCH() []AcceptCH        { return d.acceptCHParser.getAcceptCH() }
 
 type settingsParser struct {
 	http2.NoOpVisitor

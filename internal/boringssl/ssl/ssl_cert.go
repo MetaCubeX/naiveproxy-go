@@ -171,15 +171,6 @@ func (h *handshake) checkLeafCertificate() error {
 	return nil
 }
 
-// Get0ServerRequestedCAs borrows the DER-encoded names for the duration
-// of the handshake. Callers retaining a name must copy its bytes.
-func (c *Conn) Get0ServerRequestedCAs() [][]byte {
-	if c.hs == nil {
-		return nil
-	}
-	return c.hs.caNames
-}
-
 // Get0PeerCertificates borrows the DER chain for the current handshake or session.
 func (c *Conn) Get0PeerCertificates() [][]byte {
 	session := c.GetSession()
@@ -187,4 +178,13 @@ func (c *Conn) Get0PeerCertificates() [][]byte {
 		return nil
 	}
 	return session.certs
+}
+
+// Get0ServerRequestedCAs borrows the DER-encoded names for the duration
+// of the handshake. Callers retaining a name must copy its bytes.
+func (c *Conn) Get0ServerRequestedCAs() [][]byte {
+	if c.hs == nil {
+		return nil
+	}
+	return c.hs.caNames
 }

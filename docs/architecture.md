@@ -26,7 +26,8 @@ proxy, including its protocol state, authentication and trust policy.
    asks the [host](../transport.go) for one proxy endpoint. It contains an IP
    address, port and optional [ECH configuration](protocols/tls.md#ech).
    The [TCP](../internal/net/socket/tcp_connect_job_io.go) and
-   [QUIC](../internal/quiche/quic/core/quic_session_pool_io.go) workers dial only
+   [QUIC](../internal/net/quic/quic_session_pool_io.go) workers use the same
+   [socket factory](../internal/net/socket/client_socket_factory_io.go) to dial
    that endpoint and return the result to the client's network sequence.
 5. **Set up the tunnel.** The [delegate](../internal/net/tools/naive/naive_proxy_delegate.go)
    supplies request headers and records the negotiated padding. The

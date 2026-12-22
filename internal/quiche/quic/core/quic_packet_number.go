@@ -16,8 +16,8 @@ func updateMaxPacketNumber(number *uint64, newValue uint64) {
 	}
 	if *number == noPacketNumber {
 		*number = newValue
-	} else if newValue > *number {
-		*number = newValue
+	} else {
+		*number = max(*number, newValue)
 	}
 }
 

@@ -24,7 +24,7 @@ func TestFastOpenPendingAndLateIO(t *testing.T) {
 		{"h3-refusal", base.SchemeQUIC, nil, base.ERR_TUNNEL_CONNECTION_FAILED, base.ERR_SOCKET_NOT_CONNECTED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := setupSession()
+			s := setupSession(t)
 			client := testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
 			client.Chain = testChain(tc.scheme, 443)
 			conn, err := s.connect(context.Background(), client, endpoint)
@@ -58,9 +58,9 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	reply := headerblock.New(common.Headers{{Name: ":status", Value: "200"}})
 	failure := headerblock.New(common.Headers{{Name: ":status", Value: "407"}, {Name: "proxy-authenticate", Value: "Basic"}})
 	// An immediate reply leaves read_headers_pending_ disengaged.
-	s := setupSession()
+	s := setupSession(t)
 	client := testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
-	q := newQuicProxyClientSocket(testQUICStream{s.st}, new(quic.SessionHandle), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	q := newQuicProxyClientSocket(s.st, new(quic.SessionHandle), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	s.st.headers = reply
 	if err := q.connect(unexpectedCompletion); err != nil || q.readHeadersPending != optionalUnset || q.nextState != quicConnectComplete {
 		t.Fatalf("immediate QUIC reply: %v, pending %d, state %v", err, q.readHeadersPending, q.nextState)
@@ -68,7 +68,7 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	s.st.headers = nil
 	// The first asynchronous completion sets the contained bool to false.
 	// Another callback still sees the optional, even though its value is false.
-	q = newQuicProxyClientSocket(testQUICStream{s.st}, new(quic.SessionHandle), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	q = newQuicProxyClientSocket(s.st, new(quic.SessionHandle), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	if err := q.connect(unexpectedCompletion); err != nil || q.readHeadersPending != optionalTrue {
 		t.Fatalf("pending QUIC reply: %v, pending %d", err, q.readHeadersPending)
 	}
@@ -76,14 +76,15 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	if q.err != nil || q.readHeadersPending != optionalFalse {
 		t.Fatalf("completed QUIC reply: %v, pending %d", q.err, q.readHeadersPending)
 	}
-	q.onReadResponseHeadersComplete(failure, nil)
+	q.responseHeaderBlock = *failure
+	q.onReadResponseHeadersComplete(failure.TotalBytesUsed(), nil)
 	if q.err != base.ERR_PROXY_AUTH_REQUESTED || q.nextState != quicDisconnected {
 		t.Fatalf("late QUIC authentication: %v, state %v", q.err, q.nextState)
 	}
-	s = setupSession()
+	s = setupSession(t)
 
 	client = testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
-	h2 := newSpdyProxyClientSocket(client.Runner, s.st, client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
+	h2 := newSpdyProxyClientSocket(s.st.newSpdyStream(), client.Chain, client.Chain.Length()-1, endpoint, newAuthController(AuthProxy, makeProxyURL(client.Chain.Last()), base.NetworkAnonymizationKey{}, client.HTTPAuthCache, client.httpAuthHandlerFactory), client.ProxyDelegate)
 	if err := s.st.runConnect(h2); err != nil || h2.readHeadersPending != optionalTrue {
 		t.Fatalf("pending SPDY reply: %v, pending %d", err, h2.readHeadersPending)
 	}
@@ -91,17 +92,27 @@ func TestFastOpenReadHeadersOptional(t *testing.T) {
 	if h2.err != nil || h2.readHeadersPending != optionalFalse {
 		t.Fatalf("completed SPDY reply: %v, pending %d", h2.err, h2.readHeadersPending)
 	}
-	s.st.deliverHeaders(failure, nil)
+	h2.OnHeadersReceived(failure)
 	if h2.err != base.ERR_PROXY_AUTH_REQUESTED || h2.nextState != spdyDisconnected {
 		t.Fatalf("late SPDY authentication: %v, state %v", h2.err, h2.nextState)
 	}
+}
+
+type observeStreamClose struct {
+	spdyStreamDelegate
+	closed func()
+}
+
+func (o observeStreamClose) OnClose(err error) {
+	o.spdyStreamDelegate.OnClose(err)
+	o.closed()
 }
 
 // A stream can synchronously reenter the proxy socket during teardown.
 func TestFastOpenRejectBeforeStreamClose(t *testing.T) {
 	for name, scheme := range map[string]base.ProxyScheme{"h2": base.SchemeHTTPS, "h3": base.SchemeQUIC} {
 		t.Run(name, func(t *testing.T) {
-			s := setupSession()
+			s := setupSession(t)
 			client := testProxy(t, &testDelegate{tunnel: RequestHeaders{{"fastopen", "1"}}})
 			client.Chain = testChain(scheme, 443)
 			conn, err := s.connect(context.Background(), client, endpoint)
@@ -116,6 +127,9 @@ func TestFastOpenRejectBeforeStreamClose(t *testing.T) {
 						t.Fatalf("I/O during stream close = %d, %v", n, err)
 					}
 				}
+			}
+			if st := s.st.h2; st != nil {
+				st.delegate = observeStreamClose{st.delegate, s.st.onClose}
 			}
 			s.st.deliverHeaders(headerblock.New(common.Headers{{Name: ":status", Value: "403"}}), nil)
 			if closes != 0 {
@@ -141,7 +155,7 @@ func TestSpdyProxyCloseBeforeHeaders(t *testing.T) {
 		{"cancelled", spdyOpen, spdyDisconnected, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := setupSession().st
+			st := setupSession(t).st.newSpdyStream()
 			socket := spdyProxyClientSocket{nextState: tc.start, spdyStream: st}
 			st.SetDelegate(&socket)
 			var got error
@@ -154,7 +168,7 @@ func TestSpdyProxyCloseBeforeHeaders(t *testing.T) {
 			if tc.cancel {
 				socket.Close()
 			} else {
-				st.deliverHeaders(nil, base.ERR_HTTP2_SERVER_REFUSED_STREAM)
+				st.session.closeCreatedStream(st, base.ERR_HTTP2_SERVER_REFUSED_STREAM)
 			}
 			if got != tc.err || socket.nextState != tc.want || socket.response.headers != nil {
 				t.Fatalf("got %v in state %d, response %v", got, socket.nextState, socket.response)

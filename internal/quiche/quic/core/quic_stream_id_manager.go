@@ -1,13 +1,10 @@
 // Copyright (c) 2012 The Chromium Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license in licenses/quiche.txt.
-// Go translation of quiche/quic/core/quic_stream_id_manager.cc and uber_quic_stream_id_manager.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of quiche/quic/core/quic_stream_id_manager.cc in NaiveProxy v154.0.8037.49-5.
 
 package core
 
 import "fmt"
-
-const streamIDDelta = 4
-const invalidStreamID = maxQuicStreamID
 
 type streamIDManager struct {
 	delegate       *Session
@@ -33,14 +30,14 @@ func newStreamIDManager(delegate *Session, unidirectional bool, maxAllowedOutgoi
 		incomingActualMaxStreams:      maxAllowedIncomingStreams,
 		incomingAdvertisedMaxStreams:  maxAllowedIncomingStreams,
 		incomingInitialMaxOpenStreams: maxAllowedIncomingStreams,
-		largestPeerCreatedStreamID:    invalidStreamID,
+		largestPeerCreatedStreamID:    getInvalidStreamID(),
 		availableStreams:              make(map[uint32]struct{}),
 	}
 	m.nextOutgoingStreamID = m.getFirstOutgoingStreamID()
 	return m
 }
 
-func (m *streamIDManager) onStreamsBlockedFrame(f quicFrame) (bool, string) {
+func (m *streamIDManager) onStreamsBlockedFrame(f streamsBlockedFrame) (bool, string) {
 	if f.streamCount > m.incomingAdvertisedMaxStreams {
 		return false, fmt.Sprintf("StreamsBlockedFrame's stream count %d exceeds incoming max stream %d", f.streamCount, m.incomingAdvertisedMaxStreams)
 	}
@@ -57,10 +54,7 @@ func (m *streamIDManager) maybeAllowNewOutgoingStreams(maxOpenStreams uint32) bo
 	if maxOpenStreams <= m.outgoingMaxStreams {
 		return false
 	}
-	if maxOpenStreams > maxStreamCount {
-		maxOpenStreams = maxStreamCount
-	}
-	m.outgoingMaxStreams = maxOpenStreams
+	m.outgoingMaxStreams = min(maxOpenStreams, getMaxStreamCount())
 	return true
 }
 
@@ -71,8 +65,12 @@ func (m *streamIDManager) setMaxOpenIncomingStreams(maxOpenStreams uint32) {
 }
 
 func (m *streamIDManager) maybeSendMaxStreamsFrame() {
-	if m.incomingAdvertisedMaxStreams-m.incomingStreamCount > m.incomingInitialMaxOpenStreams/2 {
-		return
+	// quic_max_streams_window_divisor in quiche/common/quiche_protocol_flags_list.h.
+	const divisor = 2
+	if divisor > 0 {
+		if m.incomingAdvertisedMaxStreams-m.incomingStreamCount > m.incomingInitialMaxOpenStreams/divisor {
+			return
+		}
 	}
 	if m.delegate.canSendMaxStreams() && m.incomingAdvertisedMaxStreams < m.incomingActualMaxStreams {
 		m.sendMaxStreamsFrame()
@@ -88,7 +86,7 @@ func (m *streamIDManager) onStreamClosed(id uint32) {
 	if isOutgoingStreamID(id) {
 		return
 	}
-	if m.incomingActualMaxStreams == maxStreamCount {
+	if m.incomingActualMaxStreams == getMaxStreamCount() {
 		return
 	}
 	m.incomingActualMaxStreams++
@@ -97,7 +95,7 @@ func (m *streamIDManager) onStreamClosed(id uint32) {
 
 func (m *streamIDManager) getNextOutgoingStreamID() uint32 {
 	id := m.nextOutgoingStreamID
-	m.nextOutgoingStreamID += streamIDDelta
+	m.nextOutgoingStreamID += streamIDDelta()
 	m.outgoingStreamCount++
 	return id
 }
@@ -113,15 +111,18 @@ func (m *streamIDManager) maybeIncreaseLargestPeerStreamID(streamID uint32) (boo
 		delete(m.availableStreams, streamID)
 		return true, ""
 	}
-	leastNewStreamID := m.getFirstIncomingStreamID()
-	if m.largestPeerCreatedStreamID != invalidStreamID {
-		leastNewStreamID = m.largestPeerCreatedStreamID + streamIDDelta
+	delta := streamIDDelta()
+	var leastNewStreamID uint32
+	if m.largestPeerCreatedStreamID == getInvalidStreamID() {
+		leastNewStreamID = m.getFirstIncomingStreamID()
+	} else {
+		leastNewStreamID = m.largestPeerCreatedStreamID + delta
 	}
-	streamCountIncrement := (streamID-leastNewStreamID)/streamIDDelta + 1
+	streamCountIncrement := (streamID-leastNewStreamID)/delta + 1
 	if m.incomingStreamCount+streamCountIncrement > m.incomingAdvertisedMaxStreams {
 		return false, fmt.Sprintf("Stream id %d would exceed stream count limit %d", streamID, m.incomingAdvertisedMaxStreams)
 	}
-	for id := leastNewStreamID; id < streamID; id += streamIDDelta {
+	for id := leastNewStreamID; id < streamID; id += delta {
 		m.availableStreams[id] = struct{}{}
 	}
 	m.incomingStreamCount += streamCountIncrement
@@ -133,7 +134,7 @@ func (m *streamIDManager) isAvailableStream(id uint32) bool {
 	if isOutgoingStreamID(id) {
 		return id >= m.nextOutgoingStreamID
 	}
-	if m.largestPeerCreatedStreamID == invalidStreamID || id > m.largestPeerCreatedStreamID {
+	if m.largestPeerCreatedStreamID == getInvalidStreamID() || id > m.largestPeerCreatedStreamID {
 		return true
 	}
 	_, available := m.availableStreams[id]

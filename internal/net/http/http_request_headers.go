@@ -42,6 +42,8 @@ func (it *requestHeadersIterator) value() string { return it.headers[it.curr].Va
 // retains the position and spelling of the first occurrence.
 type RequestHeaders []Header
 
+func (h RequestHeaders) Clone() RequestHeaders { return append(RequestHeaders(nil), h...) }
+
 func (h RequestHeaders) HasHeader(key string) bool { return h.findHeader(key) != len(h) }
 
 func (h RequestHeaders) getHeaderView(key string) (string, bool) {
@@ -120,8 +122,6 @@ func (h *RequestHeaders) MergeFrom(other RequestHeaders) {
 		h.SetHeader(f.Name, f.Value)
 	}
 }
-
-func (h RequestHeaders) Clone() RequestHeaders { return append(RequestHeaders(nil), h...) }
 
 func (h RequestHeaders) ToString() string {
 	const colon = ": "

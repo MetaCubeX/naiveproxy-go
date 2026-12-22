@@ -55,7 +55,7 @@ type minIndexReferenceCount struct {
 }
 
 type BlockingManager struct {
-	streamMap               map[uint64]*streamRecord
+	streamMap               map[uint32]*streamRecord
 	blockedStreams          blockedStreamList
 	numBlockedStreams       uint64
 	minIndexReferenceCounts []minIndexReferenceCount
@@ -64,12 +64,12 @@ type BlockingManager struct {
 
 func NewQpackBlockingManager() *BlockingManager {
 	b := new(BlockingManager)
-	b.streamMap = make(map[uint64]*streamRecord)
+	b.streamMap = make(map[uint32]*streamRecord)
 	b.blockedStreams.clear()
 	return b
 }
 
-func (b *BlockingManager) OnHeaderAcknowledgement(streamID uint64) bool {
+func (b *BlockingManager) OnHeaderAcknowledgement(streamID uint32) bool {
 	record := b.streamMap[streamID]
 	if record == nil {
 		return false
@@ -113,7 +113,7 @@ func (b *BlockingManager) increaseKnownReceivedCount(newKnownReceivedCount uint6
 	}
 }
 
-func (b *BlockingManager) OnStreamCancellation(streamID uint64) {
+func (b *BlockingManager) OnStreamCancellation(streamID uint32) {
 	record := b.streamMap[streamID]
 	if record == nil {
 		return
@@ -134,7 +134,7 @@ func (b *BlockingManager) OnInsertCountIncrement(increment uint64) bool {
 	return true
 }
 
-func (b *BlockingManager) OnHeaderBlockSent(streamID uint64, indices IndexSet, requiredInsertCount uint64) {
+func (b *BlockingManager) OnHeaderBlockSent(streamID uint32, indices IndexSet, requiredInsertCount uint64) {
 	if indices.Empty() {
 		return
 	}
@@ -163,12 +163,12 @@ func (b *BlockingManager) updateBlockedListForStream(record *streamRecord) {
 	}
 }
 
-func (b *BlockingManager) StreamIsBlocked(streamID uint64) bool {
+func (b *BlockingManager) StreamIsBlocked(streamID uint32) bool {
 	record := b.streamMap[streamID]
 	return record != nil && b.blockedStreams.isLinked(record)
 }
 
-func (b *BlockingManager) BlockingAllowedOnStream(streamID, maximumBlockedStreams uint64) bool {
+func (b *BlockingManager) BlockingAllowedOnStream(streamID uint32, maximumBlockedStreams uint64) bool {
 	if b.numBlockedStreams < maximumBlockedStreams {
 		return true
 	}

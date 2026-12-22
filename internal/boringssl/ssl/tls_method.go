@@ -26,10 +26,10 @@ func (c *Conn) setReadState(level EncryptionLevel, aead aeadContext, secret []by
 		if level == EncryptionEarlyData {
 			return nil
 		}
-		c.readLevel = level
+		c.quicReadLevel = level
 	}
-	c.readSeq = 0
-	c.readAEAD = aead
+	c.readSequence = 0
+	c.aeadReadCtx = aead
 	return nil
 }
 
@@ -44,9 +44,9 @@ func (c *Conn) setWriteState(level EncryptionLevel, aead aeadContext, secret []b
 		if level == EncryptionEarlyData {
 			return nil
 		}
-		c.writeLevel = level
+		c.quicWriteLevel = level
 	}
-	c.writeSeq = 0
-	c.writeAEAD = aead
+	c.writeSequence = 0
+	c.aeadWriteCtx = aead
 	return nil
 }

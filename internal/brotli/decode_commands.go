@@ -25,6 +25,20 @@ func (s *Decoder) takeDistanceFromRingBuffer() {
 	}
 }
 
+func safeReadBits(br *bitReader, nBits int) (int, bool) {
+	if nBits != 0 {
+		return br.safeReadBits(nBits)
+	}
+	return 0, true
+}
+
+func safeReadBits32(br *bitReader, nBits int) (int, bool) {
+	if nBits != 0 {
+		return br.safeReadBits32(nBits)
+	}
+	return 0, true
+}
+
 func (s *Decoder) calculateDistanceLUT() {
 	b := &s.body
 	npostfix, ndirect := s.distancePostfixBits, s.numDirectDistanceCodes
@@ -46,14 +60,6 @@ func (s *Decoder) calculateDistanceLUT() {
 		bits += half
 		half ^= 1
 	}
-}
-
-// SafeReadBits / SafeReadBits32 in decode.c also accept zero extra bits.
-func safeReadBits(br *bitReader, nBits int) (int, bool) {
-	if nBits != 0 {
-		return br.safeReadBits(nBits)
-	}
-	return 0, true
 }
 
 func (s *Decoder) readDistanceInternal(safe bool) bool {
@@ -84,7 +90,7 @@ func (s *Decoder) readDistanceInternal(safe bool) bool {
 		bits = br.readBits32(n)
 	} else {
 		var ok bool
-		bits, ok = safeReadBits(br, n)
+		bits, ok = safeReadBits32(br, n)
 		if !ok {
 			s.blockLength[2]++
 			br.restoreState(memento)
@@ -424,4 +430,12 @@ saveStateAndReturn:
 	s.pos = pos
 	s.loopCounter = i
 	return result
+}
+
+func (s *Decoder) processCommands() Code {
+	return s.processCommandsInternal(false)
+}
+
+func (s *Decoder) safeProcessCommands() Code {
+	return s.processCommandsInternal(true)
 }

@@ -53,15 +53,15 @@ func (a *uberLossAlgorithm) getLossTimeout() time.Time {
 	return lossTimeout
 }
 
+func (a *uberLossAlgorithm) spuriousLossDetected(unackedPackets *unackedPacketMap, rtt *rttStats, ackReceiveTime time.Time, packetNumber, previousLargestAcked uint64) {
+	space := unackedPackets.getPacketNumberSpace(packetNumber)
+	a.generalLossAlgorithms[space].spuriousLossDetected(unackedPackets, rtt, ackReceiveTime, packetNumber, previousLargestAcked)
+}
+
 // The client installs no LossDetectionTuner. MaybeStartTuning returns
 // immediately once the signal has been recorded.
 func (a *uberLossAlgorithm) onMinRTTAvailable() {
 	a.minRTTAvailable = true
-}
-
-func (a *uberLossAlgorithm) spuriousLossDetected(unackedPackets *unackedPacketMap, rtt *rttStats, ackReceiveTime time.Time, packetNumber, previousLargestAcked uint64) {
-	space := unackedPackets.getPacketNumberSpace(packetNumber)
-	a.generalLossAlgorithms[space].spuriousLossDetected(unackedPackets, rtt, ackReceiveTime, packetNumber, previousLargestAcked)
 }
 
 // Chromium installs no LossDetectionTuner on this client.

@@ -15,7 +15,7 @@ func TestDigestVerifyInitEC(t *testing.T) {
 	var ctx MDContext
 	var pctx *PKeyContext
 	for _, md := range []*digest.MD{digest.SHA1(), digest.SHA224(), digest.SHA256(), digest.SHA384(), digest.SHA512()} {
-		if !ctx.DigestVerifyInit(&pctx, md, key) || pctx == nil || pctx != ctx.pctx || pctx.md != md || !usesPrehash(pctx) {
+		if !ctx.DigestVerifyInit(&pctx, md, key) || pctx == nil || pctx != ctx.pctx || pctx.ec.md != md || !usesPrehash(pctx) {
 			t.Fatalf("EC initialization failed for digest NID %d", md.Type())
 		}
 		if pctx.SetRSAPadding(rsa.PKCS1PSSPadding) || pctx.SetRSAPSSSaltLen(32) {
@@ -68,12 +68,12 @@ func TestRSAVerifyControls(t *testing.T) {
 
 	var ctx MDContext
 	var p *PKeyContext
-	if !ctx.DigestVerifyInit(&p, digest.SHA256(), key) || p.padding != rsa.PKCS1Padding ||
-		p.saltLen != rsa.PSSSaltLenDigest || p.SetRSAPSSSaltLen(32) {
+	if !ctx.DigestVerifyInit(&p, digest.SHA256(), key) || p.rsa.padMode != rsa.PKCS1Padding ||
+		p.rsa.saltLen != rsa.PSSSaltLenDigest || p.SetRSAPSSSaltLen(32) {
 		t.Fatal("incorrect parameters for default RSA verifier")
 	}
 	for _, mode := range []rsa.Padding{rsa.NoPadding, rsa.PKCS1OAEPPadding, 99} {
-		if p.SetRSAPadding(mode) || p.padding != rsa.PKCS1Padding {
+		if p.SetRSAPadding(mode) || p.rsa.padMode != rsa.PKCS1Padding {
 			t.Fatalf("accepted padding mode %d with SHA256", mode)
 		}
 	}
@@ -81,7 +81,7 @@ func TestRSAVerifyControls(t *testing.T) {
 		t.Fatal("failed to enable PSS")
 	}
 	for _, n := range []int{rsa.PSSSaltLenDigest, rsa.PSSSaltLenAuto, 0, 32} {
-		if !p.SetRSAPSSSaltLen(n) || p.saltLen != n || p.SetRSAPSSSaltLen(-3) || p.saltLen != n {
+		if !p.SetRSAPSSSaltLen(n) || p.rsa.saltLen != n || p.SetRSAPSSSaltLen(-3) || p.rsa.saltLen != n {
 			t.Fatalf("bad PSS salt length processing at %d", n)
 		}
 	}
@@ -109,7 +109,7 @@ func TestRSAControlOperationMasks(t *testing.T) {
 		t.Fatal("verify controls")
 	}
 	p.operation = opVerifyRecover
-	if p.SetRSAPSSSaltLen(0) || p.saltLen != 32 {
+	if p.SetRSAPSSSaltLen(0) || p.rsa.saltLen != 32 {
 		t.Fatal("salt length changed on mismatched operation")
 	}
 }

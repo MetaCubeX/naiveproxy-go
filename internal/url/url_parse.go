@@ -401,13 +401,13 @@ func (p *Parsed) countCharactersBefore(kind componentType, includeDelimiter bool
 	return cur
 }
 
-func ParseAuthority(spec string, auth Component, parserMode ParserMode, username, password, hostname, portNum *Component) {
-	doParseAuthority(spec, auth, parserMode, username, password, hostname, portNum)
-}
-
 func isAuthorityTerminator(ch byte, parserMode ParserMode) bool {
 	if parserMode == SpecialURL {
 		return isSlashOrBackslash(ch) || ch == '?' || ch == '#'
 	}
 	return ch == '/' || ch == '?' || ch == '#'
+}
+
+func ParseAuthority(spec string, auth Component, parserMode ParserMode, username, password, hostname, portNum *Component) {
+	doParseAuthority(spec, auth, parserMode, username, password, hostname, portNum)
 }

@@ -138,8 +138,9 @@ func (p *Pool) requestSocketInternal(id GroupID, request *Request) error {
 		return rv
 	}
 
+	// The local ConnectJob lives through HandOutSocket and RemoveGroup.
+	defer connectJob.Close()
 	socket := connectJob.PassSocket()
-	connectJob.Close()
 	if socket != nil {
 		p.handOutSocket(socket, handle, g)
 	}
@@ -183,6 +184,9 @@ func (p *Pool) cancelRequest(handle *ClientSocketHandle, cancelConnectJob bool) 
 				disconnect = true
 			} else if cancelConnectJob {
 				disconnect = g.unboundRequests.Empty()
+			}
+			if disconnect {
+				_ = socket.Close()
 			}
 			p.releaseSocket(g, socket, disconnect)
 		}
@@ -254,13 +258,15 @@ func (p *Pool) removeGroupAt(i int) int {
 	return i
 }
 
-func (p *Pool) releaseSocket(g *group, socket StreamSocket, disconnect bool) {
+// Go's Close also destroys the protocol socket. Still release the slot
+// and check the socket in the usual order after an explicit disconnect.
+func (p *Pool) releaseSocket(g *group, socket StreamSocket, disconnected bool) {
 	chromium.Check(p.handedOutSocketCount > 0, "no socket handed out by pool")
 	p.handedOutSocketCount--
 	chromium.Check(g.activeSocketCount > 0, "no active socket in group")
 	g.activeSocketCount--
 	p.updateExpandabilityAfterRelease()
-	canReuseSocket := !disconnect && !p.closed && socket.IsConnectedAndIdle()
+	canReuseSocket := socket.IsConnectedAndIdle() && !disconnected && !p.closed
 	if canReuseSocket {
 		p.addIdleSocket(socket, g)
 		p.onAvailableSocketSlot(g)
@@ -268,7 +274,9 @@ func (p *Pool) releaseSocket(g *group, socket StreamSocket, disconnect bool) {
 		if g.isEmpty() && !p.closed {
 			p.removeGroup(g)
 		}
-		_ = socket.Close()
+		if !disconnected {
+			_ = socket.Close()
+		}
 	}
 	p.checkForStalledSocketGroups()
 }
@@ -315,6 +323,7 @@ func (p *Pool) flushWithError(err error) {
 }
 
 func (p *Pool) removeConnectJob(job *ConnectJob, g *group) {
+	chromium.Check(p.connectingSocketCount > 0, "no pending connect job in pool")
 	p.connectingSocketCount--
 	g.removeUnboundJob(job).Close()
 }

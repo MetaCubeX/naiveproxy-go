@@ -19,7 +19,7 @@ func newQpackReceiveStream(pending *pendingStream, receiver qpackStreamReceiver)
 	return s
 }
 
-func (s *qpackReceiveStream) onStreamReset(quicFrame) {
+func (s *qpackReceiveStream) onStreamReset(rstStreamFrame) {
 	s.onUnrecoverableError(qHTTPClosedCriticalStream, "RESET_STREAM received for QPACK receive stream")
 }
 
@@ -32,8 +32,8 @@ func (s *qpackReceiveStream) OnDataAvailable() {
 		}
 		s.receiver.Decode(iov)
 		s.sequencer.MarkConsumed(uint64(len(iov)))
-		// Go defers stream teardown until the decoder returns.
-		if s.session.err != nil {
+		// Static streams survive the synchronous close notification.
+		if !s.session.connected() {
 			return
 		}
 	}

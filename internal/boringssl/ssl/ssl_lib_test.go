@@ -62,7 +62,7 @@ func TestSSLErrorDescriptionsAndReasons(t *testing.T) {
 		{SSL_R_DUPLICATE_GROUP, Reason(330), "DUPLICATE_GROUP"},
 		{SSL_R_UNSUPPORTED_ELLIPTIC_CURVE, Reason(239), "UNSUPPORTED_ELLIPTIC_CURVE"},
 		{Reason(SSL_AD_REASON_OFFSET + int(SSL_AD_HANDSHAKE_FAILURE)), Reason(1040), "SSLV3_ALERT_HANDSHAKE_FAILURE"},
-		{errBadWriteRetry, Reason(118), "BAD_WRITE_RETRY"},
+		{SSL_R_BAD_WRITE_RETRY, Reason(118), "BAD_WRITE_RETRY"},
 		{SSL_R_CERT_LENGTH_MISMATCH, Reason(127), "CERT_LENGTH_MISMATCH"},
 		{SSL_R_DECODE_ERROR, Reason(137), "DECODE_ERROR"},
 		{SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO, Reason(154), "HANDSHAKE_FAILURE_ON_CLIENT_HELLO"},
@@ -93,7 +93,7 @@ func TestHelloRequestPending(t *testing.T) {
 		if !c.appendHandshakeData(joined(msg, msg)) {
 			t.Fatal("failed to buffer HelloRequest")
 		}
-		peekErr := c.Peek()
+		_, peekErr := c.Peek(make([]byte, 1))
 		size := wire.Len()
 		n, readErr := c.Read(make([]byte, 1))
 		if n != 0 || readErr != peekErr || wire.Len() != size || !c.renegotiatePending {
@@ -238,6 +238,26 @@ func (c *timeoutConn) transfer(p []byte, f func([]byte) (int, error)) (int, erro
 func (c *timeoutConn) Read(p []byte) (int, error)  { return c.transfer(p, c.buf.Read) }
 func (c *timeoutConn) Write(p []byte) (int, error) { return c.transfer(p, c.buf.Write) }
 
+func TestReadStartsHandshake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	bio := &boundedBIO{out: &out, credit: 1}
+	c, err := newTestClient(ctx, bio, &testOptions{ServerName: "proxy.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Abort()
+	if n, err := c.Read(nil); n != 0 || err != ErrWantWrite || !bytes.Equal(out.Bytes(), []byte{recordHandshake}) {
+		t.Errorf("zero-length SSL_read = %d, %v, first record %x", n, err, out.Bytes())
+	}
+	cancel()
+	bio.credit = 4
+	if n, err := c.Read(make([]byte, 1)); n != 0 || err != context.Canceled || out.Len() != 1 {
+		t.Fatalf("read after cancellation = %d, %v, header %x", n, err, out.Bytes())
+	}
+}
+
 func TestWriteStartsHandshake(t *testing.T) {
 	var out bytes.Buffer
 	bio := &boundedBIO{out: &out, credit: 1}
@@ -255,6 +275,31 @@ func TestWriteStartsHandshake(t *testing.T) {
 	if n != 0 || err != ErrWantWrite || out.Len() != recordHeaderLength || len(conn.pendingWrite) != 0 {
 		t.Fatalf("retry while sending ClientHello = %d, %v, header %x", n, err, out.Bytes())
 	}
+	conn.Abort()
+	if conn.pendingFlight != nil || conn.pendingFlightOffset != 0 || conn.pendingHSData != nil {
+		t.Fatal("Abort retained the partial ClientHello")
+	}
+}
+
+func TestEarlyDataWriteLimit(t *testing.T) {
+	bio := &fragmentedBIO{Conn: &boundedBIO{out: io.Discard, credit: 65536}}
+	c := testClientConnection(earlyConfig(), bio, nil)
+	defer c.Abort()
+	c.SetBIO(context.Background(), bio)
+	s := testPSK()
+	s.isQUIC = false
+	s.ticketMaxEarlyData = 7
+	c.SetSession(s)
+
+	payload := []byte("early data")
+	for i := 0; i < 2; i++ {
+		if n, err := c.Write(payload); n != 0 || err != ErrWantRead {
+			t.Fatalf("write %d: got %d, %v, want to finish the handshake", i, n, err)
+		}
+		if c.canWrite() || c.unreportedBytesWritten != 7 || c.writeSequence != 1 {
+			t.Fatalf("write %d: can write=%v, unreported=%d, sequence=%d", i, c.canWrite(), c.unreportedBytesWritten, c.writeSequence)
+		}
+	}
 }
 
 func TestAbortWhileWriteNeedsHandshakeRead(t *testing.T) {
@@ -268,10 +313,13 @@ func TestAbortWhileWriteNeedsHandshakeRead(t *testing.T) {
 		t.Fatalf("waiting for ServerHello = %d, %v", n, err)
 	}
 	conn.Abort()
-	if conn.config != nil || conn.hs != nil && (conn.hs.config != nil || conn.hs.ctx != nil) {
-		t.Fatal("aborted handshake retained its configuration or cancellation context")
+	if conn.config != nil || conn.hs != nil || conn.hsBuf != nil || conn.transport != nil {
+		t.Fatal("aborted handshake retained its configuration, state or BIO")
 	}
-	if n, err := conn.Write(payload); n != 0 || err != net.ErrClosed {
+	if err := conn.Handshake(); err != net.ErrClosed {
+		t.Fatalf("handshake after abort: %v", err)
+	}
+	if n, err := conn.Write(payload); n != 0 || err != SSL_R_PROTOCOL_IS_SHUTDOWN {
 		t.Fatalf("write after abort = %d, %v", n, err)
 	}
 }
@@ -285,10 +333,10 @@ func TestReadDeadlineRetry(t *testing.T) {
 		b := sealForTest(t, c, recordApplicationData, data)
 		transport.buf.Write(b)
 		buf := make([]byte, len(data))
-		if n, err := c.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || len(c.readBuffer.data) != stop || c.readSeq != 0 {
+		if n, err := c.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || len(c.readBuffer.data) != stop || c.readSequence != 0 {
 			t.Fatalf("read stop=%d n=%d err=%v saved=%d", stop, n, err, len(c.readBuffer.data))
 		}
-		if n, err := c.Read(buf); err != nil || n != len(buf) || !bytes.Equal(data, buf) || c.readSeq != 1 {
+		if n, err := c.Read(buf); err != nil || n != len(buf) || !bytes.Equal(data, buf) || c.readSequence != 1 {
 			t.Fatalf("retry stop=%d n=%d err=%v", stop, n, err)
 		}
 		transport.buf.Write(b[:7])
@@ -302,42 +350,43 @@ func TestReadDeadlineRetry(t *testing.T) {
 	}
 }
 
+// SSL_write without SSL_MODE_ENABLE_PARTIAL_WRITE reports the entire
+// plaintext only once. An unsuccessful BIO_write leaves the same input
+// and the sealed suffix pending, including on a deadline error.
 func TestWriteDeadlineRetry(t *testing.T) {
 	const wireLen = maxPlainLength + recordHeaderLength + 1 + 16
 	for _, stop := range []int{0, 1, 4, 5, 6, 20, wireLen - 1, wireLen, wireLen + 7, wireLen*2 + 3} {
-		original := bytes.Repeat([]byte{0x73}, 2*maxPlainLength+7)
+		buf := bytes.Repeat([]byte{0x73}, 2*maxPlainLength+7)
 		c := recordConn(t, 0x1301)
 		transport := &timeoutConn{stop: stop}
 		c.transport = transport
-		buf := bytes.Clone(original)
-		n, err := c.Write(buf)
-		if n != stop/wireLen*maxPlainLength || !errors.Is(err, os.ErrDeadlineExceeded) || transport.buf.Len() != stop {
-			t.Fatalf("stop=%d n=%d err=%v sent=%d", stop, n, err, transport.buf.Len())
+		for _, sent := range []int{stop, stop + 1} {
+			n, err := c.Write(buf)
+			prefix := sent / wireLen * maxPlainLength
+			if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || transport.buf.Len() != sent ||
+				c.unreportedBytesWritten != prefix || len(c.pendingWrite) == 0 || &c.pendingWrite[0] != &buf[prefix] {
+				t.Fatalf("stop=%d n=%d err=%v sent=%d prefix=%d", sent, n, err, transport.buf.Len(), c.unreportedBytesWritten)
+			}
+			if err := c.CloseWrite(); !errors.Is(err, SSL_R_BAD_WRITE_RETRY) {
+				t.Fatal(err)
+			}
+			if _, err := c.Write(bytes.Clone(buf)); err != SSL_R_BAD_WRITE_RETRY {
+				t.Fatalf("changed buffer during retry: %v", err)
+			}
+			if _, err := c.Write(buf[:prefix+1]); err != SSL_R_BAD_WRITE_RETRY {
+				t.Fatalf("shorter retry: %v", err)
+			}
+			if transport.buf.Len() != sent {
+				t.Fatal("rejected retry wrote to transport")
+			}
+			transport.stop = 1
 		}
-		if err := c.CloseWrite(); !errors.Is(err, errBadWriteRetry) {
-			t.Fatal(err)
+		transport.stop = -1
+		if wrote, err := c.Write(buf); err != nil || wrote != len(buf) || c.writeSequence != 3 || c.unreportedBytesWritten != 0 {
+			t.Fatalf("stop=%d retry n=%d seq=%d err=%v", stop, wrote, c.writeSequence, err)
 		}
-		buf[n] ^= 1
-		if _, err := c.Write(buf[n:]); !errors.Is(err, errBadWriteRetry) {
-			t.Fatalf("changed data during retry: %v", err)
-		}
-		if _, err := c.Write(original[n : n+1]); !errors.Is(err, errBadWriteRetry) {
-			t.Fatalf("shorter retry: %v", err)
-		}
-		if transport.buf.Len() != stop {
-			t.Fatal("rejected retry wrote to transport")
-		}
-		transport.stop = 1
-		m, err := c.Write(original[n:])
-		if n+m != (stop+1)/wireLen*maxPlainLength || !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("second timeout: n=%d err=%v", m, err)
-		}
-		n += m
-		if wrote, err := c.Write(original[n:]); err != nil || wrote != len(original)-n || c.writeSeq != 3 {
-			t.Fatalf("stop=%d retry n=%d seq=%d err=%v", stop, wrote, c.writeSeq, err)
-		}
-		got := make([]byte, len(original))
-		if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, original) || transport.buf.Len() != 0 {
+		got := make([]byte, len(buf))
+		if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, buf) || transport.buf.Len() != 0 {
 			t.Fatalf("stop=%d roundtrip: %v surplus=%d", stop, err, transport.buf.Len())
 		}
 	}
@@ -350,17 +399,71 @@ func TestCloseWriteRetry(t *testing.T) {
 	if err := c.CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal(err)
 	}
-	if _, err := c.Write([]byte{1}); !errors.Is(err, net.ErrClosed) {
+	if _, err := c.Write([]byte{1}); err != SSL_R_PROTOCOL_IS_SHUTDOWN {
 		t.Fatalf("write after shutdown: %v", err)
 	}
 	if err := c.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CloseWrite(); err != nil || c.writeSeq != 1 {
-		t.Fatalf("not idempotent: %v seq=%d", err, c.writeSeq)
+	if err := c.CloseWrite(); err != nil || c.writeSequence != 1 {
+		t.Fatalf("not idempotent: %v seq=%d", err, c.writeSequence)
 	}
 	if _, err := c.Read(make([]byte, 1)); err != io.EOF || c.readShutdown != shutdownCloseNotify || transport.buf.Len() != 0 {
 		t.Fatalf("close_notify: %v", err)
+	}
+}
+
+func TestShutdown(t *testing.T) {
+	c := recordConn(t, 0x1301)
+	transport := &timeoutConn{stop: -1}
+	c.transport = transport
+	if _, err := c.Write([]byte("last")); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := c.shutdown(); done || err != nil || c.readSequence != 0 {
+		t.Fatal("first call must only send close_notify", done, err, c.readSequence)
+	}
+	if err := c.CloseWrite(); err != nil || c.readSequence != 0 {
+		t.Fatal("half-close consumed input", err, c.readSequence)
+	}
+	if done, err := c.shutdown(); done || err != SSL_R_APPLICATION_DATA_ON_SHUTDOWN {
+		t.Fatal("missing application data error", done, err)
+	}
+	var out [4]byte
+	if n, err := c.Read(out[:]); n != 4 || err != nil || string(out[:]) != "last" {
+		t.Fatal("shutdown discarded pending data", n, err, out)
+	}
+	transport.stop = 2
+	if done, err := c.shutdown(); done || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("partial alert", done, err)
+	}
+	for i := 0; i < 2; i++ {
+		if done, err := c.shutdown(); !done || err != nil || c.readSequence != 2 || c.writeSequence != 2 {
+			t.Fatal("finish shutdown", done, err, c.readSequence, c.writeSequence)
+		}
+	}
+}
+
+func TestShutdownPeerFirst(t *testing.T) {
+	c := recordConn(t, 0x1301)
+	peer := recordConn(t, 0x1301)
+	transport := &timeoutConn{stop: -1}
+	c.transport, peer.transport = transport, transport
+	if err := peer.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal(err)
+	}
+	transport.stop = 1
+	if done, err := c.shutdown(); done || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("partial local alert", done, err)
+	}
+	if done, err := c.shutdown(); !done || err != nil || c.writeSequence != 1 {
+		t.Fatal("retry local alert", done, err, c.writeSequence)
+	}
+	if done, err := peer.shutdown(); !done || err != nil || transport.buf.Len() != 0 {
+		t.Fatal("peer shutdown", done, err)
 	}
 }
 
@@ -455,7 +558,7 @@ func TestCancelHandshake(t *testing.T) {
 func TestAbortPendingPeekAndWrite(t *testing.T) {
 	c := recordConn(t, 0x1301)
 	c.transport = &fragmentedBIO{Conn: &boundedBIO{}, input: []byte{recordApplicationData}}
-	if err := c.Peek(); err != ErrWantRead {
+	if _, err := c.Peek(make([]byte, 1)); err != ErrWantRead {
 		t.Fatal(err)
 	}
 	if _, err := c.Write(make([]byte, maxPlainLength*2)); err != ErrWantWrite {
@@ -464,10 +567,11 @@ func TestAbortPendingPeekAndWrite(t *testing.T) {
 	if _, err := c.Read(make([]byte, 1)); err != ErrWantRead {
 		t.Fatal(err)
 	}
-	if n := c.Abort(); n != 0 || c.readBuffer.storage != nil || c.writeBuffer.storage != nil || c.pendingWrite != nil {
-		t.Fatal("Abort retained a pending record", n)
+	c.Abort()
+	if c.readBuffer.storage != nil || c.writeBuffer.storage != nil || c.pendingWrite != nil {
+		t.Fatal("Abort retained a pending record")
 	}
-	if _, err := c.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+	if _, err := c.Write([]byte("x")); err != SSL_R_PROTOCOL_IS_SHUTDOWN {
 		t.Fatalf("write after Abort: %v", err)
 	}
 	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
@@ -515,8 +619,8 @@ func TestKeyUpdateDuringBlockedWrite(t *testing.T) {
 	}
 	peer.transport = &clientWire
 	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(peer, got); err != nil || !bytes.Equal(got, payload) || peer.readSeq != 1 {
-		t.Fatalf("peer read after KeyUpdate: sequence %d, %v", peer.readSeq, err)
+	if _, err := io.ReadFull(peer, got); err != nil || !bytes.Equal(got, payload) || peer.readSequence != 1 {
+		t.Fatalf("peer read after KeyUpdate: sequence %d, %v", peer.readSequence, err)
 	}
 }
 
@@ -528,7 +632,7 @@ func TestPeekReadAndFullDuplex(t *testing.T) {
 		send := func(sender *Conn, out *bytes.Buffer, data []byte) *fragmentedBIO {
 			bio := &fragmentedBIO{Conn: &boundedBIO{out: out, credit: 2 * len(data)}}
 			sender.transport = bio
-			if err := sender.Peek(); err != ErrWantRead {
+			if _, err := sender.Peek(make([]byte, 1)); err != ErrWantRead {
 				t.Fatal(err)
 			}
 			if n, err := sender.Write(data); n != len(data) || err != nil {
@@ -542,7 +646,7 @@ func TestPeekReadAndFullDuplex(t *testing.T) {
 		left, right := send(c, &a, x), send(peer, &b, y)
 		left.input, right.input = b.Bytes(), a.Bytes()
 		read := func(receiver *Conn, want []byte) {
-			if err := receiver.Peek(); err != nil {
+			if _, err := receiver.Peek(make([]byte, 1)); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := io.ReadAll(receiver); err != nil || !bytes.Equal(got, want) {
@@ -664,7 +768,7 @@ func TestTLSWriteWithPartialFlight(t *testing.T) {
 			t.Fatal("partial flight", err)
 		}
 		if failSeal {
-			c.writeSeq = ^uint64(0)
+			c.writeSequence = ^uint64(0)
 		}
 		_, err := c.doTLSWrite(recordApplicationData, []byte("x"))
 		if (err != nil) != failSeal || c.pendingFlight != nil || c.pendingFlightOffset != 0 {
@@ -681,7 +785,7 @@ func TestTLSWriteWithPartialFlight(t *testing.T) {
 }
 
 func TestFailedSealRetainsEarlierFlight(t *testing.T) {
-	c := &Conn{ssl3State: ssl3State{pendingFlight: []byte("earlier"), writeSeq: ^uint64(0)}}
+	c := &Conn{ssl3State: ssl3State{pendingFlight: []byte("earlier"), writeSequence: ^uint64(0)}}
 	if err := c.addRecordToFlight(recordHandshake, []byte("next")); err == nil || string(c.pendingFlight) != "earlier" {
 		t.Fatalf("pending=%q err=%v", c.pendingFlight, err)
 	}
@@ -710,9 +814,9 @@ func TestTLSWriteBeforeBIO(t *testing.T) {
 	c.keyUpdatePending = true
 	for _, in := range [][]byte{nil, []byte("x")} {
 		n, err := c.doTLSWrite(recordApplicationData, in)
-		if n != 0 || err != SSL_R_BIO_NOT_SET || c.writeSeq != 0 || c.writeBuffer.data != nil ||
+		if n != 0 || err != SSL_R_BIO_NOT_SET || c.writeSequence != 0 || c.writeBuffer.data != nil ||
 			string(c.pendingFlight) != "abc" || c.pendingFlightOffset != 1 || !c.keyUpdatePending {
-			t.Fatalf("write %q: n=%d, err=%v, seq=%d, flight=%q at %d", in, n, err, c.writeSeq, c.pendingFlight, c.pendingFlightOffset)
+			t.Fatalf("write %q: n=%d, err=%v, seq=%d, flight=%q at %d", in, n, err, c.writeSequence, c.pendingFlight, c.pendingFlightOffset)
 		}
 	}
 	c.writeBuffer.data = []byte("record")
@@ -721,14 +825,14 @@ func TestTLSWriteBeforeBIO(t *testing.T) {
 	}
 	c.pendingWrite = []byte("xy")
 	c.pendingWriteType = recordApplicationData
-	if _, err := c.doTLSWrite(recordApplicationData, []byte("x")); err != errBadWriteRetry {
+	if _, err := c.doTLSWrite(recordApplicationData, []byte("x")); err != SSL_R_BAD_WRITE_RETRY {
 		t.Fatal("wrong retry length", err)
 	}
-	if _, err := c.doTLSWrite(recordAlert, c.pendingWrite); err != errBadWriteRetry {
+	if _, err := c.doTLSWrite(recordAlert, c.pendingWrite); err != SSL_R_BAD_WRITE_RETRY {
 		t.Fatal("wrong retry type", err)
 	}
 	moved := bytes.Clone(c.pendingWrite)
-	if _, err := c.doTLSWrite(recordApplicationData, moved); err != errBadWriteRetry {
+	if _, err := c.doTLSWrite(recordApplicationData, moved); err != SSL_R_BAD_WRITE_RETRY {
 		t.Fatal("accepted a moved buffer by default", err)
 	}
 	if _, err := c.doTLSWrite(recordApplicationData, c.pendingWrite); err != SSL_R_BIO_NOT_SET {
@@ -758,7 +862,7 @@ func TestSSLSetConnectState(t *testing.T) {
 	if err := c.Handshake(); err != SSL_R_CONNECTION_TYPE_NOT_SET {
 		t.Fatal("handshake", err)
 	}
-	if err := c.Peek(); err != SSL_R_UNINITIALIZED {
+	if _, err := c.Peek(make([]byte, 1)); err != SSL_R_UNINITIALIZED {
 		t.Fatal("peek", err)
 	}
 	var b [1]byte
@@ -772,7 +876,7 @@ func TestSSLSetConnectState(t *testing.T) {
 		t.Fatal("shutdown", err)
 	}
 	if c.hs != h || c.pendingFlight != nil || c.readShutdown != shutdownNone ||
-		c.writeShutdown != shutdownNone || c.readErr != nil || c.writeErr != nil {
+		c.writeShutdown != shutdownNone || c.readError != nil {
 		t.Fatal("uninitialized operations changed the SSL state")
 	}
 	c.SetConnectState()
@@ -800,14 +904,14 @@ func TestQUICSetConnectState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer q.CloseQUIC()
+	defer q.Abort()
 	if !config.SetQUICTransportParams([]byte{1}) || config.SetALPNProtos([]byte{2, 'h', '3'}) != nil {
 		t.Fatal("QUIC options")
 	}
 	if err := q.InitQUIC(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Handshake(); err != SSL_R_CONNECTION_TYPE_NOT_SET || q.readErr != nil || len(rec.flight) != 0 {
+	if err := q.Handshake(); err != SSL_R_CONNECTION_TYPE_NOT_SET || q.readError != nil || len(rec.flight) != 0 {
 		t.Fatalf("handshake before SSL_set_connect_state: %v", err)
 	}
 	q.SetConnectState()
@@ -830,7 +934,7 @@ func TestAttachBIOAfterHandshakeRetry(t *testing.T) {
 		t.Fatal("initial handshake", err)
 	}
 	flight := bytes.Clone(c.pendingFlight)
-	if err := c.Peek(); err != SSL_R_BIO_NOT_SET || c.readShutdown != shutdownNone {
+	if _, err := c.Peek(make([]byte, 1)); err != SSL_R_BIO_NOT_SET || c.readShutdown != shutdownNone {
 		t.Fatal("peek", err)
 	}
 	if _, err := c.Write([]byte("x")); err != SSL_R_BIO_NOT_SET || c.writeShutdown != shutdownNone {
@@ -863,7 +967,8 @@ func TestHandshakeRecordErrorRestored(t *testing.T) {
 	if !errors.Is(c.Handshake(), SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO) {
 		t.Fatal("handshake retry lost the ClientHello diagnostic")
 	}
-	alert, ok := c.Peek().(*AlertError)
+	_, err = c.Peek(make([]byte, 1))
+	alert, ok := err.(*AlertError)
 	if !ok || !alert.Remote || alert.Alert != SSL_AD_HANDSHAKE_FAILURE || !errors.Is(alert, Reason(SSL_AD_REASON_OFFSET+int(SSL_AD_HANDSHAKE_FAILURE))) {
 		t.Fatalf("peek did not restore the original alert: %v", alert)
 	}
@@ -879,8 +984,8 @@ func TestRecordAlertRestoresReadError(t *testing.T) {
 		c := testClientConnection(&testOptions{}, bio, nil)
 		c.hs.wait = hsReadServerHello
 		err := c.doHandshake()
-		if !errors.Is(err, SSL_R_UNEXPECTED_RECORD) || c.readErr != err || c.writeShutdown != shutdownError || c.alertDispatch != (credit == 0) {
-			t.Fatalf("credit=%d err=%v read=%v shutdown=%d pending=%t", credit, err, c.readErr, c.writeShutdown, c.alertDispatch)
+		if !errors.Is(err, SSL_R_UNEXPECTED_RECORD) || c.readError != err || c.writeShutdown != shutdownError || c.alertDispatch != (credit == 0) {
+			t.Fatalf("credit=%d err=%v read=%v shutdown=%d pending=%t", credit, err, c.readError, c.writeShutdown, c.alertDispatch)
 		}
 		if c.doHandshake() != err || c.readImpl() != err || bio.data.Len() != 1 {
 			t.Fatal("retry lost read error or consumed more input")
@@ -914,7 +1019,7 @@ func TestReadErrorBeforeRecordDispatch(t *testing.T) {
 
 func TestQUICPostHandshakeChecksStateBeforeSavedReadError(t *testing.T) {
 	q := newTestQUICClient(&testOptions{}, nil, &quicTestCallbacks{})
-	defer q.CloseQUIC()
+	defer q.Abort()
 	saved := decodeError("earlier record")
 	q.setReadError(saved)
 	if err := q.ProcessQUICPostHandshake(); err != ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED {
@@ -943,7 +1048,7 @@ func TestQUICPostHandshakeReadErrorRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.version, q.hs = TLS13, nil
-	q.readLevel, q.writeLevel = EncryptionApplication, EncryptionApplication
+	q.quicReadLevel, q.quicWriteLevel = EncryptionApplication, EncryptionApplication
 	if err := q.ProvideQUICData(EncryptionApplication, handshakeMessage(mtFinished, nil)); err != nil {
 		t.Fatal(err)
 	}
@@ -986,7 +1091,7 @@ func TestFalseStart(t *testing.T) {
 			h.newSession.cipher = h.newCipher
 			h.transcript.initHash(h.newCipher)
 			if tc.alpn {
-				c.alpn = "h2"
+				c.alpnSelected = "h2"
 			}
 			if !h.transcript.update([]byte{mtFinished, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
 				t.Fatal("transcript update")
@@ -1024,7 +1129,7 @@ func TestFalseStart(t *testing.T) {
 				}
 			}
 			handshake()
-			payload(0, c.Peek())
+			payload(c.Peek(make([]byte, 1)))
 			payload(c.Read(make([]byte, 1)))
 			if !tc.expect {
 				payload(c.Write([]byte{0}))
@@ -1169,7 +1274,7 @@ func TestContextDefaultsAndNewConnection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c.hs == nil || c.hs.config != cfg || c.config != cfg || c.hs.ssl != c || !c.readAEAD.isNull() || !c.writeAEAD.isNull() {
+		if c.hs == nil || c.hs.config != cfg || c.config != cfg || c.hs.ssl != c || !c.aeadReadCtx.isNull() || !c.aeadWriteCtx.isNull() {
 			t.Fatal("incomplete TLS state")
 		}
 		if c.quicMethod != callbacks || c.ctx != ctx {
@@ -1405,14 +1510,14 @@ func TestRecordStateQUICLevels(t *testing.T) {
 	for _, method := range []QUICMethod{nil, new(quicTestCallbacks)} {
 		c := testClientConnection(&testOptions{}, nil, method)
 		ctx := aeadContext{cipher: GetCipherByValue(0x1301)}
-		c.readSeq, c.writeSeq = 4, 7
+		c.readSequence, c.writeSequence = 4, 7
 		want := EncryptionInitial
 		if method != nil {
 			// Early data uses the transport's keys, never the TLS handshake level.
 			if err := c.setWriteState(EncryptionEarlyData, ctx, nil); err != nil {
 				t.Fatal(err)
 			}
-			if c.writeLevel != EncryptionInitial || c.writeSeq != 7 || c.writeAEAD.cipher != nil {
+			if c.quicWriteLevel != EncryptionInitial || c.writeSequence != 7 || c.aeadWriteCtx.cipher != nil {
 				t.Fatal("0-RTT changed the record state")
 			}
 			want = EncryptionHandshake
@@ -1423,10 +1528,10 @@ func TestRecordStateQUICLevels(t *testing.T) {
 		if err := c.setWriteState(EncryptionHandshake, ctx, nil); err != nil {
 			t.Fatal(err)
 		}
-		if c.readLevel != want || c.writeLevel != want {
-			t.Errorf("QUIC=%v, read/write levels %d/%d, want %d", method != nil, c.readLevel, c.writeLevel, want)
+		if c.quicReadLevel != want || c.quicWriteLevel != want {
+			t.Errorf("QUIC=%v, read/write levels %d/%d, want %d", method != nil, c.quicReadLevel, c.quicWriteLevel, want)
 		}
-		if c.readSeq != 0 || c.writeSeq != 0 || c.readAEAD.cipher != ctx.cipher || c.writeAEAD.cipher != ctx.cipher {
+		if c.readSequence != 0 || c.writeSequence != 0 || c.aeadReadCtx.cipher != ctx.cipher || c.aeadWriteCtx.cipher != ctx.cipher {
 			t.Fatal("handshake keys did not replace the record state")
 		}
 	}
@@ -1474,8 +1579,8 @@ func TestSharedContextOptions(t *testing.T) {
 	c.SetExData(&tcpTicket)
 	q.SetExData(&quicTicket)
 	for _, s := range []*Conn{c, q} {
-		s.established = testPSK()
-		s.established.isQUIC = s.isQUIC()
+		s.establishedSession = testPSK()
+		s.establishedSession.isQUIC = s.isQUIC()
 		s.SetShedHandshakeConfig(true)
 		s.SetConnectState()
 		s.version = TLS13
@@ -1504,7 +1609,7 @@ func TestSharedContextOptions(t *testing.T) {
 	if err := q.processNewSessionTicket(ticket); err != nil || quicTicket == nil || !quicTicket.isQUIC || tcpTicket.isQUIC {
 		t.Fatalf("closing TCP affected QUIC ticket processing: %v", err)
 	}
-	q.CloseQUIC()
+	q.Abort()
 	if q.ctx != nil || q.GetExData() != nil {
 		t.Fatal("QUIC connection retained SSL_CTX after close")
 	}

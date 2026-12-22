@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/quic/quic_proxy_client_socket.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of net/quic/quic_proxy_client_socket.{h,cc} in NaiveProxy v154.0.8037.49-5.
 
 package http
 
@@ -41,39 +41,43 @@ type quicStreamHandle interface {
 	SetPriority(core.HttpStreamPriority)
 	IsOpen() bool
 	HasBytesToRead() bool
-	WriteHeaders(*common.HttpHeaderBlock, bool) error
-	ReadInitialHeaders(func(*common.HttpHeaderBlock, error)) (*common.HttpHeaderBlock, error)
+	WriteHeaders(*common.HttpHeaderBlock, bool) (int, error)
+	ReadInitialHeaders(*common.HttpHeaderBlock, func(int, error)) (int, error)
 	ReadBody([]byte, func(int, error)) (int, error)
 	CancelReadBody()
-	WriteStreamData([]byte, bool, func(error)) error
+	WriteStreamData([]byte, bool, func(int, error)) error
 	CloseWrite() error
 	Reset(core.RstStreamErrorCode)
 	Close()
 }
 
 type quicProxyClientSocket struct {
-	nextState            quicProxySocketState
-	stream               quicStreamHandle
-	session              *quic.SessionHandle
+	nextState quicProxySocketState
+	stream    quicStreamHandle
+	session   *quic.SessionHandle
+
+	connectCallback func(error)
+	readCallback    func(int, error)
+	readBuf         []byte
+	writeCallback   func(int, error)
+	writeBufLen     int
+
 	request              requestInfo
 	response             responseInfo
 	authorizationHeaders RequestHeaders
 	proxyDelegateHeaders RequestHeaders
+	responseHeaderBlock  common.HttpHeaderBlock
 	endpoint             base.HostPortPair
 	auth                 *authController
 	proxyChain           base.ProxyChain
 	proxyChainIndex      int
 	proxyDelegate        ProxyDelegate
+	useFastOpen          bool
+	readHeadersPending   optionalBool
+	preambleIndex        int
 
-	connectCallback             func(error)
-	readCallback, writeCallback func(int, error)
-	readBuf                     []byte
-	writeBufLen                 int
-	readHeadersPending          optionalBool
-	err                         error
-	closed                      bool
-	useFastOpen                 bool
-	preambleIndex               int
+	err    error
+	closed bool
 }
 
 func newQuicProxyClientSocket(stream quicStreamHandle, session *quic.SessionHandle, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *quicProxyClientSocket {
@@ -100,6 +104,17 @@ func newQuicProxyClientSocket(stream quicStreamHandle, session *quic.SessionHand
 	return s
 }
 
+func (s *quicProxyClientSocket) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.disconnect()
+	s.stream.Close()
+	s.session.Close()
+	return nil
+}
+
 func (s *quicProxyClientSocket) connect(callback func(error)) error {
 	if !s.stream.IsOpen() {
 		return base.ERR_CONNECTION_CLOSED
@@ -110,17 +125,6 @@ func (s *quicProxyClientSocket) connect(callback func(error)) error {
 		s.connectCallback = callback
 	}
 	return rv
-}
-
-func (s *quicProxyClientSocket) Close() error {
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	s.disconnect()
-	s.stream.Close()
-	s.session.Close()
-	return nil
 }
 
 func (s *quicProxyClientSocket) disconnect() {
@@ -140,9 +144,6 @@ func (s *quicProxyClientSocket) IsConnected() bool {
 func (s *quicProxyClientSocket) IsConnectedAndIdle() bool {
 	return s.IsConnected() && !s.stream.HasBytesToRead()
 }
-
-func (s *quicProxyClientSocket) LocalAddr() net.Addr  { return s.session.LocalAddr() }
-func (s *quicProxyClientSocket) RemoteAddr() net.Addr { return s.session.RemoteAddr() }
 
 func (s *quicProxyClientSocket) ReadAsync(buf []byte, callback func(int, error)) (int, error) {
 	if s.nextState == quicDisconnected {
@@ -187,9 +188,8 @@ func (s *quicProxyClientSocket) WriteAsync(buf []byte, callback func(int, error)
 	return 0, rv
 }
 
-func (s *quicProxyClientSocket) onWriteComplete(rv error) {
+func (s *quicProxyClientSocket) onWriteComplete(n int, rv error) {
 	if callback := s.writeCallback; callback != nil {
-		n := 0
 		if rv == nil {
 			n = s.writeBufLen
 		}
@@ -206,27 +206,29 @@ func (s *quicProxyClientSocket) CloseWriteAsync(func(int, error)) error {
 	return s.stream.CloseWrite()
 }
 
+func (s *quicProxyClientSocket) RemoteAddr() net.Addr { return s.session.RemoteAddr() }
+func (s *quicProxyClientSocket) LocalAddr() net.Addr  { return s.session.LocalAddr() }
+
 func (s *quicProxyClientSocket) onIOComplete(result error) {
 	rv := s.doLoop(result)
-	if rv == base.ERR_IO_PENDING {
-		return
-	}
-	if s.useFastOpen && s.readHeadersPending == optionalFalse {
-		if rv != nil {
-			s.nextState = quicDisconnected
-			s.err = rv
-			if callback := s.readCallback; callback != nil {
+	if rv != base.ERR_IO_PENDING {
+		if s.useFastOpen && s.readHeadersPending == optionalFalse {
+			if rv != nil {
+				s.nextState = quicDisconnected
+				s.err = rv
+			}
+			if callback := s.readCallback; callback != nil && rv != nil {
 				s.stream.CancelReadBody()
 				s.readBuf = nil
 				s.readCallback = nil
 				callback(0, rv)
 			}
+			return
 		}
-		return
+		callback := s.connectCallback
+		s.connectCallback = nil
+		callback(rv)
 	}
-	callback := s.connectCallback
-	s.connectCallback = nil
-	callback(rv)
 }
 
 func (s *quicProxyClientSocket) doLoop(lastIOResult error) error {
@@ -243,12 +245,12 @@ func (s *quicProxyClientSocket) doLoop(lastIOResult error) error {
 			rv = s.doCalculateHeaders()
 		case quicCalculateHeadersComplete:
 			rv = s.doCalculateHeadersComplete(rv)
-			if rv != nil {
-				// A missing preamble field or failed priority update must not
-				// enter the next state with a partially built request.
-				s.nextState = quicDisconnected
-			}
 		case quicSendRequest:
+			// Enforce the DCHECK_EQ(OK, rv) precondition even for a
+			// missing preamble field. Never send an incomplete request.
+			if rv != nil {
+				return rv
+			}
 			rv = s.doSendRequest()
 		case quicSendRequestComplete:
 			rv = s.doSendRequestComplete(rv)
@@ -348,9 +350,11 @@ func (s *quicProxyClientSocket) doSendRequest() error {
 	headers := new(common.HttpHeaderBlock)
 	createSpdyHeadersFromHttpRequest(&s.request, s.request.extraHeaders, headers)
 	if s.preambleIndex >= 0 {
-		return s.stream.WriteHeaders(headers, true)
+		_, rv := s.stream.WriteHeaders(headers, true)
+		return rv
 	}
-	return s.stream.WriteHeaders(headers, false)
+	_, rv := s.stream.WriteHeaders(headers, false)
+	return rv
 }
 
 func (s *quicProxyClientSocket) doSendRequestComplete(result error) error {
@@ -362,7 +366,7 @@ func (s *quicProxyClientSocket) doSendRequestComplete(result error) error {
 
 func (s *quicProxyClientSocket) doReadReply() error {
 	s.nextState = quicReadReplyComplete
-	headers, rv := s.stream.ReadInitialHeaders(s.onReadResponseHeadersComplete)
+	_, rv := s.stream.ReadInitialHeaders(&s.responseHeaderBlock, s.onReadResponseHeadersComplete)
 	if s.useFastOpen && rv == base.ERR_IO_PENDING {
 		s.readHeadersPending = optionalTrue
 		s.nextState = quicConnectComplete
@@ -374,7 +378,7 @@ func (s *quicProxyClientSocket) doReadReply() error {
 	if rv != nil {
 		return rv
 	}
-	return s.processResponseHeaders(headers)
+	return s.processResponseHeaders(&s.responseHeaderBlock)
 }
 
 func (s *quicProxyClientSocket) doReadReplyComplete(result error) error {
@@ -426,7 +430,7 @@ func (s *quicProxyClientSocket) doProcessResponseCode() error {
 	}
 }
 
-func (s *quicProxyClientSocket) onReadResponseHeadersComplete(headers *common.HttpHeaderBlock, result error) {
+func (s *quicProxyClientSocket) onReadResponseHeadersComplete(n int, result error) {
 	if s.useFastOpen && s.readHeadersPending != optionalUnset {
 		s.readHeadersPending = optionalFalse
 		if s.nextState == quicDisconnected {
@@ -436,8 +440,8 @@ func (s *quicProxyClientSocket) onReadResponseHeadersComplete(headers *common.Ht
 			s.nextState = quicReadReplyComplete
 		}
 	}
-	if result == nil {
-		result = s.processResponseHeaders(headers)
+	if result == nil && n > 0 {
+		result = s.processResponseHeaders(&s.responseHeaderBlock)
 	}
 	if result != base.ERR_IO_PENDING {
 		s.onIOComplete(result)

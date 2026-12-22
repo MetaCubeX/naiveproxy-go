@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
@@ -139,7 +141,7 @@ func testClientContext(t *testing.T, roots []byte) *ClientContext {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewClientContext(NewNaiveConfigService(), verifier)
+	return NewClientContext(NewNaiveConfigService(), verifier, NewClientSessionCache())
 }
 
 var serverSettings = []byte{0, 0, 0, 4, 0, 0, 0, 0, 0}
@@ -172,16 +174,16 @@ type referenceTLSState struct {
 func (c *Conn) referenceState() (state referenceTLSState) {
 	c.context.Runner.Call(func() {
 		state.hasInfo = c.GetSSLInfo(&state.info)
-		state.version = c.tls.Version()
-		if cipher := c.tls.GetCurrentCipher(); cipher != nil {
+		state.version = c.ssl.Version()
+		if cipher := c.ssl.GetCurrentCipher(); cipher != nil {
 			state.cipher = cipher.ProtocolID()
 		}
 		state.alpn = c.NegotiatedProtocol()
 		state.settings = c.PeerApplicationSettings()
-		state.resumed = c.tls.DidResume()
+		state.resumed = c.ssl.DidResume()
 		state.falseStart = c.falseStart
-		state.complete = c.tls.HandshakeComplete()
-		state.echAccepted = c.tls.ECHAccepted()
+		state.complete = c.ssl.HandshakeComplete()
+		state.echAccepted = c.ssl.ECHAccepted()
 	})
 	return state
 }
@@ -222,7 +224,7 @@ func TestTCPReference(t *testing.T) {
 				raw := s.dial(t)
 				cfg := client.testSocketConfig(false)
 				cfg.ECHConfigList = s.echConfigList
-				conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, cfg)
+				conn := client.CreateSSLClientSocket(&base.HostStream{Conn: raw}, base.HostPortPair{Host: "proxy.example", Port: 443}, cfg)
 				if err := conn.connectForTest(context.Background()); err != nil {
 					t.Fatalf("handshake %d: %v", i, err)
 				}
@@ -255,6 +257,31 @@ func TestTCPReference(t *testing.T) {
 					info.Cert == nil || info.UnverifiedCert == nil || cert.IsCertStatusError(info.CertStatus) ||
 					info.IsIssuedByKnownRoot || !bytes.Equal(info.Cert.CertBuffers[0], info.UnverifiedCert.CertBuffers[0]) {
 					t.Fatalf("incomplete verification or session status on handshake %d: %+v", i, info)
+				}
+				var signature uint16
+				if tc.cfg.group != 0 {
+					signature = bssl.SignECDSAP256SHA256
+					if tc.key.cert == rsa.cert {
+						signature = bssl.SignRSAPSSRSAESHA256
+					}
+				}
+				if info.KeyExchangeGroup != tc.cfg.group || info.PeerSignatureAlgorithm != signature || info.EarlyDataAccepted ||
+					info.CRSRootID != cert.CRSRootIDPrivatelyTrustedRoot || info.CTPolicyCompliance != cert.CTPolicyComplianceDetailsNotAvailable {
+					t.Fatalf("handshake %d: group=%d signature=%#x early=%v root=%d CT=%d", i,
+						info.KeyExchangeGroup, info.PeerSignatureAlgorithm, info.EarlyDataAccepted, info.CRSRootID, info.CTPolicyCompliance)
+				}
+				if len(info.PublicKeyHashes) != len(info.Cert.CertBuffers) {
+					t.Fatal("one public key hash is required per verified certificate")
+				}
+				for j, der := range info.Cert.CertBuffers {
+					parsed := pki.CreateParsedCertificateFromBuffer(der, pki.ParseCertificateOptions{}, nil)
+					if parsed == nil || info.PublicKeyHashes[j] != sha256.Sum256(parsed.TBS.SPKITLV) {
+						t.Fatal("wrong SPKI hash at index", j)
+					}
+				}
+				info.PublicKeyHashes[0][0] ^= 1
+				if conn.referenceState().info.PublicKeyHashes[0] == info.PublicKeyHashes[0] {
+					t.Fatal("GetSSLInfo exposed the verifier's hash list")
 				}
 				wantH2Security := tc.cfg.version == 13 || tc.suite == 0xc02b || tc.suite == 0xc02c || tc.suite == 0xc02f || tc.suite == 0xc030 || tc.suite == 0xcca8 || tc.suite == 0xcca9
 				if IsTLSCipherSuiteAllowedByHTTP2(ConnectionStatusToCipherSuite(info.ConnectionStatus)) != wantH2Security {
@@ -371,6 +398,46 @@ func TestTCPKeyUsageReference(t *testing.T) {
 	}
 }
 
+func TestTCPECHFallbackReference(t *testing.T) {
+	referenceDir(t)
+	credentials := generateCertificate(t, false)
+	for _, tc := range []struct {
+		name, publicName, features string
+		want                       base.NetError
+	}{
+		{"authenticated", "proxy.example", "ech-retry", base.ERR_ECH_NOT_NEGOTIATED},
+		{"invalid", "cover.example", "ech+expect-failure", base.ERR_ECH_FALLBACK_CERTIFICATE_INVALID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := launchServer(t, credentials, serverSetup{13, bssl.GroupX25519, "0x1301", "h2", tc.features, 1})
+			client := testClientContext(t, credentials.roots)
+			cfg := client.testSocketConfig(false)
+			// Offer a stale config ID. Only the public name in the first case
+			// matches the certificate. Neither certificate covers the origin.
+			cfg.ECHConfigList = bytes.Replace(s.echConfigList, []byte("cover.example"), []byte(tc.publicName), 1)
+			cfg.ECHConfigList[6]++ // list length, version and config length precede config_id
+			conn := client.CreateSSLClientSocket(&base.HostStream{Conn: s.dial(t)}, base.HostPortPair{Host: "origin.example", Port: 443}, cfg)
+			err := conn.connectForTest(context.Background())
+			defer conn.closeForTest()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			var usedOverride, connected bool
+			var retry []byte
+			conn.context.Runner.Call(func() {
+				usedOverride, connected = conn.usedECHNameOverride, conn.IsConnected()
+				retry = conn.GetECHRetryConfigs()
+			})
+			if !usedOverride || connected || bytes.Equal(retry, s.echConfigList) != (tc.want == base.ERR_ECH_NOT_NEGOTIATED) {
+				t.Fatalf("ECH override=%v connected=%v retry=%x", usedOverride, connected, retry)
+			}
+			if err := s.cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestTCPRejectReference(t *testing.T) {
 	referenceDir(t)
 	credentials := generateCertificate(t, false)
@@ -477,7 +544,7 @@ func TestTCPReferenceSessionIsolation(t *testing.T) {
 				cfg := it.c.testSocketConfig(false)
 				cfg.NetworkAnonymizationKey = it.key
 				server := base.HostPortPair{Host: "127.0.0.1", Port: it.port}
-				conn := it.c.CreateSSLClientSocket(raw, server, cfg)
+				conn := it.c.CreateSSLClientSocket(&base.HostStream{Conn: raw}, server, cfg)
 				if err := conn.connectForTest(context.Background()); err != nil {
 					conn.closeForTest()
 					t.Fatalf("handshake %d: %v", i, err)
@@ -526,13 +593,13 @@ func TestTCPReverifyReference(t *testing.T) {
 			readAndCloseServerState(t, conn)
 			raw = s.dial(t)
 			cfg = client.tlsConfig(raw, "proxy.example", 443, false)
-			if cfg.tls.GetSession() == nil {
+			if cfg.ssl.GetSession() == nil {
 				t.Fatal("missing resumption session")
 			}
 			if tc.version == 13 {
 				second := client.tlsConfig(raw, "proxy.example", 443, false)
 				third := client.tlsConfig(raw, "proxy.example", 443, false)
-				if second.tls.GetSession() == nil || second.tls.GetSession() == cfg.tls.GetSession() || third.tls.GetSession() != nil {
+				if second.ssl.GetSession() == nil || second.ssl.GetSession() == cfg.ssl.GetSession() || third.ssl.GetSession() != nil {
 					t.Fatal("tickets were not single use")
 				}
 			}

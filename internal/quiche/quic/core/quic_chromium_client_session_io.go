@@ -4,9 +4,7 @@
 
 package core
 
-import "time"
-
-func (m *clientMigration) readIfReady(now time.Time, probe *pathValidationContext) (*chromiumPacketReader, datagramRead) {
+func (m *clientMigration) readIfReady(probe *pathValidationContext) (*chromiumPacketReader, datagramRead) {
 	count := len(m.packetReaders)
 	// Dispatch each socket independently. A later ACK on the default path
 	// can advance the receive window past a reply already read here.
@@ -25,11 +23,8 @@ func (m *clientMigration) readIfReady(now time.Time, probe *pathValidationContex
 		} else {
 			reader = m.packetReaders[m.nextReader].reader
 		}
-		data, ready := reader.readIfReady(now)
-		if !ready || reader.numPacketsRead == 0 {
-			m.nextReader++
-		}
-		if ready {
+		m.nextReader++
+		if data, ready := reader.readIfReady(); ready {
 			return reader, data
 		}
 	}
@@ -53,18 +48,32 @@ func (m *clientMigration) close() {
 	}
 }
 
-// A peer can reply before net.Conn.Write has returned. Resume only
-// this validation, after its challenge buffer is no longer borrowed.
-func (d *chromiumPathValidationWriterDelegate) onWriteUnblocked(now time.Time) {
-	s, path := d.session, d.path
-	if s.err != nil || s.pathValidator.path != path {
+// net.Conn.Write can still own a PATH_CHALLENGE when the reply arrives.
+// A PATH_RESPONSE in the same datagram can also promote the receiving
+// socket before WriteToNewSocket releases the forced block. Retain only
+// the first reverse challenge, never a second probe or a retry.
+func (p *pathValidationContext) deferPathResponse(data pathFrameBuffer) {
+	w := p.writer
+	if p.pendingResponse != nil || w.retryTimer.IsRunning() {
 		return
 	}
-	if path.pendingResponse != nil {
-		s.sendPathResponse(path.pendingResponse, path.reader, now)
-		path.pendingResponse = nil
+	if w.forceWriteBlocked && w.packet == nil || p.wroteChallenge && w.packet != nil {
+		p.pendingResponse = &data
 	}
-	if path.validated && s.err == nil {
-		s.onPathValidationSuccess(s.pathValidator.releaseContext(), now)
+}
+
+// A peer can reply before net.Conn.Write has returned. Resume only
+// this validation, after its challenge buffer is no longer borrowed.
+func (d *chromiumPathValidationWriterDelegate) onWriteUnblocked() {
+	s, path := d.session, d.path
+	if !s.connected() || s.pathValidator.path != path {
+		return
+	}
+	if data := path.pendingResponse; data != nil {
+		path.pendingResponse = nil
+		s.sendPathResponse(*data, path.reader)
+	}
+	if path.validated && s.connected() {
+		s.onPathValidationSuccess(s.pathValidator.releaseContext())
 	}
 }

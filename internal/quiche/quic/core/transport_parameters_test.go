@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math/rand"
 	"testing"
 
@@ -42,8 +43,9 @@ func TestTransportParameters(t *testing.T) {
 			add(bytes.Repeat(b, 2))
 		}
 	}
-	q, err := NewQuicheRandom(rng)
-	if err != nil {
+	q := NewQuicheRandom(rng)
+	// Preserve the reference corpus's fixed seed prefix.
+	if err := q.initializeXoshiro256(); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 40; i++ {
@@ -80,10 +82,20 @@ func TestTransportParameters(t *testing.T) {
 			t.Fatal(err)
 		}
 		degreaseTransportParameters(back)
-		if len(back.customParameters) != 1 || len(back.versionInformation.otherVersions) != 3 || !bytes.Equal(back.debuggingSNI, p.debuggingSNI) {
+		if !p.Equal(back) {
 			t.Fatalf("round trip failed %#v", back)
 		}
 		add(long)
+
+		// Both flat_hash_map and Go maps have unspecified iteration order.
+		// For fixed-offset mutations, leave only GREASE in the shuffled map
+		// and append the same custom parameter at a reproducible position.
+		p.customParameters = nil
+		long, err = serializeTransportParameters(p, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		long = append(WriteVarInt(long, 0x7fff), 3, 'a', 'b', 'c')
 		for j := 0; j < 20; j++ {
 			m := bytes.Clone(long)
 			m[rng.Intn(len(m))] ^= 1 << rng.Intn(8)
@@ -93,7 +105,44 @@ func TestTransportParameters(t *testing.T) {
 			add(long[:j])
 		}
 	}
-	rc.run(t, "e2bb9dba90751faf0ddca89552a8a3c1cf1795a35758bd7a07256873b32db2c0")
+	rc.run(t, "1e3d4debddbfc41c0bf6af6a2ea99c8ffdae5dcf8ec979a78cbc7f22a1a86120")
+}
+
+func TestTransportParameterRandomOrder(t *testing.T) {
+	// CID, GREASE ID and empty value, then the four xoshiro256++ seed
+	// words. A second handshake must not seed the sequence again.
+	entropy := append([]byte("firstCID"), make([]byte, 16)...)
+	for i := byte(1); i <= 4; i++ {
+		entropy = append(entropy, i, 0, 0, 0, 0, 0, 0, 0)
+	}
+	entropy = append(entropy, make([]byte, 16)...)
+	source := bytes.NewReader(entropy)
+	random := NewQuicheRandom(source)
+	id, err := CreateRandomConnectionID(random)
+	if err != nil || id != "firstCID" || source.Len() != len(entropy)-8 {
+		t.Fatalf("first connection ID %q, remaining %d, err %v", string(id), source.Len(), err)
+	}
+	params := newTransportParameters(IsClient)
+	for i := 1; i >= 0; i-- {
+		if _, err := serializeTransportParameters(params, random); err != nil {
+			t.Fatal(err)
+		}
+		if source.Len() != i*16 {
+			t.Fatalf("remaining entropy %d, want %d", source.Len(), i*16)
+		}
+	}
+
+	// Never use a partial seed or consume the next handshake's first draw.
+	seedEnd := len(entropy) - 16
+	source.Reset(entropy[8 : seedEnd-1])
+	random = NewQuicheRandom(source)
+	if _, err := serializeTransportParameters(params, random); err != io.ErrUnexpectedEOF {
+		t.Fatalf("short seed returned %v", err)
+	}
+	source.Reset(entropy[8:seedEnd])
+	if _, err := serializeTransportParameters(params, random); err != nil || source.Len() != 0 {
+		t.Fatalf("retry with fresh seed left %d bytes, err %v", source.Len(), err)
+	}
 }
 
 func TestProxyTransportParameters(t *testing.T) {
@@ -105,15 +154,12 @@ func TestProxyTransportParameters(t *testing.T) {
 		t.Fatal(err)
 	}
 	degreaseTransportParameters(want)
-	q, err := NewQuicheRandom(rand.New(rand.NewSource(49)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	q := NewQuicheRandom(rand.New(rand.NewSource(49)))
 	for i := 0; i < 200; i++ {
 		s := &Session{}
 		s.framer = newQuicFramer()
 		s.packetCreator.random = q
-		config := initializeQuicConfig()
+		config := testQuicConfig()
 		config.AddConnectionOptionsToSend([]uint32{MakeQuicTag('O', 'R', 'I', 'G')})
 		s.constructSession(&config, expectedUnidirectionalStaticStreams)
 		s.cryptoStream.session = s
@@ -143,7 +189,7 @@ func TestProxyTransportParameters(t *testing.T) {
 }
 
 func TestValidateConnectionIDs(t *testing.T) {
-	c := initializeQuicConfig()
+	c := testQuicConfig()
 	server, orig, retry := connectionID("server"), connectionID("origin"), connectionID("retry")
 	c.receivedInitialSourceConnectionID = &server
 	c.receivedOriginalDestinationConnectionID = &orig
@@ -223,8 +269,9 @@ func TestTransportParametersEqual(t *testing.T) {
 		rc.check("E "+hexStr(a)+" "+hexStr(b), bit(ex == nil && ey == nil && x.Equal(y)))
 	}
 	rng := rand.New(rand.NewSource(125))
-	q, err := NewQuicheRandom(rng)
-	if err != nil {
+	q := NewQuicheRandom(rng)
+	// Preserve the reference corpus's fixed seed prefix.
+	if err := q.initializeXoshiro256(); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range knownParameterIDs {

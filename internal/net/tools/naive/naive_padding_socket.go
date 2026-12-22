@@ -21,7 +21,6 @@ const (
 type paddingSocket struct {
 	transportSocket             netbase.StreamSocket
 	readCallback, writeCallback func(int, error)
-	writeSize                   int
 	paddingType                 paddingType
 	direction                   direction
 
@@ -89,7 +88,7 @@ func (c *paddingSocket) onReadPaddingV1Complete(n int, err error) {
 	}
 	if n > 0 {
 		n = c.framer.read(c.readUserBuf[:n], c.readUserBuf)
-		if n == 0 && err == nil {
+		if n == 0 {
 			n, err = c.readPaddingV1Payload()
 			if err == netbase.ERR_IO_PENDING {
 				return
@@ -111,8 +110,8 @@ func (c *paddingSocket) readPaddingV1Payload() (int, error) {
 			return rv, err
 		}
 		rv = c.framer.read(c.readUserBuf[:rv], c.readUserBuf)
-		if rv > 0 || err != nil {
-			return rv, err
+		if rv > 0 {
+			return rv, nil
 		}
 	}
 }
@@ -163,34 +162,29 @@ func (c *paddingSocket) writePaddingV1(buf []byte, callback func(int, error)) (i
 		c.writeCallback = callback
 		return 0, err
 	}
-	return c.finishPaddingWrite(rv, err)
+	c.writeBuf = netbase.DrainableIOBuffer{}
+	c.writeUserPayloadLen = 0
+	return rv, err
 }
 
 func (c *paddingSocket) onWritePaddingV1Complete(n int, err error) {
 	if c.writeCallback == nil {
 		return
 	}
-	n, err = writeResult(c.writeSize, n, err)
-	if err == nil {
+	if n > 0 {
 		c.writeBuf.DidConsume(n)
 		n, err = c.writePaddingV1Drain()
 		if err == netbase.ERR_IO_PENDING {
 			return
 		}
 	}
-	n, err = c.finishPaddingWrite(n, err)
+
+	// A callback may reenter Write.
+	c.writeBuf = netbase.DrainableIOBuffer{}
+	c.writeUserPayloadLen = 0
 	callback := c.writeCallback
 	c.writeCallback = nil
 	callback(n, err)
-}
-
-func (c *paddingSocket) finishPaddingWrite(rv int, err error) (int, error) {
-	if err != nil {
-		rv = writtenPayload(c.writeBuf.BytesConsumed()+rv, c.writeUserPayloadLen)
-	}
-	c.writeBuf = netbase.DrainableIOBuffer{}
-	c.writeUserPayloadLen = 0
-	return rv, err
 }
 
 func (c *paddingSocket) writePaddingV1Drain() (int, error) {
@@ -203,10 +197,8 @@ func (c *paddingSocket) writePaddingV1Drain() (int, error) {
 			}
 			remaining = minInt(remaining, size)
 		}
-		c.writeSize = remaining
 		rv, err := c.transportSocket.WriteAsync(c.writeBuf.Data()[:remaining], c.onWritePaddingV1Complete)
-		rv, err = writeResult(remaining, rv, err)
-		if err != nil {
+		if rv <= 0 {
 			return rv, err
 		}
 		c.writeBuf.DidConsume(rv)

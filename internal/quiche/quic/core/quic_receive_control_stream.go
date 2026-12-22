@@ -6,8 +6,14 @@ package core
 
 import "fmt"
 
+// ControlStreamVisitor dispatches QuicSpdySession virtual methods to
+// the active client session. The base session handles SETTINGS itself.
 type ControlStreamVisitor interface {
+	IsConnected() bool
+	onStreamError(QuicErrorCode, string)
 	OnHttp3GoAway(id uint64)
+	OnSettingsFrame(frame SettingsFrame) bool
+	OnPriorityUpdateForRequestStream(streamID uint32, priority HttpStreamPriority) bool
 	OnOriginFrame(frame OriginFrame)
 	OnAcceptCHFrame(frame AcceptCHFrame)
 	OnAcceptCHFrameReceivedViaAlps(frame AcceptCHFrame)
@@ -17,10 +23,10 @@ type ReceiveControlStream struct {
 	*Stream
 	settingsFrameReceived bool
 	decoder               *HTTPDecoder
-	spdySession           *SpdySession
+	spdySession           ControlStreamVisitor
 }
 
-func newReceiveControlStream(pending *pendingStream, spdySession *SpdySession) *ReceiveControlStream {
+func newReceiveControlStream(pending *pendingStream, spdySession ControlStreamVisitor) *ReceiveControlStream {
 	s := &ReceiveControlStream{Stream: newStreamFromPending(pending, true)}
 	s.decoder = NewHTTPDecoder(s)
 	s.spdySession = spdySession
@@ -29,7 +35,7 @@ func newReceiveControlStream(pending *pendingStream, spdySession *SpdySession) *
 	return s
 }
 
-func (s *ReceiveControlStream) onStreamReset(quicFrame) {
+func (s *ReceiveControlStream) onStreamReset(rstStreamFrame) {
 	s.onUnrecoverableError(qHTTPClosedCriticalStream, "RESET_STREAM received for receive control stream")
 }
 
@@ -60,7 +66,7 @@ func (s *ReceiveControlStream) OnGoAwayFrame(frame GoAwayFrame) bool {
 	if !s.validateFrameType(GoAway) {
 		return false
 	}
-	s.spdySession.ControlStreamVisitor.OnHttp3GoAway(frame.ID)
+	s.spdySession.OnHttp3GoAway(frame.ID)
 	return true
 }
 
@@ -105,7 +111,7 @@ func (s *ReceiveControlStream) OnOriginFrameStart(uint64) bool {
 }
 
 func (s *ReceiveControlStream) OnOriginFrame(frame OriginFrame) bool {
-	s.spdySession.ControlStreamVisitor.OnOriginFrame(frame)
+	s.spdySession.OnOriginFrame(frame)
 	return false
 }
 
@@ -114,7 +120,7 @@ func (s *ReceiveControlStream) OnAcceptCHFrameStart(uint64) bool {
 }
 
 func (s *ReceiveControlStream) OnAcceptCHFrame(frame AcceptCHFrame) bool {
-	s.spdySession.ControlStreamVisitor.OnAcceptCHFrame(frame)
+	s.spdySession.OnAcceptCHFrame(frame)
 	return true
 }
 

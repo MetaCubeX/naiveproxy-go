@@ -7,11 +7,8 @@ package ssl
 
 import "errors"
 
-const errBadWriteRetry Reason = SSL_R_BAD_WRITE_RETRY
-
-// HTTPS does not use TLS early data or SSL_MODE_ENABLE_PARTIAL_WRITE.
-// QUIC application data is carried in STREAM frames outside SSL_write.
-func (c *Conn) writeAppData(in []byte) (int, error) {
+func (c *Conn) tlsWriteAppData(outNeedsHandshake *bool, in []byte) (int, error) {
+	*outNeedsHandshake = false
 	if c.writeShutdown != shutdownNone {
 		return 0, SSL_R_PROTOCOL_IS_SHUTDOWN
 	}
@@ -20,12 +17,21 @@ func (c *Conn) writeAppData(in []byte) (int, error) {
 		return 0, SSL_R_BAD_LENGTH
 	}
 	in = in[totalBytesWritten:]
+	isEarlyDataWrite := c.InEarlyData() && c.hs.canEarlyWrite
 	for {
 		maxSendFragment := maxPlainLength
-		toWrite := len(in)
-		if maxSendFragment < toWrite {
-			toWrite = maxSendFragment
+		if isEarlyDataWrite {
+			h := c.hs
+			if h.earlyDataWritten >= h.earlySession.ticketMaxEarlyData {
+				c.unreportedBytesWritten = totalBytesWritten
+				h.canEarlyWrite = false
+				*outNeedsHandshake = true
+				return 0, nil
+			}
+			maxSendFragment = int(min(uint32(maxSendFragment), h.earlySession.ticketMaxEarlyData-h.earlyDataWritten))
 		}
+
+		toWrite := min(maxSendFragment, len(in))
 		bytesWritten, err := c.doTLSWrite(recordApplicationData, in[:toWrite])
 		if err != nil {
 			c.unreportedBytesWritten = totalBytesWritten
@@ -33,7 +39,10 @@ func (c *Conn) writeAppData(in []byte) (int, error) {
 		}
 		totalBytesWritten += bytesWritten
 		in = in[bytesWritten:]
-		if len(in) == 0 {
+		if isEarlyDataWrite {
+			c.hs.earlyDataWritten += uint32(bytesWritten)
+		}
+		if len(in) == 0 || c.mode&SSL_MODE_ENABLE_PARTIAL_WRITE != 0 {
 			c.unreportedBytesWritten = 0
 			return totalBytesWritten, nil
 		}
@@ -46,7 +55,7 @@ func (c *Conn) doTLSWrite(typ byte, in []byte) (int, error) {
 	if len(c.pendingWrite) != 0 && (len(c.pendingWrite) > len(in) ||
 		(c.mode&SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER == 0 && &c.pendingWrite[0] != &in[0]) ||
 		c.pendingWriteType != typ) {
-		return 0, errBadWriteRetry
+		return 0, SSL_R_BAD_WRITE_RETRY
 	}
 
 	if err := c.writeBufferFlush(); err != nil {
@@ -163,18 +172,15 @@ func (c *Conn) sendAlertImpl(level, desc byte) error {
 	if len(c.writeBuffer.data) == 0 {
 		return c.dispatchAlert()
 	}
-	return errBadWriteRetry
+	return SSL_R_BAD_WRITE_RETRY
 }
 
 func (c *Conn) dispatchAlert() error {
 	if c.isQUIC() {
-		if !c.quicMethod.SendAlert(c, c.writeLevel, c.sendAlertBytes[1]) {
+		if !c.quicMethod.SendAlert(c, c.quicWriteLevel, c.sendAlertBytes[1]) {
 			return SSL_R_QUIC_INTERNAL_ERROR
 		}
 	} else {
-		if c.writeErr != nil {
-			return c.writeErr
-		}
 		if _, err := c.doTLSWrite(recordAlert, c.sendAlertBytes[:]); err != nil {
 			return err
 		}

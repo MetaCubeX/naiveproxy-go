@@ -50,15 +50,15 @@ func newTCPConnectJob(ctx context.Context, network Network, runner *chromium.Sin
 	return job
 }
 
-func (j *tcpConnectJob) HasEstablishedConnection() bool {
-	return j.hasEstablishedConnection
-}
-
 func (j *tcpConnectJob) GetLoadState() base.LoadState {
 	if j.freshState.primaryConnector == nil {
 		return base.LoadStateIdle
 	}
 	return j.freshState.primaryConnector.getLoadState()
+}
+
+func (j *tcpConnectJob) HasEstablishedConnection() bool {
+	return j.hasEstablishedConnection
 }
 
 // A successful connector has verified the single final resolution.
@@ -107,6 +107,17 @@ func (j *tcpConnectJob) doConnectorComplete(result error, connector *tcpConnecto
 	return base.ERR_IO_PENDING
 }
 
+func (j *tcpConnectJob) onServiceEndpointRequestFinished(rv error) {
+	j.notifyDelegateIfDone(j.doServiceEndpointsUpdated(rv))
+}
+
+func (j *tcpConnectJob) onConnectorComplete(result error, connector *tcpConnector) {
+	rv := j.doConnectorComplete(result, connector)
+	if rv != base.ERR_IO_PENDING {
+		j.NotifyDelegateOfCompletion(rv)
+	}
+}
+
 func (j *tcpConnectJob) advanceConnectionState(state *tcpConnectionState) error {
 	if state.primaryConnector != nil && !state.primaryConnector.isDone() {
 		rv := state.primaryConnector.tryAdvanceState()
@@ -118,17 +129,6 @@ func (j *tcpConnectJob) advanceConnectionState(state *tcpConnectionState) error 
 		}
 	}
 	return base.ERR_IO_PENDING
-}
-
-func (j *tcpConnectJob) onServiceEndpointRequestFinished(rv error) {
-	j.notifyDelegateIfDone(j.doServiceEndpointsUpdated(rv))
-}
-
-func (j *tcpConnectJob) onConnectorComplete(result error, connector *tcpConnector) {
-	rv := j.doConnectorComplete(result, connector)
-	if rv != base.ERR_IO_PENDING {
-		j.NotifyDelegateOfCompletion(rv)
-	}
 }
 
 func (j *tcpConnectJob) getNextIPEndPoint() (netip.AddrPort, error) {

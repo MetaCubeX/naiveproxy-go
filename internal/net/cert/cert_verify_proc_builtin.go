@@ -58,6 +58,47 @@ func appendPublicKeyHashes(path *pki.CertPathBuilderResultPath, hashes *[][32]by
 	}
 }
 
+// CertVerifyProcTrustStore is built once per verification, before the
+// EV and DV attempts. The underlying stores are owned by the verifier.
+type certVerifyProcTrustStore struct {
+	system     *systemTrustStore
+	additional *pki.TrustStoreInMemory
+	stores     pki.TrustStoreCollection
+}
+
+func newCertVerifyProcTrustStore(system *systemTrustStore, additional *pki.TrustStoreInMemory) *certVerifyProcTrustStore {
+	s := &certVerifyProcTrustStore{system: system, additional: additional}
+	s.stores.AddTrustStore(additional)
+	s.stores.AddTrustStore(system.getTrustStore())
+	return s
+}
+
+func (s *certVerifyProcTrustStore) trustStore() pki.TrustStore { return &s.stores }
+
+func (s *certVerifyProcTrustStore) isKnownRoot(cert *pki.ParsedCertificate) bool {
+	return s.system.isKnownRoot(cert)
+}
+
+func (s *certVerifyProcTrustStore) isKnownMTCAnchor(anchor *pki.MTCAnchor) bool {
+	return s.system.isKnownMTCAnchor(anchor)
+}
+
+func (s *certVerifyProcTrustStore) getChromeRootConstraints(path *pki.CertPathBuilderResultPath) []chromeRootCertConstraints {
+	return s.system.getChromeRootConstraints(path)
+}
+
+func (s *certVerifyProcTrustStore) isNonChromeRootStoreTrustAnchor(cert *pki.ParsedCertificate) bool {
+	return s.additional.GetTrust(cert).IsTrustAnchor() || s.system.isLocallyTrustedRoot(cert)
+}
+
+func (s *certVerifyProcTrustStore) getCRSRootIDForCert(path *pki.CertPathBuilderResultPath) int32 {
+	return s.system.getCRSRootIDForCert(path)
+}
+
+func (s *certVerifyProcTrustStore) chromeRootStoreVersion() int64 {
+	return s.system.chromeRootStoreVersion()
+}
+
 type verificationType int
 
 const (
@@ -67,8 +108,8 @@ const (
 
 type pathBuilderDelegateDataImpl struct {
 	stapledOCSPVerifyResult pki.OCSPVerifyResult
-	scts                    []signedCertificateTimestampAndStatus
-	ctPolicyCompliance      ctPolicyCompliance
+	scts                    []SignedCertificateTimestampAndStatus
+	ctPolicyCompliance      CTPolicyCompliance
 	ctRequirementStatus     ctRequirementsStatus
 }
 
@@ -83,7 +124,7 @@ func getOrCreatePathBuilderDelegateData(path *pki.CertPathBuilderResultPath) *pa
 	if path.DelegateData == nil {
 		path.DelegateData = &pathBuilderDelegateDataImpl{
 			stapledOCSPVerifyResult: pki.OCSPVerifyResult{RevocationStatus: pki.OCSPUnknown},
-			ctPolicyCompliance:      ctPolicyComplianceDetailsNotAvailable,
+			ctPolicyCompliance:      CTPolicyComplianceDetailsNotAvailable,
 			ctRequirementStatus:     ctNotRequired,
 		}
 	}
@@ -202,7 +243,7 @@ func (d *pathBuilderDelegateImpl) checkCertificateTransparency(path *pki.CertPat
 	}
 }
 
-func (d *pathBuilderDelegateImpl) validSCTs(scts []signedCertificateTimestampAndStatus) []*signedCertificateTimestamp {
+func (d *pathBuilderDelegateImpl) validSCTs(scts []SignedCertificateTimestampAndStatus) []*signedCertificateTimestamp {
 	var valid []*signedCertificateTimestamp
 	for _, item := range scts {
 		if item.status != sctStatusOK {
@@ -400,9 +441,9 @@ func assignVerifyResult(inputCert *X509Certificate, bestPathPossiblyInvalid *pki
 			if id := trustStore.getCRSRootIDForCert(partialPath); id != 0 {
 				verifyResult.CRSRootID = id
 			} else if verifyResult.IsIssuedByKnownRoot {
-				verifyResult.CRSRootID = crsRootIDUnknownID
+				verifyResult.CRSRootID = CRSRootIDUnknownID
 			} else {
-				verifyResult.CRSRootID = crsRootIDPrivatelyTrustedRoot
+				verifyResult.CRSRootID = CRSRootIDPrivatelyTrustedRoot
 			}
 		}
 	}
@@ -422,6 +463,7 @@ func assignVerifyResult(inputCert *X509Certificate, bestPathPossiblyInvalid *pki
 		verifyResult.CTRequirementStatus = data.ctRequirementStatus
 	}
 	if IsCertStatusError(verifyResult.CertStatus) {
+		// kSelfSignedLocalNetworkInterstitial is disabled in this build.
 		return MapCertStatusToNetError(verifyResult.CertStatus)
 	}
 	return base.OK

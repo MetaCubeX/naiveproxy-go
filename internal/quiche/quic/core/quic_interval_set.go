@@ -14,6 +14,52 @@ import (
 // Adjacent intervals are coalesced.
 type intervalSet []interval
 
+func (s *intervalSet) addOptimizedForAppend(lo, hi uint64) {
+	if len(*s) == 0 {
+		s.add(lo, hi)
+		return
+	}
+	last := &(*s)[len(*s)-1]
+	if lo < last.lo || lo > last.hi {
+		s.add(lo, hi)
+		return
+	}
+	if hi <= last.hi {
+		return
+	}
+	last.hi = hi
+}
+
+func (s *intervalSet) popFront() { *s = (*s)[1:] }
+
+func (s *intervalSet) trimLessThan(value uint64) bool {
+	trimmed := 0
+	for len(*s) != 0 {
+		first := &(*s)[0]
+		if first.lo >= value {
+			break
+		}
+		trimmed++
+		if first.hi <= value {
+			s.popFront()
+			continue
+		}
+		first.lo = value
+		break
+	}
+	return trimmed != 0
+}
+
+func (s intervalSet) toString() string {
+	var out strings.Builder
+	out.WriteByte('{')
+	for _, i := range s {
+		fmt.Fprintf(&out, " [%d, %d)", i.lo, i.hi)
+	}
+	out.WriteString(" }")
+	return out.String()
+}
+
 func (s intervalSet) spanningInterval() interval {
 	var result interval
 	if len(s) != 0 {
@@ -60,46 +106,6 @@ func (s *intervalSet) replace(start, it int, union interval) {
 	*s = a
 }
 
-func (s *intervalSet) addOptimizedForAppend(lo, hi uint64) {
-	if len(*s) == 0 {
-		s.add(lo, hi)
-		return
-	}
-	last := &(*s)[len(*s)-1]
-	if lo < last.lo || lo > last.hi {
-		s.add(lo, hi)
-		return
-	}
-	if hi <= last.hi {
-		return
-	}
-	last.hi = hi
-}
-
-func (s *intervalSet) popFront() { *s = (*s)[1:] }
-
-func (s *intervalSet) trimLessThan(value uint64) bool {
-	trimmed := 0
-	for len(*s) != 0 {
-		first := &(*s)[0]
-		if first.lo >= value {
-			break
-		}
-		trimmed++
-		if first.hi <= value {
-			s.popFront()
-			continue
-		}
-		first.lo = value
-		break
-	}
-	return trimmed != 0
-}
-
-func (s intervalSet) upperBound(value uint64) int {
-	return sort.Search(len(s), func(i int) bool { return s[i].lo > value })
-}
-
 func (s intervalSet) contains(value uint64) bool {
 	it := s.upperBound(value)
 	if it == 0 {
@@ -116,6 +122,10 @@ func (s intervalSet) containsRange(lo, hi uint64) bool {
 	}
 	it--
 	return s[it].containsInterval(interval{lo, hi})
+}
+
+func (s intervalSet) upperBound(value uint64) int {
+	return sort.Search(len(s), func(i int) bool { return s[i].lo > value })
 }
 
 func (s intervalSet) isDisjoint(probe interval) bool {
@@ -141,23 +151,27 @@ func (s intervalSet) findIntersectionCandidate(other intervalSet) int {
 	return mine
 }
 
-// FindNextIntersectingPairImpl with its non-mutating on_hole callback.
-// Intersection builds the surviving intervals in a separate slice.
-func (s intervalSet) findNextIntersectingPairImpl(other intervalSet, mine, theirs *int) bool {
-	if *mine == len(s) || *theirs == len(other) {
+// FindNextIntersectingPairImpl is used only by
+// FindNextIntersectingPairAndEraseHoles. The first element of s is the
+// current iterator, so on_hole can erase a prefix without moving the tail.
+func (s *intervalSet) findNextIntersectingPairImpl(other intervalSet, theirs *int) bool {
+	if len(*s) == 0 || *theirs == len(other) {
 		return false
 	}
-	for !s[*mine].intersects(other[*theirs]) {
-		for *mine != len(s) && s[*mine].hi <= other[*theirs].lo {
-			*mine++
+	for !(*s)[0].intersects(other[*theirs]) {
+		mine := 0
+		for mine != len(*s) && (*s)[mine].hi <= other[*theirs].lo {
+			mine++
 		}
-		if *mine == len(s) {
+		*s = (*s)[mine:]
+		if len(*s) == 0 {
 			return false
 		}
-		for *theirs != len(other) && other[*theirs].hi <= s[*mine].lo {
+		for *theirs != len(other) && other[*theirs].hi <= (*s)[0].lo {
 			*theirs++
 		}
 		if *theirs == len(other) {
+			*s = nil
 			return false
 		}
 	}
@@ -169,20 +183,22 @@ func (s *intervalSet) intersection(other intervalSet) {
 		*s = nil
 		return
 	}
-	// Keep unvisited input separate from the result slice. Skipped holes
-	// are discarded without invalidating the two source indices.
-	items := (*s)[s.findIntersectionCandidate(other):]
-	mine, theirs := 0, other.findIntersectionCandidate(items)
+	mine := s.findIntersectionCandidate(other)
+	*s = (*s)[mine:]
+	theirs := other.findIntersectionCandidate(*s)
+
+	// Inserts precede the unvisited suffix. Accumulate that prefix in
+	// order so splitting an interval never overwrites the next one.
 	var result intervalSet
-	for items.findNextIntersectingPairImpl(other, &mine, &theirs) {
-		i := items[mine]
-		var part interval
-		for theirs != len(other) && i.intersectsWithOutput(other[theirs], &part) {
-			result = append(result, part)
+	for s.findNextIntersectingPairImpl(other, &theirs) {
+		i := (*s)[0]
+		s.popFront()
+		var intersection interval
+		for theirs != len(other) && i.intersectsWithOutput(other[theirs], &intersection) {
+			result = append(result, intersection)
 			theirs++
 		}
 		theirs--
-		mine++
 	}
 	*s = result
 }
@@ -230,14 +246,4 @@ func (s *intervalSet) complement(lo, hi uint64) {
 	span.add(lo, hi)
 	span.differenceSet(*s)
 	*s = span
-}
-
-func (s intervalSet) toString() string {
-	var out strings.Builder
-	out.WriteByte('{')
-	for _, i := range s {
-		fmt.Fprintf(&out, " [%d, %d)", i.lo, i.hi)
-	}
-	out.WriteString(" }")
-	return out.String()
 }

@@ -30,20 +30,20 @@ func newIdleNetworkDetector(delegate *quicConnection, now time.Time) idleNetwork
 	}
 }
 
-func (d *idleNetworkDetector) onAlarm(now time.Time) {
+func (d *idleNetworkDetector) onAlarm() {
 	if d.handshakeTimeout == infiniteDuration {
-		d.delegate.onIdleNetworkDetected(now)
+		d.delegate.onIdleNetworkDetected()
 		return
 	}
 	if d.idleNetworkTimeout == infiniteDuration {
-		d.delegate.onHandshakeTimeout(now)
+		d.delegate.onHandshakeTimeout()
 		return
 	}
 	if d.lastNetworkActivityTime().Add(d.idleNetworkTimeout).After(d.startTime.Add(d.handshakeTimeout)) {
-		d.delegate.onHandshakeTimeout(now)
+		d.delegate.onHandshakeTimeout()
 		return
 	}
-	d.delegate.onIdleNetworkDetected(now)
+	d.delegate.onIdleNetworkDetected()
 }
 
 func (d *idleNetworkDetector) setTimeouts(handshakeTimeout, idleNetworkTimeout time.Duration) {
@@ -53,7 +53,7 @@ func (d *idleNetworkDetector) setTimeouts(handshakeTimeout, idleNetworkTimeout t
 }
 
 func (d *idleNetworkDetector) stopDetection() {
-	d.alarm.cancel()
+	d.alarm.permanentCancel()
 	d.handshakeTimeout = infiniteDuration
 	d.idleNetworkTimeout = infiniteDuration
 	d.stopped = true

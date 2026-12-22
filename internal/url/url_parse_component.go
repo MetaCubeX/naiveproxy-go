@@ -49,8 +49,8 @@ func substr(source string, pos, count int) string {
 	return view
 }
 
-func makeRange(Begin, End int) Component {
-	return Component{Begin, End - Begin}
+func makeRange(begin, end int) Component {
+	return Component{begin, end - begin}
 }
 
 type componentType uint8

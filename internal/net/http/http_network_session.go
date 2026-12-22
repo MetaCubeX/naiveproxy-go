@@ -5,15 +5,12 @@
 package http
 
 import (
-	"context"
-
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
@@ -66,26 +63,12 @@ func NewNetworkSessionParams() NetworkSessionParams {
 // configured chain replaces the browser proxy resolution service.
 type NetworkSessionContext struct {
 	Runner              *chromium.SingleThreadTaskRunner
-	ClientSocketFactory ClientSocketFactory
+	ClientSocketFactory socket.ClientSocketFactory
 	CertVerifier        *cert.Verifier
 	ProxyDelegate       ProxyDelegate
 	Chain               base.ProxyChain
 	SSLConfigService    ssl.ConfigService
 	QuicParams          *quic.Params
-}
-
-type ClientSocketFactory interface {
-	NewTCPConnectJob(context.Context, *chromium.SingleThreadTaskRunner) *socket.ConnectJob
-	NewSSLConnectJob(context.Context, *ssl.ClientContext, socket.SSLSocketParams) *socket.ConnectJob
-	DatagramNetwork() socket.Network
-}
-
-// SpdySessionPool is the part of net::SpdySessionPool used by proxy jobs.
-type SpdySessionPool interface {
-	FindAvailableSession(SpdySessionKey) spdy.Session
-	CreateAvailableSessionFromSocket(SpdySessionKey, ssl.ClientSocket) (spdy.Session, error)
-	CloseCurrentIdleSessions()
-	Close()
 }
 
 // NetworkSession owns one proxy's connection pools and the QUIC network
@@ -94,13 +77,13 @@ type SpdySessionPool interface {
 type NetworkSession struct {
 	httpServerProperties    *serverproperties.ServerProperties
 	httpAuthHandlerFactory  authHandlerFactory
-	nextProtos              []string
-	applicationSettings     map[string][]byte
 	HTTPAuthCache           *AuthCache
 	sslClientContext        *ssl.ClientContext
-	quicSessionPool         *quic.SessionPool
-	SpdySessionPool         SpdySessionPool
 	NormalSocketPoolManager *socket.PoolManager
+	quicSessionPool         *quic.SessionPool
+	spdySessionPool         *spdySessionPool
+	nextProtos              []string
+	applicationSettings     map[string][]byte
 	NetworkSessionContext
 
 	closed bool
@@ -111,18 +94,13 @@ func NewNetworkSession(params NetworkSessionParams, context NetworkSessionContex
 		httpServerProperties:   serverproperties.NewServerProperties(),
 		httpAuthHandlerFactory: createDefaultAuthHandlerFactory(),
 		HTTPAuthCache:          NewAuthCache(false),
+		sslClientContext:       ssl.NewClientContext(context.SSLConfigService, context.CertVerifier, ssl.NewClientSessionCache()),
 		NetworkSessionContext:  context,
 	}
-	if s.Chain.Length() > 0 && s.Chain.Last().IsSecureHTTPLike() {
-		s.sslClientContext = ssl.NewClientContext(context.SSLConfigService, context.CertVerifier)
-		s.sslClientContext.Runner = s.Runner
-	}
-	var network socket.Network
-	if s.Chain.Length() > 0 && s.Chain.Last().IsQUIC() && context.ClientSocketFactory != nil {
-		network = context.ClientSocketFactory.DatagramNetwork()
-	}
-	s.quicSessionPool = quic.NewSessionPool(s.Runner, network, s.sslClientContext, s.httpServerProperties, context.QuicParams)
-	s.SpdySessionPool = newSpdySessionPool(s.Runner, s.httpServerProperties,
+	s.sslClientContext.Runner = s.Runner
+	s.quicSessionPool = quic.NewSessionPool(s.Runner, context.SSLConfigService, context.ClientSocketFactory,
+		context.CertVerifier, s.httpServerProperties, context.QuicParams)
+	s.spdySessionPool = newSpdySessionPool(s.Runner, s.httpServerProperties,
 		params.SpdySessionMaxRecvWindowSize, addDefaultHTTP2Settings(params.HTTP2Settings))
 	s.NormalSocketPoolManager = socket.NewPoolManager(s.Runner, params.SocketPoolLimits)
 	// Both HTTP/2 and kAlpsForHttp2 are enabled in the pinned build.
@@ -135,7 +113,7 @@ func NewNetworkSession(params NetworkSessionParams, context NetworkSessionContex
 func (s *NetworkSession) Close() {
 	s.Runner.Call(func() {
 		s.closed = true
-		s.SpdySessionPool.Close()
+		s.spdySessionPool.Close()
 	})
 	s.quicSessionPool.Close()
 	s.NormalSocketPoolManager.Close()
@@ -148,5 +126,5 @@ func (s *NetworkSession) GetSocketPool() *socket.Pool {
 
 func (s *NetworkSession) CloseIdleConnections() {
 	s.NormalSocketPoolManager.CloseIdleSockets()
-	s.SpdySessionPool.CloseCurrentIdleSessions()
+	s.spdySessionPool.CloseCurrentIdleSessions()
 }

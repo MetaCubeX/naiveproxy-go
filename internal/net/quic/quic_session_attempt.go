@@ -42,7 +42,7 @@ func newSessionAttempt(delegate *directJob, endpoint socket.ServiceEndpoint, cer
 		delegate:                            delegate,
 		endpoint:                            endpoint,
 		certVerifyFlags:                     certVerifyFlags,
-		wasAlternativeServiceRecentlyBroken: delegate.pool.WasQuicRecentlyBroken(delegate.key.SessionKey),
+		wasAlternativeServiceRecentlyBroken: delegate.pool.wasQuicRecentlyBroken(delegate.key.SessionKey),
 	}
 }
 

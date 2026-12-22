@@ -131,19 +131,10 @@ func (v *httpDecoderVisitor) closeConnectionOnWrongFrame(frameType string) {
 		frameType+" frame received on data stream")
 }
 
-// StreamVisitor is implemented by QuicChromiumClientStream. The owning
-// session serializes every callback, including QPACK unblocking.
-type StreamVisitor interface {
-	OnInitialHeadersComplete(qpack.QuicHeaderList, uint64)
-	OnTrailingHeadersComplete(*common.HttpHeaderBlock, uint64)
-	OnBodyAvailable()
-}
-
 type SpdyStream struct {
 	*Stream
 	spdySession                                   *SpdySession
 	onBodyAvailableCalledBecauseSequencerIsClosed bool
-	visitor                                       StreamVisitor
 	blockedOnDecodingHeaders                      bool
 	headersDecompressed                           bool
 	headerListSizeLimitExceeded                   bool
@@ -151,7 +142,7 @@ type SpdyStream struct {
 	headersPayloadLength                          uint64
 	trailersDecompressed                          bool
 	trailersConsumed                              bool
-	receivedTrailers                              common.HttpHeaderBlock
+	ReceivedTrailers                              common.HttpHeaderBlock
 	qpackDecodedHeadersAccumulator                *qpack.DecodedHeadersAccumulator
 	decoder                                       *HTTPDecoder
 	bodyManager                                   StreamBodyManager
@@ -164,13 +155,38 @@ type SpdyStream struct {
 	invalidRequestDetails                         string
 }
 
-func NewSpdyStream(session *SpdySession, stream *Stream, visitor StreamVisitor) *SpdyStream {
+func NewSpdyStream(id uint32, session *SpdySession) *SpdyStream {
 	s := &SpdyStream{
-		spdySession: session, Stream: stream, visitor: visitor,
+		Stream:           newStream(id, session.Session, false),
+		spdySession:      session,
 		lastSentPriority: HttpStreamPriority{Urgency: DefaultUrgency, Incremental: DefaultIncremental},
 	}
 	s.decoder = NewHTTPDecoder(&httpDecoderVisitor{s})
+	s.sequencer.levelTriggered = true
 	return s
+}
+
+// QuicChromiumClientStream::OnClose calls QuicStream directly. Release
+// members in reverse declaration order (quic_spdy_stream.h) before the
+// base stream, including any QPACK observer retained across FIN.
+func (s *SpdyStream) destroy() {
+	s.datagramVisitor = nil
+	s.unackedFrameHeadersOffsets = nil
+	s.ackListener = nil
+	s.bodyManager = StreamBodyManager{}
+	s.decoder = nil
+	s.resetDecodedHeadersAccumulator()
+	s.ReceivedTrailers.Clear()
+	s.headerList.Clear()
+	s.blockedOnDecodingHeaders = false
+	s.Stream.destroy()
+}
+
+func (s *SpdyStream) resetDecodedHeadersAccumulator() {
+	if s.qpackDecodedHeadersAccumulator != nil {
+		s.qpackDecodedHeadersAccumulator.Close()
+		s.qpackDecodedHeadersAccumulator = nil
+	}
 }
 
 func (s *SpdyStream) WriteHeaders(headerBlock *common.HttpHeaderBlock, fin bool) int {
@@ -191,6 +207,22 @@ func (st *SpdyStream) WriteOrBufferBody(data []byte, fin bool) {
 	st.WriteOrBufferData(data, fin)
 }
 
+func (st *SpdyStream) writeDataFrameHeader(dataLength uint64, forceWrite bool) bool {
+	header := SerializeDataFrameHeader(dataLength)
+	canWrite := st.canWriteNewDataAfterData(uint64(len(header)))
+	if !canWrite && !forceWrite {
+		return false
+	}
+	offset := st.sendBuffer.streamOffset
+	st.unackedFrameHeadersOffsets.add(offset, offset+uint64(len(header)))
+	if canWrite {
+		st.writeMemSlices([][]byte{header}, false, false)
+	} else {
+		st.WriteOrBufferData(header, false)
+	}
+	return true
+}
+
 func (s *SpdyStream) Readv(iov ...[]byte) int {
 	bytesRead := 0
 	s.sequencer.MarkConsumed(s.bodyManager.ReadBody(iov, &bytesRead))
@@ -206,7 +238,9 @@ func (s *SpdyStream) IsDoneReading() bool {
 
 func (s *SpdyStream) HasBytesToRead() bool       { return s.bodyManager.HasBytesToRead() }
 func (s *SpdyStream) TrailersDecompressed() bool { return s.trailersDecompressed }
-func (s *SpdyStream) MarkTrailersConsumed()      { s.trailersConsumed = true }
+func (s *SpdyStream) IsSequencerClosed() bool    { return s.sequencer.isClosed() }
+
+func (s *SpdyStream) MarkTrailersConsumed() { s.trailersConsumed = true }
 
 func (s *SpdyStream) ConsumeHeaderList() {
 	s.headerList.Clear()
@@ -223,6 +257,8 @@ func (s *SpdyStream) ConsumeHeaderList() {
 	}
 }
 
+func (s *SpdyStream) SetHeadersDecompressed(value bool) { s.headersDecompressed = value }
+
 func (s *SpdyStream) nextHeaderIsTrailer() bool { return s.headersDecompressed }
 
 func (s *SpdyStream) onStreamHeaderList(frameLen uint64, headerList qpack.QuicHeaderList) {
@@ -235,9 +271,9 @@ func (s *SpdyStream) onStreamHeaderList(frameLen uint64, headerList qpack.QuicHe
 		}
 	}
 	if !s.nextHeaderIsTrailer() {
-		s.visitor.OnInitialHeadersComplete(headerList, frameLen)
+		s.ClientStream().OnInitialHeadersComplete(frameLen, headerList)
 	} else {
-		s.onTrailingHeadersComplete(frameLen, headerList)
+		s.ClientStream().OnTrailingHeadersComplete(frameLen, headerList)
 	}
 }
 
@@ -267,14 +303,14 @@ func (s *SpdyStream) MaybeSendPriorityUpdateFrame() {
 		return
 	}
 	s.lastSentPriority = s.priority
-	s.spdySession.WriteHttp3PriorityUpdate(uint32(s.ID()), s.priority)
+	s.spdySession.WriteHttp3PriorityUpdate(s.ID(), s.priority)
 }
 
 func (s *SpdyStream) onHeadersTooLarge() {
 	s.Reset(rHeadersTooLarge)
 }
 
-func (s *SpdyStream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, _ uint64) {
+func (s *SpdyStream) OnInitialHeadersComplete(_ uint64, headerList qpack.QuicHeaderList) {
 	s.headersDecompressed = true
 	// QuicHeaderList copy assignment retains a private sequence. The header
 	// strings are immutable, but the caller still owns its slice of pairs.
@@ -294,19 +330,16 @@ func (s *SpdyStream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, _
 	// the header list with fin=false before returning to the derived stream.
 }
 
-func (s *SpdyStream) SetHeadersDecompressed(value bool) { s.headersDecompressed = value }
-
-func (s *SpdyStream) onTrailingHeadersComplete(frameLen uint64, headerList qpack.QuicHeaderList) {
-	if !CopyAndValidateTrailers(headerList, &s.receivedTrailers) {
+func (s *SpdyStream) OnTrailingHeadersComplete(_ uint64, headerList qpack.QuicHeaderList) {
+	if !CopyAndValidateTrailers(headerList, &s.ReceivedTrailers) {
 		s.spdySession.onStreamError(qInvalidHeadersStreamData, "Trailers are malformed")
 		return
 	}
 	s.trailersDecompressed = true
-	s.visitor.OnTrailingHeadersComplete(&s.receivedTrailers, frameLen)
 }
 
 // Cancel QPACK before the base stream checks the final offset.
-func (s *SpdyStream) onStreamReset(frame quicFrame) {
+func (s *SpdyStream) onStreamReset(frame rstStreamFrame) {
 	if !s.FinReceived() && s.spdySession.Decoder != nil {
 		s.spdySession.Decoder.OnStreamReset(s.ID())
 		s.resetDecodedHeadersAccumulator()
@@ -377,30 +410,6 @@ func (s *SpdyStream) OnClose() {
 	s.blockedOnDecodingHeaders = false
 }
 
-// QuicChromiumClientStream::OnClose calls QuicStream directly. Release
-// members in reverse declaration order (quic_spdy_stream.h) before the
-// base stream, including any QPACK observer retained across FIN.
-func (s *SpdyStream) destroy() {
-	s.datagramVisitor = nil
-	s.unackedFrameHeadersOffsets = nil
-	s.ackListener = nil
-	s.bodyManager = StreamBodyManager{}
-	s.decoder = nil
-	s.resetDecodedHeadersAccumulator()
-	s.receivedTrailers.Clear()
-	s.headerList.Clear()
-	s.blockedOnDecodingHeaders = false
-	s.visitor = nil
-	s.Stream.destroy()
-}
-
-func (s *SpdyStream) resetDecodedHeadersAccumulator() {
-	if s.qpackDecodedHeadersAccumulator != nil {
-		s.qpackDecodedHeadersAccumulator.Close()
-		s.qpackDecodedHeadersAccumulator = nil
-	}
-}
-
 func (s *SpdyStream) FinishedReadingHeaders() bool {
 	return s.headersDecompressed && len(s.headerList.Headers) == 0
 }
@@ -453,6 +462,39 @@ func (s *SpdyStream) OnDataFramePayload(payload []byte) bool {
 }
 
 func (s *SpdyStream) OnDataFrameEnd() bool { return true }
+
+// The CONNECT client normally has no packet acknowledgement listener.
+type streamAckListener interface {
+	onPacketAcked(bytes int32, ackDelayTime time.Duration)
+	onPacketRetransmitted(bytes int32)
+}
+
+func (st *SpdyStream) onNewDataAcked(offset, dataLength, newlyAckedLength uint64, receiveTimestamp time.Time, ackDelayTime time.Duration, isRetransmission bool) {
+	st.Stream.onNewDataAcked(offset, dataLength, newlyAckedLength, receiveTimestamp, ackDelayTime, isRetransmission)
+	newlyAckedHeaderLength := st.getNumFrameHeadersInInterval(offset, dataLength)
+	st.unackedFrameHeadersOffsets.difference(offset, offset+dataLength)
+	if st.ackListener != nil {
+		st.ackListener.onPacketAcked(int32(newlyAckedLength-newlyAckedHeaderLength), ackDelayTime)
+	}
+}
+
+func (st *SpdyStream) onStreamFrameRetransmitted(offset, dataLength uint64, finRetransmitted bool) {
+	st.Stream.onStreamFrameRetransmitted(offset, dataLength, finRetransmitted)
+	retransmittedHeaderLength := st.getNumFrameHeadersInInterval(offset, dataLength)
+	if st.ackListener != nil {
+		st.ackListener.onPacketRetransmitted(int32(dataLength - retransmittedHeaderLength))
+	}
+}
+
+func (st *SpdyStream) getNumFrameHeadersInInterval(offset, dataLength uint64) uint64 {
+	var headerAckedLength uint64
+	newlyAcked := intervalSet{{offset, offset + dataLength}}
+	newlyAcked.intersection(st.unackedFrameHeadersOffsets)
+	for _, part := range newlyAcked {
+		headerAckedLength += part.length()
+	}
+	return headerAckedLength
+}
 
 func (s *SpdyStream) OnHeadersFrameStart(headerLength, payloadLength uint64) bool {
 	s.headersPayloadLength = payloadLength
@@ -530,9 +572,28 @@ func (s *SpdyStream) writeHeadersImpl(headerBlock *common.HttpHeaderBlock, fin b
 	return len(encodedHeaders)
 }
 
+// A TCP CONNECT stream has no registered HTTP/3 datagram visitor.
+type http3DatagramVisitor interface {
+	OnHTTP3Datagram(streamID uint32, payload []byte)
+}
+
+func (s *SpdyStream) handleReceivedDatagram(payload []byte) {
+	if s.datagramVisitor == nil {
+		return
+	}
+	s.datagramVisitor.OnHTTP3Datagram(s.ID(), payload)
+}
+
+func (s *SpdyStream) onDatagramReceived(reader *common.DataReader) {
+	if !s.headersDecompressed {
+		return
+	}
+	s.handleReceivedDatagram(reader.ReadRemainingPayload())
+}
+
 func (s *SpdyStream) handleBodyAvailable() {
 	// CONNECT uses the regular byte stream, without a capsule parser.
-	s.visitor.OnBodyAvailable()
+	s.ClientStream().OnBodyAvailable()
 }
 
 func isValidHeaderName(name string) bool {
@@ -581,79 +642,4 @@ func (s *SpdyStream) OnInvalidHeaders() { s.Reset(rBadApplicationPayload) }
 func (s *SpdyStream) CloseReadSide() {
 	s.Stream.CloseReadSide()
 	s.bodyManager.Clear()
-}
-
-// A TCP CONNECT stream has no registered HTTP/3 datagram visitor.
-type http3DatagramVisitor interface {
-	OnHTTP3Datagram(streamID uint64, payload []byte)
-}
-
-func (s *SpdyStream) handleReceivedDatagram(payload []byte) {
-	if s.datagramVisitor == nil {
-		return
-	}
-	s.datagramVisitor.OnHTTP3Datagram(s.ID(), payload)
-}
-
-func (s *SpdyStream) onDatagramReceived(reader *common.DataReader) {
-	if !s.headersDecompressed {
-		return
-	}
-	s.handleReceivedDatagram(reader.ReadRemainingPayload())
-}
-
-// QuicSpdyStream enables level triggering for HTTP/3 after the base stream
-// is initialized. Static send streams use QuicStream directly.
-func newSpdyStream(id uint32, session *Session) *Stream {
-	st := newStream(id, session, false)
-	st.sequencer.levelTriggered = true
-	return st
-}
-
-func (st *SpdyStream) writeDataFrameHeader(dataLength uint64, forceWrite bool) bool {
-	header := SerializeDataFrameHeader(dataLength)
-	canWrite := st.canWriteNewDataAfterData(uint64(len(header)))
-	if !canWrite && !forceWrite {
-		return false
-	}
-	offset := st.sendBuffer.streamOffset
-	st.unackedFrameHeadersOffsets.add(offset, offset+uint64(len(header)))
-	if canWrite {
-		st.writeMemSlices([][]byte{header}, false, false)
-	} else {
-		st.WriteOrBufferData(header, false)
-	}
-	return true
-}
-
-// The CONNECT client normally has no packet acknowledgement listener.
-type streamAckListener interface {
-	onPacketAcked(bytes int32, ackDelayTime time.Duration)
-	onPacketRetransmitted(bytes int32)
-}
-
-func (st *SpdyStream) onNewDataAcked(offset, dataLength, newlyAckedLength uint64, _ time.Time, ackDelayTime time.Duration, _ bool) {
-	newlyAckedHeaderLength := st.getNumFrameHeadersInInterval(offset, dataLength)
-	st.unackedFrameHeadersOffsets.difference(offset, offset+dataLength)
-	if st.ackListener != nil {
-		st.ackListener.onPacketAcked(int32(newlyAckedLength-newlyAckedHeaderLength), ackDelayTime)
-	}
-}
-
-func (st *SpdyStream) onStreamFrameRetransmitted(offset, dataLength uint64, finRetransmitted bool) {
-	st.Stream.onStreamFrameRetransmitted(offset, dataLength, finRetransmitted)
-	retransmittedHeaderLength := st.getNumFrameHeadersInInterval(offset, dataLength)
-	if st.ackListener != nil {
-		st.ackListener.onPacketRetransmitted(int32(dataLength - retransmittedHeaderLength))
-	}
-}
-
-func (st *SpdyStream) getNumFrameHeadersInInterval(offset, dataLength uint64) uint64 {
-	var headerAckedLength uint64
-	newlyAcked := intervalSet{{offset, offset + dataLength}}
-	newlyAcked.intersection(st.unackedFrameHeadersOffsets)
-	for _, part := range newlyAcked {
-		headerAckedLength += part.length()
-	}
-	return headerAckedLength
 }

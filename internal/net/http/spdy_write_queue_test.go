@@ -54,11 +54,11 @@ type synchronousFrameSocket struct {
 // Make one batch of peer frames available. The next ReadIfReady suspends
 // the pump until the test supplies another batch.
 func (s *spdySession) readTestFrames(frames ...[]byte) {
-	s.conn.(*synchronousFrameSocket).incoming = bytes.Join(frames, nil)
+	s.socket.(*synchronousFrameSocket).incoming = bytes.Join(frames, nil)
 	s.pumpReadLoop(readStateDoRead, 0, nil)
 }
 
-func (c *synchronousFrameSocket) ReadIfReady(b []byte, _ func(error)) (int, error) {
+func (c *synchronousFrameSocket) ReadIfReady(b []byte, _ func(int, error)) (int, error) {
 	if len(c.incoming) == 0 {
 		return 0, base.ERR_IO_PENDING
 	}
@@ -82,10 +82,11 @@ func (c *shortFrameConn) Write(p []byte) (int, error) {
 	if n > 3 {
 		n = 3
 	}
-	if c.failAt >= 0 && c.sent.Len()+n >= c.failAt {
+	if c.failAt >= 0 && c.sent.Len()+n > c.failAt {
 		n = c.failAt - c.sent.Len()
-		c.sent.Write(p[:n])
-		return n, io.ErrUnexpectedEOF
+		if n == 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
 	}
 	return c.sent.Write(p[:n])
 }
@@ -94,8 +95,8 @@ func (c *shortFrameConn) Close() error { return nil }
 
 func writeTestSession(t *testing.T, conn net.Conn, window int) *spdySession {
 	t.Helper()
-	s := &spdySession{conn: &synchronousFrameSocket{SSLClientSocket: testutil.SSLClientSocket{Conn: conn}}, sessionSendWindowSize: window, activeStreams: make(map[uint32]*spdyStream), pingInFlight: true, timeFunc: time.Now}
-	s.pool = &spdySessionPool{}
+	s := &spdySession{socket: &synchronousFrameSocket{SSLClientSocket: testutil.SSLClientSocket{Conn: conn}}, sessionSendWindowSize: window, activeStreams: make(map[uint32]*spdyStream), pingInFlight: true, timeFunc: time.Now}
+	s.pool = poolForTestSession(s)
 	s.runner = newManualRunner()
 	s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
 	s.bufferedSpdyFramer.SetVisitor(s)
@@ -109,7 +110,7 @@ func queueTestData(s *spdySession, id uint32, window int, data []byte) *spdyStre
 	st.streamID = id
 	st.ioState = stateOpen
 	s.activeStreams[id] = st
-	st.SendData(data, spdy.MoreDataToSend)
+	st.SendData(data, moreDataToSend)
 	return st
 }
 
@@ -130,7 +131,7 @@ func TestDoWriteCompleteConsumesShortWritePrefix(t *testing.T) {
 			t.Fatalf("failAt=%d: incomplete write loop", failAt)
 		}
 		sent := failAt
-		if failAt < 0 {
+		if failAt < 0 || failAt == len(frame) {
 			sent = len(frame)
 			if s.errorOnClose != nil {
 				t.Fatalf("successful write closed connection: %v", s.errorOnClose)
@@ -252,8 +253,7 @@ func TestCappedWritesDeferSessionDrain(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		s.enqueueSessionWrite(base.Highest, decoder.Settings, []byte{0})
 	}
-	deferred := s.availabilityState == goingAway && s.drainPending && s.writeQueue.numQueuedCappedFrames == count
-	if !deferred {
+	if s.availabilityState != goingAway || s.pool.FindAvailableSession(s.spdySessionKey) != nil || s.writeQueue.numQueuedCappedFrames != count {
 		t.Fatal("overflow failed to make session unavailable before deferred close")
 	}
 	s.runPostedTasks()
@@ -301,7 +301,7 @@ func TestGoingAwayDetachesPendingAndCreatedStreams(t *testing.T) {
 	if first.startRequest(s, base.DefaultPriority) != nil || cancelled.startRequest(s, base.DefaultPriority) != base.ERR_IO_PENDING || second.startRequest(s, base.DefaultPriority) != base.ERR_IO_PENDING {
 		t.Fatal("unexpected stream admission")
 	}
-	st := bindTestStream(first.ReleaseStream().(*spdyStream))
+	st := bindTestStream(first.ReleaseStream())
 	ready, written := make(chan error, 1), make(chan error, 1)
 	second.callback = func(err error) { ready <- err }
 	st.waitForHeadersSent(written)
@@ -344,9 +344,9 @@ func TestLastStreamActivatesBeforePostedRequest(t *testing.T) {
 	}
 	var result error
 	next.callback = func(rv error) { result = rv }
-	last := bindTestStream(first.ReleaseStream().(*spdyStream))
+	last := bindTestStream(first.ReleaseStream())
 	last.waitForHeadersSent(nil)
-	last.SendRequestHeaders(headerblock.New(connectRequest.Headers), spdy.MoreDataToSend)
+	last.SendRequestHeaders(headerblock.New(connectRequest.Headers), moreDataToSend)
 	// PumpWriteLoop is already posted when a new slot appears. It
 	// exhausts the session's IDs before CompleteStreamRequest can run.
 	s.handleSetting(decoder.MaxConcurrentStreams, 2)
@@ -369,7 +369,7 @@ func TestHeadersProducerWaitsForActivationAndReprioritization(t *testing.T) {
 	create := func(priority base.RequestPriority) *spdyStream {
 		st := newSpdyStream(s, priority, 100, 100)
 		s.insertCreatedStream(st)
-		st.SendRequestHeaders(headerblock.New(connectRequest.Headers), spdy.MoreDataToSend)
+		st.SendRequestHeaders(headerblock.New(connectRequest.Headers), moreDataToSend)
 		return st
 	}
 	first, second, removed := create(base.Low), create(base.Low), create(base.Highest)

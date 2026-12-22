@@ -33,7 +33,7 @@ func blockedWriterStream(t *testing.T, p *peer) (*Session, *testStream, *writeGa
 	st, other := open(), open()
 	gate.paused.Store(true)
 	s.call(func() {
-		if err := other.WriteStreamData([]byte("hold"), false, func(error) {}); err != nil && err != base.ERR_IO_PENDING {
+		if err := other.WriteStreamData([]byte("hold"), false, func(int, error) {}); err != nil && err != base.ERR_IO_PENDING {
 			t.Error(err)
 		}
 	})
@@ -53,7 +53,7 @@ func TestHTTP3WriteOrBufferBody(t *testing.T) {
 		want := len(payload) + len(core.SerializeDataFrameHeader(uint64(size)))
 		done := make(chan error, 1)
 		s.call(func() {
-			if rv := st.WriteStreamData(payload, false, func(err error) { done <- err }); rv != base.ERR_IO_PENDING {
+			if rv := st.WriteStreamData(payload, false, func(_ int, err error) { done <- err }); rv != base.ERR_IO_PENDING {
 				t.Errorf("WriteStreamData = %v", rv)
 			}
 			if got := st.BufferedDataBytes(); int(got) != want || len(done) != 0 {
@@ -98,7 +98,7 @@ func TestHTTP3GoAwayDetachesPendingWrite(t *testing.T) {
 	go func() { _, err := st.Write(payload); result <- err }()
 	waitForStream(t, st, func(*core.SpdyStream) bool { return st.BufferedDataBytes() == want })
 	s.call(func() {
-		s.OnHttp3GoAway(st.ID())
+		s.OnHttp3GoAway(uint64(st.ID()))
 		if !s.IsConnected() {
 			t.Error("invalid GOAWAY")
 		}
@@ -204,16 +204,7 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 	pool := testSessionPool(t)
 	s := p.createSession(t, pool, udp, false)
 	conn := s.SpdySession.Session
-	conn.SetOnClosed(nil)
-	finish := func() {
-		pool.closeTestTransport(conn)
-		select {
-		case <-s.Done():
-		default:
-			pool.Runner.Call(s.onConnectionClosed)
-		}
-	}
-	t.Cleanup(finish)
+	t.Cleanup(func() { _ = s.Close() })
 	conn.StartReading()
 	if err := s.cryptoConnectAndWait(p.ctx); err != nil {
 		t.Fatal(err)
@@ -234,18 +225,21 @@ func TestHTTP3DoneReleasesDecoderViews(t *testing.T) {
 	}
 	waitForStream(t, resp.Body, (*core.SpdyStream).HasBytesToRead)
 
-	pool.closeTestTransport(conn)
-	select {
-	case <-s.Done():
-		t.Error("HTTP/3 done with live body fragments and QPACK observer")
-	default:
-	}
-	pool.Runner.PostTask(s.onConnectionClosed)
-	select {
-	case <-s.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("HTTP/3 cleanup blocked")
-	}
+	resume := deferCloseNotification(pool, s)
+	defer resume()
+	// The socket has closed, but the pool still owns the HTTP/3
+	// session until its posted notification runs.
+	pool.Runner.Call(func() {
+		if s.sessionPool != pool || s.Decoder == nil || s.Encoder == nil {
+			t.Error("HTTP/3 session destroyed before the close notification")
+		}
+	})
+	resume()
+	pool.Runner.Call(func() {
+		if s.sessionPool != nil || s.Decoder != nil || s.Encoder != nil {
+			t.Error("HTTP/3 session survived removal from the pool")
+		}
+	})
 
 	active := s.activeStreamCount()
 	decoding := blocked.(*testStream).SpdyStream.BlockedOnDecodingHeaders()
@@ -272,7 +266,7 @@ func TestHTTP3CloseWhileDataBuffered(t *testing.T) {
 	var flush func()
 	s.call(func() {
 		flush = s.ScopedPacketFlusher()
-		if rv := st.WriteStreamData(make([]byte, 65537), false, func(error) { t.Error("callback after disconnect") }); rv != base.ERR_IO_PENDING {
+		if rv := st.WriteStreamData(make([]byte, 65537), false, func(int, error) { t.Error("callback after disconnect") }); rv != base.ERR_IO_PENDING {
 			t.Errorf("WriteStreamData %v", rv)
 		}
 	})

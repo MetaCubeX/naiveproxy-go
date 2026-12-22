@@ -15,6 +15,7 @@ import (
 // ConnectJobImpl supplies the virtual operations of a TCP, SSL or proxy job.
 type ConnectJobImpl interface {
 	ConnectInternal() error
+	CloseInternal()
 	GetLoadState() base.LoadState
 	HasEstablishedConnection() bool
 }
@@ -39,8 +40,8 @@ type ConnectJob struct {
 // Close releases the nested job and any unclaimed socket. Like ~ConnectJob,
 // it also disarms the timer when the parent abandons a pending attempt.
 func (j *ConnectJob) Close() {
-	if owner, ok := j.ConnectJobImpl.(interface{ CloseInternal() }); ok {
-		owner.CloseInternal()
+	if j.ConnectJobImpl != nil {
+		j.CloseInternal()
 	}
 	if j.Delegate != nil {
 		j.stopTimerAndLogConnectCompletion(base.ERR_ABORTED)
@@ -63,6 +64,11 @@ func (j *ConnectJob) PassSocket() StreamSocket {
 	return socket
 }
 
+// Host name resolution and the priority of an HTTP CONNECT stream are fixed.
+func (j *ConnectJob) changePriority(priority base.RequestPriority) {
+	j.priority = priority
+}
+
 func (j *ConnectJob) Connect() error {
 	if j.timeoutDuration != 0 {
 		j.startTimer(j.timeoutDuration)
@@ -75,14 +81,6 @@ func (j *ConnectJob) Connect() error {
 	return rv
 }
 
-// Clear the delegate before invoking it. The callback may destroy the job.
-func (j *ConnectJob) NotifyDelegateOfCompletion(rv error) {
-	delegate := j.Delegate
-	j.Delegate = nil
-	j.stopTimerAndLogConnectCompletion(rv)
-	delegate(rv)
-}
-
 // The host resolver supplies a single address and no DNS aliases.
 func (j *ConnectJob) SetSocket(socket StreamSocket) {
 	old := j.socket
@@ -92,9 +90,12 @@ func (j *ConnectJob) SetSocket(socket StreamSocket) {
 	}
 }
 
-// Host name resolution and the priority of an HTTP CONNECT stream are fixed.
-func (j *ConnectJob) changePriority(priority base.RequestPriority) {
-	j.priority = priority
+// Clear the delegate before invoking it. The callback may destroy the job.
+func (j *ConnectJob) NotifyDelegateOfCompletion(rv error) {
+	delegate := j.Delegate
+	j.Delegate = nil
+	j.stopTimerAndLogConnectCompletion(rv)
+	delegate(rv)
 }
 
 func (j *ConnectJob) ResetTimer(remainingTime time.Duration) {

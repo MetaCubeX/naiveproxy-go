@@ -8,7 +8,7 @@ import (
 )
 
 func newTestSentPacketManager(notify sessionNotifier, stats *quicConnectionStats) *sentPacketManager {
-	m := newSentPacketManager(stats)
+	m := newSentPacketManager(chromiumClock, stats)
 	m.unackedPackets.setSessionNotifier(notify)
 	return m
 }
@@ -19,7 +19,7 @@ type packetTestNotifier struct {
 
 func (n *packetTestNotifier) isFrameOutstanding(quicFrame) bool { return true }
 func (n *packetTestNotifier) onFrameLost(quicFrame)             { n.lost++ }
-func (n *packetTestNotifier) retransmitFrames(frames []quicFrame, _ transmissionType, _ time.Time) bool {
+func (n *packetTestNotifier) retransmitFrames(frames []quicFrame, _ transmissionType) bool {
 	n.probes += len(frames)
 	return true
 }
@@ -37,13 +37,15 @@ func (m *sentPacketManager) sendTestPacket(number uint64, level encryptionLevel,
 		packet.transmissionType = lossRetransmission
 	}
 	for _, f := range frames {
-		if f.ack != nil {
+		if f.ackFrame != nil {
 			packet.hasAck = true
-			packet.largestAcked = largestAcked(f.ack)
+			packet.largestAcked = largestAcked(f.ackFrame)
 		}
 		if isRetransmittableFrame(f.typ) {
 			if f.typ == frameCrypto {
-				f.level = level
+				crypto := *f.cryptoFrame
+				crypto.level = level
+				f.cryptoFrame = &crypto
 			}
 			packet.retransmittableFrames = append(packet.retransmittableFrames, f)
 		}
@@ -95,11 +97,12 @@ func TestSentPacketManager(t *testing.T) {
 		t.Helper()
 		now += 100
 		current := time.UnixMicro(now)
+		m.clock = mockClock{current}
 		switch typ {
 		case 0, 1:
 			var frames []quicFrame
 			if typ == 1 {
-				frames = []quicFrame{{typ: framePing, controlID: uint32(n)}}
+				frames = []quicFrame{pingFrame{controlFrameID: uint32(n)}.quicFrame()}
 			}
 			m.sendTestPacket(n, l, current, int(b), frames, false)
 		case 2:
@@ -107,8 +110,8 @@ func TestSentPacketManager(t *testing.T) {
 				t.Fatal(err)
 			}
 		case 3:
-			m.onRetransmissionTimeout(current)
-			m.maybeSendProbePacket(current)
+			m.onRetransmissionTimeout()
+			m.maybeSendProbePacket()
 		case 4:
 			m.neuterUnencryptedPackets()
 		case 5:
@@ -117,7 +120,7 @@ func TestSentPacketManager(t *testing.T) {
 			m.markInitialPacketsForRetransmission()
 		}
 		timeout := int64(0)
-		if x := m.getRetransmissionTime(current); !x.IsZero() {
+		if x := m.getRetransmissionTime(); !x.IsZero() {
 			timeout = x.UnixMicro()
 		}
 		wait := m.timeUntilSend(current).Microseconds()
@@ -177,7 +180,7 @@ func TestAckFeedbackCopied(t *testing.T) {
 	var notify packetTestNotifier
 	m := newSentPacketTestPeer(&notify)
 	at := time.Unix(123, 0)
-	m.sendTestPacket(1, application, at, 1200, []quicFrame{{typ: framePing}}, false)
+	m.sendTestPacket(1, application, at, 1200, []quicFrame{pingFrame{}.quicFrame()}, false)
 	counters := &ecnCounts{ect0: 2, ect1: 1, ce: 3}
 	frame := ackFrame{largestAcked: 1, packets: packetNumberQueue{{1, 2}}, ecnCounters: counters}
 	if _, err := m.onAckFrame(applicationData, 7, &frame, at.Add(time.Millisecond)); err != nil {
@@ -212,7 +215,7 @@ func TestAckValidation(t *testing.T) {
 		m := newSentPacketTestPeer(&notify)
 		send := func(n uint64, l encryptionLevel) {
 			t.Helper()
-			m.sendTestPacket(n, l, at, 1200, []quicFrame{{typ: frameCrypto, dataLength: 1, data: []byte{1}}}, false)
+			m.sendTestPacket(n, l, at, 1200, []quicFrame{cryptoFrame{dataLength: 1, dataBuffer: []byte{1}}.quicFrame()}, false)
 		}
 		send(1, initial)
 		send(3, handshake)
@@ -230,7 +233,7 @@ func TestRepeatedAckRangesAndSpuriousLoss(t *testing.T) {
 	m.handshakeFinished = true
 	at := time.Unix(1000, 0)
 	for n := uint64(1); n <= 8; n++ {
-		m.sendTestPacket(n, application, at, 1200, []quicFrame{{typ: framePing, controlID: uint32(n)}}, false)
+		m.sendTestPacket(n, application, at, 1200, []quicFrame{pingFrame{controlFrameID: uint32(n)}.quicFrame()}, false)
 	}
 	ack := func(pn uint64, ranges intervalSet, want bool) {
 		t.Helper()
@@ -275,7 +278,7 @@ func TestAckRangeBoundedByLocalWindow(t *testing.T) {
 	const number = maxVarInt - 1
 	m.unackedPackets.leastUnacked = number
 	m.unackedPackets.largestSentPacket = number - 1
-	m.sendTestPacket(number, application, at, 1200, []quicFrame{{typ: framePing}}, false)
+	m.sendTestPacket(number, application, at, 1200, []quicFrame{pingFrame{}.quicFrame()}, false)
 	got, err := m.onAckFrame(applicationData, 1, &ackFrame{largestAcked: number, packets: packetNumberQueue{{1, number + 1}}}, at.Add(time.Millisecond))
 	if err != nil || !got || notify.acked != 1 || m.unackedPackets.leastUnacked != number+1 || cap(m.packetsAcked) > 8 {
 		t.Fatalf("ACK range extends before window, newly %v err %v ACKs %d least %d capacity %d", got, err, notify.acked, m.unackedPackets.leastUnacked, cap(m.packetsAcked))
@@ -287,7 +290,7 @@ func TestInitialAndZeroRTTRetransmission(t *testing.T) {
 	m := newTestSentPacketManager(&notify, &quicConnectionStats{})
 	at := time.Unix(1000, 0)
 	for i, level := range []encryptionLevel{initial, earlyData, handshake, application} {
-		m.sendTestPacket(uint64(i+1), level, at, 800, []quicFrame{{typ: framePing}}, false)
+		m.sendTestPacket(uint64(i+1), level, at, 800, []quicFrame{pingFrame{}.quicFrame()}, false)
 	}
 	m.markInitialPacketsForRetransmission()
 	if m.unackedPackets.getTransmissionInfo(1).state != unackable || m.unackedPackets.getTransmissionInfo(2).state != outstanding || notify.lost != 1 {
@@ -307,7 +310,7 @@ func TestInitialAndZeroRTTRetransmission(t *testing.T) {
 		t.Fatal("handshake ACK delay clipped")
 	}
 	m = newTestSentPacketManager(&notify, &quicConnectionStats{})
-	m.sendTestPacket(4, application, at, 800, []quicFrame{{typ: framePing}}, false)
+	m.sendTestPacket(4, application, at, 800, []quicFrame{pingFrame{}.quicFrame()}, false)
 	m.setHandshakeConfirmed()
 	m.onAckFrameStart(4, 35*time.Millisecond, at.Add(50*time.Millisecond))
 	if m.lastAckFrame.ackDelayTime != defaultPeerDelayedAckTime {
@@ -331,7 +334,7 @@ func TestLossResetAndProbeSpace(t *testing.T) {
 		t.Fatal("discarding Initial keys reset the wrong loss state")
 	}
 	m.lossAlgorithm.resetLossDetection(handshakeData)
-	m.sendTestPacket(1, application, at, 1200, []quicFrame{{typ: framePing}}, false)
+	m.sendTestPacket(1, application, at, 1200, []quicFrame{pingFrame{}.quicFrame()}, false)
 	if space, sent := m.getEarliestPacketSentTimeForPTO(); space != spaceCount || !sent.IsZero() {
 		t.Fatal("armed application PTO before handshake confirmation")
 	}
@@ -339,10 +342,11 @@ func TestLossResetAndProbeSpace(t *testing.T) {
 	if space, sent := m.getEarliestPacketSentTimeForPTO(); space != applicationData || sent != at {
 		t.Fatal("application PTO missing after handshake confirmation")
 	}
-	if m.onRetransmissionTimeout(at.Add(300*time.Millisecond)) != ptoMode {
+	m.clock = mockClock{at.Add(300 * time.Millisecond)}
+	if m.onRetransmissionTimeout() != ptoMode {
 		t.Fatal("expected PTO alarm")
 	}
-	m.maybeSendProbePacket(at.Add(300 * time.Millisecond))
+	m.maybeSendProbePacket()
 	if info := m.unackedPackets.getTransmissionInfo(1); notify.probes != 1 || getPacketNumberSpace(info.encryptionLevel) != applicationData || info.state != ptoRetransmitted {
 		t.Fatal("wrong probe space")
 	}
@@ -397,7 +401,7 @@ func TestAckUpdatesPerSpaceAndMTU(t *testing.T) {
 	}{{handshake, 21, 1230}, {application, 13, 1250}, {application, 7, 1200}} {
 		n := uint64(i + 1)
 		ack := &ackFrame{largestAcked: tc.known, packets: packetNumberQueue{{tc.known, tc.known + 1}}}
-		m.sendTestPacket(n, tc.level, s.stats.start, tc.size, []quicFrame{{typ: frameAck, ack: ack}, {typ: framePing}}, false)
+		m.sendTestPacket(n, tc.level, s.stats.start, tc.size, []quicFrame{ack.quicFrame(), pingFrame{}.quicFrame()}, false)
 		received := s.stats.start.Add(time.Millisecond)
 		m.onAckFrameStart(n, 0, received)
 		m.onAckRange(n, n+1)
@@ -411,7 +415,7 @@ func TestAckUpdatesPerSpaceAndMTU(t *testing.T) {
 	if m.largestPacketPeerKnowsIsAcked != 21 || m.getLargestPacketPeerKnowsIsAcked(handshake) != 21 || m.getLargestPacketPeerKnowsIsAcked(application) != 13 || m.getLargestPacketPeerKnowsIsAcked(initial) != noPacketNumber {
 		t.Fatal("incorrect largest ACK known to the peer", m.largestPacketPeerKnowsIsAcked, m.largestPacketsPeerKnowsIsAcked)
 	}
-	if m.largestMTUAcked != 1250 || s.previousValidatedMTU != 1200 || s.longTermMTU != 1250 || s.maxPacketLength() != 1200 {
-		t.Fatal("peer's smaller transport limit must survive ACK of older, larger packets", m.largestMTUAcked, s.previousValidatedMTU, s.longTermMTU, s.maxPacketLength())
+	if m.largestMTUAcked != 1250 || s.previousValidatedMTU != 1200 || s.longTermMTU != 1250 || s.MaxPacketLength() != 1200 {
+		t.Fatal("peer's smaller transport limit must survive ACK of older, larger packets", m.largestMTUAcked, s.previousValidatedMTU, s.longTermMTU, s.MaxPacketLength())
 	}
 }

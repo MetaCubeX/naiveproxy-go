@@ -25,33 +25,33 @@ func TestAggregateStreamAcks(t *testing.T) {
 		m.sendTestPacket(number, level, now, 1200, frames, retransmission)
 	}
 	stream := func(id uint32, offset uint64, fin bool) quicFrame {
-		return quicFrame{typ: frameStream, id: id, offset: offset, fin: fin, dataLength: 3}
+		return streamFrame{streamID: id, offset: offset, fin: fin, dataLength: 3}.quicFrame()
 	}
 	send(1, earlyData, false, stream(0, 0, false))
 	send(2, application, false, stream(0, 3, true), stream(4, 0, false))
 	send(3, application, false, stream(4, 3, false))
 	send(4, application, true, stream(4, 6, false), stream(4, 9, false))
-	send(5, application, false, stream(4, 12, false), quicFrame{typ: framePing}, stream(4, 15, false))
+	send(5, application, false, stream(4, 12, false), pingFrame{}.quicFrame(), stream(4, 15, false))
 	send(6, application, false, stream(8, 0, false), stream(8, 6, false))
 
 	if _, err := m.onAckFrame(applicationData, 1, &ackFrame{largestAcked: 6, packets: packetNumberQueue{{1, 7}}}, now.Add(10*time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
 	want := []quicFrame{
-		{typ: frameStream, id: 0, dataLength: 6, fin: true},
-		{typ: frameStream, id: 4, dataLength: 6},
-		{typ: frameStream, id: 4, offset: 6, dataLength: 3},
-		{typ: frameStream, id: 4, offset: 9, dataLength: 3},
-		{typ: frameStream, id: 4, offset: 12, dataLength: 3},
-		{typ: framePing},
-		{typ: frameStream, id: 4, offset: 15, dataLength: 3},
-		{typ: frameStream, id: 8, dataLength: 3},
-		{typ: frameStream, id: 8, offset: 6, dataLength: 3},
+		streamFrame{streamID: 0, dataLength: 6, fin: true}.quicFrame(),
+		streamFrame{streamID: 4, dataLength: 6}.quicFrame(),
+		streamFrame{streamID: 4, offset: 6, dataLength: 3}.quicFrame(),
+		streamFrame{streamID: 4, offset: 9, dataLength: 3}.quicFrame(),
+		streamFrame{streamID: 4, offset: 12, dataLength: 3}.quicFrame(),
+		pingFrame{}.quicFrame(),
+		streamFrame{streamID: 4, offset: 15, dataLength: 3}.quicFrame(),
+		streamFrame{streamID: 8, dataLength: 3}.quicFrame(),
+		streamFrame{streamID: 8, offset: 6, dataLength: 3}.quicFrame(),
 	}
 	if !reflect.DeepEqual(notify.frames, want) {
 		t.Fatalf("ACK notifications %v, want %v", notify.frames, want)
 	}
-	if !m.zeroRTTPacketAcked || !m.oneRTTPacketAcked || m.unackedPackets.aggregatedStreamFrame.id != maxQuicStreamID {
+	if !m.zeroRTTPacketAcked || !m.oneRTTPacketAcked || m.unackedPackets.aggregatedStreamFrame.streamID != maxQuicStreamID {
 		t.Fatal("ACK did not finish both encryption levels")
 	}
 }
@@ -63,13 +63,14 @@ func TestAggregateStreamAckLengthLimit(t *testing.T) {
 	var offset uint64
 	for _, n := range []uint64{65534, 1, 1} {
 		info := u.packets.EmplaceBack(transmissionInfo{encryptionLevel: application, retransmittableFrames: []quicFrame{
-			{typ: frameStream, id: 0, offset: offset, dataLength: uint16(n)},
+			streamFrame{streamID: 0, offset: offset, dataLength: uint16(n)}.quicFrame(),
 		}})
 		u.maybeAggregateAckedStreamFrame(uint64(u.packets.Size()), 0, time.Time{}, &info)
 		offset += n
 	}
 	u.notifyAggregatedStreamFrameAcked(0)
-	if len(notify.frames) != 2 || notify.frames[0].dataLength != 65535 || notify.frames[1].offset != 65535 || notify.frames[1].dataLength != 1 {
+	if len(notify.frames) != 2 || notify.frames[0].streamFrame.dataLength != 65535 ||
+		notify.frames[1].streamFrame.offset != 65535 || notify.frames[1].streamFrame.dataLength != 1 {
 		t.Fatalf("QuicPacketLength overflow, notifications %v", notify.frames)
 	}
 }
@@ -112,10 +113,10 @@ type relocatingPacketNotifier struct {
 }
 
 func (n *relocatingPacketNotifier) send() {
-	n.manager.sendTestPacket(n.manager.unackedPackets.largestSentPacket+1, application, n.sent, 100, []quicFrame{{typ: framePing}}, false)
+	n.manager.sendTestPacket(n.manager.unackedPackets.largestSentPacket+1, application, n.sent, 100, []quicFrame{pingFrame{}.quicFrame()}, false)
 }
 
-func (n *relocatingPacketNotifier) retransmitFrames(records []quicFrame, _ transmissionType, _ time.Time) bool {
+func (n *relocatingPacketNotifier) retransmitFrames(records []quicFrame, _ transmissionType) bool {
 	if n.refuse {
 		return false
 	}
@@ -140,13 +141,14 @@ func TestPacketCallbacksMayRelocateUnackedDeque(t *testing.T) {
 			n.manager = m
 			m.handshakeFinished = true
 			for i := uint64(1); i <= 3; i++ {
-				m.sendTestPacket(i, application, now, 500, []quicFrame{{typ: framePing}}, op == "retransmitted-ack")
+				m.sendTestPacket(i, application, now, 500, []quicFrame{pingFrame{}.quicFrame()}, op == "retransmitted-ack")
 			}
 			old := m.unackedPackets.getTransmissionInfo(1)
 			if op == "probe" || op == "refuse" {
 				n.refuse = op == "refuse"
-				m.onRetransmissionTimeout(now.Add(time.Second))
-				m.maybeSendProbePacket(now.Add(time.Second))
+				m.clock = mockClock{now.Add(time.Second)}
+				m.onRetransmissionTimeout()
+				m.maybeSendProbePacket()
 			} else {
 				m.markPacketHandled(1, now.Add(time.Second), time.Millisecond, now, old)
 			}
@@ -187,7 +189,7 @@ func TestPacketMapTransmissionMetadata(t *testing.T) {
 	p.hasCryptoHandshake = true
 	p.hasAck = true
 	p.largestAcked = 15
-	p.retransmittableFrames = []quicFrame{{typ: frameCrypto, dataLength: 310}}
+	p.retransmittableFrames = []quicFrame{cryptoFrame{dataLength: 310}.quicFrame()}
 	u.addSentPacket(&p, now, true, true)
 	if p.retransmittableFrames != nil || !u.getTransmissionInfo(1).hasCryptoHandshake || u.lastCryptoPacketSentTime != now || u.lastInFlightPacketSentTime != now ||
 		u.largestSentLargestAcked != 15 || u.getLargestSentRetransmittableOfPacketNumberSpace(handshakeData) != 1 || u.getLargestSentRetransmittableOfPacketNumberSpace(spaceCount) != noPacketNumber {

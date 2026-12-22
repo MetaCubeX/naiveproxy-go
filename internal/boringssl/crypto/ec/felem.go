@@ -34,19 +34,7 @@ func adjustY(group *Group, y *big.Int, yBit uint) {
 func felemSqrt(group *Group, a *big.Int, yBit uint) *big.Int {
 	p := group.Curve.Params().P
 	if p.Bit(1) == 1 {
-		// P-256, P-384 and P-521 all use the p = 3 (mod 4) path.
-		exp := new(big.Int).Rsh(p, 2)
-		exp.Add(exp, big.NewInt(1))
-		out := new(big.Int).Exp(a, exp, p)
-		adjustY(group, out, yBit)
-		var check big.Int
-		check.Mul(out, out)
-		check.Sub(&check, a)
-		check.Mod(&check, p)
-		if check.Sign() != 0 {
-			return nil
-		}
-		return out
+		return felemSqrt3Mod4(group, a, yBit)
 	}
 	sqrt := new(big.Int).ModSqrt(a, p)
 	if sqrt == nil {
@@ -54,4 +42,22 @@ func felemSqrt(group *Group, a *big.Int, yBit uint) *big.Int {
 	}
 	adjustY(group, sqrt, yBit)
 	return sqrt
+}
+
+// This is the ec_felem_sqrt_secret path for P-256, P-384 and P-521.
+// The Go implementation uses math/big only for public point decoding.
+func felemSqrt3Mod4(group *Group, a *big.Int, yBit uint) *big.Int {
+	p := group.Curve.Params().P
+	exp := new(big.Int).Rsh(p, 2)
+	exp.Add(exp, big.NewInt(1))
+	out := new(big.Int).Exp(a, exp, p)
+	adjustY(group, out, yBit)
+	var check big.Int
+	check.Mul(out, out)
+	check.Sub(&check, a)
+	check.Mod(&check, p)
+	if check.Sign() != 0 {
+		return nil
+	}
+	return out
 }

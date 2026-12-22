@@ -76,7 +76,7 @@ func (h *handshake) deriveSecret(out *[]byte, label string) bool {
 }
 
 func (c *Conn) setTrafficKey(level EncryptionLevel, direction aead.Direction, session *Session, trafficSecret []byte) error {
-	version := session.version
+	version := session.sslVersion
 	md := session.digest()
 	var trafficAEAD aeadContext
 	if c.isQUIC() {
@@ -105,12 +105,12 @@ func (c *Conn) setTrafficKey(level EncryptionLevel, direction aead.Direction, se
 		if err := c.setReadState(level, trafficAEAD, trafficSecret); err != nil {
 			return err
 		}
-		c.readSecret = bytes.Clone(trafficSecret)
+		c.readTrafficSecret = bytes.Clone(trafficSecret)
 	} else {
 		if err := c.setWriteState(level, trafficAEAD, trafficSecret); err != nil {
 			return err
 		}
-		c.writeSecret = bytes.Clone(trafficSecret)
+		c.writeTrafficSecret = bytes.Clone(trafficSecret)
 	}
 	return nil
 }
@@ -137,9 +137,9 @@ func (h *handshake) deriveApplicationSecrets() bool {
 func (c *Conn) rotateTrafficKey(direction aead.Direction) error {
 	var secret []byte
 	if direction == aead.Open {
-		secret = c.readSecret
+		secret = c.readTrafficSecret
 	} else {
-		secret = c.writeSecret
+		secret = c.writeTrafficSecret
 	}
 	session := c.GetSession()
 	secret = hkdf.ExpandLabel(session.digest(), secret, "traffic upd", nil, len(secret))
@@ -216,22 +216,27 @@ func (t *transcript) pskBinder(session *Session, clientHello []byte, bindersLen 
 }
 
 func echConfirmationSignalHelloOffset() int {
-	return 4 + 2 + 32 - echConfirmationSignalLen // Handshake header, version, random
+	return handshakeHeaderLength + 2 + ssl3RandomSize - echConfirmationSignalLen // Handshake header, version, random
 }
 
 // RFC 9849 sections 7.2 and 7.2.1. Fork the inner transcript and hash
 // ServerHello or HelloRetryRequest with the confirmation bytes zeroed.
 func echAcceptConfirmation(clientRandom []byte, t *transcript, isHRR bool, msg []byte, offset int) []byte {
-	if offset < 4 || len(msg)-offset < echConfirmationSignalLen {
+	if offset < handshakeHeaderLength || len(msg)-offset < echConfirmationSignalLen {
 		return nil
 	}
-	var ctx digest.Context
+	header := msg[:handshakeHeaderLength]
+	beforeZeros := msg[handshakeHeaderLength:offset]
+	afterZeros := msg[offset+echConfirmationSignalLen:]
+
 	var context [digest.MaxMDSize]byte
 	var contextLen int
+	var ctx digest.Context
 	if !t.copyToHashContext(&ctx, t.digest()) ||
-		!ctx.Update(msg[:offset]) ||
+		!ctx.Update(header) ||
+		!ctx.Update(beforeZeros) ||
 		!ctx.Update(tls13Zeroes[:echConfirmationSignalLen]) ||
-		!ctx.Update(msg[offset+echConfirmationSignalLen:]) ||
+		!ctx.Update(afterZeros) ||
 		!ctx.FinalEx(context[:], &contextLen) {
 		return nil
 	}

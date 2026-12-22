@@ -30,8 +30,8 @@ func NewPEMTokenizer(str string, allowedTypes []string) *PEMTokenizer {
 	return t
 }
 
-func (t *PEMTokenizer) Data() string      { return t.data }
 func (t *PEMTokenizer) BlockType() string { return t.blockType }
+func (t *PEMTokenizer) Data() string      { return t.data }
 
 func (t *PEMTokenizer) GetNext() bool {
 	for t.pos != -1 {
@@ -41,21 +41,21 @@ func (t *PEMTokenizer) GetNext() bool {
 			return false
 		}
 		t.pos += offset
-		matched := false
-		for _, it := range t.blockTypes {
-			if !StartsWith(t.str[t.pos:], it.header) {
+		it := 0
+		for ; it < len(t.blockTypes); it++ {
+			block := &t.blockTypes[it]
+			if !StartsWith(t.str[t.pos:], block.header) {
 				continue
 			}
-			matched = true
-			footerPos := strings.Index(t.str[t.pos:], it.footer)
+			footerPos := strings.Index(t.str[t.pos:], block.footer)
 			if footerPos < 0 {
 				t.pos = -1
 				return false
 			}
 			footerPos += t.pos
-			begin := t.pos + len(it.header)
-			t.pos = footerPos + len(it.footer)
-			t.blockType = it.typ
+			begin := t.pos + len(block.header)
+			t.pos = footerPos + len(block.footer)
+			t.blockType = block.typ
 			if footerPos < begin || footerPos-begin > math.MaxInt32/2 {
 				return false
 			}
@@ -73,7 +73,7 @@ func (t *PEMTokenizer) GetNext() bool {
 			}
 			return true
 		}
-		if !matched {
+		if it == len(t.blockTypes) {
 			t.pos += len(pemHeaderBeginBlock)
 		}
 	}

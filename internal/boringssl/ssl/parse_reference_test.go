@@ -54,7 +54,7 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 		}
 		rec := new(quicTestCallbacks)
 		q := newTestQUICClient(cfg, []byte{1}, rec)
-		defer q.CloseQUIC()
+		defer q.Abort()
 		if err := q.Start(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +107,7 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 			}
 			h.state = stateReadCertificateRequest
 			if v.op == 'R' {
-				h.state, h.state13 = stateTLS13, state13ReadCertificateRequest
+				h.state, h.tls13State = stateTLS13, state13ReadCertificateRequest
 			}
 			wait, result := h.clientHandshake()
 			if wait != hsError && wait != hsReadMessage {
@@ -115,9 +115,9 @@ func parseResultWithError(t *testing.T, v parseVector) (byte, error) {
 			}
 			err = result
 		case 'N':
-			c.established = h.newSession
-			c.established.cipher = GetCipherByValue(0x1301)
-			c.established.secret = make([]byte, 32)
+			c.establishedSession = h.newSession
+			c.establishedSession.cipher = GetCipherByValue(0x1301)
+			c.establishedSession.secret = make([]byte, 32)
 			_, err = c.createSessionWithTicket(cbsForTest(v.data))
 		default:
 			t.Fatalf("unknown operation %q", v.op)

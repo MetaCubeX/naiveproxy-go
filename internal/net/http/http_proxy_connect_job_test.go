@@ -13,7 +13,6 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
@@ -29,7 +28,7 @@ func testChain(scheme base.ProxyScheme, port uint16) base.ProxyChain {
 }
 
 type jobTransport struct {
-	ClientSocketFactory
+	socket.Network
 	connect func(context.Context) (ssl.ClientSocket, error)
 }
 
@@ -70,7 +69,7 @@ func (c *negotiatedSocket) WriteAsync(buf []byte, done func(int, error)) (int, e
 
 type acquired struct {
 	socket base.StreamSocket
-	stream spdy.ClientStream
+	stream *spdyStream
 	err    error
 }
 
@@ -79,7 +78,7 @@ type testNetwork struct {
 	networkAnonymizationKey base.NetworkAnonymizationKey
 }
 
-func newTestNetwork(chain base.ProxyChain, transport ClientSocketFactory) *testNetwork {
+func newTestNetwork(chain base.ProxyChain, transport socket.ClientSocketFactory) *testNetwork {
 	return &testNetwork{NewNetworkSession(NewNetworkSessionParams(), NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: chain, ClientSocketFactory: transport}), base.CreateTransient()}
 }
 
@@ -120,7 +119,7 @@ func TestProxyConnectJobAbandonsPendingTransport(t *testing.T) {
 		raw := &closeCountingSocket{Conn: client}
 		entered := make(chan context.Context, 1)
 		release := make(chan struct{})
-		factory := NewClientSocketFactory(socket.Network{
+		factory := socket.Network{
 			Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
 				return socket.ServiceEndpoint{AddrPort: netip.MustParseAddrPort("192.0.2.1:443")}, nil
 			},
@@ -129,7 +128,7 @@ func TestProxyConnectJobAbandonsPendingTransport(t *testing.T) {
 				<-release
 				return raw, nil
 			},
-		})
+		}
 		s := newTestNetwork(testChain(scheme, 443), factory)
 		defer s.Close()
 		params := s.createProxyParams(endpoint, 0, s.networkAnonymizationKey)
@@ -311,7 +310,7 @@ func TestAuthChallengeStopsConnectTimer(t *testing.T) {
 }
 
 type pendingTLSJob struct {
-	ClientSocketFactory
+	socket.Network
 	started chan socket.SSLSocketParams
 	unblock chan struct{}
 }

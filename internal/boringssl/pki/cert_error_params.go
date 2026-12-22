@@ -17,8 +17,6 @@ type certErrorParams2Der struct {
 	der2        string
 }
 
-func appendDer(name, data string) string { return name + ": " + HexEncode([]byte(data)) }
-
 func (p certErrorParams2Der) ToDebugString() string {
 	result := appendDer(p.name1, p.der1)
 	if p.name2 != nil {
@@ -26,6 +24,8 @@ func (p certErrorParams2Der) ToDebugString() string {
 	}
 	return result
 }
+
+func appendDer(name, data string) string { return name + ": " + HexEncode([]byte(data)) }
 
 type certErrorParams1SizeT struct {
 	name  string

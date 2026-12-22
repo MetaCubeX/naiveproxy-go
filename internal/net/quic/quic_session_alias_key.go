@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Go translation of net/quic/quic_session_alias_key.h in NaiveProxy v154.0.8037.49-5.
 
-package core
+package quic
 
 import "github.com/metacubex/naiveproxy-go/internal/url"
 

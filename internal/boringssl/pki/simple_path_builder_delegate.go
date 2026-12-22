@@ -21,8 +21,6 @@ const (
 	WeakAllowSha1
 )
 
-// SimplePathBuilderDelegate holds the algorithm policy from the upstream
-// delegate.
 type SimplePathBuilderDelegate struct {
 	MinRSAModulusLengthBits uint64
 	DigestPolicy            DigestPolicy
@@ -35,6 +33,22 @@ func isAcceptableCurveForEcdsa(group *ec.Group) bool {
 	}
 	return false
 }
+
+func (d *SimplePathBuilderDelegate) CheckPathAfterVerification(builder *CertPathBuilder, path *CertPathBuilderResultPath) {
+	// Consider all candidate paths valid.
+}
+
+func (d *SimplePathBuilderDelegate) IsDeadlineExpired() bool               { return false }
+func (d *SimplePathBuilderDelegate) IsDebugLogEnabled() bool               { return false }
+func (d *SimplePathBuilderDelegate) AcceptPreCertificates() bool           { return false }
+func (d *SimplePathBuilderDelegate) GetMTCCosigner(id []byte) *MTCCosigner { return nil }
+
+func (d *SimplePathBuilderDelegate) IsCosignatureVerificationResultAcceptable(anchor *MTCAnchor, validAdditionalCosigners [][]byte) bool {
+	return true
+}
+
+func (d *SimplePathBuilderDelegate) DebugLog(msg string)                  {}
+func (d *SimplePathBuilderDelegate) GetVerifyCache() SignatureVerifyCache { return nil }
 
 func (d *SimplePathBuilderDelegate) IsSignatureAlgorithmAcceptable(algorithm SignatureAlgorithm, errors *CertErrors) bool {
 	switch algorithm {
@@ -70,19 +84,4 @@ func (d *SimplePathBuilderDelegate) IsPublicKeyAcceptable(key *evp.PKey, errors 
 		return true
 	}
 	return false
-}
-
-func (d *SimplePathBuilderDelegate) IsDeadlineExpired() bool               { return false }
-func (d *SimplePathBuilderDelegate) IsDebugLogEnabled() bool               { return false }
-func (d *SimplePathBuilderDelegate) AcceptPreCertificates() bool           { return false }
-func (d *SimplePathBuilderDelegate) GetMTCCosigner(id []byte) *MTCCosigner { return nil }
-
-func (d *SimplePathBuilderDelegate) IsCosignatureVerificationResultAcceptable(anchor *MTCAnchor, validAdditionalCosigners [][]byte) bool {
-	return true
-}
-
-func (d *SimplePathBuilderDelegate) DebugLog(msg string)                  {}
-func (d *SimplePathBuilderDelegate) GetVerifyCache() SignatureVerifyCache { return nil }
-
-func (d *SimplePathBuilderDelegate) CheckPathAfterVerification(builder *CertPathBuilder, path *CertPathBuilderResultPath) {
 }

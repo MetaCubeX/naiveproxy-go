@@ -5,8 +5,8 @@
 package socket
 
 import (
+	"bytes"
 	"context"
-	"net"
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -50,7 +50,7 @@ type sslConnectJob struct {
 
 	nextState                       sslConnectState
 	nestedConnectJob                *tcpConnectJob
-	nestedSocket                    net.Conn
+	nestedSocket                    *base.HostStream
 	sslSocket                       *ssl.Conn
 	serviceEndpointResult           ServiceEndpoint
 	echRetryConfigs                 []byte
@@ -75,15 +75,7 @@ func (j *sslConnectJob) CloseInternal() {
 		j.nestedConnectJob.Close()
 		j.nestedConnectJob = nil
 	}
-	// A failed handshake can leave the socket on SSLConnectJob itself.
-	if j.sslSocket != nil {
-		_ = j.sslSocket.Close()
-		j.sslSocket = nil
-	}
-	if j.nestedSocket != nil {
-		base.CloseHost(j.Runner, j.nestedSocket, nil)
-		j.nestedSocket = nil
-	}
+	_ = j.closeSocket(nil)
 }
 
 func (j *sslConnectJob) GetLoadState() base.LoadState {
@@ -154,9 +146,7 @@ func (j *sslConnectJob) doTransportConnect() error {
 func (j *sslConnectJob) doTransportConnectComplete(result error) error {
 	if result == nil {
 		j.nextState = sslConnect
-		// SocketBIOAdapter owns the raw connection. It supplies its own
-		// asynchronous reads and writes and closes the transport on a worker.
-		j.nestedSocket = j.nestedConnectJob.PassSocket().(*base.HostStream).Conn
+		j.nestedSocket = j.nestedConnectJob.PassSocket().(*base.HostStream)
 	}
 	return result
 }
@@ -176,10 +166,12 @@ func (j *sslConnectJob) doSSLConnect() error {
 		}
 	}
 	if j.client.ShouldAdvertiseTrustAnchorIDs() {
-		sslConfig.TrustAnchorIDs = j.client.SelectAllTrustAnchorIDs()
+		sslConfig.TrustAnchorIDs = bytes.Clone(j.client.SelectAllTrustAnchorIDs())
 	}
+	sslConfig.ServerPaddingToRequest = j.client.RequestServerPadding()
 	j.sslSocket = j.client.CreateSSLClientSocket(j.nestedSocket, j.params.HostAndPort, sslConfig)
 	j.nestedSocket = nil
+	j.nestedConnectJob.Close()
 	j.nestedConnectJob = nil
 	return j.sslSocket.Connect(j.Context, j.onIOComplete)
 }
@@ -226,20 +218,25 @@ func (j *sslConnectJob) resetStateForRestart() error {
 	j.ResetTimer(0)
 	j.nestedConnectJob = nil
 	// A blocking host close can outlive the parent proxy job.
-	done := func() {
+	return j.closeSocket(func() {
 		if j.Delegate != nil {
 			j.onIOComplete(nil)
 		}
-	}
+	})
+}
+
+// DoSSLConnect transfers ownership from the TCP job to the TLS socket.
+// Only one of these sockets can be set when the job is abandoned or retried.
+func (j *sslConnectJob) closeSocket(done func()) error {
 	if j.nestedSocket != nil {
 		socket := j.nestedSocket
 		j.nestedSocket = nil
-		return base.CloseHost(j.Runner, socket, done)
+		return socket.CloseAsync(done)
 	}
 	if j.sslSocket != nil {
 		socket := j.sslSocket
 		j.sslSocket = nil
-		return socket.DisconnectForRetry(done)
+		return socket.CloseAsync(done)
 	}
 	return nil
 }

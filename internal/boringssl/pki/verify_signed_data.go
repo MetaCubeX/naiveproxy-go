@@ -6,25 +6,15 @@ package pki
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"hash"
-	"runtime"
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/evp"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/rsa"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
-
-func ParsePublicKey(spki der.Input, out **evp.PKey) bool {
-	algs := []*evp.PKeyAlgorithm{
-		evp.RSA, evp.ECP256, evp.ECP384, evp.ECP521,
-		evp.MLDSA44, evp.MLDSA65, evp.MLDSA87,
-	}
-	*out = evp.PKeyFromSubjectPublicKeyInfo(spki, algs)
-	return *out != nil
-}
 
 type CacheValue int
 
@@ -40,19 +30,9 @@ type SignatureVerifyCache interface {
 	Check(key string) CacheValue
 }
 
-// The C++ cache hashes integers in native memory order.
-func cacheByteOrder() binary.ByteOrder {
-	switch runtime.GOARCH {
-	case "mips", "mips64", "ppc64", "s390x", "sparc64":
-		return binary.BigEndian
-	default:
-		return binary.LittleEndian
-	}
-}
-
 func sha256UpdateWithLengthPrefixedData(h hash.Hash, data []byte) bool {
 	var length [8]byte
-	cacheByteOrder().PutUint64(length[:], uint64(len(data)))
+	mem.NativeByteOrder().PutUint64(length[:], uint64(len(data)))
 	if _, err := h.Write(length[:]); err != nil {
 		return false
 	}
@@ -67,7 +47,7 @@ func signatureVerifyCacheKey(algorithmName string, signedData, signatureValueByt
 	defer publicKeyCBB.Cleanup()
 	var cacheDigest [sha256.Size]byte
 	var version [4]byte
-	cacheByteOrder().PutUint32(version[:], verifyCacheKeyVersion)
+	mem.NativeByteOrder().PutUint32(version[:], verifyCacheKeyVersion)
 	if !publicKeyCBB.Init(128) || !evp.MarshalPublicKey(&publicKeyCBB, publicKey) {
 		return ""
 	}
@@ -83,6 +63,15 @@ func signatureVerifyCacheKey(algorithmName string, signedData, signatureValueByt
 		return ""
 	}
 	return string(sCtx.Sum(cacheDigest[:0]))
+}
+
+func ParsePublicKey(spki der.Input, out **evp.PKey) bool {
+	algs := []*evp.PKeyAlgorithm{
+		evp.RSA, evp.ECP256, evp.ECP384, evp.ECP521,
+		evp.MLDSA44, evp.MLDSA65, evp.MLDSA87,
+	}
+	*out = evp.PKeyFromSubjectPublicKeyInfo(spki, algs)
+	return *out != nil
 }
 
 func VerifySignedData(algorithm SignatureAlgorithm, signedData der.Input, signatureValue der.BitString,

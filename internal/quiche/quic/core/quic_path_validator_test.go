@@ -26,18 +26,24 @@ func dialWrappedMigrationSession(t *testing.T, p *interopServer, wrap func(net.C
 	if wrap != nil {
 		udp = wrap(udp)
 	}
-	s, err := p.pool.newTestTransport(udp, p.key, true, p.c)
+	s, err := newTestTransport(udp, p.runner, p.key, true, p.c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	s.pool.Dial = func(ctx context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
-		if network != "udp" || endpoint.String() != target {
-			return nil, net.ErrClosed
+	s.EnablePortMigration(SocketAddress(udp.RemoteAddr()), func(ctx context.Context, done func(net.Conn, error), endpoint netip.AddrPort, _ net.Conn) {
+		if endpoint.String() != target {
+			t.Errorf("unexpected probe target %v", endpoint)
+			done(nil, net.ErrClosed)
+			return
 		}
-		return redial(ctx, endpoint.String())
-	}
-	s.EnablePortMigration(socketAddress(udp.RemoteAddr()))
+		go func() {
+			wire, err := redial(ctx, endpoint.String())
+			if !p.runner.PostTask(func() { done(wire, err) }) && wire != nil {
+				_ = wire.Close()
+			}
+		}()
+	})
 	if s.migration == nil {
 		t.Fatal("missing port migration")
 	}
@@ -106,7 +112,7 @@ func TestQUICInteropPortMigration(t *testing.T) {
 					return udp.Write(b)
 				}}, nil
 			})
-			expectSourcePort(t, s, nil, socketAddress(s.LocalAddr()).Port())
+			expectSourcePort(t, s, nil, SocketAddress(s.LocalAddr()).Port())
 			st, err := s.OpenStream(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -128,7 +134,7 @@ func TestQUICInteropPortMigration(t *testing.T) {
 			if mode == "timeout" && writes.Load() != 3 {
 				t.Fatalf("timeout writes=%d, want 3", writes.Load())
 			}
-			if socketAddress(st.session.LocalAddr()) != after || socketAddress(s.LocalAddr()) != after {
+			if SocketAddress(st.session.LocalAddr()) != after || SocketAddress(s.LocalAddr()) != after {
 				t.Fatal("stream or session reported stale local endpoint")
 			}
 			expectSourcePort(t, s, st, after.Port())
@@ -167,18 +173,16 @@ func TestQUICInteropPortMigrationCancelsDial(t *testing.T) {
 func TestPathMigrationHostBoundary(t *testing.T) {
 	s := activeTestSession(t)
 	target := netip.MustParseAddrPort("127.0.0.1:3128")
-	s.pool, s.sessionKey = newTestSessionPool(), testProxyKey(3128)
 	s.local = net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:32100"))
 	s.remote = net.UDPAddrFromAddrPort(target)
-	s.pool.Dial = func(context.Context, string, netip.AddrPort) (net.Conn, error) {
+	connect := func(context.Context, func(net.Conn, error), netip.AddrPort, net.Conn) {
 		t.Error("attempted unauthorized probe")
-		return nil, net.ErrClosed
 	}
-	s.EnablePortMigration(netip.MustParseAddrPort("127.0.0.1:3129"))
+	s.EnablePortMigration(netip.MustParseAddrPort("127.0.0.1:3129"), connect)
 	if s.migration != nil {
 		t.Fatal("installed dialer for different host-provided endpoint")
 	}
-	s.EnablePortMigration(target)
+	s.EnablePortMigration(target, connect)
 	if s.migration == nil {
 		t.Fatal("missing dialer for exact proxy endpoint")
 	}
@@ -218,13 +222,13 @@ func probeSocket(t *testing.T, local, remote netip.AddrPort) *probeConn {
 func pathTestSession(t *testing.T, spare bool) (*Session, *probeConn) {
 	t.Helper()
 	s := activeTestSession(t)
-	s.pool, s.sessionKey = newTestSessionPool(), testProxyKey(3128)
 	s.defaultPath.selfAddress = netip.MustParseAddrPort("127.0.0.1:31200")
 	peer := netip.MustParseAddrPort("127.0.0.1:3128")
 	s.local = net.UDPAddrFromAddrPort(s.defaultPath.selfAddress)
 	s.remote = net.UDPAddrFromAddrPort(peer)
-	s.pool.Dial = func(context.Context, string, netip.AddrPort) (net.Conn, error) { return nil, net.ErrClosed }
-	s.EnablePortMigration(peer)
+	s.EnablePortMigration(peer, func(_ context.Context, done func(net.Conn, error), _ netip.AddrPort, _ net.Conn) {
+		done(nil, net.ErrClosed)
+	})
 	s.replaceInitialServerConnectionID("old")
 	s.defaultPath.statelessResetToken = make([]byte, 16)
 	if spare {
@@ -249,8 +253,9 @@ func finishProbeWrite(t *testing.T, path *pathValidationContext) {
 	t.Helper()
 	select {
 	case d := <-path.writer.completed:
-		if err := path.writer.onWriteComplete(d); err != nil {
-			t.Fatal(err)
+		path.writer.onWriteComplete(d)
+		if d.err != nil {
+			t.Fatal(d.err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("missing probe")
@@ -267,8 +272,8 @@ func TestProbeInterleavedWithPendingControlPacket(t *testing.T) {
 			s.migration = &clientMigration{}
 			s.pathValidator = pathValidator{conn: &s.quicConnection, path: path}
 			s.alternativePath = pathState{selfAddress: path.self, serverConnectionID: alternate}
-			stop := quicFrame{typ: frameStopSending, id: st.id, value: 0x10c}
-			challenge := quicFrame{typ: framePathChallenge, data: []byte("12345678")}
+			stop := stopSendingFrame{streamID: st.id, ietfErrorCode: 0x10c}.quicFrame()
+			challenge := pathChallengeFrame{dataBuffer: pathFrameBuffer([]byte("12345678"))}.quicFrame()
 			recv := []quicFrame{challenge, stop}
 			if stopFirst {
 				recv[0], recv[1] = stop, challenge
@@ -290,7 +295,10 @@ func TestProbeInterleavedWithPendingControlPacket(t *testing.T) {
 			if control.destinationConnectionID != "old" || probe.destinationConnectionID != alternate || s.packetCreator.serverConnectionID != "old" {
 				t.Fatal("path CID not restored")
 			}
-			if len(frames) == 0 || frames[0].typ != frameAck || len(response) == 0 || response[0].typ != framePathResponse || string(response[0].data) != "12345678" {
+			if len(frames) == 0 ||
+				frames[0].typ != frameAck || len(response) == 0 ||
+				response[0].typ != framePathResponse ||
+				string(response[0].pathResponseFrame.dataBuffer[:]) != "12345678" {
 				t.Fatal("wrong path for ACK or PATH_RESPONSE", frames, response)
 			}
 		}
@@ -310,12 +318,12 @@ func TestProbeFlushBeforeCheckingWriter(t *testing.T) {
 		if alternate.isEmpty() {
 			s.pathValidator.path = nil // A prior socket that is no longer under validation.
 		}
-		f := s.scopedPacketFlusher(make([]byte, s.maxPacketLength()), s.stats.start)
+		f := s.captureFlusher(s.stats.start)
 		if s.packetCreator.packet.encryptionLevel != application {
 			t.Fatal("missing application packet")
 		}
 		ack := &ackFrame{largestAcked: 23, packets: packetNumberQueue{{23, 24}}}
-		if !s.packetCreator.flushAckFrame(quicFrame{typ: frameAck, ack: ack}) || !s.sendPathResponse([]byte("12345678"), s.lastReceivedPacketInfo.reader, s.stats.start) {
+		if !s.packetCreator.flushAckFrame(ack.quicFrame()) || !s.sendPathResponse(pathFrameBuffer([]byte("12345678")), s.lastReceivedPacketInfo.reader) {
 			t.Fatal("queued ACK or blocked path response rejected")
 		}
 		if s.packetCreator.hasPendingFrames() != (len(alternate) == len("old")) || s.packetCreator.serverConnectionID != "old" {
@@ -324,7 +332,7 @@ func TestProbeFlushBeforeCheckingWriter(t *testing.T) {
 		if (path.pendingResponse != nil) != !alternate.isEmpty() || string(path.writer.packet) != "pending" {
 			t.Fatal("deferred response lost or sent to a retired path")
 		}
-		if wire := f.flush(); s.err != nil || len(wire) == 0 || s.packetCreator.packet.packetNumber != 1 {
+		if wire := f.capture(); s.err != nil || len(wire) == 0 || s.packetCreator.packet.packetNumber != 1 {
 			t.Fatal("expected only one default-path ACK", s.err)
 		}
 	}
@@ -333,12 +341,13 @@ func TestProbeFlushBeforeCheckingWriter(t *testing.T) {
 func (v *pathValidator) fireRetryTimer() {
 	now := v.retryTimer.deadline
 	v.retryTimer.cancel()
-	v.onRetryTimeout(now)
+	v.conn.setTestTime(now)
+	v.onRetryTimeout()
 }
 
 func TestPathValidationResponses(t *testing.T) {
 	s, c := pathTestSession(t, true)
-	s.finishStartProbing(c, nil, s.stats.start)
+	s.finishStartProbing(c, nil)
 	v := &s.pathValidator
 	path := v.path
 	if path == nil || s.alternativePath.serverConnectionID != "new" || s.packetCreator.serverConnectionID != "old" || v.retryTimer.deadline != s.stats.start.Add(300*time.Millisecond) {
@@ -348,8 +357,8 @@ func TestPathValidationResponses(t *testing.T) {
 	finishProbeWrite(t, path)
 	bad := first
 	bad[0] ^= 1
-	v.onPathResponse(bad[:], path.reader)
-	v.onPathResponse(first[:], s.reader)
+	v.onPathResponse(bad, path.reader)
+	v.onPathResponse(first, s.reader)
 	if path.validated || !v.retryTimer.isSet() {
 		t.Fatal("wrong reader or mismatched nonce accepted")
 	}
@@ -364,7 +373,7 @@ func TestPathValidationResponses(t *testing.T) {
 	if c.writes.Load() != 3 || v.probingData[0] != first {
 		t.Fatal("retry count or original nonce lost")
 	}
-	v.onPathResponse(first[:], path.reader)
+	v.onPathResponse(first, path.reader)
 	if !path.validated || v.retryTimer.isSet() || s.packetCreator.serverConnectionID != "old" {
 		t.Fatal("late response did not validate original challenge")
 	}
@@ -376,14 +385,13 @@ func TestPathValidationResponses(t *testing.T) {
 
 func TestConnectionCloseCancelsPathValidation(t *testing.T) {
 	s, wire := pathTestSession(t, true)
-	s.finishStartProbing(wire, nil, s.stats.start)
+	s.finishStartProbing(wire, nil)
 	v := &s.pathValidator
 	if !v.hasPendingPathValidation() || !v.retryTimer.isSet() {
 		t.Fatal("probe did not start")
 	}
 	finishProbeWrite(t, v.path)
 	s.closeConnection(qNoError, "closing", silentClose)
-	s.finishClose(nil, s.stats.start)
 	if v.hasPendingPathValidation() || v.retryTimer.isSet() || !wire.closed {
 		t.Fatal("connection teardown left the path validator running")
 	}
@@ -399,12 +407,12 @@ func TestPathValidationCurrentRound(t *testing.T) {
 	v := &s.pathValidator
 	// The second socket reuses the same local port. A real all-zero
 	// challenge is valid once it has appeared in the current round.
-	zero := make([]byte, 8)
+	var zero pathFrameBuffer
 	nonces := bytes.NewBufferString("previousoldretry")
-	nonces.Write(zero)
+	nonces.Write(zero[:])
 	nonces.WriteString("newretry")
 	s.packetCreator.random.secure = nonces
-	s.finishStartProbing(c, nil, s.stats.start)
+	s.finishStartProbing(c, nil)
 	first := v.path
 	finishProbeWrite(t, first)
 	v.fireRetryTimer()
@@ -420,21 +428,21 @@ func TestPathValidationCurrentRound(t *testing.T) {
 	}
 	m.cancelDial = func() {}
 	secondSocket := probeSocket(t, c.local, c.remote)
-	s.finishStartProbing(secondSocket, nil, s.stats.start)
+	s.finishStartProbing(secondSocket, nil)
 	second := v.path
 	if second == nil || second.reader == first.reader || v.probingData[0] != [8]byte{} {
 		t.Fatal("missing fresh validation")
 	}
 	v.onPathResponse(zero, first.reader)
-	v.onPathResponse([]byte("previous"), second.reader)
-	v.onPathResponse([]byte("oldretry"), second.reader)
+	v.onPathResponse(pathFrameBuffer([]byte("previous")), second.reader)
+	v.onPathResponse(pathFrameBuffer([]byte("oldretry")), second.reader)
 	if second.validated {
 		t.Fatal("old challenge or old reader validated the next path")
 	}
 	finishProbeWrite(t, second)
 	v.fireRetryTimer()
 	finishProbeWrite(t, second)
-	v.onPathResponse([]byte("oldretry"), second.reader)
+	v.onPathResponse(pathFrameBuffer([]byte("oldretry")), second.reader)
 	if second.validated || secondSocket.writes.Load() != 2 || string(v.probingData[1][:]) != "newretry" {
 		t.Fatal("wrong set of outstanding probes")
 	}
@@ -456,8 +464,8 @@ func TestPathMigrationTransfersPathState(t *testing.T) {
 				s.replaceInitialServerConnectionID("")
 			}
 			s.defaultPath.statelessResetToken[0] = 42
-			oldToken := bytes.Clone(s.defaultPath.statelessResetToken)
-			s.finishStartProbing(c, nil, s.stats.start)
+			oldToken := [statelessResetTokenLength]byte(s.defaultPath.statelessResetToken)
+			s.finishStartProbing(c, nil)
 			path := s.pathValidator.path
 			if path == nil {
 				t.Fatal("missing validation path")
@@ -468,7 +476,7 @@ func TestPathMigrationTransfersPathState(t *testing.T) {
 			}
 			s.isPathDegrading = true
 			s.bufferedPackets.PushBack([]byte("queued"))
-			s.pathValidator.onPathResponse(s.pathValidator.probingData[0][:], path.reader)
+			s.pathValidator.onPathResponse(s.pathValidator.probingData[0], path.reader)
 			if s.err != nil || s.reader != path.reader || s.writer != path.writer || s.defaultPath.selfAddress != c.local {
 				t.Fatal("failed to promote validated path", s.err)
 			}
@@ -491,24 +499,25 @@ func TestPathMigrationTransfersPathState(t *testing.T) {
 
 func TestPathValidationCIDAndReset(t *testing.T) {
 	s, c := pathTestSession(t, true)
-	s.finishStartProbing(c, nil, s.stats.start)
+	s.finishStartProbing(c, nil)
 	path := s.pathValidator.path
 	finishProbeWrite(t, path)
 	s.retirePeerIssuedConnectionIDsNoLongerOnPath()
 	if len(s.peerIssuedCIDManager.toBeRetiredConnectionIDData) != 0 {
 		t.Fatal("retired active probing CID")
 	}
-	alt := s.alternativePath.statelessResetToken
+	token := [statelessResetTokenLength]byte(s.defaultPath.statelessResetToken)
+	alt := [statelessResetTokenLength]byte(s.alternativePath.statelessResetToken)
 	s.lastReceivedPacketInfo.reader = s.reader
-	if !s.isValidStatelessResetToken(s.defaultPath.statelessResetToken) || s.isValidStatelessResetToken(alt) {
+	if !s.isValidStatelessResetToken(token) || s.isValidStatelessResetToken(alt) {
 		t.Fatal("default path used alternate token")
 	}
 	s.lastReceivedPacketInfo.reader = &chromiumPacketReader{}
-	if s.isValidStatelessResetToken(s.defaultPath.statelessResetToken) || s.isValidStatelessResetToken(alt) {
+	if s.isValidStatelessResetToken(token) || s.isValidStatelessResetToken(alt) {
 		t.Fatal("old socket accepted a reset token")
 	}
 	s.lastReceivedPacketInfo.reader = path.reader
-	if s.isValidStatelessResetToken(s.defaultPath.statelessResetToken) || !s.isValidStatelessResetToken(alt) {
+	if s.isValidStatelessResetToken(token) || !s.isValidStatelessResetToken(alt) {
 		t.Fatal("probing path used wrong reset token")
 	}
 	s.onAuthenticatedIETFStatelessResetPacket()
@@ -527,7 +536,7 @@ func TestPathValidationCIDAndReset(t *testing.T) {
 
 func TestPathValidationCIDReplacement(t *testing.T) {
 	s, c := pathTestSession(t, true)
-	s.finishStartProbing(c, nil, s.stats.start)
+	s.finishStartProbing(c, nil)
 	finishProbeWrite(t, s.pathValidator.path)
 	for _, f := range []newConnectionIDFrame{
 		{sequenceNumber: 2, retirePriorTo: 2, connectionID: "first", statelessResetToken: [16]byte{2}},
@@ -559,7 +568,7 @@ func TestPathValidationRejectsSocket(t *testing.T) {
 			case "missing-local":
 				c.local = netip.AddrPort{}
 			}
-			s.finishStartProbing(c, nil, s.stats.start)
+			s.finishStartProbing(c, nil)
 			if !c.closed || c.writes.Load() != 0 || s.err != nil || s.pathValidator.path != nil || s.stats.numClientProbingAttempts != 0 {
 				t.Fatal("unusable socket must be rejected before sending any packet")
 			}
@@ -573,54 +582,34 @@ func TestPathValidationPinnedPreferredAddress(t *testing.T) {
 	m.cancelDial = nil
 	s.receivedServerPreferredAddress = m.peer
 	s.connectionMigrationDisabled = true
-	s.pool = newRunningSessionPool(t)
-	s.pool.Dial = func(context.Context, string, netip.AddrPort) (net.Conn, error) { return c, nil }
-	s.onTestSequence(func() { s.onHandshakeComplete(s.stats.start) })
-	deadline := time.Now().Add(time.Second)
-	for testResult(s, func() bool { return m.cancelDial != nil }) {
-		if time.Now().After(deadline) {
-			t.Fatal("equal preferred address did not trigger a probe")
+	m.connectAndConfigureSocket = func(_ context.Context, done func(net.Conn, error), endpoint netip.AddrPort, current net.Conn) {
+		if endpoint != m.peer || current != s.reader.socket {
+			t.Fatal("unexpected probe endpoint or active socket")
 		}
-		time.Sleep(time.Millisecond)
+		done(c, nil)
+	}
+	s.onHandshakeComplete()
+	if m.cancelDial != nil || s.pathValidator.path == nil {
+		t.Fatal("equal preferred address did not trigger a probe")
 	}
 	path := s.pathValidator.path
 	finishProbeWrite(t, path)
-	s.pathValidator.onPathResponse(s.pathValidator.probingData[0][:], path.reader)
+	s.pathValidator.onPathResponse(s.pathValidator.probingData[0], path.reader)
 
 	if s.defaultPath.selfAddress != c.local || s.err != nil || !s.stats.serverPreferredAddressValidated || s.reader != path.reader || s.writer != path.writer || s.packetCreator.serverConnectionID != "new" || s.defaultPath.statelessResetToken[0] != 1 {
 		t.Fatal("preferred path not activated", s.err)
 	}
-	if m.packetReaders[0].reader.processReadResult(s, datagramRead{err: net.ErrClosed}, s.stats.start) || s.err != nil {
+	if m.packetReaders[0].reader.processReadResult(datagramRead{err: net.ErrClosed}) || s.err != nil {
 		t.Fatal("previous socket read error terminated active path", s.err)
-	}
-}
-
-func TestPathValidationDialerReturnsCurrentSocket(t *testing.T) {
-	s, c := pathTestSession(t, true)
-	m := s.migration
-	m.cancelDial = nil
-	s.reader.socket = c
-	s.pool = newRunningSessionPool(t)
-	s.pool.Dial = func(context.Context, string, netip.AddrPort) (net.Conn, error) { return c, nil }
-	s.onTestSequence(func() { s.onPathDegrading() })
-	deadline := time.Now().Add(time.Second)
-	for testResult(s, func() bool { return m.cancelDial != nil }) {
-		if time.Now().After(deadline) {
-			t.Fatal("probe dial not completed")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if c.closed || s.pathValidator.path != nil || c.writes.Load() != 0 {
-		t.Fatal("reused socket was closed or probed")
 	}
 }
 
 func startMigrationProbe(t *testing.T, s *Session, alternate connectionID) (*pathValidationContext, quicFrame, uint64) {
 	t.Helper()
-	path := &pathValidationContext{preferred: true, reader: newChromiumPacketReader(&probeConn{}), writer: &chromiumPacketWriter{pending: make(chan []byte, 1)}}
+	path := &pathValidationContext{preferred: true, reader: newChromiumPacketReader(&probeConn{}, s), writer: &chromiumPacketWriter{pending: make(chan []byte, 1)}}
 	s.migration = &clientMigration{packetReaders: []*pathValidationContext{{reader: s.reader, writer: s.writer}}}
 	s.alternativePath = pathState{selfAddress: path.self, serverConnectionID: alternate}
-	s.pathValidator.startPathValidation(path, s.stats.start)
+	s.pathValidator.startPathValidation(path)
 	if len(path.writer.pending) != 1 {
 		t.Fatal("missing challenge on the candidate socket")
 	}
@@ -629,22 +618,12 @@ func startMigrationProbe(t *testing.T, s *Session, alternate connectionID) (*pat
 	s.framer.expectedClientConnectionIDLength = uint8(len(alternate))
 	header, frames := readApplicationFrames(t, s, wire)
 	s.framer.expectedClientConnectionIDLength = saved
-	if header.destinationConnectionID != alternate || len(frames) == 0 || frames[0].typ != framePathChallenge || len(frames[0].data) != 8 {
+	if header.destinationConnectionID != alternate || len(frames) == 0 || frames[0].typ != framePathChallenge || len(frames[0].pathChallengeFrame.dataBuffer[:]) != 8 {
 		t.Fatal("wrong challenge packet", header, frames)
 	}
-	validate := quicFrame{typ: framePathResponse, data: bytes.Clone(frames[0].data)}
+	validate := pathResponseFrame{dataBuffer: frames[0].pathChallengeFrame.dataBuffer}.quicFrame()
 	path.writer.onWriteComplete(datagramWrite{n: len(wire)})
 	return path, validate, header.packetNumber
-}
-
-type migrationStreamRequest struct {
-	*testStreamRequest
-	data []byte
-}
-
-func (r *migrationStreamRequest) OnRequestCompleteSuccess(st *Stream) {
-	r.testStreamRequest.OnRequestCompleteSuccess(st)
-	st.WriteOrBufferData(r.data, true)
 }
 
 // A MAX_STREAMS callback can write several packets before the next frame
@@ -657,13 +636,17 @@ func TestMigrationDuringStreamBatch(t *testing.T) {
 	s.writer = old
 	defer old.releaseBatch()
 	path, validate, probeNumber := startMigrationProbe(t, s, "longer")
-	req := &migrationStreamRequest{newTestStreamRequest(), bytes.Repeat([]byte("abc"), 1000)}
-	s.streamRequests.PushBack(req)
-	grant := quicFrame{typ: frameMaxStreams, streamCount: 2}
+	data := bytes.Repeat([]byte("abc"), 1000)
+	var stream *Stream
+	s.testClient().onCredit = func() {
+		stream = s.createStream(s.GetNextOutgoingBidirectionalStreamID())
+		stream.WriteOrBufferData(data, true)
+	}
+	grant := maxStreamsFrame{streamCount: 2}.quicFrame()
 	if err := s.receiveTestFramesOn(t, path.reader, 1, grant, validate); err != nil {
 		t.Fatal(err)
 	}
-	if req.stream == nil || s.writer != path.writer || !s.writer.forceWriteBlocked {
+	if stream == nil || s.writer != path.writer || !s.writer.forceWriteBlocked {
 		t.Fatal("the stream grant must precede path promotion")
 	}
 	if len(old.pending) != 1 {
@@ -684,12 +667,12 @@ func TestMigrationDuringStreamBatch(t *testing.T) {
 		}
 		for _, frame := range frames {
 			if frame.typ == frameStream {
-				got = append(got, frame.data...)
+				got = append(got, frame.streamFrame.dataBuffer...)
 			}
 		}
 	}
-	if !bytes.Equal(got, req.data) {
-		t.Fatalf("received %d of %d stream bytes", len(got), len(req.data))
+	if !bytes.Equal(got, data) {
+		t.Fatalf("received %d of %d stream bytes", len(got), len(data))
 	}
 }
 
@@ -701,7 +684,7 @@ func TestMigrationDuringControlPacket(t *testing.T) {
 			s.packetCreator.setServerConnectionID("old")
 			old := s.writer
 			path, validate, probeNumber := startMigrationProbe(t, s, alternate)
-			stop := quicFrame{typ: frameStopSending, id: st.id, value: 0x10c}
+			stop := stopSendingFrame{streamID: st.id, ietfErrorCode: 0x10c}.quicFrame()
 			recv := []quicFrame{validate, stop}
 			if stopFirst {
 				recv[0], recv[1] = stop, validate
@@ -714,7 +697,7 @@ func TestMigrationDuringControlPacket(t *testing.T) {
 			}
 			oldCount := len(old.pending)
 			s.lastReceivedPacketInfo.reader = nil
-			s.writeToNewSocket(path, s.stats.start)
+			s.writeToNewSocket(path)
 			if s.err != nil || s.writer.forceWriteBlocked || len(s.writer.pending) != 1 {
 				t.Fatal("missing first send", s.err)
 			}
@@ -748,19 +731,19 @@ func TestMigrationReverseChallenge(t *testing.T) {
 			w := path.writer
 			if mode == "busy" {
 				// Leave a non-challenge probe in flight during promotion.
-				if !s.sendPathResponse([]byte("previous"), path.reader, s.stats.start) || len(w.pending) != 1 {
+				if !s.sendPathResponse(pathFrameBuffer([]byte("previous")), path.reader) || len(w.pending) != 1 {
 					t.Fatal("failed to prime the candidate writer")
 				}
 				<-w.pending
 			}
-			challenge := quicFrame{typ: framePathChallenge, data: []byte("12345678")}
-			second := quicFrame{typ: framePathChallenge, data: []byte("87654321")}
+			challenge := pathChallengeFrame{dataBuffer: pathFrameBuffer([]byte("12345678"))}.quicFrame()
+			second := pathChallengeFrame{dataBuffer: pathFrameBuffer([]byte("87654321"))}.quicFrame()
 			frames := []quicFrame{validate, challenge, second}
 			switch mode {
 			case "challenge-first":
 				frames[0], frames[1] = frames[1], frames[0]
 			case "bundled":
-				frames = append([]quicFrame{{typ: frameStopSending, id: st.id, value: 0x10c}}, frames...)
+				frames = append([]quicFrame{stopSendingFrame{streamID: st.id, ietfErrorCode: 0x10c}.quicFrame()}, frames...)
 			case "next-packet", "wrong-reader":
 				frames = frames[:1]
 			}
@@ -775,14 +758,14 @@ func TestMigrationReverseChallenge(t *testing.T) {
 			if mode == "wrong-reader" {
 				s.lastReceivedPacketInfo.reader = &chromiumPacketReader{}
 				s.hasPathChallengeInCurrentPacket = false
-				f := s.scopedPacketFlusher(nil, s.stats.start)
-				if !s.onPathChallengeFrame(challenge) {
+				f := s.scopedPacketFlusher()
+				if !s.onPathChallengeFrame(challenge.pathChallengeFrame) {
 					t.Fatal(s.err)
 				}
 				f.clear()
 			}
 			wantSaved := mode == "same-packet" || mode == "closed" || mode == "replaced"
-			if (path.pendingResponse != nil) != wantSaved || wantSaved && string(path.pendingResponse) != "12345678" {
+			if (path.pendingResponse != nil) != wantSaved || wantSaved && string(path.pendingResponse[:]) != "12345678" {
 				t.Fatalf("saved a different or duplicate challenge: %q", path.pendingResponse)
 			}
 			s.lastReceivedPacketInfo.reader = nil
@@ -791,15 +774,22 @@ func TestMigrationReverseChallenge(t *testing.T) {
 				s.migration = nil
 			}
 			if mode == "replaced" {
-				s.writer = &chromiumPacketWriter{pending: make(chan []byte, 1), forceWriteBlocked: true}
-				s.migration.packetReaders = append(s.migration.packetReaders, &pathValidationContext{writer: s.writer})
+				// Without a CID manager MigratePath retains queued packets.
+				// The response must still belong only to the first socket.
+				replacement := &pathValidationContext{
+					reader: newChromiumPacketReader(&probeConn{}, s),
+					writer: &chromiumPacketWriter{pending: make(chan []byte, 1), delegate: s},
+				}
+				if s.peerIssuedCIDManager.activeConnectionIDLimit != 0 || !s.migrateToSocket(replacement) {
+					t.Fatal("failed to install replacement socket")
+				}
 			}
-			s.writeToNewSocket(path, s.stats.start)
+			s.writeToNewSocket(path)
 			if path.pendingResponse != nil {
 				t.Fatal("challenge survived the posted write")
 			}
-			if mode == "replaced" && !s.writer.forceWriteBlocked {
-				t.Fatal("stale callback unblocked a later migration")
+			if mode == "replaced" && (!s.writer.forceWriteBlocked || s.hasQueuedPackets()) {
+				t.Fatal("stale callback affected a later migration")
 			}
 			if mode == "closed" || mode == "replaced" || mode == "busy" {
 				if len(w.pending) != 0 || len(s.writer.pending) != 0 {
@@ -807,8 +797,8 @@ func TestMigrationReverseChallenge(t *testing.T) {
 				}
 				return
 			}
-			if len(w.pending) != 1 {
-				t.Fatal("missing post-migration packet")
+			if len(w.pending) != 1 || s.hasQueuedPackets() {
+				t.Fatal("expected the post-migration packet to drain exactly once")
 			}
 			// In challenge-first the response was already in flight on
 			// the probe before it became the new default path.
@@ -824,7 +814,7 @@ func TestMigrationReverseChallenge(t *testing.T) {
 			for _, frame := range packet {
 				if frame.typ == framePathResponse {
 					count++
-					if string(frame.data) != "12345678" {
+					if string(frame.pathResponseFrame.dataBuffer[:]) != "12345678" {
 						t.Fatal("replied to the wrong challenge")
 					}
 				}
@@ -847,7 +837,7 @@ func TestPathValidationRetiresBothIDsWithOneReplacement(t *testing.T) {
 	s, c := pathTestSession(t, true)
 	s.createStream(0)
 	original, reader, writer := s.defaultPath.selfAddress, s.reader, s.writer
-	s.finishStartProbing(c, nil, s.stats.start)
+	s.finishStartProbing(c, nil)
 	m := s.migration
 	path := s.pathValidator.path
 	finishProbeWrite(t, path)
@@ -862,7 +852,7 @@ func TestPathValidationRetiresBothIDsWithOneReplacement(t *testing.T) {
 	if s.packetCreator.serverConnectionID != "fresh" || !s.alternativePath.serverConnectionID.isEmpty() || s.stats.numRetireConnectionIDSent != 2 {
 		t.Fatal("replacement ID did not go to the default path")
 	}
-	s.pathValidator.onPathResponse(challenge[:], path.reader)
+	s.pathValidator.onPathResponse(challenge, path.reader)
 	if !path.validated || !c.closed || s.pathValidator.path != nil || len(m.packetReaders) != 1 || m.packetReaders[0].reader != reader {
 		t.Fatal("candidate with retired ID was promoted or left open")
 	}
@@ -878,24 +868,25 @@ func TestQueuedChallengeKeepsReceivingPath(t *testing.T) {
 	path := &pathValidationContext{reader: &chromiumPacketReader{}, writer: &chromiumPacketWriter{pending: make(chan []byte, 1)}}
 	s.migration = &clientMigration{}
 	s.pathValidator = pathValidator{conn: &s.quicConnection, path: path}
-	wire := peerPacket(t, s, 8, quicFrame{typ: framePathChallenge, data: []byte("12345678")})
+	wire := peerPacket(t, s, 8, pathChallengeFrame{dataBuffer: pathFrameBuffer([]byte("12345678"))}.quicFrame())
 	key := s.framer.decrypter[application]
 	s.framer.decrypter[application] = nil
 	s.encryptionLevel = initial
 	now := s.stats.start
-	s.processUDPPacket(path.reader, wire, now, now)
+	s.processUDPPacket(path.reader, wire, now)
 	if s.err != nil || len(s.undecryptablePackets) != 1 {
 		t.Fatal("missing queued challenge", s.err)
 	}
 	s.installDecrypter(application, key)
 	s.encryptionLevel = application
-	next := peerPacket(t, s, 7, quicFrame{typ: framePing}, quicFrame{typ: framePadding, value: 2})
-	s.processUDPPacket(s.reader, next, now, now)
+	next := peerPacket(t, s, 7, pingFrame{}.quicFrame(), paddingFrame{numPaddingBytes: 2}.quicFrame())
+	s.setTestTime(now)
+	s.processUDPPacket(s.reader, next, now)
 	if s.err != nil || len(path.writer.pending) != 1 {
 		t.Fatal("response not sent on the original path", s.err)
 	}
 	_, frames := readApplicationFrames(t, s, <-path.writer.pending)
-	if len(frames) == 0 || frames[0].typ != framePathResponse || string(frames[0].data) != "12345678" {
+	if len(frames) == 0 || frames[0].typ != framePathResponse || string(frames[0].pathResponseFrame.dataBuffer[:]) != "12345678" {
 		t.Fatal("invalid response", frames)
 	}
 }
@@ -907,17 +898,17 @@ func TestPathProbesRemoveSoftPacketLimit(t *testing.T) {
 		path := &pathValidationContext{reader: &chromiumPacketReader{}, writer: &chromiumPacketWriter{pending: make(chan []byte, 1)}}
 		s.migration = &clientMigration{}
 		s.pathValidator = pathValidator{conn: &s.quicConnection, path: path}
-		maximum := s.maxPacketLength()
+		maximum := s.MaxPacketLength()
 		if !p.setSoftMaxPacketLength(128) {
 			t.Fatal("soft limit")
 		}
-		payload := []byte("12345678")
+		payload := pathFrameBuffer([]byte("12345678"))
 		if response {
-			s.sendPathResponse(payload, path.reader, s.stats.start)
+			s.sendPathResponse(payload, path.reader)
 		} else {
-			s.sendPathChallenge(path, payload, s.stats.start)
+			s.sendPathChallenge(path, payload)
 		}
-		if len(path.writer.pending) != 1 || len(<-path.writer.pending) != maximum || s.maxPacketLength() != maximum {
+		if len(path.writer.pending) != 1 || len(<-path.writer.pending) != maximum || s.MaxPacketLength() != maximum {
 			t.Fatalf("response=%v: probe inherited coalescing limit", response)
 		}
 	}

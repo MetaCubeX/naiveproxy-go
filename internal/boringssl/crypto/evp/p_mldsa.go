@@ -87,5 +87,5 @@ func mlDSAPkeySize(key *PKey) int { return key.ameth.mlDSA.signatureBytes }
 func mlDSAPkeyBits(key *PKey) int { return key.ameth.mlDSA.publicKeyBytes * 8 }
 
 func (p *PKeyContext) mlDSAVerifyMessage(sig, tbs []byte) bool {
-	return p.key.ameth.mlDSA.verify(p.key.MLDSA, sig, tbs, nil)
+	return p.pkey.ameth.mlDSA.verify(p.pkey.MLDSA, sig, tbs, nil)
 }

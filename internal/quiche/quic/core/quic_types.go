@@ -10,6 +10,23 @@ import (
 )
 
 const statelessResetTokenLength = 16
+const pathFrameBufferSize = 8
+
+type pathFrameBuffer = [pathFrameBufferSize]byte
+
+// A socket error completes on the network sequence. The batch writer
+// returns only the three non-error statuses synchronously.
+type writeStatus int16
+
+const (
+	writeStatusOK writeStatus = iota
+	writeStatusBlocked
+	writeStatusBlockedDataBuffered
+)
+
+func isWriteBlockedStatus(status writeStatus) bool {
+	return status == writeStatusBlocked || status == writeStatusBlockedDataBuffered
+}
 
 type transmissionType int8
 
@@ -21,6 +38,32 @@ const (
 	ptoRetransmission
 	pathRetransmission
 	allInitialRetransmission
+)
+
+const (
+	noRetransmittableData  = false
+	hasRetransmittableData = true
+)
+
+const (
+	notHandshake = false
+	isHandshake  = true
+)
+
+// Perspective identifies the client or server side of a QUIC connection.
+type Perspective uint8
+
+const (
+	IsServer Perspective = iota
+	IsClient
+)
+
+type connectionCloseBehavior uint8
+
+const (
+	silentClose connectionCloseBehavior = 0
+	// Only a server serializes a close packet for a silent timeout.
+	sendConnectionClosePacket connectionCloseBehavior = 2
 )
 
 // QuicFrameType is the in-memory tag. A single frame type may have
@@ -70,14 +113,6 @@ func isIETFStreamFrame(frameType uint64) bool {
 	return frameType&ietfStreamFrameTypeMask == fStream
 }
 
-// Perspective identifies the client or server side of a QUIC connection.
-type Perspective uint8
-
-const (
-	IsServer Perspective = iota
-	IsClient
-)
-
 type encryptionLevel int8
 
 const (
@@ -108,31 +143,6 @@ func (level encryptionLevel) String() string {
 	}
 }
 
-type newConnectionIDResult uint8
-
-const (
-	newConnectionIDOK newConnectionIDResult = iota
-	newConnectionIDDuplicateFrame
-	newConnectionIDProtocolViolation
-)
-
-// The client uses two of the ConnectionCloseBehavior values. Only a
-// silent close skips serialization of the CONNECTION_CLOSE packet.
-const (
-	silentClose               = true
-	sendConnectionClosePacket = false
-)
-
-const (
-	noRetransmittableData  = false
-	hasRetransmittableData = true
-)
-
-const (
-	notHandshake = false
-	isHandshake  = true
-)
-
 type sentPacketState uint8
 
 const (
@@ -155,6 +165,18 @@ const (
 	googleQuicQ043Packet
 )
 
+type ackedPacket struct {
+	packetNumber     uint64
+	bytesAcked       uint16
+	spuriousLoss     bool
+	receiveTimestamp time.Time
+}
+
+type lostPacket struct {
+	packetNumber uint64
+	bytesLost    uint16
+}
+
 type quicLongHeaderType uint8
 
 const (
@@ -171,6 +193,14 @@ const (
 	flagSpinBit     = 1 << 5
 	flagFixedBit    = 1 << 6
 	flagLongHeader  = 1 << 7
+)
+
+type writeStreamDataResult int32
+
+const (
+	writeSuccess writeStreamDataResult = iota
+	streamMissing
+	writeFailed
 )
 
 // QUIC v1 carries CRYPTO in frames outside the stream ID space.
@@ -191,7 +221,23 @@ const (
 	spaceCount
 )
 
-const maxStreamCount = (maxQuicStreamCount >> 2) + 1
+type ackResult int32
+
+const (
+	packetsNewlyAcked ackResult = iota
+	noPacketsNewlyAcked
+	unsentPacketsAcked
+	unackablePacketsAcked
+	packetsAckedInWrongPacketNumberSpace
+)
+
+type newConnectionIDResult uint8
+
+const (
+	newConnectionIDOK newConnectionIDResult = iota
+	newConnectionIDDuplicateFrame
+	newConnectionIDProtocolViolation
+)
 
 type serializedPacketFate uint8
 
@@ -202,26 +248,6 @@ const (
 	sendToWriter
 )
 
-type writeStreamDataResult int32
-
-const (
-	writeSuccess writeStreamDataResult = iota
-	streamMissing
-	writeFailed
-)
-
-type ackedPacket struct {
-	packetNumber     uint64
-	bytesAcked       uint16
-	spuriousLoss     bool
-	receiveTimestamp time.Time
-}
-
-type lostPacket struct {
-	packetNumber uint64
-	bytesLost    uint16
-}
-
 type handshakeState int32
 
 const (
@@ -230,3 +256,5 @@ const (
 	handshakeComplete
 	handshakeConfirmed
 )
+
+type ecnCounts struct{ ect0, ect1, ce uint64 }

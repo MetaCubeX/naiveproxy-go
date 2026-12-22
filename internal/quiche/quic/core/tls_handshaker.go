@@ -15,13 +15,13 @@ import (
 )
 
 type tlsHandshaker struct {
-	session                        *Session
 	proofVerifyCallback            *proofVerifierCallbackImpl
 	verifyResult                   error
 	certVerifyTLSAlert             byte
 	expectedSSLError               error
+	isConnectionClosed             bool
+	session                        *Session
 	parserError                    *ConnectionError
-	connectionError                *ConnectionError
 	latestReadSecret               []byte
 	latestWriteSecret              []byte
 	oneRTTReadHeaderProtectionKey  []byte
@@ -43,19 +43,112 @@ func (c *proofVerifierCallbackImpl) run(result error) {
 	if h == nil {
 		return
 	}
-	s := h.session
 	h.verifyResult = result
 	h.expectedSSLError = ssl.ErrWantRead
 	h.proofVerifyCallback = nil
 	c.parent, c.stop = nil, nil
 	h.AdvanceHandshake()
-	s.signal()
 }
 
 func (c *proofVerifierCallbackImpl) cancel() {
 	c.parent = nil
 	c.stop()
 	c.stop = nil
+}
+
+func (h *tlsHandshaker) construct(session *Session) {
+	h.verifyResult = ssl.ErrWantCertificateVerify
+	h.certVerifyTLSAlert = ssl.SSL_AD_CERTIFICATE_UNKNOWN
+	h.expectedSSLError = ssl.ErrWantRead
+	h.session = session
+}
+
+func (h *tlsHandshaker) destroy() {
+	if h.proofVerifyCallback != nil {
+		h.proofVerifyCallback.cancel()
+	}
+	*h = tlsHandshaker{}
+}
+
+// ProcessInput reports whether BoringSSL accepted this region. A failure
+// inside AdvanceHandshake closes the connection but still consumes the input.
+func (h *TLSClientHandshaker) ProcessInput(input []byte, level encryptionLevel) bool {
+	if h.parserError != nil {
+		return false
+	}
+	if err := h.SSL.ProvideQUICData(boringEncryptionLevel(level), input); err != nil {
+		h.parserError = newConnectionCloseFrame(qInvalidCryptoMessageType, 0, "TLS stack failed to receive data", 0)
+		h.parserError.cause = err
+		return false
+	}
+	h.AdvanceHandshake()
+	return true
+}
+
+func (h *TLSClientHandshaker) AdvanceHandshake() {
+	if h.isConnectionClosed {
+		return
+	}
+	if h.oneRTTKeysAvailable() {
+		h.processPostHandshakeMessage()
+		return
+	}
+
+	h.lastTLSAlert = nil
+	err := h.SSL.Handshake()
+	if h.isConnectionClosed {
+		return
+	}
+	// The first success may leave an already supplied ServerHello unread.
+	if err == nil && h.SSL.InEarlyData() {
+		h.onEnterEarlyData()
+		err = h.SSL.Handshake()
+		if h.isConnectionClosed {
+			return
+		}
+		if err == nil && h.SSL.InEarlyData() {
+			h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed: Still in early data after retry", nil)
+			return
+		}
+	}
+	if err == nil {
+		h.finishHandshake()
+		return
+	}
+	if err == h.expectedSSLError {
+		return
+	}
+	if h.shouldCloseConnectionOnUnexpectedError(err) && !h.isConnectionClosed {
+		// The Go BoringSSL port returns the error stack with the call.
+		if alert := h.lastTLSAlert; alert != nil {
+			details := fmt.Sprintf("TLS handshake failure (%s) %d: %s. SSLErrorStack:%s", alert.level, alert.desc, ssl.AlertDescStringLong(int(alert.desc)), err)
+			h.closeConnection(tlsAlertToQuicErrorCode(alert.desc), 0x100+uint64(alert.desc), details, err)
+		} else {
+			h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), err)
+		}
+	}
+}
+
+func (h *tlsHandshaker) closeConnection(code QuicErrorCode, ietfError uint64, reason string, cause error) {
+	frame := newConnectionCloseFrame(code, ietfError, reason, 0)
+	frame.cause = cause
+	h.session.cryptoStream.onUnrecoverableCryptoError(frame)
+	h.isConnectionClosed = true
+}
+
+func (h *tlsHandshaker) onConnectionClosed() {
+	h.isConnectionClosed = true
+}
+
+func (h *TLSClientHandshaker) bufferSizeLimitForLevel(level encryptionLevel) uint64 {
+	if level != application && h.SSL != nil && !h.SSL.InInit() {
+		return 0
+	}
+	return uint64(ssl.QUICMaxHandshakeFlightLen(boringEncryptionLevel(level)))
+}
+
+func (*tlsHandshaker) prf(cipher *ssl.Cipher) *digest.MD {
+	return cipher.HandshakeDigest()
 }
 
 // ErrWantCertificateVerify represents ssl_verify_retry. BoringSSL calls back
@@ -89,10 +182,6 @@ func (h *TLSClientHandshaker) verifyCert(ctx context.Context, outAlert *byte) er
 	}
 }
 
-func (*tlsHandshaker) prf(cipher *ssl.Cipher) *digest.MD {
-	return cipher.HandshakeDigest()
-}
-
 func (h *tlsHandshaker) setWriteSecret(level encryptionLevel, cipher *ssl.Cipher, writeSecret []byte) {
 	encrypter, err := createFromCipherSuite(cipher.ID())
 	if err != nil {
@@ -118,7 +207,7 @@ func (h *tlsHandshaker) setWriteSecret(level encryptionLevel, cipher *ssl.Cipher
 }
 
 func (h *tlsHandshaker) setReadSecret(level encryptionLevel, cipher *ssl.Cipher, readSecret []byte) bool {
-	if h.Err() != nil {
+	if h.isConnectionClosed {
 		return false
 	}
 	decrypter, err := createFromCipherSuite(cipher.ID())
@@ -205,97 +294,4 @@ type tlsAlert struct {
 
 func (h *tlsHandshaker) sendAlert(level encryptionLevel, desc uint8) {
 	h.lastTLSAlert = &tlsAlert{level: level, desc: desc}
-}
-
-// ProcessInput reports whether BoringSSL accepted this region. A failure
-// inside AdvanceHandshake closes the connection but still consumes the input.
-func (h *TLSClientHandshaker) ProcessInput(input []byte, level encryptionLevel) bool {
-	if h.parserError != nil {
-		return false
-	}
-	if err := h.SSL.ProvideQUICData(boringEncryptionLevel(level), input); err != nil {
-		h.parserError = newConnectionCloseFrame(qInvalidCryptoMessageType, 0, "TLS stack failed to receive data", 0)
-		h.parserError.cause = err
-		return false
-	}
-	h.AdvanceHandshake()
-	return true
-}
-
-func (h *TLSClientHandshaker) AdvanceHandshake() {
-	if h.Err() != nil {
-		return
-	}
-	if h.oneRTTKeysAvailable() {
-		h.processPostHandshakeMessage()
-		return
-	}
-
-	h.lastTLSAlert = nil
-	err := h.SSL.Handshake()
-	if h.Err() != nil {
-		return
-	}
-	// The first success may leave an already supplied ServerHello unread.
-	if err == nil && h.SSL.InEarlyData() {
-		h.onEnterEarlyData()
-		err = h.SSL.Handshake()
-		if h.Err() != nil {
-			return
-		}
-		if err == nil && h.SSL.InEarlyData() {
-			h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed: Still in early data after retry", nil)
-			return
-		}
-	}
-	if err == nil {
-		h.finishHandshake()
-		return
-	}
-	if err == h.expectedSSLError {
-		return
-	}
-	if h.shouldCloseConnectionOnUnexpectedError(err) && h.Err() == nil {
-		// The Go BoringSSL port returns the error stack with the call.
-		if alert := h.lastTLSAlert; alert != nil {
-			details := fmt.Sprintf("TLS handshake failure (%s) %d: %s. SSLErrorStack:%s", alert.level, alert.desc, ssl.AlertDescStringLong(int(alert.desc)), err)
-			h.closeConnection(tlsAlertToQuicErrorCode(alert.desc), 0x100+uint64(alert.desc), details, err)
-		} else {
-			h.closeConnection(qHandshakeFailed, 0, "TLS handshake failed. SSLErrorStack:"+err.Error(), err)
-		}
-	}
-}
-
-func (h *tlsHandshaker) closeConnection(code QuicErrorCode, ietfError uint64, reason string, cause error) {
-	if h.Err() != nil {
-		return
-	}
-	frame := newConnectionCloseFrame(code, ietfError, reason, 0)
-	frame.cause = cause
-	if h.session != nil {
-		h.session.closeWithError(frame, sendConnectionClosePacket)
-	} else {
-		h.connectionError = frame
-	}
-}
-
-// Err also exposes a failed standalone handshake without a QUIC session.
-func (h *tlsHandshaker) Err() error {
-	if h.session != nil && h.session.err != nil {
-		return h.session.err
-	}
-	if h.connectionError != nil {
-		return h.connectionError
-	}
-	if h.parserError != nil {
-		return h.parserError
-	}
-	return nil
-}
-
-func (h *TLSClientHandshaker) bufferSizeLimitForLevel(level encryptionLevel) uint64 {
-	if level != application && h.SSL != nil && !h.SSL.InInit() {
-		return 0
-	}
-	return uint64(ssl.QUICMaxHandshakeFlightLen(boringEncryptionLevel(level)))
 }

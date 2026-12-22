@@ -1,8 +1,6 @@
 package core
 
-import (
-	"testing"
-)
+import "testing"
 
 type receiveSequence struct {
 	*qpackReceiveStream

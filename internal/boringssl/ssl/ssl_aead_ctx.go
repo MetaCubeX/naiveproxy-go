@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/aead"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
 )
 
 type aeadContext struct {
@@ -175,9 +176,16 @@ func (a *aeadContext) sealScatter(out []byte, typ byte, version uint16, seq uint
 	if len(out) != prefixLen+len(in)+suffixLen {
 		return internalError("incorrect TLS ciphertext length")
 	}
+	prefix := out[:prefixLen]
+	out = out[prefixLen:]
+	suffix := out[len(in):]
+	if (len(in) != 0 && &in[0] != &out[0] && mem.BuffersAlias(in, out[:len(in)])) ||
+		mem.BuffersAlias(in, prefix) || mem.BuffersAlias(in, suffix) {
+		return SSL_R_OUTPUT_ALIASES_INPUT
+	}
 	if a.isNull() {
 		copy(out, in)
-		copy(out[len(in):], extra)
+		copy(suffix, extra)
 		return nil
 	}
 	var adStorage [13]byte
@@ -198,8 +206,7 @@ func (a *aeadContext) sealScatter(out []byte, typ byte, version uint16, seq uint
 	}
 	nonceLen += a.variableNonceLen
 	if a.variableNonceIncludedInRecord {
-		copy(out, nonce[len(a.fixedNonce):nonceLen])
-		out = out[a.variableNonceLen:]
+		copy(prefix, nonce[len(a.fixedNonce):nonceLen])
 	}
 	if a.xorFixedNonce {
 		for i, b := range a.fixedNonce {

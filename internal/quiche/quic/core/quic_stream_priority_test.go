@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 func TestPriorityReference(t *testing.T) {

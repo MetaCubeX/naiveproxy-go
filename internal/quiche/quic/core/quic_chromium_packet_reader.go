@@ -17,16 +17,11 @@ const (
 	yieldAfterDuration    = 2 * time.Millisecond
 )
 
-type datagramRead struct {
-	n      int
-	err    error
-	packet *readBuffer
-}
-
 // QuicUseReadMultiple is disabled. StartReading takes one datagram at a
 // time and keeps its buffer until the visitor returns.
 type chromiumPacketReader struct {
 	socket         net.Conn
+	visitor        *Session
 	closeOnce      sync.Once
 	readPending    bool
 	stopped        bool
@@ -36,48 +31,32 @@ type chromiumPacketReader struct {
 	resume         chan struct{}
 }
 
-func newChromiumPacketReader(socket net.Conn) *chromiumPacketReader {
-	return &chromiumPacketReader{socket: socket}
+func newChromiumPacketReader(socket net.Conn, visitor *Session) *chromiumPacketReader {
+	return &chromiumPacketReader{socket: socket, visitor: visitor}
 }
 
-func (r *chromiumPacketReader) startReading(now time.Time) {
+func (r *chromiumPacketReader) startReading() {
 	if r.stopped || r.readPending {
 		return
 	}
-	if r.numPacketsRead == 0 {
-		r.yieldAfter = now.Add(yieldAfterDuration)
-	}
-	r.readPending = true
-	r.resume <- struct{}{}
-}
-
-// StartReading calls ShouldYield only for synchronous reads. Once the
-// socket has returned ERR_IO_PENDING the deadline no longer applies.
-// OnReadComplete starts the next burst with a fresh deadline.
-func (r *chromiumPacketReader) readIfReady(now time.Time) (datagramRead, bool) {
-	select {
-	case d, ok := <-r.completed:
-		if !ok {
-			return datagramRead{}, false
+	for {
+		if r.numPacketsRead == 0 {
+			r.yieldAfter = r.visitor.clock.now().Add(yieldAfterDuration)
 		}
-		if !r.yieldAfter.IsZero() {
-			r.shouldYield(now)
+		r.readPending = true
+		if !r.read() {
+			r.numPacketsRead = 0
+			return
 		}
-		return d, true
-	default:
-		r.numPacketsRead = 0
-		r.yieldAfter = time.Time{}
-		return datagramRead{}, false
+		if r.shouldYield() {
+			// Leave the result queued for OnReadComplete on the next turn.
+			r.visitor.signal()
+			return
+		}
+		if !r.processReadResult(<-r.completed) {
+			return
+		}
 	}
-}
-
-func (r *chromiumPacketReader) shouldYield(now time.Time) bool {
-	r.numPacketsRead++
-	if r.numPacketsRead > yieldAfterPacketsRead || now.After(r.yieldAfter) {
-		r.numPacketsRead = 0
-		return true
-	}
-	return false
 }
 
 // The shutdown timer can interrupt a blocked write. The normal teardown
@@ -86,7 +65,7 @@ func (r *chromiumPacketReader) closeSocket() {
 	r.closeOnce.Do(func() { r.socket.Close() })
 }
 
-func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now time.Time) bool {
+func (r *chromiumPacketReader) processReadResult(d datagramRead) bool {
 	r.readPending = false
 	defer d.release()
 	if r.stopped {
@@ -99,21 +78,22 @@ func (r *chromiumPacketReader) processReadResult(s *Session, d datagramRead, now
 		return true
 	}
 	if d.n <= 0 {
-		return s.onReadError(d.err, r)
+		return r.visitor.onReadError(d.err, r)
 	}
-	// A Go read may return both bytes and a terminal error. Complete
-	// delivery using the timestamp from dispatch before reporting it.
-	if !s.onPacket(r, d.packet[:d.n], now) || r.stopped {
-		return false
-	}
-	if d.err != nil {
-		return s.onReadError(d.err, r)
-	}
-	return true
+	return r.visitor.onPacket(r, d.packet[:d.n], r.visitor.clock.now()) && !r.stopped
 }
 
-func (r *chromiumPacketReader) onReadComplete(s *Session, d datagramRead, now time.Time) {
-	if r.processReadResult(s, d, now) && s.err == nil {
-		r.startReading(time.Now())
+func (r *chromiumPacketReader) shouldYield() bool {
+	r.numPacketsRead++
+	if r.numPacketsRead > yieldAfterPacketsRead || r.visitor.clock.now().After(r.yieldAfter) {
+		r.numPacketsRead = 0
+		return true
+	}
+	return false
+}
+
+func (r *chromiumPacketReader) onReadComplete(d datagramRead) {
+	if r.processReadResult(d) && r.visitor.connected() {
+		r.startReading()
 	}
 }

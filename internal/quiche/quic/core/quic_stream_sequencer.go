@@ -9,7 +9,7 @@ import "fmt"
 // StreamInterface in quic_stream_sequencer.h. All callbacks run inline
 // on the connection's network sequence.
 type sequencedStream interface {
-	ID() uint64
+	ID() uint32
 	OnDataAvailable()
 	onUnrecoverableError(QuicErrorCode, string)
 	onFinRead()
@@ -38,7 +38,7 @@ func newStreamSequencer(stream sequencedStream) streamSequencer {
 	}
 }
 
-func (s *streamSequencer) onStreamFrame(frame quicFrame) {
+func (s *streamSequencer) onStreamFrame(frame streamFrame) {
 	s.numFramesReceived++
 	byteOffset := frame.offset
 	dataLen := frame.dataLength
@@ -48,15 +48,15 @@ func (s *streamSequencer) onStreamFrame(frame quicFrame) {
 	if dataLen == 0 {
 		return
 	}
-	s.onFrameData(byteOffset, frame.data[:dataLen])
+	s.onFrameData(byteOffset, frame.dataBuffer[:dataLen])
 }
 
-func (s *streamSequencer) onCryptoFrame(frame quicFrame) {
+func (s *streamSequencer) onCryptoFrame(frame cryptoFrame) {
 	s.numFramesReceived++
 	if frame.dataLength == 0 {
 		return
 	}
-	s.onFrameData(frame.offset, frame.data[:frame.dataLength])
+	s.onFrameData(frame.offset, frame.dataBuffer[:frame.dataLength])
 }
 
 func (s *streamSequencer) onReliableReset(reliableSize uint64) {

@@ -14,6 +14,7 @@ import (
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/curve25519"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/hpke"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
 )
 
 var supportedAEADs = [...]func() *hpke.AEAD{
@@ -28,6 +29,120 @@ func getECHAEAD(aeadID uint16) *hpke.AEAD {
 		}
 	}
 	return nil
+}
+
+func isHexComponent(in []byte) bool {
+	if len(in) < 2 || in[0] != '0' || (in[1] != 'x' && in[1] != 'X') {
+		return false
+	}
+	for _, b := range in[2:] {
+		if !mem.IsXDigit(b) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDecimalComponent(in []byte) bool {
+	if len(in) == 0 {
+		return false
+	}
+	for _, b := range in {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidECHPublicName(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	var last []byte
+	for len(name) > 0 {
+		dot := bytes.IndexByte(name, '.')
+		var component []byte
+		if dot < 0 {
+			component = name
+			last = component
+			name = nil
+		} else {
+			component = name[:dot]
+			name = name[dot+1:]
+			if len(name) == 0 {
+				return false
+			}
+		}
+		if len(component) == 0 || len(component) > 63 || component[0] == '-' || component[len(component)-1] == '-' {
+			return false
+		}
+		for _, b := range component {
+			if !mem.IsAlnum(b) && b != '-' {
+				return false
+			}
+		}
+	}
+	return !isHexComponent(last) && !isDecimalComponent(last)
+}
+
+func parseECHConfig(in *bs.CBS, out *echConfig, supported *bool, allExtensionsMandatory bool) error {
+	var version uint16
+	orig := *in
+	var contents bs.CBS
+	if !in.GetU16(&version) || !in.GetU16LengthPrefixed(&contents) {
+		return SSL_R_DECODE_ERROR
+	}
+	if version != extECH {
+		*supported = false
+		return nil
+	}
+	out.raw = bytes.Clone(orig.Data()[:orig.Len()-in.Len()])
+	var config, name, key, suites, exts bs.CBS
+	config.Init(out.raw)
+	if !config.Skip(2) || !config.GetU16LengthPrefixed(&contents) ||
+		!contents.GetU8(&out.configID) || !contents.GetU16(&out.kemID) ||
+		!contents.GetU16LengthPrefixed(&key) || key.Len() == 0 ||
+		!contents.GetU16LengthPrefixed(&suites) || suites.Len() == 0 || suites.Len()%4 != 0 ||
+		!contents.GetU8(&out.maximumNameLength) || !contents.GetU8LengthPrefixed(&name) || name.Len() == 0 ||
+		!contents.GetU16LengthPrefixed(&exts) || contents.Len() != 0 {
+		return SSL_R_DECODE_ERROR
+	}
+	if !isValidECHPublicName(name.Data()) {
+		*supported = false
+		return nil
+	}
+	out.publicKey = key.Data()
+	out.publicName = name.Data()
+	out.cipherSuites = suites.Data()
+	hasUnknownMandatoryExtension := false
+	for exts.Len() > 0 {
+		var typ uint16
+		var data bs.CBS
+		if !exts.GetU16(&typ) || !exts.GetU16LengthPrefixed(&data) {
+			return SSL_R_DECODE_ERROR
+		}
+		if typ&0x8000 != 0 || allExtensionsMandatory {
+			hasUnknownMandatoryExtension = true
+		}
+	}
+	*supported = !hasUnknownMandatoryExtension
+	return nil
+}
+
+func isValidECHConfigList(in bs.CBS) (bool, error) {
+	var list bs.CBS
+	if !in.GetU16LengthPrefixed(&list) || list.Len() == 0 || in.Len() != 0 {
+		return false, nil
+	}
+	for list.Len() > 0 {
+		var config echConfig
+		var supported bool
+		if err := parseECHConfig(&list, &config, &supported, false); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func selectECHCipherSuite(outKDF **hpke.KDF, outAEAD **hpke.AEAD, cipherSuites []byte, noAESHardware bool) bool {
@@ -103,6 +218,10 @@ func (h *handshake) selectECHConfig() ([]byte, error) {
 	return nil, nil
 }
 
+func aeadOverhead(aead *hpke.AEAD) int {
+	return aead.AEAD().MaxOverhead()
+}
+
 func randomSize(min, max int) (int, error) {
 	// RAND_bytes fills a size_t. Leave the unused high bytes zero on 32-bit hosts.
 	var value [8]byte
@@ -110,10 +229,6 @@ func randomSize(min, max int) (int, error) {
 		return 0, err
 	}
 	return int(binary.LittleEndian.Uint64(value[:])%uint64(max-min+1)) + min, nil
-}
-
-func aeadOverhead(aead *hpke.AEAD) int {
-	return aead.AEAD().MaxOverhead()
 }
 
 // setupECHGrease is used when the resolver has no HTTPS RR with ECHConfigList.

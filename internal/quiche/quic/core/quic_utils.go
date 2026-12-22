@@ -4,14 +4,21 @@
 
 package core
 
-// CreateRandomConnectionID uses the default length for a new client connection.
-func CreateRandomConnectionID(random *quicheRandom) (connectionID, error) {
-	var id [defaultConnectionIDLength]byte
-	if err := random.randBytes(id[:]); err != nil {
-		return "", err
-	}
-	return connectionID(id[:]), nil
+func isAckable(state sentPacketState) bool {
+	return state != neverSent && state != packetAcked && state != unackable
 }
+
+func isRetransmittableFrame(frameType quicFrameType) bool {
+	switch frameType {
+	case frameAck, framePadding, frameStopWaiting, frameMTUDiscovery,
+		framePathChallenge, framePathResponse, frameImmediateAck:
+		return false
+	default:
+		return true
+	}
+}
+
+func isHandshakeFrame(frame quicFrame) bool { return frame.typ == frameCrypto }
 
 func retransmissionTypeToPacketState(typ transmissionType) sentPacketState {
 	switch typ {
@@ -32,32 +39,18 @@ func retransmissionTypeToPacketState(typ transmissionType) sentPacketState {
 	}
 }
 
-func isAckable(state sentPacketState) bool {
-	return state != neverSent && state != packetAcked && state != unackable
-}
-
-func isRetransmittableFrame(frameType quicFrameType) bool {
-	switch frameType {
-	case frameAck, framePadding, frameStopWaiting, frameMTUDiscovery,
-		framePathChallenge, framePathResponse, frameImmediateAck:
-		return false
-	default:
-		return true
-	}
-}
-
-func isHandshakeFrame(frame quicFrame) bool { return frame.typ == frameCrypto }
-
 // Stream IDs below use IETF QUIC from the client's perspective.
+func getInvalidStreamID() uint32 { return maxQuicStreamID }
+
 func isClientInitiatedStreamID(id uint32) bool {
-	if id == invalidStreamID {
+	if id == getInvalidStreamID() {
 		return false
 	}
 	return id%2 == 0
 }
 
 func isServerInitiatedStreamID(id uint32) bool {
-	if id == invalidStreamID {
+	if id == getInvalidStreamID() {
 		return false
 	}
 	return id%2 != 0
@@ -81,6 +74,8 @@ func getStreamType(id uint32, peerInitiated bool) streamType {
 	return writeUnidirectional
 }
 
+func streamIDDelta() uint32 { return 4 }
+
 func getFirstBidirectionalStreamID(perspective Perspective) uint32 {
 	if perspective == IsClient {
 		return 0
@@ -93,6 +88,15 @@ func getFirstUnidirectionalStreamID(perspective Perspective) uint32 {
 		return 2
 	}
 	return 3
+}
+
+// CreateRandomConnectionID uses the default length for a new client connection.
+func CreateRandomConnectionID(random *QuicheRandom) (connectionID, error) {
+	var id [defaultConnectionIDLength]byte
+	if err := random.randBytes(id[:]); err != nil {
+		return "", err
+	}
+	return connectionID(id[:]), nil
 }
 
 func isConnectionIDLengthValidForVersion(connectionIDLength int, transportVersion parsedQuicVersion) bool {
@@ -111,6 +115,10 @@ func isConnectionIDLengthValidForVersion(connectionIDLength int, transportVersio
 
 func isConnectionIDValidForVersion(id connectionID, transportVersion parsedQuicVersion) bool {
 	return isConnectionIDLengthValidForVersion(len(id), transportVersion)
+}
+
+func getMaxStreamCount() uint32 {
+	return (maxQuicStreamCount >> 2) + 1
 }
 
 func getPacketNumberSpace(level encryptionLevel) packetNumberSpace {
@@ -140,14 +148,14 @@ func getEncryptionLevelToSendAckOfSpace(space packetNumberSpace) encryptionLevel
 }
 
 // Go 1.20 equivalents of std::min and std::max for QUIC counts and deltas.
-func min[T ~int | ~int64 | ~uint64](a, b T) T {
+func min[T ~int | ~int64 | ~uint | ~uint32 | ~uint64](a, b T) T {
 	if b < a {
 		return b
 	}
 	return a
 }
 
-func max[T ~int | ~int64 | ~uint64](a, b T) T {
+func max[T ~int | ~int64 | ~uint32 | ~uint64](a, b T) T {
 	if a < b {
 		return b
 	}

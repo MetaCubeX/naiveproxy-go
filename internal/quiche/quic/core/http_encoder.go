@@ -5,8 +5,6 @@
 package core
 
 import (
-	"encoding/binary"
-	"io"
 	"sort"
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
@@ -140,17 +138,7 @@ func SerializeOriginFrame(origin OriginFrame) []byte {
 	return frame
 }
 
-// QuicRandom::RandBytes writes directly into a uint32_t. The reference
-// AArch64 and x86 clients interpret those four bytes as little-endian.
-func randomUint32(random io.Reader) (uint32, error) {
-	var b [4]byte
-	if _, err := io.ReadFull(random, b[:]); err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint32(b[:]), nil
-}
-
-func SerializeGreasingFrame(random io.Reader) ([]byte, error) {
+func SerializeGreasingFrame(random *QuicheRandom) ([]byte, error) {
 	var frameType uint64
 	var payloadLength uint64
 	var payload []byte
@@ -159,7 +147,7 @@ func SerializeGreasingFrame(random io.Reader) ([]byte, error) {
 		payloadLength = 1
 		payload = []byte("a")
 	} else {
-		result, err := randomUint32(random)
+		result, err := random.randUint32()
 		if err != nil {
 			return nil, err
 		}
@@ -167,7 +155,7 @@ func SerializeGreasingFrame(random io.Reader) ([]byte, error) {
 		payloadLength = uint64(result % 4)
 		if payloadLength > 0 {
 			payload = make([]byte, payloadLength)
-			if _, err = io.ReadFull(random, payload); err != nil {
+			if err := random.randBytes(payload); err != nil {
 				return nil, err
 			}
 		}

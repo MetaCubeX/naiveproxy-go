@@ -18,12 +18,12 @@ func (s *DecoderStreamSender) SendInsertCountIncrement(increment uint64) {
 	s.instructionEncoder.Encode(insertCountIncrement(increment), &s.buffer)
 }
 
-func (s *DecoderStreamSender) SendHeaderAcknowledgement(streamID uint64) {
-	s.instructionEncoder.Encode(headerAcknowledgement(streamID), &s.buffer)
+func (s *DecoderStreamSender) SendHeaderAcknowledgement(streamID uint32) {
+	s.instructionEncoder.Encode(headerAcknowledgement(uint64(streamID)), &s.buffer)
 }
 
-func (s *DecoderStreamSender) SendStreamCancellation(streamID uint64) {
-	s.instructionEncoder.Encode(streamCancellation(streamID), &s.buffer)
+func (s *DecoderStreamSender) SendStreamCancellation(streamID uint32) {
+	s.instructionEncoder.Encode(streamCancellation(uint64(streamID)), &s.buffer)
 }
 
 func (s *DecoderStreamSender) Flush() {

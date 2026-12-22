@@ -4,7 +4,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 type trace struct {

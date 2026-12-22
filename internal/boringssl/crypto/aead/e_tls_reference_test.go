@@ -18,9 +18,13 @@ func TestCBCReference(t *testing.T) {
 	var input, output bytes.Buffer
 
 	for _, keyLen := range []int{16, 32} {
-		for n := 0; n < 660; n++ {
+		for n := 0; n <= 660; n++ {
 			msgLen := n
-			if n >= 640 {
+			if n == 660 {
+				// The record layer enforces the TLS limit. The AEAD itself
+				// also opens ciphertext that grows past 65535 after sealing.
+				msgLen = 65535
+			} else if n >= 640 {
 				msgLen = 16384 - (n - 640)
 			}
 			key, iv, ad, msg := make([]byte, keyLen+20), make([]byte, 16), make([]byte, 11), make([]byte, msgLen)
@@ -65,7 +69,7 @@ func TestCBCReference(t *testing.T) {
 			}
 		}
 	}
-	if digest := fmt.Sprintf("%x", sha256.Sum256(output.Bytes())); digest != "4a18607818e4747b458c7b01472450a58510a9355a59d0ce3e71c95faa96c11a" {
+	if digest := fmt.Sprintf("%x", sha256.Sum256(output.Bytes())); digest != "e60ca90078d8b841352c02f0ff000db94b11100494bbca1e4a4a596711e44582" {
 		t.Fatalf("reference digest %s", digest)
 	}
 }

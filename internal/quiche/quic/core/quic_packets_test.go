@@ -70,15 +70,15 @@ func TestPacketHeader(t *testing.T) {
 // Give the simulated peer its own connection and TLS state. Packet
 // protectors are immutable once installed. Updates replace them.
 func testPeerFramer(src *quicFramer) *quicFramer {
-	s := &Session{savedConfig: newSavedConfig(initializeQuicConfig())}
+	s := &Session{}
+	s.savedConfig = newSavedConfig(testQuicConfig())
 	s.visitor = s
 	s.framer = newQuicFramer()
 	s.sentPacketManager = newTestSentPacketManager(s, &s.stats)
 	s.initTestAlarms()
-	s.lastReceivedPacketInfo.now = time.Unix(0, 0)
 	if src != nil {
 		*s.framer = *src
-		s.cryptoStream.TLSClientHandshaker = src.visitor.visitor.cryptoStream.TLSClientHandshaker
+		s.cryptoStream.TLSClientHandshaker = src.testConnection().visitor.cryptoStream.TLSClientHandshaker
 	}
 	s.cryptoStream.session = s
 	s.cryptoStream.tlsConnection.delegate = &s.cryptoStream.TLSClientHandshaker
@@ -91,12 +91,20 @@ func testPeerFramer(src *quicFramer) *quicFramer {
 	return s.framer
 }
 
+func (q *quicFramer) testConnection() *quicConnection {
+	return q.visitor.(*quicConnection)
+}
+
 func (q *quicFramer) takeTestCoalescedPacket() []byte {
-	if q.visitor == nil || q.visitor.receivedCoalescedPackets.Empty() {
+	if q.visitor == nil {
 		return nil
 	}
-	packet := *q.visitor.receivedCoalescedPackets.Front()
-	q.visitor.receivedCoalescedPackets.PopFront()
+	packets := &q.testConnection().receivedCoalescedPackets
+	if packets.Empty() {
+		return nil
+	}
+	packet := *packets.Front()
+	packets.PopFront()
 	return packet
 }
 
@@ -117,8 +125,8 @@ func readPacket(t *testing.T, k *quicFramer, data []byte) (h packetHeader, plain
 	}
 	var decryptedLevel encryptionLevel
 	plain, ok = k.decryptPayload(r.ReadRemainingPayload(), ad, &h, make([]byte, len(data)), &decryptedLevel)
-	if k.visitor.err != nil {
-		t.Fatal(k.visitor.err)
+	if k.testConnection().err != nil {
+		t.Fatal(k.testConnection().err)
 	}
 	if ok {
 		if decryptedLevel != l {
@@ -133,7 +141,7 @@ func readPacket(t *testing.T, k *quicFramer, data []byte) (h packetHeader, plain
 func TestPacketVectors(t *testing.T) {
 	cid := connectionID(unhex(t, "8394c8f03e515708"))
 	k := testPeerFramer(nil)
-	if err := k.visitor.installInitialCrypters(cid); err != nil {
+	if err := k.testConnection().installInitialCrypters(cid); err != nil {
 		t.Fatal(err)
 	}
 	frame := unhex(t, `060040f1010000ed0303ebf8fa56f129 39b9584a3896472ec40bb863cfd3e868
@@ -146,7 +154,10 @@ func TestPacketVectors(t *testing.T) {
 		75300901100f088394c8f03e51570806 048000ffff`)
 	h := packetHeader{form: ietfLongHeaderPacket, versionFlag: true, destinationConnectionIDIncluded: connectionIDPresent, sourceConnectionIDIncluded: connectionIDPresent, destinationConnectionID: cid, longPacketType: initialPacket, typeByte: flagLongHeader, packetNumberLength: 4, packetNumber: 2, lengthLength: 2, retryTokenLengthLength: 1}
 	q := newQuicFramer()
-	dst, ok := q.buildTestPacket(make([]byte, 1200), &h, []quicFrame{{typ: frameCrypto, dataLength: uint16(len(frame[4:])), data: frame[4:]}, {typ: framePadding, value: ^uint64(0)}}, k.encrypter[initial], false)
+	dst, ok := q.buildTestPacket(make([]byte, 1200), &h, []quicFrame{
+		cryptoFrame{dataLength: uint16(len(frame[4:])), dataBuffer: frame[4:]}.quicFrame(),
+		paddingFrame{numPaddingBytes: -1}.quicFrame(),
+	}, k.encrypter[initial], false)
 	if !ok || !bytes.Equal(dst, unhex(t, `c000000001088394c8f03e5157080000 449e7b9aec34d1b1c98dd7689fb8ec11
 		d242b123dc9bd8bab936b47d92ec356c 0bab7df5976d27cd449f63300099f399
 		1c260ec4c60d17b31f8429157bb35a12 82a643a8d2262cad67500cadb8e7378c
@@ -218,9 +229,9 @@ func TestPacketVectors(t *testing.T) {
 		t.Fatalf("second retry not ignored: %v", s.err)
 	}
 	secret := unhex(t, "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
-	k.visitor.visitor.cryptoStream.tlsHandshaker.setWriteSecret(application, testChaCha20, secret)
-	if k.visitor.err != nil {
-		t.Fatal(k.visitor.err)
+	k.testConnection().visitor.cryptoStream.tlsHandshaker.setWriteSecret(application, testChaCha20, secret)
+	if k.testConnection().err != nil {
+		t.Fatal(k.testConnection().err)
 	}
 	// RFC 9001 A.5 supplies a three-byte packet number. QUICHE accepts that
 	// width from a peer but never chooses it for its own packet creator.
@@ -281,6 +292,23 @@ func TestPacketHeaderState(t *testing.T) {
 	}
 }
 
+func TestInvalidLongHeaderLength(t *testing.T) {
+	for _, tc := range []struct {
+		data []byte
+		want string
+	}{
+		{[]byte{0x40}, "Unable to read long header payload length."},
+		{[]byte{1}, "Long header payload length longer than packet."},
+	} {
+		q := newQuicFramer()
+		r := newReader(tc.data)
+		h := packetHeader{version: q.version, form: ietfLongHeaderPacket, longPacketType: handshakePacket}
+		if q.maybeProcessIETFLength(&r, &h) || q.errorCode != qInvalidPacketHeader || q.detailedError != tc.want {
+			t.Errorf("length %x: %v, %q", tc.data, q.errorCode, q.detailedError)
+		}
+	}
+}
+
 func TestPacketHeaderFailures(t *testing.T) {
 	s := activeTestSession(t)
 	if ok := s.framer.processPacket(unhex(t, "e00000000100004010")); s.err != nil || ok || s.framer.errorCode != qInvalidPacketHeader ||
@@ -300,8 +328,8 @@ func TestPacketHeaderFailures(t *testing.T) {
 	if s.framer.isIETFStatelessResetPacket(&h) {
 		t.Fatal("accepted a different stateless reset token")
 	}
-	wire := peerPacket(t, s, 0, quicFrame{typ: framePing}, quicFrame{typ: framePadding, value: 8})
-	s.packetCreator.queuedFrames = []quicFrame{{typ: framePing}}
+	wire := peerPacket(t, s, 0, pingFrame{}.quicFrame(), paddingFrame{numPaddingBytes: 8}.quicFrame())
+	s.packetCreator.queuedFrames = []quicFrame{pingFrame{}.quicFrame()}
 	processed := s.framer.processPacket(wire)
 	if ce, ok := s.err.(*ConnectionError); !ok || processed || ce.internal != qInternalError || s.lastReceivedPacketInfo.decrypted || s.framer.isProcessingPacket {
 		t.Fatalf("pending packet was not rejected before decryption: %v", s.err)
@@ -323,20 +351,20 @@ func TestKeyUpdate(t *testing.T) {
 func testKeyUpdate(t *testing.T, cipher *ssl.Cipher) {
 	k := testPeerFramer(nil)
 	secret := make([]byte, digest.Size(cipher.HandshakeDigest()))
-	k.visitor.visitor.cryptoStream.getCipher = func() *ssl.Cipher { return cipher }
-	k.visitor.visitor.cryptoStream.tlsHandshaker.setWriteSecret(application, cipher, secret)
-	if k.visitor.err != nil {
-		t.Fatal(k.visitor.err)
+	k.testConnection().visitor.cryptoStream.getCipher = func() *ssl.Cipher { return cipher }
+	k.testConnection().visitor.cryptoStream.tlsHandshaker.setWriteSecret(application, cipher, secret)
+	if k.testConnection().err != nil {
+		t.Fatal(k.testConnection().err)
 	}
 
-	if !k.visitor.visitor.cryptoStream.setReadSecret(application, cipher, secret) {
+	if !k.testConnection().visitor.cryptoStream.setReadSecret(application, cipher, secret) {
 		t.Fatal("SetReadSecret failed")
 	}
 	q := newQuicFramer()
 	send := func(k *quicFramer, num uint64) []byte {
 		t.Helper()
 		h := packetHeader{form: ietfShortHeaderPacket, destinationConnectionIDIncluded: connectionIDPresent, sourceConnectionIDIncluded: connectionIDAbsent, packetNumber: num, packetNumberLength: 2}
-		p, ok := q.buildTestPacket(make([]byte, 150), &h, []quicFrame{{typ: framePing}, {typ: framePadding, value: 11}}, k.encrypter[application], k.currentKeyPhaseBit)
+		p, ok := q.buildTestPacket(make([]byte, 150), &h, []quicFrame{pingFrame{}.quicFrame(), paddingFrame{numPaddingBytes: 11}.quicFrame()}, k.encrypter[application], k.currentKeyPhaseBit)
 		if !ok {
 			t.Fatal("serialize")
 		}
@@ -358,7 +386,7 @@ func testKeyUpdate(t *testing.T, cipher *ssl.Cipher) {
 	if p != nil || k.currentKeyPhaseBit {
 		t.Fatal("invalid update")
 	}
-	if k.nextDecrypter == nil || k.potentialPeerKeyUpdateAttemptCount != 1 || !bytes.Equal(k.visitor.visitor.cryptoStream.latestWriteSecret, peer.visitor.visitor.cryptoStream.latestWriteSecret) {
+	if k.nextDecrypter == nil || k.potentialPeerKeyUpdateAttemptCount != 1 || !bytes.Equal(k.testConnection().visitor.cryptoStream.latestWriteSecret, peer.testConnection().visitor.cryptoStream.latestWriteSecret) {
 		t.Fatal("missing candidate")
 	}
 	candidate := k.nextDecrypter
@@ -370,7 +398,7 @@ func testKeyUpdate(t *testing.T, cipher *ssl.Cipher) {
 	if p == nil || !k.currentKeyPhaseBit || k.currentKeyPhaseFirstReceivedPacketNumber != 12 {
 		t.Fatal("phase 1")
 	}
-	if k.potentialPeerKeyUpdateAttemptCount != 0 || k.decrypter[application] != candidate || !k.visitor.alarms.deadlines[discardPreviousOneRTTKeysSlot].Equal(time.Unix(0, 0).Add(3*k.visitor.sentPacketManager.ptoDelay())) {
+	if k.potentialPeerKeyUpdateAttemptCount != 0 || k.decrypter[application] != candidate || !k.testConnection().alarms.deadlines[discardPreviousOneRTTKeysSlot].Equal(time.Unix(0, 0).Add(3*k.testConnection().sentPacketManager.ptoDelay())) {
 		t.Fatal("phase transition")
 	}
 	_, p, _ = readPacket(t, k, previous)
@@ -440,7 +468,7 @@ func TestPublicHeaderVersionLabels(t *testing.T) {
 
 func TestHeaderProtectionWithNonMinimalLengths(t *testing.T) {
 	k := testPeerFramer(nil)
-	if err := k.visitor.installInitialCrypters("abcdefgh"); err != nil {
+	if err := k.testConnection().installInitialCrypters("abcdefgh"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tokenLen := range []int{1, 2, 4, 8} {
@@ -480,11 +508,11 @@ func TestHeaderProtectionWithNonMinimalLengths(t *testing.T) {
 func TestPacketSizeBeforeLargestDecrypted(t *testing.T) {
 	s := activeTestSession(t)
 	h := packetHeader{form: ietfShortHeaderPacket, destinationConnectionIDIncluded: connectionIDPresent, sourceConnectionIDIncluded: connectionIDAbsent, packetNumber: 90, packetNumberLength: 2}
-	p, ok := s.framer.buildTestPacket(make([]byte, maxIncomingPacketSize+40), &h, []quicFrame{{typ: framePadding, value: ^uint64(0)}}, s.framer.decrypter[application], false)
+	p, ok := s.framer.buildTestPacket(make([]byte, maxIncomingPacketSize+40), &h, []quicFrame{paddingFrame{numPaddingBytes: -1}.quicFrame()}, s.framer.decrypter[application], false)
 	if !ok {
 		t.Fatal("serialize")
 	}
-	s.processUDPPacket(s.reader, p, s.stats.start, s.stats.start)
+	s.processUDPPacket(s.reader, p, s.stats.start)
 	if ce, ok := s.err.(*ConnectionError); !ok || ce.internal != qPacketTooLarge || s.framer.largestDecryptedPacketNumbers[applicationData] != noPacketNumber {
 		t.Fatal("oversized packet advanced the number space", s.err, s.framer.largestDecryptedPacketNumbers)
 	}
@@ -497,12 +525,12 @@ func TestStatelessResetChecksPayloadOnly(t *testing.T) {
 	s.framer.expectedClientConnectionIDLength = 2
 	s.defaultPath.statelessResetToken = append([]byte("d"), make([]byte, 15)...)
 	packet := append([]byte{0x40, 'i'}, s.defaultPath.statelessResetToken...)
-	s.processUDPPacket(s.reader, packet, s.stats.start, s.stats.start)
+	s.processUDPPacket(s.reader, packet, s.stats.start)
 	if s.err != nil {
 		t.Fatal("counted part of the connection ID in the token", s.err)
 	}
 	packet = append([]byte{0x40, 'i', 'd'}, s.defaultPath.statelessResetToken...)
-	s.processUDPPacket(s.reader, packet, s.stats.start, s.stats.start)
+	s.processUDPPacket(s.reader, packet, s.stats.start)
 	if ce, ok := s.err.(*ConnectionError); !ok || !ce.Remote || ce.internal != qPublicReset {
 		t.Fatal("missed stateless reset", s.err)
 	}
@@ -529,7 +557,7 @@ func TestAEADLimitChecks(t *testing.T) {
 		t.Fatal("updated on handshake packet", s.err)
 	}
 	packet.encryptionLevel = application
-	if s.maybeHandleAEADConfidentialityLimits(&packet) || !k.currentKeyPhaseBit || s.lowestPacketSentInCurrentKeyPhase != noPacketNumber || s.getStats().keyUpdateCount != 1 {
+	if s.maybeHandleAEADConfidentialityLimits(&packet) || !k.currentKeyPhaseBit || s.lowestPacketSentInCurrentKeyPhase != noPacketNumber || s.GetStats().keyUpdateCount != 1 {
 		t.Fatal("failed to rotate", s.err)
 	}
 	s.lowestPacketSentInCurrentKeyPhase = limit

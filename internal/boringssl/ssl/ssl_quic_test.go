@@ -2,6 +2,7 @@ package ssl
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 )
@@ -18,13 +19,13 @@ func (q *Conn) Start(ctx context.Context) error {
 func (q *Conn) HandleData(level EncryptionLevel, data []byte) error {
 	// Only this transport stand-in retains input errors on behalf of
 	// QUICHE's parser. SSL_provide_quic_data itself does not retain them.
-	if q.readErr != nil {
-		return q.readErr
+	if q.readError != nil {
+		return q.readError
+	}
+	if q.InInit() && q.hs.ctx == nil {
+		return errors.New("TLS: QUIC handshake not started")
 	}
 	if err := q.ProvideQUICData(level, data); err != nil {
-		if !q.quicStarted || q.quicClosed {
-			return err
-		}
 		q.setReadError(err)
 		return err
 	}
@@ -51,7 +52,7 @@ func (cb *retryFlushCallbacks) FlushFlight(conn *Conn) bool {
 func TestQUICFlushFailureKeepsHandshakeWait(t *testing.T) {
 	cb := new(retryFlushCallbacks)
 	q := newTestQUICClient(earlyConfig(), []byte{1}, cb)
-	defer q.CloseQUIC()
+	defer q.Abort()
 	if err := q.InitQUIC(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -63,10 +64,21 @@ func TestQUICFlushFailureKeepsHandshakeWait(t *testing.T) {
 	}
 }
 
+func TestProvideQUICDataBeforeHandshake(t *testing.T) {
+	callbacks := new(quicTestCallbacks)
+	q := newTestQUICClient(earlyConfig(), []byte{1}, callbacks)
+	defer q.Abort()
+	finished := handshakeMessage(mtFinished, nil)
+	if err := q.ProvideQUICData(EncryptionInitial, finished); err != nil || len(callbacks.flight) > 0 {
+		t.Fatalf("queuing input: %v, flight=%d", err, len(callbacks.flight))
+	}
+	expectAlert(t, q.Start(context.Background()), SSL_AD_UNEXPECTED_MESSAGE)
+}
+
 func TestQUICInputAfterHandshakeError(t *testing.T) {
 	cb := new(quicTestCallbacks)
 	q := newTestQUICClient(earlyConfig(), []byte{1}, cb)
-	defer q.CloseQUIC()
+	defer q.Abort()
 	if err := q.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -82,10 +94,10 @@ func TestQUICInputAfterHandshakeError(t *testing.T) {
 	if err := q.ProvideQUICData(EncryptionInitial, finished); err != nil {
 		t.Fatalf("queuing input advanced the handshake: %v", err)
 	}
-	if err := q.Handshake(); err != saved || q.readErr != nil || len(cb.alerts) != 1 {
-		t.Fatalf("repeated handshake: %v, saved read error: %v, alerts: %v", err, q.readErr, cb.alerts)
+	if err := q.Handshake(); err != saved || q.readError != nil || len(cb.alerts) != 1 {
+		t.Fatalf("repeated handshake: %v, saved read error: %v, alerts: %v", err, q.readError, cb.alerts)
 	}
-	q.CloseQUIC()
+	q.Abort()
 	if q.Handshake() != net.ErrClosed || q.ProvideQUICData(EncryptionInitial, nil) != net.ErrClosed || q.ProcessQUICPostHandshake() != net.ErrClosed {
 		t.Fatal("host close did not end QUIC operations")
 	}

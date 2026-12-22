@@ -51,7 +51,7 @@ func (st *testStream) SetPriority(priority base.RequestPriority) {
 
 func (st *testStream) SendRequestHeadersAndWait(ctx context.Context, headers *common.HttpHeaderBlock, fin bool) (err error) {
 	if err = ctx.Err(); err == nil {
-		st.session.call(func() { err = st.streamHandle.WriteHeaders(headers, fin) })
+		st.session.call(func() { _, err = st.streamHandle.WriteHeaders(headers, fin) })
 	}
 	return
 }
@@ -60,14 +60,15 @@ func (st *testStream) SendRequestHeadersAndWait(ctx context.Context, headers *co
 // early data before waiting for the response.
 func (st *testStream) startHeaders() (rv error) {
 	st.headers = make(chan headerResult, 1)
-	complete := func(response *common.HttpHeaderBlock, err error) {
+	response := new(common.HttpHeaderBlock)
+	complete := func(_ int, err error) {
 		st.headers <- headerResult{response, err}
 	}
 	st.session.call(func() {
-		var response *common.HttpHeaderBlock
-		response, rv = st.ReadInitialHeaders(complete)
+		var n int
+		n, rv = st.ReadInitialHeaders(response, complete)
 		if rv != base.ERR_IO_PENDING {
-			complete(response, rv)
+			complete(n, rv)
 		}
 	})
 	return
@@ -127,7 +128,7 @@ func (st *testStream) Read(buf []byte) (int, error) {
 
 func (st *testStream) Write(buf []byte) (int, error) {
 	return st.await(func(done func(int, error)) (int, error) {
-		rv := st.WriteStreamData(buf, false, func(err error) {
+		rv := st.WriteStreamData(buf, false, func(_ int, err error) {
 			if err != nil {
 				done(0, err)
 			} else {

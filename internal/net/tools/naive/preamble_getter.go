@@ -206,10 +206,9 @@ func (g *preambleGetter) start(callback func(error), preambleIndex int) error {
 		priority = netbase.Low
 	}
 
-	job := req.pending
 	rv := g.session.InitSocketHandleForHTTPRequest(
-		job.ctx, endpoint, socket.LoadNormal, priority, g.networkAnonymizationKey,
-		&req.serverSocketHandle, func(result error) { job.onIOComplete(0, result) })
+		g.ctx, endpoint, socket.LoadNormal, priority, g.networkAnonymizationKey,
+		&req.serverSocketHandle, req.pending.onConnectComplete)
 	if rv != netbase.ERR_IO_PENDING {
 		req.callback = nil
 		g.finishJob(req)

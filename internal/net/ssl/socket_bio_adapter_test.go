@@ -20,6 +20,7 @@ type socketBIOTestTransport struct {
 	net.Conn
 	buf       bytes.Buffer
 	readCalls int
+	finalErr  error
 	sizes     []int
 }
 
@@ -33,7 +34,7 @@ func (c *socketBIOTestTransport) Read(p []byte) (int, error) {
 	}
 	n, err := c.buf.Read(p)
 	if err == nil && c.buf.Len() == 0 {
-		err = os.ErrDeadlineExceeded
+		err = c.finalErr
 	}
 	return n, err
 }
@@ -48,9 +49,9 @@ func (c *socketBIOTestTransport) WriteAsync(p []byte, _ func(int, error)) (int, 
 }
 
 func TestSocketBIOAdapter(t *testing.T) {
-	raw := &socketBIOTestTransport{}
+	raw := &socketBIOTestTransport{finalErr: os.ErrDeadlineExceeded}
 	c := newSocket(t, raw)
-	bio := c.bio
+	bio := c.transportAdapter
 	data := bytes.Repeat([]byte{0x77}, 2*defaultOpenSSLBufferSize+3)
 	for p := data; len(p) != 0; {
 		n, err := bio.Write(p)
@@ -237,7 +238,7 @@ func TestObserveIdleTransport(t *testing.T) {
 	waitForRead := func() {
 		for time.Now().Before(until) {
 			var reading bool
-			conn.context.Runner.Call(func() { reading = conn.bio.readResult == int(base.ERR_IO_PENDING) })
+			conn.context.Runner.Call(func() { reading = conn.transportAdapter.readResult == int(base.ERR_IO_PENDING) })
 			if !reading {
 				return
 			}
@@ -250,15 +251,18 @@ func TestObserveIdleTransport(t *testing.T) {
 	if !conn.IsConnectedAndIdle() || conn.userReadBuf != nil {
 		t.Fatal("idle probe reserved a user read")
 	}
+	if cap(conn.transportAdapter.readBuffer) != 1 {
+		t.Fatalf("idle probe held %d bytes for a one-byte read", cap(conn.transportAdapter.readBuffer))
+	}
 	if n, err := b.Write([]byte{0xa2}); n != 1 || err != nil {
 		t.Fatal(n, err)
 	}
 	waitForRead()
-	if !conn.IsConnected() || conn.IsConnectedAndIdle() || !conn.bio.hasPendingReadData() {
+	if !conn.IsConnected() || conn.IsConnectedAndIdle() || !conn.transportAdapter.hasPendingReadData() {
 		t.Fatal("idle probe did not preserve pending ciphertext")
 	}
 	var next [1]byte
-	if n, err := conn.bio.Read(next[:]); n != 1 || err != nil || next[0] != 0xa2 {
+	if n, err := conn.transportAdapter.Read(next[:]); n != 1 || err != nil || next[0] != 0xa2 {
 		t.Fatalf("lost ciphertext: %x %v", next, err)
 	}
 	conn.ObserveIdleTransport()
@@ -267,7 +271,7 @@ func TestObserveIdleTransport(t *testing.T) {
 	if conn.IsConnected() || conn.IsConnectedAndIdle() {
 		t.Fatal("closed transport reported data")
 	}
-	if n, err := conn.bio.Read(next[:]); n != 0 || err != io.EOF {
+	if n, err := conn.transportAdapter.Read(next[:]); n != 0 || err != io.EOF {
 		t.Fatalf("deferred EOF: %d %v", n, err)
 	}
 }

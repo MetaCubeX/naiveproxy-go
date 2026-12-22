@@ -23,25 +23,25 @@ func hufDEltX1Set4(symbol, nbBits byte) uint64 {
 	return d4
 }
 
-func hufRescaleStats(huffWeight []byte, rankStats []uint32, numSymbols, tableLog, targetLog uint32) uint32 {
-	if tableLog > targetLog {
+func hufRescaleStats(huffWeight []byte, rankVal []uint32, nbSymbols, tableLog, targetTableLog uint32) uint32 {
+	if tableLog > targetTableLog {
 		return tableLog
 	}
-	if tableLog < targetLog {
-		scale := targetLog - tableLog
-		for i, v := range huffWeight[:numSymbols] {
-			if v != 0 {
-				huffWeight[i] += byte(scale)
+	if tableLog < targetTableLog {
+		scale := targetTableLog - tableLog
+		for s := uint32(0); s < nbSymbols; s++ {
+			if huffWeight[s] != 0 {
+				huffWeight[s] += byte(scale)
 			}
 		}
-		for s := targetLog; s > scale; s-- {
-			rankStats[s] = rankStats[s-scale]
+		for s := targetTableLog; s > scale; s-- {
+			rankVal[s] = rankVal[s-scale]
 		}
 		for s := scale; s > 0; s-- {
-			rankStats[s] = 0
+			rankVal[s] = 0
 		}
 	}
-	return targetLog
+	return targetTableLog
 }
 
 // HUF_ReadDTableX2_Workspace also provides the smaller X1 workspace.
@@ -247,14 +247,14 @@ func hufFillDTableX2Level2(dTable []byte, targetLog, consumedBits uint32, rankVa
 	}
 }
 
-func hufFillDTableX2(dst []byte, targetLog uint32, sorted []byte, rankStart []uint32, rankValOrigin []rankValCol, maxWeight, baseline uint32) {
+func hufFillDTableX2(dTable []byte, targetLog uint32, sortedList []byte, rankStart []uint32, rankValOrigin []rankValCol, maxWeight, nbBitsBaseline uint32) {
 	rankVal := &rankValOrigin[0]
-	scaleLog := int(baseline) - int(targetLog)
-	minBits := baseline - maxWeight
+	scaleLog := int(nbBitsBaseline) - int(targetLog)
+	minBits := nbBitsBaseline - maxWeight
 	wEnd := int(maxWeight) + 1
 	for w := 1; w < wEnd; w++ {
 		begin, end := rankStart[w], rankStart[w+1]
-		nbBits := baseline - uint32(w)
+		nbBits := nbBitsBaseline - uint32(w)
 		if targetLog-nbBits >= minBits {
 			start := int(rankVal[w])
 			length := 1 << ((targetLog - nbBits) & 31)
@@ -263,11 +263,11 @@ func hufFillDTableX2(dst []byte, targetLog uint32, sorted []byte, rankStart []ui
 				minWeight = 1
 			}
 			for s := begin; s < end; s++ {
-				hufFillDTableX2Level2(dst[4*start:], targetLog, nbBits, &rankValOrigin[nbBits], minWeight, wEnd, sorted, rankStart, baseline, uint16(sorted[s]))
+				hufFillDTableX2Level2(dTable[4*start:], targetLog, nbBits, &rankValOrigin[nbBits], minWeight, wEnd, sortedList, rankStart, nbBitsBaseline, uint16(sortedList[s]))
 				start += length
 			}
 		} else {
-			hufFillDTableX2ForWeight(dst[4*rankVal[w]:], sorted[begin:end], nbBits, targetLog, 0, 1)
+			hufFillDTableX2ForWeight(dTable[4*rankVal[w]:], sortedList[begin:end], nbBits, targetLog, 0, 1)
 		}
 	}
 }

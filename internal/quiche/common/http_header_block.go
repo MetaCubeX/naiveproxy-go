@@ -38,13 +38,6 @@ func newHeaderValue(key, initialValue string) headerValue {
 	}
 }
 
-func (h *headerValue) fragments() []string {
-	if h.multiple != nil {
-		return h.multiple
-	}
-	return h.inline[:]
-}
-
 func (h *headerValue) consolidatedValue() string {
 	fragments := h.fragments()
 	if len(fragments) == 0 {
@@ -69,6 +62,13 @@ func (h *headerValue) Value() string { return h.asPair().Value }
 
 func (h *headerValue) asPair() Header {
 	return Header{Name: h.key, Value: h.consolidatedValue()}
+}
+
+func (h *headerValue) fragments() []string {
+	if h.multiple != nil {
+		return h.multiple
+	}
+	return h.inline[:]
 }
 
 // HeaderBlockIterator dereferences one ordered entry at a time. Repeated
@@ -101,7 +101,6 @@ func (b *HttpHeaderBlock) Clone() *HttpHeaderBlock {
 func (b *HttpHeaderBlock) Begin() HeaderBlockIterator { return HeaderBlockIterator{b.headers.Begin()} }
 func (b *HttpHeaderBlock) End() HeaderBlockIterator   { return HeaderBlockIterator{} }
 func (b *HttpHeaderBlock) Len() int                   { return b.headers.Size() }
-func (b *HttpHeaderBlock) TotalBytesUsed() int        { return b.keySize + b.valueSize }
 
 // Find returns nil for end(). Looking up a key does not join its fragments.
 func (b *HttpHeaderBlock) Find(key string) *headerValue {
@@ -153,6 +152,8 @@ func (b *HttpHeaderBlock) AppendValueOrAddHeader(key, value string) {
 	b.valueSize += len(separatorForKey(key))
 	iter.append(value)
 }
+
+func (b *HttpHeaderBlock) TotalBytesUsed() int { return b.keySize + b.valueSize }
 
 func (b *HttpHeaderBlock) appendHeader(key, value string) {
 	backedKey := b.writeKey(key)

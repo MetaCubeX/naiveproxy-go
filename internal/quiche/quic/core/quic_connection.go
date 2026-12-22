@@ -11,22 +11,23 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 )
 
+// Default value of quic_max_tracked_packet_count.
+const maxTrackedPackets = 10000
+
 // The connection owns packet parsing, keys, recovery and alarms. It
 // dispatches stream and handshake events to its QuicSession visitor.
 type quicConnection struct {
-	alarmFactory                      quicChromiumAlarmFactory
-	alarms                            alarmMultiplexer
 	framer                            *quicFramer
+	alarmFactory                      quicChromiumAlarmFactory
 	writer                            *chromiumPacketWriter
+	clock                             quicClock
 	defaultPath                       pathState
-	alternativePath                   pathState
 	lowestPacketSentInCurrentKeyPhase uint64
 	largestSeenPacketsWithAck         [spaceCount]uint64
 	undecryptablePackets              []undecryptablePacket
@@ -35,6 +36,7 @@ type quicConnection struct {
 	stats                             quicConnectionStats
 	uberReceivedPacketManager         uberReceivedPacketManager
 
+	alarms                          alarmMultiplexer
 	visitor                         *Session
 	packetCreator                   packetCreator
 	lastReceivedPacketInfo          receivedPacketInfo
@@ -52,11 +54,12 @@ type quicConnection struct {
 	blackholeDetector               networkBlackholeDetector
 	idleNetworkDetector             idleNetworkDetector
 	pathValidator                   pathValidator
+	alternativePath                 pathState
 	pingManager                     pingManager
 	receivedServerPreferredAddress  netip.AddrPort
 
 	previousValidatedMTU                uint16
-	silentIdleTimeout                   bool
+	idleTimeoutConnectionCloseBehavior  connectionCloseBehavior
 	encryptionLevel                     encryptionLevel
 	hasPathChallengeInCurrentPacket     bool
 	serverConnectionIDReplacedByInitial bool
@@ -65,132 +68,30 @@ type quicConnection struct {
 	shouldLastPacketInstigateAcks       bool
 	pendingRetransmissionAlarm          bool
 	err                                 error
-	silent                              bool
-	sendingConnectionClose              bool
+	inCloseConnection                   bool
 	writeErrorOccurred                  bool
 	isPathDegrading                     bool
 	processingAckFrame                  bool
-	coalescingDone                      bool
 	fillCoalescedPacket                 bool
+	coalescingDone                      bool
 	handshakePacketSent                 bool
 	inProbeTimeOut                      bool
 	activeMigrationDisabled             bool
-
-	flusher packetFlusher
 }
-
-// NewConnection constructs the embedded QuicConnection at its final
-// address. The pool constructs the Chromium session in the same allocation
-// after applying the connection settings. The writer starts with host I/O.
-func NewConnection(socket net.Conn, id connectionID, random *quicheRandom, runner *chromium.SingleThreadTaskRunner) (*Session, error) {
-	s := &Session{
-		SocketAddresses: &SocketAddresses{local: socket.LocalAddr(), remote: socket.RemoteAddr()},
-		done:            make(chan struct{}),
-	}
-	s.alarmFactory = quicChromiumAlarmFactory{taskRunner: runner}
-	if err := s.quicConnection.initialize(random, id, time.Now()); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-func (conn *quicConnection) initialize(random *quicheRandom, server connectionID, now time.Time) error {
-	conn.framer = newQuicFramer()
-	conn.defaultPath = pathState{serverConnectionID: server}
-	conn.lowestPacketSentInCurrentKeyPhase = noPacketNumber
-	conn.stats.firstDecryptedPacket = noPacketNumber
-	conn.uberReceivedPacketManager = newUberReceivedPacketManager(&conn.stats)
-	conn.packetCreator = newPacketCreator(server, conn.framer, random, conn)
-	conn.lastReceivedPacketInfo = receivedPacketInfo{receiptTime: now, now: now, packetNumber: noPacketNumber}
-	conn.sentPacketManager = newSentPacketManager(&conn.stats)
-	conn.peerMaxPacketSize = defaultMaxPacketSizeTransportParam
-	conn.blackholeDetector.delegate = conn
-	conn.blackholeDetector.alarm = alarmProxy{&conn.alarms, networkBlackholeDetectorSlot}
-	conn.idleNetworkDetector = newIdleNetworkDetector(conn, now)
-	conn.pingManager.delegate = conn
-	conn.pingManager.alarm = alarmProxy{&conn.alarms, pingSlot}
-	conn.pingManager.keepAliveTimeout = pingTimeout
-
-	conn.framer.visitor = conn
-	conn.stats.start = now
-	conn.sentPacketManager.networkChangeVisitor = conn
-	conn.SetMaxPacketLength(DefaultMaxPacketSize)
-	conn.uberReceivedPacketManager.setMaxAckRanges(maxAckRanges)
-	conn.uberReceivedPacketManager.enableMultiplePacketNumberSpacesSupport()
-	for space := range conn.largestSeenPacketsWithAck {
-		conn.largestSeenPacketsWithAck[space] = noPacketNumber
-	}
-	return conn.installInitialCrypters(conn.defaultPath.serverConnectionID)
-}
-
-func (conn *quicConnection) onWriteError(err error) {
-	if conn.writeErrorOccurred {
-		return
-	}
-	conn.writeErrorOccurred = true
-	errorCode := base.MapSystemError(err)
-	// QuicChromiumPacketWriter returns negative net errors. In the
-	// upstream Linux ARM64 musl build strerror maps all of them to its
-	// entry zero. The phrase is sent on the wire for ERR_MSG_TOO_BIG.
-	errorDetails := fmt.Sprintf("Write failed with error: %d (No error information)", errorCode)
-	frame := newConnectionCloseFrame(qPacketWriteError, 0, errorDetails, 0)
-	frame.cause = err
-	writerErrorCode := conn.writer.messageTooBigErrorCode()
-	if errorCode == writerErrorCode {
-		conn.closeWithError(frame, sendConnectionClosePacket)
-		return
-	}
-	conn.closeWithError(frame, silentClose)
-}
-
-func (conn *quicConnection) onPathMTUIncreased(packetSize uint16) {
-	if int(packetSize) > conn.maxPacketLength() {
-		conn.previousValidatedMTU = uint16(conn.maxPacketLength())
-		conn.SetMaxPacketLength(uint64(packetSize))
-		// The proxy enables neither MTUH nor MTUL. OnMaxPacketLengthUpdated
-		// returns immediately on a disabled MTU discoverer.
-	}
-}
-
-func (conn *quicConnection) maxPacketLength() int { return int(conn.packetCreator.maxPacketLength) }
 
 // The old socket worker owns all datagrams serialized before migration.
 // A PATH_RESPONSE may change the writer inside an open packet scope.
 func (conn *quicConnection) setQuicPacketWriter(writer *chromiumPacketWriter) {
-	if old := conn.flusher.batchWriter; old != nil {
-		old.submitPacket(conn.flusher.packet)
-		conn.flusher = packetFlusher{now: conn.flusher.now}
-	}
-	if conn.writer != nil {
-		conn.writer.delegate = nil
-		conn.writer.retryTimer.Stop()
-	}
+	conn.flushPackets(false)
+	conn.writer.delegate = nil
+	conn.writer.retryTimer.Stop()
 	conn.writer = writer
 }
 
-func (conn *quicConnection) SetMaxPacketLength(length uint64) {
-	conn.longTermMTU = length
-	conn.stats.maxEgressMTU = max(conn.stats.maxEgressMTU, conn.longTermMTU)
-	conn.packetCreator.setMaxPacketLength(conn.getLimitedMaxPacketSize(length))
-}
+func (conn *quicConnection) connected() bool { return conn.err == nil }
 
-func (conn *quicConnection) getLimitedMaxPacketSize(suggestedMaxPacketSize uint64) uint64 {
-	writerLimit := conn.writer.getMaxPacketSize()
-	maxPacketSize := suggestedMaxPacketSize
-	if maxPacketSize > writerLimit {
-		maxPacketSize = writerLimit
-	}
-	if maxPacketSize > conn.peerMaxPacketSize {
-		maxPacketSize = conn.peerMaxPacketSize
-	}
-	if maxPacketSize > maxOutgoingPacketSize {
-		maxPacketSize = maxOutgoingPacketSize
-	}
-	return maxPacketSize
-}
-
-func (conn *quicConnection) sendAlarm() alarmProxy {
-	return alarmProxy{&conn.alarms, sendSlot}
+func (conn *quicConnection) sendPing() {
+	conn.sendPingAtLevel(conn.framer.getEncryptionLevelToSendApplicationData())
 }
 
 func (conn *quicConnection) ackAlarm() alarmProxy {
@@ -201,6 +102,10 @@ func (conn *quicConnection) retransmissionAlarm() alarmProxy {
 	return alarmProxy{&conn.alarms, retransmissionSlot}
 }
 
+func (conn *quicConnection) sendAlarm() alarmProxy {
+	return alarmProxy{&conn.alarms, sendSlot}
+}
+
 func (conn *quicConnection) processUndecryptablePacketsAlarm() alarmProxy {
 	return alarmProxy{&conn.alarms, processUndecryptablePacketsSlot}
 }
@@ -209,73 +114,55 @@ func (conn *quicConnection) discardPreviousOneRTTKeysAlarm() alarmProxy {
 	return alarmProxy{&conn.alarms, discardPreviousOneRTTKeysSlot}
 }
 
-func (conn *quicConnection) cancelAllAlarms() {
-	conn.alarms.cancelAllAlarms()
-	// The ACK alarm is derived from the deadlines of the three spaces.
-	for i := range conn.uberReceivedPacketManager.receivedPacketManagers {
-		conn.uberReceivedPacketManager.receivedPacketManagers[i].ackTimeout = time.Time{}
+// NewConnection constructs the embedded QuicConnection at its final
+// address. The pool constructs the Chromium session in the same allocation
+// after applying the connection settings.
+func NewConnection(socket net.Conn, id connectionID, random *QuicheRandom, runner *chromium.SingleThreadTaskRunner) (*Session, error) {
+	s := &Session{
+		SocketAddresses: &SocketAddresses{local: socket.LocalAddr(), remote: socket.RemoteAddr()},
+		taskRunner:      runner,
+		done:            make(chan struct{}),
 	}
-	conn.pingManager.stop()
-	conn.blackholeDetector.stopDetection(true)
-	conn.idleNetworkDetector.stopDetection()
+	factory := quicChromiumAlarmFactory{taskRunner: runner}
+	if err := s.quicConnection.initialize(random, id, factory, newChromiumPacketWriter(runner), chromiumClock); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
-func (conn *quicConnection) onUnrecoverableError(code QuicErrorCode, details string) {
-	conn.closeConnection(code, details, silentClose)
-}
+func (conn *quicConnection) initialize(random *QuicheRandom, server connectionID, factory quicChromiumAlarmFactory, writer *chromiumPacketWriter, clock quicClock) error {
+	conn.clock = clock
+	conn.framer = newQuicFramer()
+	conn.alarmFactory = factory
+	conn.writer = writer
+	conn.defaultPath = pathState{serverConnectionID: server}
+	conn.lowestPacketSentInCurrentKeyPhase = noPacketNumber
+	conn.stats.firstDecryptedPacket = noPacketNumber
+	conn.uberReceivedPacketManager = newUberReceivedPacketManager(&conn.stats)
+	conn.alarms.initialize(conn, factory)
+	conn.packetCreator = newPacketCreator(server, conn.framer, random, conn)
+	conn.lastReceivedPacketInfo = receivedPacketInfo{receiptTime: clock.approximateNow(), packetNumber: noPacketNumber}
+	conn.sentPacketManager = newSentPacketManager(clock, &conn.stats)
+	conn.peerMaxPacketSize = defaultMaxPacketSizeTransportParam
+	conn.blackholeDetector.delegate = conn
+	conn.blackholeDetector.alarm = alarmProxy{&conn.alarms, networkBlackholeDetectorSlot}
+	conn.idleNetworkDetector = newIdleNetworkDetector(conn, clock.approximateNow())
+	conn.pathValidator.initialize(conn)
+	conn.pingManager.delegate = conn
+	conn.pingManager.alarm = alarmProxy{&conn.alarms, pingSlot}
+	conn.pingManager.keepAliveTimeout = PingTimeout
+	conn.idleTimeoutConnectionCloseBehavior = sendConnectionClosePacket
 
-func (conn *quicConnection) closeConnection(code QuicErrorCode, details string, silent bool) {
-	if conn.err != nil {
-		return
+	conn.framer.visitor = conn
+	conn.stats.start = clock.approximateNow()
+	conn.sentPacketManager.networkChangeVisitor = conn
+	conn.SetMaxPacketLength(DefaultMaxPacketSize)
+	conn.uberReceivedPacketManager.setMaxAckRanges(maxAckRanges)
+	conn.uberReceivedPacketManager.enableMultiplePacketNumberSpacesSupport()
+	for space := range conn.largestSeenPacketsWithAck {
+		conn.largestSeenPacketsWithAck[space] = noPacketNumber
 	}
-	// Capture the triggering frame before ProcessIetfFrameData unwinds.
-	conn.closeWithError(newConnectionCloseFrame(code, 0, details, conn.framer.currentFrameType), silent)
-}
-
-// The first error disconnects the connection immediately. The packet
-// visitor may still be using the framer and the writer's scratch buffer.
-// Finish the close on the same sequence once the visitor returns.
-func (conn *quicConnection) closeWithError(err error, silent bool) {
-	if err == nil || conn.err != nil {
-		return
-	}
-	// The same logical frame may have several wire encodings. Capture
-	// the exact type while visiting it, before the framer advances.
-	if frame, ok := err.(*ConnectionError); ok && !frame.Remote && !frame.Application &&
-		conn.framer != nil && conn.framer.currentFrameType != 0 && frame.FrameType != conn.framer.currentFrameType {
-		local := *frame
-		local.FrameType = conn.framer.currentFrameType
-		err = &local
-	}
-	conn.err = err
-	conn.silent = silent
-	if conn.visitor != nil {
-		conn.visitor.scheduleClose()
-	}
-}
-
-func (conn *quicConnection) finishClose(dst []byte, now time.Time) [][]byte {
-	var datagrams [][]byte
-	if frame, ok := conn.err.(*ConnectionError); ok && !frame.Remote && !conn.silent {
-		if !conn.writer.isWriteBlocked() {
-			datagrams = conn.sendConnectionClosePacket(frame, dst, now)
-		} else if conn.packetCreator.hasPendingFrames() && !conn.writer.retryTimer.IsRunning() {
-			// A previous UDP submission still owns dst. Preserve the packet
-			// already under construction without waiting for a socket retry.
-			datagrams = conn.sendConnectionClosePacket(frame, nil, now)
-		}
-	}
-	conn.tearDownLocalConnectionState()
-	return datagrams
-}
-
-func (conn *quicConnection) tearDownLocalConnectionState() {
-	conn.visitor.onChromiumConnectionClosed()
-	conn.cancelAllAlarms()
-	conn.pathValidator.cancelPathValidation()
-	conn.peerIssuedCIDManager.retireConnectionIDAlarm.cancel()
-	conn.peerIssuedCIDManager = peerIssuedConnectionIDManager{}
-	conn.visitor.releaseTransportState()
+	return conn.installInitialCrypters(conn.defaultPath.serverConnectionID)
 }
 
 func (conn *quicConnection) installInitialCrypters(connectionID connectionID) error {
@@ -288,48 +175,18 @@ func (conn *quicConnection) installInitialCrypters(connectionID connectionID) er
 	return nil
 }
 
-func (conn *quicConnection) neuterUnencryptedPackets(now time.Time) {
-	conn.packetCreator.pendingInitialCrypto = interval{}
-	conn.sentPacketManager.neuterUnencryptedPackets()
-	conn.setRetransmissionAlarm(now)
-	conn.onForwardProgressMade(now)
-	conn.uberReceivedPacketManager.resetAckStates(initial)
-	conn.ackAlarm().update(conn.uberReceivedPacketManager.getEarliestAckTimeout(), alarmGranularity)
-}
-
-func (conn *quicConnection) onHandshakeComplete(now time.Time) {
-	conn.sentPacketManager.setHandshakeConfirmed()
-	conn.setRetransmissionAlarm(now)
-	conn.onForwardProgressMade(now)
-	conn.uberReceivedPacketManager.resetAckStates(handshake)
-	conn.ackAlarm().update(conn.uberReceivedPacketManager.getEarliestAckTimeout(), alarmGranularity)
-	if conn.receivedServerPreferredAddress.IsValid() {
-		conn.visitor.onServerPreferredAddressAvailable(conn.receivedServerPreferredAddress)
+// The socket worker takes the writer and any termination packets before
+// destruction. Keep only the final query results and a cancelled alarm
+// state for a ScopedPacketFlusher that outlives the connection.
+func (conn *quicConnection) destroy() {
+	conn.clearQueuedPackets()
+	*conn = quicConnection{
+		clock:         conn.clock,
+		err:           conn.err,
+		stats:         *conn.GetStats(),
+		alarms:        alarmMultiplexer{permanentlyCancelled: true},
+		packetCreator: packetCreator{maxPacketLength: conn.packetCreator.maxPacketLength},
 	}
-}
-
-func (conn *quicConnection) isHandshakeComplete() bool {
-	return conn.visitor.getHandshakeState() >= handshakeComplete
-}
-
-func (conn *quicConnection) isHandshakeConfirmed() bool {
-	return conn.visitor.getHandshakeState() == handshakeConfirmed
-}
-
-func (conn *quicConnection) getStats() *quicConnectionStats {
-	rttStats := &conn.sentPacketManager.rttStats
-	minRTT := rttStats.minRTT
-	if minRTT == 0 {
-		minRTT = rttStats.initialRTT
-	}
-	conn.stats.minRTTUS = minRTT.Microseconds()
-	srtt := rttStats.smoothedOrInitialRTT()
-	conn.stats.srttUS = srtt.Microseconds()
-	conn.stats.estimatedBandwidth = conn.sentPacketManager.bandwidthEstimate()
-	// TcpCubicSenderBytes::PopulateConnectionStats is empty.
-	conn.stats.egressMTU = conn.longTermMTU
-	conn.stats.ingressMTU = conn.largestReceivedPacketSize
-	return &conn.stats
 }
 
 func (conn *quicConnection) onKeyUpdate() {
@@ -339,7 +196,42 @@ func (conn *quicConnection) onKeyUpdate() {
 }
 
 func (conn *quicConnection) onDecryptedFirstPacketInKeyPhase() {
-	conn.discardPreviousOneRTTKeysAlarm().set(conn.lastReceivedPacketInfo.now.Add(3 * conn.sentPacketManager.ptoDelay()))
+	conn.discardPreviousOneRTTKeysAlarm().set(conn.clock.approximateNow().Add(3 * conn.sentPacketManager.ptoDelay()))
+}
+
+func (conn *quicConnection) advanceKeysAndCreateCurrentOneRTTDecrypter() *quicCrypter {
+	return conn.visitor.advanceKeysAndCreateCurrentOneRTTDecrypter()
+}
+
+func (conn *quicConnection) createCurrentOneRTTEncrypter() *quicCrypter {
+	return conn.visitor.createCurrentOneRTTEncrypter()
+}
+
+func (conn *quicConnection) GetStats() *quicConnectionStats {
+	if conn.sentPacketManager == nil {
+		return &conn.stats
+	}
+	rttStats := &conn.sentPacketManager.rttStats
+	minRTT := rttStats.minRTT
+	if minRTT == 0 {
+		minRTT = rttStats.initialRTT
+	}
+	conn.stats.minRTTUS = minRTT.Microseconds()
+	srtt := rttStats.smoothedOrInitialRTT()
+	conn.stats.SRTTUS = srtt.Microseconds()
+	conn.stats.EstimatedBandwidth = conn.sentPacketManager.bandwidthEstimate()
+	// TcpCubicSenderBytes::PopulateConnectionStats is empty.
+	conn.stats.egressMTU = conn.longTermMTU
+	conn.stats.ingressMTU = conn.largestReceivedPacketSize
+	return &conn.stats
+}
+
+func (conn *quicConnection) neuterUnencryptedPackets() {
+	conn.sentPacketManager.neuterUnencryptedPackets()
+	conn.setRetransmissionAlarm()
+	conn.onForwardProgressMade()
+	conn.uberReceivedPacketManager.resetAckStates(initial)
+	conn.ackAlarm().update(conn.uberReceivedPacketManager.getEarliestAckTimeout(), alarmGranularity)
 }
 
 func (conn *quicConnection) maybeHandleAEADConfidentialityLimits(packet *serializedPacket) bool {
@@ -382,6 +274,50 @@ func (conn *quicConnection) maybeHandleAEADConfidentialityLimits(packet *seriali
 	return false
 }
 
+func (conn *quicConnection) onWriteError(err error) {
+	if conn.writeErrorOccurred {
+		return
+	}
+	conn.writeErrorOccurred = true
+	errorCode := base.MapSystemError(err)
+	// QuicChromiumPacketWriter returns negative net errors. In the
+	// upstream Linux ARM64 musl build strerror maps all of them to its
+	// entry zero. The phrase is sent on the wire for ERR_MSG_TOO_BIG.
+	errorDetails := fmt.Sprintf("Write failed with error: %d (No error information)", errorCode)
+	frame := newConnectionCloseFrame(qPacketWriteError, 0, errorDetails, 0)
+	frame.cause = err
+	writerErrorCode := conn.writer.messageTooBigErrorCode()
+	if errorCode == writerErrorCode {
+		conn.closeWithError(frame, sendConnectionClosePacket)
+		return
+	}
+	conn.closeWithError(frame, silentClose)
+}
+
+func (conn *quicConnection) onUnrecoverableError(code QuicErrorCode, details string) {
+	conn.closeConnection(code, details, silentClose)
+}
+
+func (conn *quicConnection) onPathMTUIncreased(packetSize uint16) {
+	if int(packetSize) > conn.MaxPacketLength() {
+		conn.previousValidatedMTU = uint16(conn.MaxPacketLength())
+		conn.SetMaxPacketLength(uint64(packetSize))
+		// The proxy enables neither MTUH nor MTUL. OnMaxPacketLengthUpdated
+		// returns immediately on a disabled MTU discoverer.
+	}
+}
+
+func (conn *quicConnection) onHandshakeComplete() {
+	conn.sentPacketManager.setHandshakeConfirmed()
+	conn.setRetransmissionAlarm()
+	conn.onForwardProgressMade()
+	conn.uberReceivedPacketManager.resetAckStates(handshake)
+	conn.ackAlarm().update(conn.uberReceivedPacketManager.getEarliestAckTimeout(), alarmGranularity)
+	if conn.receivedServerPreferredAddress.IsValid() {
+		conn.visitor.onServerPreferredAddressAvailable(conn.receivedServerPreferredAddress)
+	}
+}
+
 func (conn *quicConnection) setEncrypter(level encryptionLevel, encrypter *quicCrypter) {
 	conn.packetCreator.setEncrypter(level, encrypter)
 }
@@ -393,8 +329,10 @@ func (conn *quicConnection) removeEncrypter(level encryptionLevel) {
 func (conn *quicConnection) setDefaultEncryptionLevel(level encryptionLevel) {
 	changingLevel := level != conn.encryptionLevel
 	if changingLevel && conn.packetCreator.hasPendingFrames() {
+		flusher := conn.scopedPacketFlusher()
 		conn.packetCreator.flushCurrentPacket()
-		if conn.err != nil && !conn.sendingConnectionClose {
+		flusher.flush()
+		if !conn.connected() {
 			return
 		}
 	}
@@ -405,19 +343,13 @@ func (conn *quicConnection) setDefaultEncryptionLevel(level encryptionLevel) {
 	}
 	conn.packetCreator.updatePacketNumberLength(
 		conn.sentPacketManager.leastPacketAwaitedByPeer(level),
-		conn.sentPacketManager.estimateMaxPacketsInFlight(conn.maxPacketLength()))
+		conn.sentPacketManager.estimateMaxPacketsInFlight(conn.MaxPacketLength()))
 }
 
 func (conn *quicConnection) installDecrypter(level encryptionLevel, decrypter *quicCrypter) {
 	conn.framer.installDecrypter(level, decrypter)
 	if len(conn.undecryptablePackets) != 0 && !conn.processUndecryptablePacketsAlarm().isSet() {
-		conn.processUndecryptablePacketsAlarm().set(time.Now())
-	}
-}
-
-func (conn *quicConnection) setSourceAddressTokenToSend(token []byte) {
-	if !conn.packetCreator.hasRetryToken() {
-		conn.packetCreator.setRetryToken(token)
+		conn.processUndecryptablePacketsAlarm().set(conn.clock.approximateNow())
 	}
 }
 
@@ -427,10 +359,6 @@ func (conn *quicConnection) removeDecrypter(level encryptionLevel) {
 
 func (conn *quicConnection) onDiscardPreviousOneRTTKeysAlarm() {
 	conn.framer.discardPreviousOneRTTKeys()
-}
-
-func (conn *quicConnection) getLargestAckedPacket() uint64 {
-	return conn.sentPacketManager.getLargestAckedPacket(conn.lastReceivedPacketInfo.decryptedLevel)
 }
 
 func (conn *quicConnection) isKeyUpdateAllowed() bool {
@@ -446,12 +374,110 @@ func (conn *quicConnection) initiateKeyUpdate() bool {
 	return conn.framer.doKeyUpdate()
 }
 
-func (conn *quicConnection) advanceKeysAndCreateCurrentOneRTTDecrypter() *quicCrypter {
-	return conn.visitor.cryptoStream.advanceKeysAndCreateCurrentOneRTTDecrypter()
+func (conn *quicConnection) closeConnection(code QuicErrorCode, details string, behavior connectionCloseBehavior) {
+	if !conn.connected() {
+		return
+	}
+	// Capture the triggering frame before ProcessIetfFrameData unwinds.
+	conn.closeWithError(newConnectionCloseFrame(code, 0, details, conn.framer.currentFrameType), behavior)
 }
 
-func (conn *quicConnection) createCurrentOneRTTEncrypter() *quicCrypter {
-	return conn.visitor.cryptoStream.createCurrentOneRTTEncrypter()
+// CloseConnection must finish serializing the close before notifying
+// streams. A nested failure while producing that packet cannot replace it.
+func (conn *quicConnection) closeWithError(err error, behavior connectionCloseBehavior) {
+	if err == nil || !conn.connected() {
+		return
+	}
+	if conn.inCloseConnection {
+		return
+	}
+	conn.inCloseConnection = true
+	defer func() { conn.inCloseConnection = false }()
+	if frame, ok := err.(*ConnectionError); ok && !frame.Remote {
+		// The same logical frame may have several wire encodings. Capture
+		// the exact type while visiting it, before the framer advances.
+		if !frame.Application && conn.framer != nil && conn.framer.currentFrameType != 0 && frame.FrameType != conn.framer.currentFrameType {
+			local := *frame
+			local.FrameType = conn.framer.currentFrameType
+			frame, err = &local, &local
+		}
+		if behavior != silentClose && conn.visitor != nil {
+			conn.sendConnectionClosePacket(frame)
+		}
+	}
+	conn.tearDownLocalConnectionState(err)
+}
+
+func (conn *quicConnection) tearDownLocalConnectionState(err error) {
+	if !conn.connected() {
+		return
+	}
+	// Before Session.Initialize there is no socket I/O to finish.
+	if conn.visitor == nil {
+		conn.err = err
+		return
+	}
+	conn.flushPackets(true)
+	conn.err = err
+	// Host cancellation has no QUIC close frame. Keep the original
+	// error on the connection for the socket and handshake callbacks.
+	frame, _ := err.(*ConnectionError)
+	if session := conn.visitor.Client; session != nil {
+		session.OnConnectionClosed(frame)
+	} else {
+		conn.visitor.OnConnectionClosed(frame)
+	}
+	conn.cancelAllAlarms()
+	conn.pathValidator.cancelPathValidation()
+	conn.peerIssuedCIDManager.retireConnectionIDAlarm.cancel()
+	conn.peerIssuedCIDManager = peerIssuedConnectionIDManager{}
+}
+
+func (conn *quicConnection) cancelAllAlarms() {
+	conn.alarms.cancelAllAlarms()
+	conn.ackAlarm().permanentCancel()
+	conn.pingManager.stop()
+	conn.retransmissionAlarm().permanentCancel()
+	conn.sendAlarm().permanentCancel()
+	conn.processUndecryptablePacketsAlarm().permanentCancel()
+	conn.discardPreviousOneRTTKeysAlarm().permanentCancel()
+	conn.blackholeDetector.stopDetection(true)
+	conn.idleNetworkDetector.stopDetection()
+}
+
+func (conn *quicConnection) MaxPacketLength() int { return int(conn.packetCreator.maxPacketLength) }
+
+func (conn *quicConnection) SetMaxPacketLength(length uint64) {
+	conn.longTermMTU = length
+	conn.stats.maxEgressMTU = max(conn.stats.maxEgressMTU, conn.longTermMTU)
+	conn.packetCreator.setMaxPacketLength(conn.getLimitedMaxPacketSize(length))
+}
+
+func (conn *quicConnection) getLimitedMaxPacketSize(suggestedMaxPacketSize uint64) uint64 {
+	writerLimit := conn.writer.getMaxPacketSize()
+	maxPacketSize := suggestedMaxPacketSize
+	if maxPacketSize > writerLimit {
+		maxPacketSize = writerLimit
+	}
+	if maxPacketSize > conn.peerMaxPacketSize {
+		maxPacketSize = conn.peerMaxPacketSize
+	}
+	if maxPacketSize > maxOutgoingPacketSize {
+		maxPacketSize = maxOutgoingPacketSize
+	}
+	return maxPacketSize
+}
+
+func (conn *quicConnection) getLargestAckedPacket() uint64 {
+	return conn.sentPacketManager.getLargestAckedPacket(conn.lastReceivedPacketInfo.decryptedLevel)
+}
+
+func (conn *quicConnection) isHandshakeComplete() bool {
+	return conn.visitor.getHandshakeState() >= handshakeComplete
+}
+
+func (conn *quicConnection) isHandshakeConfirmed() bool {
+	return conn.visitor.getHandshakeState() == handshakeConfirmed
 }
 
 func (conn *quicConnection) onPeerIssuedConnectionIDRetired() {
@@ -501,6 +527,12 @@ func (conn *quicConnection) retirePeerIssuedConnectionIDsNoLongerOnPath() {
 func (conn *quicConnection) createConnectionIDManager() {
 	if !conn.defaultPath.serverConnectionID.isEmpty() {
 		conn.peerIssuedCIDManager.initialize(conn.defaultPath.serverConnectionID, minNumOfActiveConnectionIDs,
-			conn.alarmFactory, conn.visitor.onRetireConnectionIDAlarm)
+			conn.clock, conn.alarmFactory, conn.onPeerIssuedConnectionIDRetired)
+	}
+}
+
+func (conn *quicConnection) setSourceAddressTokenToSend(token []byte) {
+	if !conn.packetCreator.hasRetryToken() {
+		conn.packetCreator.setRetryToken(token)
 	}
 }

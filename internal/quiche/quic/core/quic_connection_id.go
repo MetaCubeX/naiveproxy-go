@@ -25,6 +25,13 @@ const (
 
 func (c connectionID) isEmpty() bool { return len(c) == 0 }
 
+func (c connectionID) String() string {
+	if c.isEmpty() {
+		return "0"
+	}
+	return hex.EncodeToString([]byte(c))
+}
+
 func (c connectionID) less(other connectionID) bool {
 	if len(c) < len(other) {
 		return true
@@ -33,11 +40,4 @@ func (c connectionID) less(other connectionID) bool {
 		return false
 	}
 	return c < other
-}
-
-func (c connectionID) String() string {
-	if c.isEmpty() {
-		return "0"
-	}
-	return hex.EncodeToString([]byte(c))
 }

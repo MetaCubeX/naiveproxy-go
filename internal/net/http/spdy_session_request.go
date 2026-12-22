@@ -8,24 +8,24 @@ import (
 	"context"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 )
 
 // SpdyStreamRequest owns an outstanding request until a stream is created.
 type spdyStreamRequest struct {
-	session  *spdySession
-	stream   *spdyStream
-	priority base.RequestPriority
-	callback func(error)
+	session    *spdySession
+	stream     *spdyStream
+	priority   base.RequestPriority
+	callback   func(error)
+	generation uint64
 }
 
-func (r *spdyStreamRequest) StartRequest(ctx context.Context, priority base.RequestPriority, callback func(error)) error {
-	session := r.session
+func (r *spdyStreamRequest) StartRequest(ctx context.Context, session *spdySession, priority base.RequestPriority, callback func(error)) error {
 	if err := ctx.Err(); err != nil {
 		r.reset()
 		return err
 	}
 
+	r.session = session
 	r.priority = priority
 	r.callback = callback
 
@@ -47,12 +47,13 @@ func (r *spdyStreamRequest) CancelRequest() {
 	if s := r.session; s != nil {
 		s.cancelStreamRequest(r)
 	}
-	// A posted CompleteStreamRequest observes the cleared session in place
-	// of Chromium's invalidated WeakPtr.
 	r.reset()
+	// Invalidate posted CompleteStreamRequest tasks even if StartRequest
+	// reuses this object before they run.
+	r.generation++
 }
 
-func (r *spdyStreamRequest) ReleaseStream() spdy.ClientStream {
+func (r *spdyStreamRequest) ReleaseStream() *spdyStream {
 	stream := r.stream
 	r.reset()
 	return stream
@@ -76,9 +77,5 @@ func (r *spdyStreamRequest) onRequestCompleteFailure(rv error) {
 }
 
 func (r *spdyStreamRequest) reset() {
-	*r = spdyStreamRequest{}
-}
-
-func (s *spdySession) NewStreamRequest() spdy.StreamRequest {
-	return &spdyStreamRequest{session: s}
+	*r = spdyStreamRequest{generation: r.generation}
 }

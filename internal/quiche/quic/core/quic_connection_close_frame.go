@@ -18,8 +18,8 @@ type ConnectionError struct {
 	cause       error
 }
 
-// Only IETF QUIC reaches this constructor. The Go error doubles as the
-// close frame so the packet loop can serialize it after a callback returns.
+// The IETF close frame also carries the local error to stream callbacks.
+// Only the transport or application fields are serialized on the wire.
 func newConnectionCloseFrame(errorCode QuicErrorCode, ietfError uint64, errorPhrase string, frameType uint64) *ConnectionError {
 	frame := &ConnectionError{internal: errorCode, Reason: errorPhrase}
 	mapping := quicErrorCodeToTransportErrorCode(errorCode)
@@ -47,6 +47,11 @@ const QUICConnectionCancelled = uint32(qConnectionCancelled)
 
 // QUICProofInvalid is the QUICHE code inspected by QuicSessionAttempt.
 const QUICProofInvalid = uint32(qProofInvalid)
+
+const (
+	QUICTooManyRTOs        = uint32(qTooManyRTOS)
+	QUICNetworkIdleTimeout = uint32(qNetworkIdleTimeout)
+)
 
 // InternalCode returns the QUICHE error, before conversion to a wire code.
 func (e *ConnectionError) InternalCode() uint32 { return uint32(e.internal) }

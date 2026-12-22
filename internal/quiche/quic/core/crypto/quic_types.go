@@ -10,4 +10,5 @@ type SSLConfig struct {
 	ECHGreaseEnabled        bool
 	RejectUnusableECHConfig bool
 	TrustAnchorIDs          []byte
+	ServerPaddingToRequest  *uint16
 }

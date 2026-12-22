@@ -173,7 +173,7 @@ func TestLossDetectionByNumberSpace(t *testing.T) {
 	}
 	for i, level := range []encryptionLevel{initial, handshake, initial, handshake} {
 		n := uint64(i + 1)
-		m.sendTestPacket(n, level, sent, 1200, []quicFrame{{typ: framePing}}, false)
+		m.sendTestPacket(n, level, sent, 1200, []quicFrame{pingFrame{}.quicFrame()}, false)
 		if n >= 3 {
 			m.unackedPackets.removeFromInFlight(m.unackedPackets.getTransmissionInfo(n))
 			m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(getPacketNumberSpace(level), n)
@@ -208,7 +208,7 @@ func TestRuntAndAdaptiveReorderingThresholds(t *testing.T) {
 		if n == 4 {
 			size = 200
 		}
-		m.sendTestPacket(n, application, sent, size, []quicFrame{{typ: framePing}}, false)
+		m.sendTestPacket(n, application, sent, size, []quicFrame{pingFrame{}.quicFrame()}, false)
 	}
 	m.unackedPackets.removeFromInFlight(m.unackedPackets.getTransmissionInfo(4))
 	m.unackedPackets.maybeUpdateLargestAckedOfPacketNumberSpace(applicationData, 4)

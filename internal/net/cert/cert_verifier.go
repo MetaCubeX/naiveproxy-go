@@ -7,25 +7,14 @@ package cert
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"hash"
-	"runtime"
-)
 
-// Chromium hashes the native representation of uint64_t lengths and the
-// int verification flags. Go 1.20 has no binary.NativeEndian.
-func cacheByteOrder() binary.ByteOrder {
-	switch runtime.GOARCH {
-	case "mips", "mips64", "ppc64", "s390x", "sparc64":
-		return binary.BigEndian
-	default:
-		return binary.LittleEndian
-	}
-}
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
+)
 
 func sha256UpdateLengthPrefixed(ctx hash.Hash, s []byte) {
 	var l [8]byte
-	cacheByteOrder().PutUint64(l[:], uint64(len(s)))
+	mem.NativeByteOrder().PutUint64(l[:], uint64(len(s)))
 	ctx.Write(l[:])
 	ctx.Write(s)
 }
@@ -58,7 +47,7 @@ func NewRequestParams(certificate *X509Certificate, hostname string, flags uint3
 	}
 	sha256UpdateLengthPrefixed(ctx, []byte(hostname))
 	var rawFlags [4]byte
-	cacheByteOrder().PutUint32(rawFlags[:], params.flags)
+	mem.NativeByteOrder().PutUint32(rawFlags[:], params.flags)
 	ctx.Write(rawFlags[:])
 	sha256UpdateLengthPrefixed(ctx, params.ocspResponse)
 	sha256UpdateLengthPrefixed(ctx, params.sctList)

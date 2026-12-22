@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/spdy/spdy_session_pool.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of net/spdy/spdy_session_pool.{h,cc} in NaiveProxy v154.0.8037.49-5.
 
 package http
 
@@ -8,7 +8,6 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 )
@@ -24,11 +23,11 @@ type spdySessionPool struct {
 	initialSettings          wire.SettingsMap // Read-only after construction.
 }
 
-func newSpdySessionPool(runner *chromium.SingleThreadTaskRunner, properties *serverproperties.ServerProperties,
+func newSpdySessionPool(runner *chromium.SingleThreadTaskRunner, httpServerProperties *serverproperties.ServerProperties,
 	sessionMaxRecvWindowSize int, initialSettings wire.SettingsMap) *spdySessionPool {
 	return &spdySessionPool{
 		runner:                   runner,
-		httpServerProperties:     properties,
+		httpServerProperties:     httpServerProperties,
 		sessions:                 make(map[*spdySession]struct{}),
 		availableSessions:        make(map[SpdySessionKey]*spdySession),
 		sessionMaxRecvWindowSize: sessionMaxRecvWindowSize,
@@ -45,16 +44,16 @@ func (p *spdySessionPool) Close() {
 	}
 }
 
-func (p *spdySessionPool) CreateAvailableSessionFromSocket(key SpdySessionKey, conn ssl.ClientSocket) (spdy.Session, error) {
-	if conn == nil {
+func (p *spdySessionPool) CreateAvailableSessionFromSocket(key SpdySessionKey, socketStream ssl.ClientSocket) (*spdySession, error) {
+	if socketStream == nil {
 		return nil, base.ERR_INVALID_ARGUMENT
 	}
 	session := p.createSession(key)
-	session.initializeWithSocket(conn, p)
+	session.initializeWithSocket(socketStream, p)
 	return p.insertSession(key, session)
 }
 
-func (p *spdySessionPool) FindAvailableSession(key SpdySessionKey) spdy.Session {
+func (p *spdySessionPool) FindAvailableSession(key SpdySessionKey) *spdySession {
 	session := p.lookupAvailableSessionByKey(key)
 	if session == nil {
 		return nil
@@ -66,7 +65,7 @@ func (p *spdySessionPool) FindAvailableSession(key SpdySessionKey) spdy.Session 
 }
 
 func (p *spdySessionPool) makeSessionUnavailable(session *spdySession) {
-	p.unmapKey(session.spdySessionKey, session)
+	p.unmapKey(session.spdySessionKey)
 }
 
 func (p *spdySessionPool) removeUnavailableSession(session *spdySession) {
@@ -102,12 +101,9 @@ func (p *spdySessionPool) lookupAvailableSessionByKey(key SpdySessionKey) *spdyS
 	return p.availableSessions[key]
 }
 
-func (p *spdySessionPool) unmapKey(key SpdySessionKey, expected *spdySession) {
+func (p *spdySessionPool) unmapKey(key SpdySessionKey) {
 	session := p.lookupAvailableSessionByKey(key)
-	// A late release must not remove a replacement with the same key.
-	if session != expected {
-		return
-	}
+	chromium.Check(session != nil, "unmapping an unavailable SPDY session")
 	delete(p.availableSessions, key)
 }
 
@@ -138,7 +134,7 @@ func (p *spdySessionPool) createSession(key SpdySessionKey) *spdySession {
 	return session
 }
 
-func (p *spdySessionPool) insertSession(key SpdySessionKey, session *spdySession) (spdy.Session, error) {
+func (p *spdySessionPool) insertSession(key SpdySessionKey, session *spdySession) (*spdySession, error) {
 	p.sessions[session] = struct{}{}
 	p.mapKeyToAvailableSession(key, session)
 

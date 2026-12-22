@@ -47,8 +47,8 @@ func (w *writeBlockedList) popFront() uint32 {
 		return id
 	}
 	id, priority := w.priorityWriteScheduler.popNextReadyStreamAndPriority()
-	urgency := priority.Urgency
-	w.lastPriorityPopped = uint8(urgency)
+	urgency := uint8(priority.Urgency)
+	w.lastPriorityPopped = urgency
 	if !w.priorityWriteScheduler.hasReadyStreams() {
 		w.batchWriteStreamID[urgency] = 0
 	} else if w.batchWriteStreamID[urgency] != id {
@@ -80,10 +80,7 @@ func (w *writeBlockedList) updateStreamPriority(id uint32, priority HttpStreamPr
 func (w *writeBlockedList) updateBytesForStream(id uint32, bytes uint) {
 	p := w.lastPriorityPopped
 	if w.batchWriteStreamID[p] == id {
-		if bytes > w.bytesLeftForBatchWrite[p] {
-			bytes = w.bytesLeftForBatchWrite[p]
-		}
-		w.bytesLeftForBatchWrite[p] -= bytes
+		w.bytesLeftForBatchWrite[p] -= min(w.bytesLeftForBatchWrite[p], bytes)
 	}
 }
 
@@ -91,8 +88,6 @@ func (w *writeBlockedList) addStream(id uint32) {
 	if w.staticStreamCollection.setBlocked(id) {
 		return
 	}
-	// quic_priority_respect_incremental and quic_disable_batch_write
-	// are both off in the proxy.
 	p := w.lastPriorityPopped
 	pushFront := id == w.batchWriteStreamID[p] && w.bytesLeftForBatchWrite[p] > 0
 	w.priorityWriteScheduler.markStreamReady(id, pushFront)

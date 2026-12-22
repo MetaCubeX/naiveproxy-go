@@ -7,13 +7,36 @@
 package ssl
 
 import (
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 )
 
-func errPack(lib, reason uint32) uint32 {
-	return (lib&0xff)<<24 | reason&0xfff
+// AlertError records a terminating alert and the underlying diagnostic.
+type AlertError struct {
+	Alert  uint8
+	Remote bool
+	Err    error
 }
+
+func (a *AlertError) Error() string {
+	if a.Remote {
+		return fmt.Sprintf("TLS: remote alert %d", a.Alert)
+	}
+	return fmt.Sprintf("TLS: %v (alert %d)", a.Err, a.Alert)
+}
+
+func (a *AlertError) Unwrap() error { return a.Err }
+
+// Reason is an SSL_R code from BoringSSL's error queue. Some local errors
+// (including TLS 1.2 key-usage failures) do not emit a wire alert.
+type Reason int
+
+func fail(alert byte, reason error) error  { return &AlertError{Alert: alert, Err: reason} }
+func internalError(reason string) error    { return fail(SSL_AD_INTERNAL_ERROR, errors.New(reason)) }
+func decodeError(reason string) error      { return fail(SSL_AD_DECODE_ERROR, errors.New(reason)) }
+func illegalParameter(reason string) error { return fail(SSL_AD_ILLEGAL_PARAMETER, errors.New(reason)) }
 
 func errGetLib(packed uint32) uint32 {
 	return packed >> 24 & 0xff
@@ -21,6 +44,10 @@ func errGetLib(packed uint32) uint32 {
 
 func errGetReason(packed uint32) Reason {
 	return Reason(packed & 0xfff)
+}
+
+func errPack(lib, reason uint32) uint32 {
+	return (lib&0xff)<<24 | reason&0xfff
 }
 
 // err_string_cmp ignores the low 15 bits, which hold the string offset.

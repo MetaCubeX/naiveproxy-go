@@ -17,10 +17,19 @@ const (
 // Info retains the peer's original chain separately from the verifier's
 // selected chain. Both refer to immutable certificate buffers.
 type Info struct {
-	Cert, UnverifiedCert *cert.X509Certificate
-	CertStatus           cert.CertStatus
-	ConnectionStatus     int
-	IsIssuedByKnownRoot  bool
-	EncryptedClientHello bool
-	HandshakeType        HandshakeType
+	Cert, UnverifiedCert        *cert.X509Certificate
+	CertStatus                  cert.CertStatus
+	KeyExchangeGroup            uint16
+	PeerSignatureAlgorithm      uint16
+	ConnectionStatus            int
+	IsIssuedByKnownRoot         bool
+	EarlyDataAccepted           bool
+	EncryptedClientHello        bool
+	HandshakeType               HandshakeType
+	PublicKeyHashes             [][32]byte
+	SignedCertificateTimestamps []cert.SignedCertificateTimestampAndStatus
+	CTPolicyCompliance          cert.CTPolicyCompliance
+	CRSRootID                   int32
+	ServerPaddingRequested      bool
+	ServerPaddingReceived       bool
 }

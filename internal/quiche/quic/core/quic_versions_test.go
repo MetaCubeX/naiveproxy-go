@@ -10,15 +10,15 @@ func TestVersionLabelsAndNegotiation(t *testing.T) {
 	labels := []uint32{0x6b3343cf, 1, 0xff00001d, 0x51303436}
 	versions := supportedVersions()
 	for i, v := range versions {
-		if createQuicVersionLabel(v) != labels[i] || parseQuicVersionLabel(labels[i]) != v {
+		if label, err := createQuicVersionLabel(v, NewQuicheRandom(bytes.NewReader(nil))); err != nil || label != labels[i] || parseQuicVersionLabel(labels[i]) != v {
 			t.Fatalf("version %d label %#x", v, labels[i])
 		}
 	}
-	grease, err := createRandomVersionLabelForNegotiation(bytes.NewReader([]byte{0x0f, 0x11, 0x23, 0xff}))
+	grease, err := createQuicVersionLabel(versionReservedForNegotiation, NewQuicheRandom(bytes.NewReader([]byte{0x0f, 0x11, 0x23, 0xff})))
 	if err != nil || grease != 0xfa2a1a0a || parseQuicVersionLabel(grease).isKnown() {
 		t.Fatalf("GREASE %#x: %v", grease, err)
 	}
-	if _, err = createRandomVersionLabelForNegotiation(bytes.NewReader(nil)); err == nil {
+	if _, err = createQuicVersionLabel(versionReservedForNegotiation, NewQuicheRandom(bytes.NewReader(nil))); err == nil {
 		t.Fatal("missing entropy for GREASE")
 	}
 	offered := []uint32{grease, 1, 0x6b3343cf, 1, 0, 0x50524f58}

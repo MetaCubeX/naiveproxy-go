@@ -14,7 +14,6 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
@@ -55,13 +54,10 @@ func testSessionPool(t *testing.T, properties *serverproperties.ServerProperties
 
 // Most wire tests need a single session without a controlling client.
 func createTestSession(t *testing.T, key SpdySessionKey, conn ssl.ClientSocket, pool *spdySessionPool) (*spdySession, error) {
-	var entry spdy.Session
+	var entry *spdySession
 	var err error
 	pool.runner.Call(func() { entry, err = pool.CreateAvailableSessionFromSocket(key, conn) })
-	if err != nil {
-		return nil, err
-	}
-	return entry.(*spdySession), nil
+	return entry, err
 }
 
 func pipeSession(t *testing.T, alps []byte) (*spdySession, net.Conn) {
@@ -349,15 +345,14 @@ func (s *spdySession) Close() error {
 }
 
 func (r *spdyStreamRequest) startRequest(s *spdySession, priority base.RequestPriority) error {
-	r.session = s
-	return r.StartRequest(context.Background(), priority, nil)
+	return r.StartRequest(context.Background(), s, priority, nil)
 }
 
 func (s *spdySession) RequestStream(ctx context.Context, onQueued func()) (testutil.RequestStream, error) {
-	req := s.NewStreamRequest().(*spdyStreamRequest)
+	var req spdyStreamRequest
 	done := make(chan error, 1)
 	s.call(func() {
-		err := req.StartRequest(ctx, base.DefaultPriority, func(err error) { done <- err })
+		err := req.StartRequest(ctx, s, base.DefaultPriority, func(err error) { done <- err })
 		if err != base.ERR_IO_PENDING {
 			done <- err
 		} else if onQueued != nil {
@@ -378,7 +373,7 @@ func (s *spdySession) RequestStream(ctx context.Context, onQueued func()) (testu
 			req.CancelRequest()
 			err = ctx.Err()
 		} else if err == nil {
-			stream := req.ReleaseStream().(*spdyStream)
+			stream := req.ReleaseStream()
 			if stream.isClosed() {
 				err = stream.closedError()
 			} else {

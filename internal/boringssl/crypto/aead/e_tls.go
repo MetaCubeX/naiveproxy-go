@@ -43,9 +43,6 @@ func tlsInit(key []byte, direction Direction) (*tlsContext, error) {
 	return ctx, nil
 }
 
-func (a *tlsContext) NonceSize() int { return aes.BlockSize }
-func (a *tlsContext) Overhead() int  { return sha1.Size + aes.BlockSize }
-
 func (a *tlsContext) TagLen(n int) int {
 	macLen := a.hmac.Size()
 	blockSize := a.block.BlockSize()
@@ -133,7 +130,7 @@ func (a *tlsContext) openV(v ioVec, nonce, ad []byte) (int, bool) {
 	}
 	iovecs := []ioVec{v}
 	inLen := totalLength(iovecs)
-	if inLen > 65535 || inLen < sha1.Size {
+	if inLen < a.hmac.Size() {
 		return 0, false
 	}
 	if len(nonce) != aes.BlockSize {
@@ -159,7 +156,7 @@ func (a *tlsContext) openV(v ioVec, nonce, ad []byte) (int, bool) {
 		return 0, false
 	}
 
-	const macLen = sha1.Size
+	macLen := a.hmac.Size()
 	trailerLen := macLen + 256
 	if inLen < trailerLen {
 		trailerLen = inLen
@@ -167,7 +164,10 @@ func (a *tlsContext) openV(v ioVec, nonce, ad []byte) (int, bool) {
 	// OpenInto supplies one vector, so GetAndRemoveOutSuffix can always
 	// return the trailer in place.
 	body, trailer := v.out[:total-trailerLen], v.out[total-trailerLen:]
-	paddingOK, trailerMinusPadding := tlscbc.RemovePadding(trailer)
+	var paddingOK, trailerMinusPadding int
+	if !tlscbc.RemovePadding(&paddingOK, &trailerMinusPadding, trailer, blockSize, macLen) {
+		return 0, false
+	}
 	dataInTrailerLen := trailerMinusPadding - macLen
 	maxDataInTrailerLen := trailerLen - macLen
 	dataLen := total - trailerLen + dataInTrailerLen
@@ -189,6 +189,9 @@ func (a *tlsContext) openV(v ioVec, nonce, ad []byte) (int, bool) {
 func initAESCBCHMACSHA1(key []byte, direction Direction) (Context, error) {
 	return tlsInit(key, direction)
 }
+
+func (a *tlsContext) NonceSize() int { return aes.BlockSize }
+func (a *tlsContext) Overhead() int  { return sha1.Size + aes.BlockSize }
 
 var aes128CBCSHA1TLS = Algorithm{keyLen: sha1.Size + 16, nonceLen: aes.BlockSize, overhead: sha1.Size + aes.BlockSize, initWithDirection: initAESCBCHMACSHA1}
 var aes256CBCSHA1TLS = Algorithm{keyLen: sha1.Size + 32, nonceLen: aes.BlockSize, overhead: sha1.Size + aes.BlockSize, initWithDirection: initAESCBCHMACSHA1}

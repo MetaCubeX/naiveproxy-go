@@ -65,11 +65,8 @@ var schemeCanonical = [128]byte{
 	'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 0, 0, 0, 0, 0,
 }
 
-func canonicalSchemeChar(ch byte) byte {
-	if ch >= 0x80 {
-		return 0
-	}
-	return schemeCanonical[ch]
+func isSchemeFirstChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func doScheme(input *string, output *CanonOutput, outScheme *Component) bool {
@@ -86,7 +83,7 @@ func doScheme(input *string, output *CanonOutput, outScheme *Component) bool {
 		var replacement byte
 		if ch < 0x80 {
 			if i == 0 {
-				if base.IsASCIIAlpha(ch) {
+				if isSchemeFirstChar(ch) {
 					replacement = schemeCanonical[ch]
 				}
 			} else {
@@ -197,4 +194,11 @@ func doCanonicalizeRef(input *string, output *CanonOutput, outRef *Component) {
 		}
 	}
 	outRef.Len = len(*output) - outRef.Begin
+}
+
+func canonicalSchemeChar(ch byte) byte {
+	if ch >= 0x80 {
+		return 0
+	}
+	return schemeCanonical[ch]
 }

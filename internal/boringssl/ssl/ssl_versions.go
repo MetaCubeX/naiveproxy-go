@@ -92,7 +92,7 @@ func (h *handshake) getVersionRange() error {
 // been acknowledged. Early data is enabled only on the QUIC sequence.
 func (c *Conn) Version() uint16 {
 	if c.InEarlyData() {
-		return c.hs.earlySession.version
+		return c.hs.earlySession.sslVersion
 	}
 	if c.version != 0 {
 		return c.version
@@ -101,13 +101,17 @@ func (c *Conn) Version() uint16 {
 	return TLS12
 }
 
+func (c *Conn) hasFinalVersion() bool {
+	return c.version != 0 && (c.hs == nil || !c.hs.isEarlyVersion)
+}
+
 func (h *handshake) supportsVersion(version uint16) bool {
 	return methodSupportsVersion(version) && h.minVersion <= version && version <= h.maxVersion
 }
 
 func (h *handshake) addSupportedVersions(out *bs.CBB, extraMinVersion uint16) bool {
 	for _, version := range methodVersions {
-		if version >= extraMinVersion && h.supportsVersion(version) && !out.AddU16(version) {
+		if h.supportsVersion(version) && version >= extraMinVersion && !out.AddU16(version) {
 			return false
 		}
 	}

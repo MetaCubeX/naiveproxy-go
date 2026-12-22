@@ -10,28 +10,28 @@ const (
 	rulePrivate
 )
 
-func getNextOffset(b, offset *[]byte) bool {
-	if len(*b) == 0 {
+func getNextOffset(bytes, offsetBytes *[]byte) bool {
+	if len(*bytes) == 0 {
 		return false
 	}
-	v := *b
-	n, step := 0, 0
+	v := *bytes
+	var offset, bytesConsumed int
 	switch v[0] & 0x60 {
 	case 0x60:
-		n = int(v[0]&31)<<16 | int(v[1])<<8 | int(v[2])
-		step = 3
+		offset = int(v[0]&0x1f)<<16 | int(v[1])<<8 | int(v[2])
+		bytesConsumed = 3
 	case 0x40:
-		n = int(v[0]&31)<<8 | int(v[1])
-		step = 2
+		offset = int(v[0]&0x1f)<<8 | int(v[1])
+		bytesConsumed = 2
 	default:
-		n = int(v[0] & 63)
-		step = 1
+		offset = int(v[0] & 0x3f)
+		bytesConsumed = 1
 	}
-	*offset = (*offset)[n:]
+	*offsetBytes = (*offsetBytes)[offset:]
 	if v[0]&0x80 != 0 {
-		*b = nil
+		*bytes = nil
 	} else {
-		*b = v[step:]
+		*bytes = v[bytesConsumed:]
 	}
 	return true
 }
@@ -54,7 +54,7 @@ func (l *fixedSetIncrementalLookup) advance(input byte) bool {
 	if len(l.bytes) == 0 {
 		return false
 	}
-	if input >= 0x20 && input < 0x80 {
+	if input >= 0x20 {
 		if l.bytesStartsWithLabelCharacter {
 			isLastCharInLabel := isEOL(l.bytes[0])
 			if isMatch(l.bytes[0], input) {

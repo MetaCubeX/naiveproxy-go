@@ -7,27 +7,10 @@ package socket
 
 import (
 	"context"
-	"net"
-	"net/netip"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
-
-// ServiceEndpoint retains one address and the HTTPS record metadata used
-// by this client. They belong to a single resolution, including on ECH retry.
-type ServiceEndpoint struct {
-	netip.AddrPort
-	ECHConfigList []byte
-}
-
-// Network binds the host resolver and socket factory to one configured proxy.
-type Network struct {
-	Resolve func(context.Context) (ServiceEndpoint, error)
-	Dial    DialEndpoint
-}
-
-type DialEndpoint func(context.Context, string, netip.AddrPort) (net.Conn, error)
 
 // TransportConnectJob::Factory::CreateJob selects TcpConnectJob with
 // HappyEyeballsV2 enabled in the pinned client.
@@ -51,15 +34,12 @@ func (j *tcpConnectJob) startServiceEndpointRequest() error {
 	j.hostCalls.Add(1)
 	go func() {
 		defer j.hostCalls.Done()
-		endpoint, err := j.network.Resolve(ctx)
+		endpoint, err := j.network.ResolveHost(ctx)
 		j.Runner.PostTask(func() {
 			if j.Delegate == nil {
 				return // The job has timed out or been removed.
 			}
 			j.endpoint = endpoint
-			if err == base.ERR_IO_PENDING {
-				err = base.ERR_UNEXPECTED
-			}
 			j.onServiceEndpointRequestFinished(err)
 		})
 	}()
@@ -71,7 +51,7 @@ func (c *tcpConnector) connectTransportSocket() error {
 	j.hostCalls.Add(1)
 	go func() {
 		defer j.hostCalls.Done()
-		conn, err := j.network.Dial(ctx, "tcp", address)
+		conn, err := j.network.DialEndpoint(ctx, "tcp", address)
 		if !j.Runner.PostTask(func() {
 			if j.Delegate == nil {
 				// A socket can arrive after cancellation or timeout.
@@ -81,9 +61,6 @@ func (c *tcpConnector) connectTransportSocket() error {
 				return
 			}
 			c.transportSocket = conn
-			if err == base.ERR_IO_PENDING {
-				err = base.ERR_UNEXPECTED
-			}
 			c.onIOComplete(err)
 		}) && conn != nil {
 			// The sequence has shut down. This is the dial worker.

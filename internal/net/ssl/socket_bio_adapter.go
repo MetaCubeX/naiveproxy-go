@@ -6,7 +6,6 @@ package ssl
 
 import (
 	"io"
-	"net"
 
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -17,56 +16,58 @@ const defaultOpenSSLBufferSize = 17 * 1024
 // The network sequence owns the BIO. A blocking host read or write
 // holds only its own slice of ciphertext until completion.
 type socketBIOAdapter struct {
-	socket net.Conn
+	socket                      *base.HostStream
+	readCallback, writeCallback func(int, error)
+	readIfReadyCallback         func(error)
 
-	readBuffer             *socketBuffer
+	readBuffer             []byte
 	readOffset, readResult int
-	readErr                error
+	readError              error
 
-	writeBuffer            *socketBuffer
-	writeOffset, writeUsed int
-	writeErr               error
-	owner                  *Conn
+	writeBuffer                  *socketBuffer
+	writeOffset, writeBufferUsed int
+	writeError                   error
+	delegate                     *Conn
 }
 
 // The adapter borrows the transport. SSLClientSocketImpl closes it even
 // when Init fails before the BIO is installed.
-func newSocketBIOAdapter(socket net.Conn, owner *Conn) *socketBIOAdapter {
-	return &socketBIOAdapter{socket: socket, owner: owner}
+func newSocketBIOAdapter(socket *base.HostStream, delegate *Conn) *socketBIOAdapter {
+	a := &socketBIOAdapter{socket: socket, delegate: delegate}
+	a.readCallback = a.readComplete
+	a.writeCallback = a.writeComplete
+	a.readIfReadyCallback = a.onSocketReadIfReadyComplete
+	return a
 }
 
 func (a *socketBIOAdapter) hasPendingReadData() bool { return a.readResult > 0 }
 
-func (a *socketBIOAdapter) discardReadBuffer() {
-	if a.readBuffer != nil {
-		releaseSocketBuffer(a.readBuffer)
-		a.readBuffer = nil
-	}
-	a.readResult, a.readOffset = 0, 0
-}
-
 // BIORead. Buffered reads and socket read errors take precedence over a
 // delayed write failure. Never wait for another read to report that failure.
-func (a *socketBIOAdapter) bioRead(out []byte, readBufferCapacity int) (int, error) {
-	if a.writeErr != nil && a.writeErr != base.ERR_IO_PENDING && a.readResult <= 0 && a.readErr == nil {
+func (a *socketBIOAdapter) bioRead(out, storage []byte) (int, error) {
+	if len(out) == 0 && len(storage) == 0 {
+		return 0, nil
+	}
+	if a.writeError != nil && a.writeError != base.ERR_IO_PENDING && a.readResult <= 0 && !a.hasReadError() {
 		// Reporting a write-side EOF as a net error preserves partial TLS input.
-		if a.writeErr == io.EOF || a.writeErr == io.ErrUnexpectedEOF {
+		if a.writeError == io.EOF || a.writeError == io.ErrUnexpectedEOF {
 			return 0, base.ERR_CONNECTION_CLOSED
 		}
-		return 0, a.writeErr
+		return 0, a.writeError
 	}
 
-	if a.readResult == 0 && a.readErr == nil {
-		a.readBuffer = freeSocketBuffers.Get().(*socketBuffer)
+	if a.readResult == 0 && a.readError == nil {
+		if storage == nil {
+			storage = freeSocketBuffers.Get().(*socketBuffer)[:]
+		}
+		a.readBuffer = storage
 		a.readResult = int(base.ERR_IO_PENDING)
-		buf := a.readBuffer[:readBufferCapacity:readBufferCapacity]
-		n, result := a.readIfReady(buf)
+		n, result := a.socket.ReadIfReady(a.readBuffer, a.readIfReadyCallback)
 		if result == base.ERR_IO_PENDING {
-			releaseSocketBuffer(a.readBuffer)
-			a.readBuffer = nil
+			a.releaseReadBuffer()
 		}
 		if result == base.ERR_READ_IF_READY_NOT_IMPLEMENTED {
-			n, result = a.read(buf)
+			n, result = a.socket.ReadAsync(a.readBuffer, a.readCallback)
 		}
 		if result != base.ERR_IO_PENDING {
 			a.handleSocketReadResult(n, result)
@@ -75,16 +76,16 @@ func (a *socketBIOAdapter) bioRead(out []byte, readBufferCapacity int) (int, err
 	if a.readResult == int(base.ERR_IO_PENDING) {
 		return 0, bssl.ErrWantRead
 	}
-	// A Go Read may supply bytes and an error together. Drain the bytes first.
-	if a.readResult == 0 && a.readErr != nil {
-		return 0, a.readErr
+	if a.readError != nil {
+		return 0, a.readError
 	}
 
 	readData := a.readBuffer[a.readOffset:a.readResult]
 	n := copy(out, readData)
 	a.readOffset += n
 	if a.readOffset == a.readResult {
-		a.discardReadBuffer()
+		a.releaseReadBuffer()
+		a.readOffset, a.readResult = 0, 0
 	}
 	return n, nil
 }
@@ -93,29 +94,24 @@ func (a *socketBIOAdapter) handleSocketReadResult(n int, err error) {
 	if n == 0 && err == nil {
 		err = io.EOF
 	}
-	a.readResult, a.readErr = n, err
+	a.readResult, a.readError = n, err
 	if a.readResult == 0 {
-		a.discardReadBuffer()
+		a.releaseReadBuffer()
 	}
 }
 
 func (a *socketBIOAdapter) onSocketReadComplete(n int, err error) {
 	a.handleSocketReadResult(n, err)
-	a.owner.onReadReady()
+	a.delegate.onReadReady()
 }
 
 func (a *socketBIOAdapter) onSocketReadIfReadyComplete(err error) {
-	// A nil result here is readiness, not a zero-byte read.
-	a.readResult, a.readErr = 0, err
-	a.owner.onReadReady()
-}
-
-func (a *socketBIOAdapter) discardWriteBuffer() {
-	if a.writeBuffer != nil {
-		releaseSocketBuffer(a.writeBuffer)
-		a.writeBuffer = nil
+	if a.delegate.disconnected {
+		return
 	}
-	a.writeOffset, a.writeUsed = 0, 0
+	// A nil result here is readiness, not a zero-byte read.
+	a.readResult, a.readError = 0, err
+	a.delegate.onReadReady()
 }
 
 // BIOWrite takes ownership of the ciphertext it can fit. A successful
@@ -124,49 +120,49 @@ func (a *socketBIOAdapter) Write(in []byte) (int, error) {
 	if len(in) == 0 {
 		return 0, nil
 	}
-	if a.writeErr != nil && a.writeErr != base.ERR_IO_PENDING {
-		return 0, a.writeErr
+	if a.writeError != nil && a.writeError != base.ERR_IO_PENDING {
+		return 0, a.writeError
 	}
 	if a.writeBuffer == nil {
 		a.writeBuffer = freeSocketBuffers.Get().(*socketBuffer)
 	}
-	if a.writeUsed == len(a.writeBuffer) {
+	if a.writeBufferUsed == len(a.writeBuffer) {
 		return 0, bssl.ErrWantWrite
 	}
 	bytesCopied := 0
 	remainingCapacity := len(a.writeBuffer) - a.writeOffset
-	if a.writeUsed < remainingCapacity {
-		chunk := copy(a.writeBuffer[a.writeOffset+a.writeUsed:], in)
+	if a.writeBufferUsed < remainingCapacity {
+		chunk := copy(a.writeBuffer[a.writeOffset+a.writeBufferUsed:], in)
 		in = in[chunk:]
 		bytesCopied += chunk
-		a.writeUsed += chunk
+		a.writeBufferUsed += chunk
 	}
-	if len(in) > 0 && a.writeUsed < len(a.writeBuffer) {
-		writeOffset := a.writeUsed - remainingCapacity
+	if len(in) > 0 && a.writeBufferUsed < len(a.writeBuffer) {
+		writeOffset := a.writeBufferUsed - remainingCapacity
 		chunk := copy(a.writeBuffer[writeOffset:a.writeOffset], in)
 		bytesCopied += chunk
-		a.writeUsed += chunk
+		a.writeBufferUsed += chunk
 	}
 
 	a.socketWrite()
 
-	if a.writeErr != nil && a.writeErr != base.ERR_IO_PENDING && a.readResult == int(base.ERR_IO_PENDING) {
+	if a.writeError != nil && a.writeError != base.ERR_IO_PENDING && a.readResult == int(base.ERR_IO_PENDING) {
 		// Defer synchronous write errors until BIOWrite has returned.
-		a.owner.context.Runner.PostTask(a.callOnReadReady)
+		a.delegate.context.Runner.PostTask(a.callOnReadReady)
 	}
 	return bytesCopied, nil
 }
 
 func (a *socketBIOAdapter) socketWrite() {
-	for a.writeErr == nil && a.writeUsed > 0 {
-		writeSize := a.writeUsed
+	for a.writeError == nil && a.writeBufferUsed > 0 {
+		writeSize := a.writeBufferUsed
 		if remaining := len(a.writeBuffer) - a.writeOffset; writeSize > remaining {
 			writeSize = remaining
 		}
 		end := a.writeOffset + writeSize
 
-		a.writeErr = base.ERR_IO_PENDING
-		n, err := a.write(a.writeBuffer[a.writeOffset:end:end])
+		a.writeError = base.ERR_IO_PENDING
+		n, err := a.socket.WriteAsync(a.writeBuffer[a.writeOffset:end:end], a.writeCallback)
 		if err != base.ERR_IO_PENDING {
 			a.handleSocketWriteResult(n, err)
 		}
@@ -175,51 +171,57 @@ func (a *socketBIOAdapter) socketWrite() {
 
 func (a *socketBIOAdapter) handleSocketWriteResult(n int, err error) {
 	if err != nil {
-		a.writeErr = err
+		a.writeError = err
 		a.discardWriteBuffer()
 		return
 	}
 
 	a.writeOffset += n
-	a.writeUsed -= n
+	a.writeBufferUsed -= n
 	if a.writeOffset == len(a.writeBuffer) {
 		a.writeOffset = 0
 	}
-	a.writeErr = nil
-	if a.writeUsed == 0 {
+	a.writeError = nil
+	if a.writeBufferUsed == 0 {
 		a.discardWriteBuffer()
 	}
 }
 
 func (a *socketBIOAdapter) onSocketWriteComplete(n int, err error) {
-	wasFull := a.writeUsed == len(a.writeBuffer)
+	wasFull := a.writeBufferUsed == len(a.writeBuffer)
 	a.handleSocketWriteResult(n, err)
 	a.socketWrite()
 	if wasFull {
-		a.owner.onWriteReady()
-		if a.owner.closed {
+		a.delegate.onWriteReady()
+		if a.delegate.disconnected {
 			return
 		}
 	}
 	// SocketWrite may have failed on a later chunk. Only the result
 	// that triggered this callback can signal read readiness here.
 	if err != nil && a.readResult == int(base.ERR_IO_PENDING) {
-		a.owner.onReadReady()
+		a.delegate.onReadReady()
 	}
 }
 
 func (a *socketBIOAdapter) callOnReadReady() {
-	c := a.owner
-	if !c.closed && a.readResult == int(base.ERR_IO_PENDING) {
+	c := a.delegate
+	if !c.disconnected && a.readResult == int(base.ERR_IO_PENDING) {
 		c.onReadReady()
 	}
 }
 
+// BIOReadWrapper. The TLS transport owns no read storage.
+func (a *socketBIOAdapter) Read(out []byte) (int, error) {
+	return a.bioRead(out, nil)
+}
+
 func (a *socketBIOAdapter) discardBuffers() {
 	if a.readResult != int(base.ERR_IO_PENDING) {
-		a.discardReadBuffer()
+		a.releaseReadBuffer()
+		a.readOffset, a.readResult = 0, 0
 	}
-	if a.writeErr != base.ERR_IO_PENDING {
+	if a.writeError != base.ERR_IO_PENDING {
 		a.discardWriteBuffer()
 	}
 }

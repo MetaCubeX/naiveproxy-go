@@ -118,23 +118,55 @@ func TestImmediateHandleCompletion(t *testing.T) {
 	} {
 		p.runner.Call(func() {
 			var h ClientSocketHandle
+			closed := false
 			rv := h.Init(context.Background(), p, preamble(1), base.Highest, true,
 				func(ctx context.Context) *ConnectJob {
-					return testPoolJob(ctx, func(j *ConnectJob) error {
+					job := testPoolJob(ctx, func(j *ConnectJob) error {
 						j.SetSocket(tc.socket)
 						return tc.result
 					})
+					job.ConnectJobImpl.(*testutil.ConnectJob).OnClose = func() {
+						closed = true
+						if h.Socket != tc.socket || (tc.socket == nil) != (len(p.groupMap) == 0) {
+							t.Error("synchronous job destroyed before socket handoff or group cleanup")
+						}
+					}
+					return job
 				}, func(error) { t.Error("callback on synchronous completion") })
 			if rv != tc.result || h.Socket != tc.socket || h.initialized != (tc.socket != nil) {
 				t.Errorf("immediate result %v, socket %v, initialized %t", rv, h.Socket, h.initialized)
 			}
-			if h.callback != nil || len(p.pendingCallbackMap) != 0 || p.connectingSocketCount != 0 {
+			if !closed || h.callback != nil || len(p.pendingCallbackMap) != 0 || p.connectingSocketCount != 0 {
 				t.Error("immediate result left a pending connect job or callback")
 			}
 			h.Reset()
 		})
 		noPoolSockets(t, p)
 	}
+}
+
+func TestResetAndCloseInitializedSocket(t *testing.T) {
+	p := testPool(t, 1, 1)
+	defer p.Close()
+	var h ClientSocketHandle
+	s := new(poolSocket)
+	s.idle.Store(true)
+	p.runner.Call(func() {
+		h.pool = p
+		p.handOutSocket(s, &h, p.getOrCreateGroup(preamble(1)))
+		h.handleInitCompletion(nil)
+		s.onClose = func(*poolSocket) {
+			if p.handedOutSocketCount != 1 {
+				t.Error("socket disconnected after its slot was released")
+			}
+		}
+		h.ResetAndCloseSocket()
+		h.Reset()
+	})
+	if n := s.closed.Load(); n != 1 {
+		t.Fatalf("socket closed %d times", n)
+	}
+	noPoolSockets(t, p)
 }
 
 func TestFailedHandleCompletion(t *testing.T) {

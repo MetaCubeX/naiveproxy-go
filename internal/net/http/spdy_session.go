@@ -140,13 +140,29 @@ const (
 	draining
 )
 
+type readState uint8
+
+const (
+	readStateDoRead readState = iota
+	readStateDoReadComplete
+)
+
+type writeState uint8
+
+const (
+	writeStateIdle writeState = iota
+	writeStateDoWrite
+	writeStateDoWriteComplete
+)
+
 // spdySession takes ownership of an already-negotiated HTTP/2 connection.
 // The client's task runner owns both pumps and all posted callbacks.
 type spdySession struct {
+	inIOLoop                  bool
 	spdySessionKey            SpdySessionKey
 	pool                      *spdySessionPool
-	properties                *serverproperties.ServerProperties
-	conn                      ssl.ClientSocket
+	httpServerProperties      *serverproperties.ServerProperties
+	socket                    ssl.ClientSocket
 	readBuffer                *[readBufferSize]byte
 	streamHiWaterMark         uint32
 	pendingCreateStreamQueues streamQueues
@@ -161,7 +177,6 @@ type spdySession struct {
 
 	bufferedSpdyFramer       *spdy.BufferedFramer
 	availabilityState        availabilityState
-	inIOLoop                 bool
 	readState                readState
 	writeState               writeState
 	errorOnClose             error
@@ -195,22 +210,18 @@ type spdySession struct {
 		PostCancelableDelayedTask(func(), time.Duration) *base.DelayedTaskHandle
 	}
 	transportClosed bool
-	waitingForRead  bool
-	drainPending    bool
 	drainTimer      *base.DelayedTaskHandle
 }
 
 type streamQueues [netbase.NumPriorities]base.CircularDeque[*spdyStreamRequest]
 type sendStallQueues [netbase.NumPriorities]base.CircularDeque[uint32]
 
-var _ spdy.Session = (*spdySession)(nil)
-
-func newSpdySession(key SpdySessionKey, properties *serverproperties.ServerProperties,
+func newSpdySession(spdySessionKey SpdySessionKey, httpServerProperties *serverproperties.ServerProperties,
 	sessionMaxRecvWindowSize int, initialSettings wire.SettingsMap) *spdySession {
 	timeFunc := base.TimeTicksNow
 	s := &spdySession{
-		spdySessionKey:              key,
-		properties:                  properties,
+		spdySessionKey:              spdySessionKey,
+		httpServerProperties:        httpServerProperties,
 		streamHiWaterMark:           firstStreamID,
 		initialSettings:             initialSettings,
 		maxConcurrentStreams:        initialMaxConcurrentStreams,
@@ -228,8 +239,20 @@ func newSpdySession(key SpdySessionKey, properties *serverproperties.ServerPrope
 	return s
 }
 
-func (s *spdySession) initializeWithSocket(conn ssl.ClientSocket, pool *spdySessionPool) {
-	s.conn = conn
+// Detach the TLS socket while still on the network sequence. Only the
+// underlying host Close may block behind another proxy.
+func (s *spdySession) destroy() {
+	if s.transportClosed {
+		return
+	}
+	base.Check(!s.inIOLoop, "SpdySession destroyed during I/O")
+	s.transportClosed = true
+	s.drainTimer.CancelTask()
+	_ = s.socket.Close()
+}
+
+func (s *spdySession) initializeWithSocket(streamSocket ssl.ClientSocket, pool *spdySessionPool) {
+	s.socket = streamSocket
 	s.initializeInternal(pool)
 }
 
@@ -240,7 +263,7 @@ func (s *spdySession) isActive() bool {
 func (s *spdySession) isSendStalled() bool { return s.sessionSendWindowSize == 0 }
 
 func (s *spdySession) parseAlps() error {
-	data := s.conn.PeerApplicationSettings()
+	data := s.socket.PeerApplicationSettings()
 	if data == nil {
 		return nil
 	}
@@ -251,10 +274,10 @@ func (s *spdySession) parseAlps() error {
 			base.StrCat([]string{"Error parsing ALPS: ", base.NumberToString(int(code))}))
 		return netbase.ERR_HTTP2_PROTOCOL_ERROR
 	}
-	for _, setting := range alpsDecoder.Settings().InOrder() {
+	for _, setting := range alpsDecoder.GetSettings().InOrder() {
 		s.handleSetting(setting.Parameter, setting.Value)
 	}
-	for _, entry := range alpsDecoder.AcceptCH() {
+	for _, entry := range alpsDecoder.GetAcceptCH() {
 		schemeHostPort := url.SchemeHostPortFromURL(url.NewGURL(entry.Origin))
 		serialized := schemeHostPort.Serialize()
 		if serialized == "" || entry.Origin != serialized {
@@ -268,10 +291,6 @@ func (s *spdySession) parseAlps() error {
 		}
 	}
 	return nil
-}
-
-func (s *spdySession) GetAcceptCHViaALPS(schemeHostPort url.SchemeHostPort) string {
-	return s.acceptCHEntriesReceivedViaALPS[schemeHostPort]
 }
 
 func (s *spdySession) enqueueStreamWrite(stream *spdyStream, frameType decoder.FrameType, producer spdy.BufferProducer) {
@@ -372,10 +391,6 @@ func (s *spdySession) updateStreamPriority(stream *spdyStream, oldPriority, newP
 	}
 }
 
-func (s *spdySession) getSSLInfo(info *ssl.Info) bool {
-	return s.conn.GetSSLInfo(info)
-}
-
 func (s *spdySession) closeActiveStream(streamID uint32, status error) {
 	stream := s.activeStreams[streamID]
 	if stream == nil {
@@ -401,6 +416,14 @@ func (s *spdySession) resetStream(streamID uint32, err error) {
 
 func (s *spdySession) isStreamActive(streamID uint32) bool {
 	return s.activeStreams[streamID] != nil
+}
+
+func (s *spdySession) getSSLInfo(info *ssl.Info) bool {
+	return s.socket.GetSSLInfo(info)
+}
+
+func (s *spdySession) GetAcceptCHViaALPS(schemeHostPort url.SchemeHostPort) string {
+	return s.acceptCHEntriesReceivedViaALPS[schemeHostPort]
 }
 
 func (s *spdySession) sendStreamWindowUpdate(streamID, deltaWindowSize uint32) {
@@ -443,7 +466,7 @@ func (s *spdySession) startGoingAway(last uint32, err error) {
 }
 
 func (s *spdySession) maybeFinishGoingAway() {
-	if s.availabilityState == goingAway && len(s.activeStreams) == 0 && len(s.createdStreams) == 0 {
+	if len(s.activeStreams) == 0 && len(s.createdStreams) == 0 && s.availabilityState == goingAway {
 		s.doDrainSession(netbase.OK, "Finished going away")
 	}
 }
@@ -499,7 +522,7 @@ func (s *spdySession) createStream(request *spdyStreamRequest) (*spdyStream, err
 	if s.availabilityState == draining {
 		return nil, netbase.ERR_CONNECTION_CLOSED
 	}
-	if !s.conn.IsConnected() {
+	if !s.socket.IsConnected() {
 		s.doDrainSessionAsync(netbase.ERR_CONNECTION_CLOSED, "Tried to create SPDY stream for a closed socket connection.")
 		return nil, netbase.ERR_CONNECTION_CLOSED
 	}
@@ -524,7 +547,7 @@ func (s *spdySession) cancelStreamRequest(request *spdyStreamRequest) bool {
 }
 
 func (s *spdySession) getNextPendingStreamRequest() *spdyStreamRequest {
-	for i := netbase.Highest; i >= netbase.Throttled; i-- {
+	for i := netbase.MaximumPriority; i >= netbase.MinimumPriority; i-- {
 		queue := &s.pendingCreateStreamQueues[i]
 		if queue.Empty() {
 			continue
@@ -547,7 +570,8 @@ func (s *spdySession) processPendingStreamRequests() {
 		if pendingRequest == nil {
 			break
 		}
-		s.runner.PostTask(func() { s.completeStreamRequest(pendingRequest) })
+		generation := pendingRequest.generation
+		s.runner.PostTask(func() { s.completeStreamRequest(pendingRequest, generation) })
 	}
 }
 
@@ -688,7 +712,7 @@ func (s *spdySession) doDrainSession(err error, description string) {
 	s.makeUnavailable(err)
 	if err == netbase.ERR_HTTP_1_1_REQUIRED {
 		pair := s.spdySessionKey.HostPortPair
-		s.properties.SetHTTP11Required(url.NewSchemeHostPort("https", pair.Host, pair.Port), s.spdySessionKey.NetworkAnonymizationKey)
+		s.httpServerProperties.SetHTTP11Required(url.NewSchemeHostPort("https", pair.Host, pair.Port), s.spdySessionKey.NetworkAnonymizationKey)
 	}
 
 	// A failure of the host socket itself has no writable peer.
@@ -711,16 +735,14 @@ func (s *spdySession) doDrainSession(err error, description string) {
 }
 
 func (s *spdySession) doDrainSessionAsync(err netbase.NetError, description string) {
-	if s.availabilityState == draining || s.drainPending {
-		return
-	}
+	// Unmap immediately, but let any stream using the session finish its
+	// callback. DoDrainSession ignores a second drain or a prior read error.
 	s.makeUnavailable(err)
-	s.drainPending = true
 	s.runner.PostTask(func() { s.doDrainSession(err, description) })
 }
 
-func (s *spdySession) completeStreamRequest(pendingRequest *spdyStreamRequest) {
-	if pendingRequest.session == nil {
+func (s *spdySession) completeStreamRequest(pendingRequest *spdyStreamRequest, generation uint64) {
+	if pendingRequest.generation != generation {
 		return
 	}
 

@@ -76,7 +76,7 @@ func newNaiveProxy(config Config, requestContext urlRequestContext) *Proxy {
 		p.lastProxyServer = p.session.Chain.Last()
 	}
 	p.session.Runner.PostTask(func() { p.onIOComplete(nil) })
-	p.cleanupTimer.Start(p.session.Runner, idleCheckPeriod, func() { p.cleanUpIdleConnections(p.now()) })
+	p.cleanupTimer.Start(p.session.Runner, idleCheckPeriod, p.cleanUpIdleConnections)
 	return p
 }
 
@@ -113,7 +113,7 @@ func (p *Proxy) doLoop(lastIOResult error) error {
 		case proxyConnect:
 			rv = p.doConnect()
 		default:
-			panic("invalid NaiveProxy state")
+			rv = base.ERR_UNEXPECTED
 		}
 		if rv == base.ERR_IO_PENDING || p.nextState == proxyNone {
 			return rv
@@ -131,22 +131,10 @@ func (p *Proxy) doAccept() error {
 func (p *Proxy) doAcceptComplete(result error) error {
 	if result != nil {
 		p.nextState = proxyAccept
-		p.accepted.complete(result)
-		p.accepted = nil
 		return nil
 	}
 
-	// A wrapped 32-bit ID must not replace a live Go connection.
-	for p.connectionByID[p.nextID] != nil {
-		p.nextID++
-	}
-	index := int(p.nextID % uint32(p.concurrency))
-	// IDs advance in order. Grow the vector on first use so a large
-	// concurrency setting does not allocate unused partitions.
-	if index == len(p.tunnels) {
-		p.tunnels = append(p.tunnels, tunnel{nak: base.CreateTransient()})
-	}
-	t := &p.tunnels[index]
+	t := &p.tunnels[p.nextID%uint32(p.concurrency)]
 	now := p.now()
 	if p.isSessionCapable() {
 		if t.deadline.IsZero() {
@@ -218,16 +206,14 @@ func (p *Proxy) onConnectComplete(conn *connection, result error) {
 
 func (p *Proxy) handleConnectResult(conn *connection, result error) {
 	d := conn.dial
-	conn.dial = nil
 	if err := p.dialError(d.ctx); err != nil {
 		result = err
 	}
 	if result != nil {
 		p.closeConnection(conn, result)
-		conn.disconnect(result)
-		d.complete(result)
 		return
 	}
+	conn.dial = nil
 	p.doRun(conn)
 	d.complete(nil)
 }
@@ -252,14 +238,20 @@ func (p *Proxy) handleRunResult(conn *connection, result error) {
 	p.closeConnection(conn, result)
 }
 
-// DeleteSoon defers the handle's destructor. Releasing the pool slot can
-// start a waiting job and must not reenter the current callback.
-func (p *Proxy) closeConnection(conn *connection, _ error) {
+// DeleteSoon allows callbacks that still hold the connection to return
+// before Disconnect or the socket pool can start another operation.
+func (p *Proxy) closeConnection(conn *connection, reason error) {
 	if p.connectionByID[conn.id] != conn {
 		return
 	}
-	p.session.Runner.PostTask(conn.serverSocketHandle.Reset)
+	p.session.Runner.PostTask(conn.destroy)
 	delete(p.connectionByID, conn.id)
+	// No Run callback exists while Connect is pending. Finish DialContext
+	// only after its ID is no longer in the active map.
+	if d := conn.dial; d != nil {
+		conn.dial = nil
+		d.complete(reason)
+	}
 }
 
 func (p *Proxy) findConnection(id uint32) *connection {
@@ -273,8 +265,9 @@ func (p *Proxy) isSessionCapable() bool {
 	return p.lastProxyServer.IsSecureHTTPLike()
 }
 
-func (p *Proxy) cleanUpIdleConnections(now time.Time) {
+func (p *Proxy) cleanUpIdleConnections() {
 	var idleConns []*connection
+	now := p.now()
 	for id, conn := range p.connectionByID {
 		idle := now.Sub(conn.getLastWriteTime())
 		idleTimeout := p.idleTimeout
@@ -290,7 +283,7 @@ func (p *Proxy) cleanUpIdleConnections(now time.Time) {
 	// connection_by_id_ is a std::map. Only disconnections need its order.
 	sort.Slice(idleConns, func(i, j int) bool { return idleConns[i].id < idleConns[j].id })
 	for _, conn := range idleConns {
-		p.disconnect(conn, base.ERR_TIMED_OUT)
+		conn.disconnect(base.ERR_TIMED_OUT)
 		p.closeConnection(conn, base.ERR_TIMED_OUT)
 	}
 

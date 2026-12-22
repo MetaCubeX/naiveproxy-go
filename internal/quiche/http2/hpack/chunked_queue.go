@@ -20,14 +20,14 @@ type entryIterator struct {
 	ptr   int
 }
 
-func (it entryIterator) entry() *HpackEntry { return &it.block.entries[it.ptr] }
-
 func (it *entryIterator) incr() {
 	it.ptr++
 	if it.ptr == len(it.block.entries) && it.block.next != nil {
 		*it = entryIterator{block: it.block.next}
 	}
 }
+
+func (it entryIterator) entry() *HpackEntry { return &it.block.entries[it.ptr] }
 
 type chunkedQueue struct {
 	head, tail entryIterator

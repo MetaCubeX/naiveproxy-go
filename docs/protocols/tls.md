@@ -42,7 +42,7 @@ chain sent by the peer separate from the path selected by the verifier.
 Its [connection information](../../internal/net/ssl/ssl_info.go) records
 both chains, the verification status and whether the root is known.
 
-[QUIC verification](../../internal/net/ssl/proof_verifier_chromium.go)
+[QUIC verification](../../internal/net/quic/crypto/proof_verifier_chromium.go)
 also checks whether the root is a known public root. A private root is
 allowed for the proxy host in the session pool's forced-QUIC origins.
 This policy applies even to cached results. It preserves the usual chain,
@@ -81,12 +81,14 @@ budget uses monotonic time. Both use microsecond precision.
 ## Handshake
 
 Each [network session](../../internal/net/http/http_network_session.go)
-creates a [TLS client context](../../internal/net/ssl/ssl_client_context.go).
+creates a [TLS session cache](../../internal/net/ssl/ssl_client_session_cache.go) and passes it to the
+[TLS client context](../../internal/net/ssl/ssl_client_socket.go).
 The [configuration service](../../internal/net/ssl/naive_proxy_bin.go)
 supplies supported groups, initial key shares, non-MTC trust anchor IDs and
 the ECH policy. TCP takes a configuration snapshot when it constructs the
 context. Each QUIC [pool partition](../../internal/net/quic/quic_session_pool_crypto.go)
-owns its group preferences, verifier and ticket cache. Each connection
+reads group preferences from the service when it creates its own proof verifier
+and ticket cache. Each connection
 [selects ECH and trust anchors](../../internal/net/ssl/quic_chromium_client_session.go)
 using its own hostname and endpoint metadata.
 
@@ -126,7 +128,7 @@ expected instructions can therefore produce a different ClientHello.
 The client advertises trust anchor IDs only when the
 [list](../../internal/net/ssl/ssl_config_service.go) is nonempty. A peer
 match can be queried until the handshake object is released. Server
-handshake padding is off by default. The [extension parser](../../internal/boringssl/ssl/extensions_cert.go)
+handshake padding is off by default. The [extension parser](../../internal/boringssl/ssl/extensions.go)
 distinguishes an absent request from a zero-length request and rejects
 unsolicited responses, inconsistent lengths and responses below TLS 1.3.
 
@@ -148,7 +150,7 @@ queries.
    produces both the complete and compressed inner ClientHello. The true
    proxy name and any resumption PSK identity stay inside. The outer
    ClientHello uses the selected configuration's public name.
-3. The [TLS 1.3 handshake](../../internal/boringssl/ssl/tls13_client_hello.go)
+3. The [TLS 1.3 handshake](../../internal/boringssl/ssl/tls13_client.go)
    checks the acceptance signal in HelloRetryRequest and ServerHello.
    Acceptance switches the handshake to the inner transcript.
 
@@ -157,9 +159,14 @@ verifies the public name. Only a valid certificate and Finished message
 can authenticate a replacement configuration. The
 [connect job](../../internal/net/socket/ssl_connect_job.go) can then retry
 once at the same address without a new DNS lookup. An empty replacement
-cannot start a cleartext-name handshake under the strict policy. The
-rejected connection never carries proxy requests. QUIC ends the failed
-session without the TCP replacement retry.
+cannot start a cleartext-name handshake under the strict policy.
+
+The public name authenticates only the retry configuration. Even if the
+server completes the outer TLS 1.3 handshake, the
+[client sends an `ECH_REQUIRED` alert](../../internal/net/ssl/reference_test.go)
+and never sends a proxy request on that connection. A public-name
+certificate failure returns `ERR_ECH_FALLBACK_CERTIFICATE_INVALID`.
+QUIC ends the failed session without the TCP replacement retry.
 
 ## Session resumption
 
@@ -224,6 +231,9 @@ requires the same input buffer on retry. A timeout from a Go BIO returns
 ownership to its caller. The [Go adapter](../../internal/boringssl/ssl/ssl_lib_io.go)
 copies the pending plaintext so the next write can resume with the same
 bytes at a new address. Further `WANT_WRITE` retries use that address.
+The Go BIO caller can receive a plaintext count together with an error.
+At the Chromium socket boundary, `DoPayloadWrite` returns only the mapped
+error in that case. Only a positive result marks the socket as used.
 
 While ClientHello is still being written, the BIO can read an early alert
 or EOF. If a transport write fails while a read is pending, the adapter
@@ -267,7 +277,12 @@ during a handshake skips the alert.
 
 ### Optional host interfaces
 
-A regular `net.Conn` uses the [blocking adapter](../../internal/net/ssl/socket_bio_adapter_io.go).
+The TCP job passes the same [host stream](../../internal/net/base/stream_socket_io.go)
+to TLS and the BIO. It runs blocking reads and writes off the network
+sequence. If a read returns data and an error, the next nonempty read
+receives the error without reading the host again. The [BIO callbacks](../../internal/net/ssl/socket_bio_adapter_io.go)
+keep ciphertext buffers alive until the transport returns them.
+
 A host implementing either of these optional methods can return `(0, nil)`
 to indicate pending I/O and then call back once. A synchronous read at
 end of stream returns `io.EOF`.

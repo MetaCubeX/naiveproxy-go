@@ -44,7 +44,7 @@ func (w *dataWriter) writeLengthPrefixedConnectionID(id connectionID) bool {
 	return len(id) <= 255 && w.WriteUInt8(uint8(len(id))) && w.writeConnectionID(id)
 }
 
-func (w *dataWriter) writeRandomBytes(random *quicheRandom, length int) bool {
+func (w *dataWriter) writeRandomBytes(random *QuicheRandom, length int) bool {
 	dest := w.BeginWrite(length)
 	if dest == nil {
 		return false

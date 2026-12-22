@@ -11,7 +11,6 @@ import (
 	"net"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 )
 
@@ -30,7 +29,7 @@ func bindTestStream(st *spdyStream) *testSpdyStream {
 	c := &testSpdyStream{
 		spdyStream: st,
 		spdyProxyClientSocket: &spdyProxyClientSocket{
-			spdyStream: st, transport: st.Transport(), runner: st.session.runner, useFastOpen: true,
+			spdyStream: st, transport: st.session.socket, runner: st.session.runner, useFastOpen: true,
 			nextState: spdyOpen, readHeadersPending: optionalTrue,
 		},
 	}
@@ -109,9 +108,9 @@ func (c *testSpdyStream) SendRequestHeadersAndWait(ctx context.Context, headers 
 	done := make(chan error, 1)
 	c.session.call(func() {
 		c.waitForHeadersSent(done)
-		status := spdy.MoreDataToSend
+		status := moreDataToSend
 		if endStream {
-			status = spdy.NoMoreDataToSend
+			status = noMoreDataToSend
 		}
 		if rv := c.SendRequestHeaders(headers, status); rv != base.ERR_IO_PENDING {
 			done <- rv

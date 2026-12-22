@@ -46,13 +46,13 @@ func TestSocketBIOBufferedRead(t *testing.T) {
 		t.Fatal("transport state check missed or consumed buffered input")
 	}
 	var out [12]byte
-	if n, err := c.bio.Read(out[:5]); n != 5 || err != nil || c.bio.readResult == int(base.ERR_IO_PENDING) {
+	if n, err := c.transportAdapter.Read(out[:5]); n != 5 || err != nil || c.transportAdapter.readResult == int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 	if c.IsConnectedAndIdle() || raw.Buffered() != 0 {
 		t.Fatal("BIO data was not considered after draining the host buffer")
 	}
-	if n, err := c.bio.Read(out[5:]); n != 7 || err != nil || c.bio.readResult == int(base.ERR_IO_PENDING) {
+	if n, err := c.transportAdapter.Read(out[5:]); n != 7 || err != nil || c.transportAdapter.readResult == int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 	if string(out[:]) != "cached-input" || len(raw.requests) != 1 || raw.requests[0] != len(out) {
@@ -60,6 +60,27 @@ func TestSocketBIOBufferedRead(t *testing.T) {
 	}
 	if !c.IsConnectedAndIdle() {
 		t.Fatal("drained transport and BIO reported busy")
+	}
+}
+
+func TestSocketBIOBufferedIdleProbe(t *testing.T) {
+	raw := &bufferedTransport{r: bufio.NewReader(bytes.NewBufferString("!abc"))}
+	if _, err := raw.r.ReadByte(); err != nil {
+		t.Fatal(err)
+	}
+	c := newSocket(t, raw)
+	c.completedConnect, c.peekComplete = true, true
+	c.ObserveIdleTransport()
+	c.ObserveIdleTransport()
+	if len(raw.requests) != 1 || raw.requests[0] != 1 || len(c.transportAdapter.readBuffer) != 1 || c.IsConnectedAndIdle() {
+		t.Fatal("expected one retained byte", raw.requests, c.transportAdapter.readResult)
+	}
+	var out [3]byte
+	if n, err := io.ReadFull(c.transportAdapter, out[:]); n != 3 || err != nil || string(out[:]) != "abc" {
+		t.Fatal("probe consumed input", n, err, out)
+	}
+	if !c.IsConnectedAndIdle() {
+		t.Fatal("idle after draining the probe and transport")
 	}
 }
 
@@ -80,12 +101,12 @@ func TestSocketBIOReadIfReadyEOF(t *testing.T) {
 	raw := new(pendingThenEOFSocket)
 	c := newSocket(t, raw)
 	var buf [1]byte
-	if n, err := c.bio.Read(buf[:]); n != 0 || err != bssl.ErrWantRead || c.bio.readResult != int(base.ERR_IO_PENDING) {
+	if n, err := c.transportAdapter.Read(buf[:]); n != 0 || err != bssl.ErrWantRead || c.transportAdapter.readResult != int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 	raw.ready(nil)
 	c.syncEvents()
-	if n, err := c.bio.Read(buf[:]); n != 0 || err != io.EOF || c.bio.readResult == int(base.ERR_IO_PENDING) {
+	if n, err := c.transportAdapter.Read(buf[:]); n != 0 || err != io.EOF || c.transportAdapter.readResult == int(base.ERR_IO_PENDING) {
 		t.Fatal(n, err)
 	}
 }
@@ -137,7 +158,7 @@ func TestSocketBIOWriteRing(t *testing.T) {
 	raw := scriptedTransport()
 	c := newSocket(t, raw)
 	defer c.Close()
-	a := c.bio
+	a := c.transportAdapter
 	random := rand.New(rand.NewSource(178))
 	in := make([]byte, size+1)
 	queued := make([]byte, 0, size)
@@ -173,8 +194,8 @@ func TestSocketBIOWriteRing(t *testing.T) {
 			c.syncEvents()
 			current = pendingSocketWrite{}
 		}
-		if a.writeUsed != len(queued) || (a.writeErr == base.ERR_IO_PENDING) != (len(queued) > 0) {
-			t.Fatalf("step %d: used=%d writing=%v, want %d", step, a.writeUsed, a.writeErr == base.ERR_IO_PENDING, len(queued))
+		if a.writeBufferUsed != len(queued) || (a.writeError == base.ERR_IO_PENDING) != (len(queued) > 0) {
+			t.Fatalf("step %d: used=%d writing=%v, want %d", step, a.writeBufferUsed, a.writeError == base.ERR_IO_PENDING, len(queued))
 		}
 		if len(queued) == 0 {
 			if a.writeBuffer != nil || a.writeOffset != 0 {
@@ -207,7 +228,7 @@ func TestSocketBIOLateWriteFailure(t *testing.T) {
 	for _, synchronous := range []bool{true, false} {
 		raw := scriptedTransport()
 		c := newSocket(t, raw)
-		a := c.bio
+		a := c.transportAdapter
 		var data [1]byte
 		notified := make(chan error, 1)
 		c.userReadCallback = func(_ int, err error) { notified <- err }
@@ -254,7 +275,7 @@ func TestSocketBIOFailureInNextWrite(t *testing.T) {
 	for _, size := range []int{2, defaultOpenSSLBufferSize} {
 		raw := scriptedTransport()
 		c := newSocket(t, raw)
-		a := c.bio
+		a := c.transportAdapter
 		var data [1]byte
 		notified := make(chan error, 1)
 		c.userReadCallback = func(_ int, err error) { notified <- err }
@@ -271,7 +292,7 @@ func TestSocketBIOFailureInNextWrite(t *testing.T) {
 		if called := len(notified) != 0; called != (size == defaultOpenSSLBufferSize) {
 			t.Fatalf("ring usage %d, read notification delivered %t", size, called)
 		}
-		if a.writeErr != io.ErrClosedPipe || a.writeBuffer != nil || a.readResult != int(base.ERR_IO_PENDING) {
+		if a.writeError != io.ErrClosedPipe || a.writeBuffer != nil || a.readResult != int(base.ERR_IO_PENDING) {
 			t.Fatalf("ring usage %d, missing synchronous write failure or outstanding read", size)
 		}
 		waitSocketEvent(t, raw.readable)(io.EOF)
@@ -288,7 +309,9 @@ func TestSocketBIOFailureInNextWrite(t *testing.T) {
 
 func TestSocketBIOWriteEOFDuringRead(t *testing.T) {
 	for _, writeErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
-		a := &socketBIOAdapter{readResult: int(base.ERR_IO_PENDING), writeErr: writeErr}
+		raw := &socketBIOTestTransport{finalErr: io.EOF}
+		a := newSocket(t, raw).transportAdapter
+		a.readResult, a.writeError = int(base.ERR_IO_PENDING), writeErr
 		var data [1]byte
 		if n, err := a.Read(data[:]); n != 0 || err != base.ERR_CONNECTION_CLOSED {
 			t.Fatalf("write-side %v reached TLS input as %d, %v", writeErr, n, err)
@@ -296,15 +319,15 @@ func TestSocketBIOWriteEOFDuringRead(t *testing.T) {
 		if n, err := a.Write(data[:]); n != 0 || err != writeErr {
 			t.Fatalf("lost write result: %d, %v", n, err)
 		}
-		buf := new(socketBuffer)
-		buf[0] = 42
-		a.readBuffer = buf
-		a.handleSocketReadResult(1, io.EOF)
+		raw.buf.WriteByte(42)
+		// Complete the already pending read after the write failure.
+		a.readBuffer = new(socketBuffer)[:]
+		a.handleSocketReadResult(a.socket.ReadIfReady(a.readBuffer, a.readIfReadyCallback))
 		if n, err := a.Read(data[:]); n != 1 || err != nil || data[0] != 42 {
 			t.Fatalf("lost pending input: %d, %v, %d", n, err, data[0])
 		}
-		if n, err := a.Read(data[:]); n != 0 || err != io.EOF {
-			t.Fatalf("lost read EOF: %d, %v", n, err)
+		if n, err := a.Read(data[:]); n != 0 || err != io.EOF || raw.readCalls != 1 {
+			t.Fatalf("lost read EOF: %d, %v, reads=%d", n, err, raw.readCalls)
 		}
 	}
 }
@@ -313,10 +336,10 @@ func TestSocketBIOReadBeforeWriteError(t *testing.T) {
 	raw := scriptedTransport()
 	c := newSocket(t, raw)
 	defer c.Close()
-	a := c.bio
+	a := c.transportAdapter
 	buf := new(socketBuffer)
 	copy(buf[:], "input")
-	a.readBuffer = buf
+	a.readBuffer = buf[:]
 	a.handleSocketReadResult(5, nil)
 	if _, err := a.Write([]byte("out")); err != nil {
 		t.Fatal(err)
@@ -336,7 +359,7 @@ func TestSocketBIOPartialWriteError(t *testing.T) {
 	raw := scriptedTransport()
 	c := newSocket(t, raw)
 	defer c.Close()
-	a := c.bio
+	a := c.transportAdapter
 	if n, err := a.Write([]byte("abcdef")); n != 6 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -346,7 +369,7 @@ func TestSocketBIOPartialWriteError(t *testing.T) {
 	if n, err := a.Write([]byte("unsent")); n != 0 || err != os.ErrDeadlineExceeded {
 		t.Fatal(n, err)
 	}
-	if a.writeUsed != 0 || a.writeBuffer != nil || len(raw.writes) != 0 {
+	if a.writeBufferUsed != 0 || a.writeBuffer != nil || len(raw.writes) != 0 {
 		t.Fatal("transport error retained or resubmitted ciphertext")
 	}
 }
@@ -354,7 +377,7 @@ func TestSocketBIOPartialWriteError(t *testing.T) {
 func TestSocketBIOCloseInFlight(t *testing.T) {
 	raw := scriptedTransport()
 	c := newSocket(t, raw)
-	a := c.bio
+	a := c.transportAdapter
 	if _, err := a.Write([]byte("still owned")); err != nil {
 		t.Fatal(err)
 	}
@@ -427,8 +450,8 @@ func TestSocketBIOHandshakeFullDuplex(t *testing.T) {
 				writeStarted: make(chan struct{}), readStarted: make(chan struct{}),
 				readDone: make(chan struct{}), writeDone: make(chan struct{}),
 			}
-			client := NewClientContext(NewNaiveConfigService(), nil)
-			c := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
+			client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
+			c := client.CreateSSLClientSocket(&base.HostStream{Conn: raw}, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := c.startConnect(ctx)
@@ -482,7 +505,7 @@ func TestSocketBIOHandshakeCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() {
-				_, err := NewClientContext(NewNaiveConfigService(), nil).Connect(ctx, raw, "proxy.example", 443)
+				_, err := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache()).Connect(ctx, raw, "proxy.example", 443)
 				done <- err
 			}()
 			waitSocketEvent(t, raw.writeStarted)
@@ -532,7 +555,7 @@ func TestSocketBIOFatalAlertWithoutWriteDeadline(t *testing.T) {
 	raw := &fatalAlertSocket{Conn: a}
 	done := make(chan error, 1)
 	go func() {
-		_, err := NewClientContext(NewNaiveConfigService(), nil).Connect(context.Background(), raw, "proxy.example", 443)
+		_, err := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache()).Connect(context.Background(), raw, "proxy.example", 443)
 		done <- err
 	}()
 	if _, err := b.Read(make([]byte, defaultOpenSSLBufferSize)); err != nil {
@@ -560,7 +583,7 @@ func TestSocketBIOFatalAlertBlocked(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			_, err := NewClientContext(NewNaiveConfigService(), nil).Connect(ctx, raw, "proxy.example", 443)
+			_, err := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache()).Connect(ctx, raw, "proxy.example", 443)
 			done <- err
 		}()
 		if err := b.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -612,7 +635,7 @@ func TestSocketBIOFatalAlertAsyncCompletion(t *testing.T) {
 	raw := &queuedAlertSocket{fatalAlertSocket: &fatalAlertSocket{Conn: a}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := NewClientContext(NewNaiveConfigService(), nil).Connect(ctx, raw, "proxy.example", 443)
+	_, err := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache()).Connect(ctx, raw, "proxy.example", 443)
 	if !errors.Is(err, bssl.SSL_R_UNEXPECTED_RECORD) || raw.deadlines != 0 || !bytes.Equal(raw.queued.data, []byte{21, 3, 1, 0, 2, 2, bssl.SSL_AD_UNEXPECTED_MESSAGE}) {
 		t.Fatalf("error=%v write deadlines=%d queued=%x", err, raw.deadlines, raw.queued.data)
 	}
@@ -623,8 +646,8 @@ func TestSocketBIOCloseDuringConnect(t *testing.T) {
 	for _, duringRead := range []bool{false, true} {
 		a, b := net.Pipe()
 		raw := &cancellationSocket{Conn: a, writeStarted: make(chan struct{}), readStarted: make(chan struct{})}
-		client := NewClientContext(NewNaiveConfigService(), nil)
-		conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
+		client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
+		conn := client.CreateSSLClientSocket(&base.HostStream{Conn: raw}, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 		ctx, cancel := context.WithCancel(context.Background())
 		done := conn.startConnect(ctx)
 		waitSocketEvent(t, raw.writeStarted)
@@ -635,7 +658,7 @@ func TestSocketBIOCloseDuringConnect(t *testing.T) {
 			waitSocketEvent(t, raw.readStarted)
 		}
 		conn.closeForTest()
-		if len(done) != 0 || conn.connectCallback != nil {
+		if len(done) != 0 || conn.userConnectCallback != nil {
 			t.Errorf("read=%v, Disconnect ran or retained Connect callback", duringRead)
 		}
 		cancel()
@@ -660,11 +683,11 @@ func TestSocketBIODisconnectDropsReadiness(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		if _, err := c.bio.Read(make([]byte, 1)); err != bssl.ErrWantRead {
+		if _, err := c.transportAdapter.Read(make([]byte, 1)); err != bssl.ErrWantRead {
 			t.Fatal(err)
 		}
 		wake := waitSocketEvent(t, raw.readable)
-		if _, err := c.bio.Write(make([]byte, defaultOpenSSLBufferSize)); err != nil {
+		if _, err := c.transportAdapter.Write(make([]byte, defaultOpenSSLBufferSize)); err != nil {
 			t.Fatal(err)
 		}
 		write := waitSocketEvent(t, raw.writes)
@@ -680,7 +703,7 @@ func TestSocketBIODisconnectDropsReadiness(t *testing.T) {
 		write.complete(0, io.ErrClosedPipe)
 		wake(io.EOF)
 		c.syncEvents()
-		if !c.closed || c.userReadCallback != nil || calls != want {
+		if !c.disconnected || c.userReadCallback != nil || calls != want {
 			t.Fatalf("disconnect before event %t, callbacks %d, want %d", before, calls, want)
 		}
 	}
@@ -693,8 +716,8 @@ func TestSocketBIOCloseDuringFatalAlert(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := &fatalAlertSocket{Conn: a, started: make(chan struct{})}
-	client := NewClientContext(NewNaiveConfigService(), nil)
-	conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
+	conn := client.CreateSSLClientSocket(&base.HostStream{Conn: raw}, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 	done := conn.startConnect(context.Background())
 	if _, err := b.Read(make([]byte, defaultOpenSSLBufferSize)); err != nil {
 		t.Fatal(err)
@@ -715,8 +738,8 @@ func TestSocketBIOTimedOutFatalAlert(t *testing.T) {
 	if err := b.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	client := NewClientContext(NewNaiveConfigService(), nil)
-	conn := client.CreateSSLClientSocket(a, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
+	conn := client.CreateSSLClientSocket(&base.HostStream{Conn: a}, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 	done := conn.startConnect(context.Background())
 	if _, err := b.Read(make([]byte, defaultOpenSSLBufferSize)); err != nil {
 		t.Fatal(err)

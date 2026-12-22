@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/http/http_auth_handler.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of net/http/http_auth_handler.{h,cc} in NaiveProxy v154.0.8037.49-5.
 
 package http
 
@@ -17,8 +17,8 @@ type authHandler interface {
 	allowsDefaultCredentials() bool
 	allowsExplicitCredentials() bool
 	authScheme() AuthScheme
-	challenge() string
 	realm() string
+	challenge() string
 	score() int
 }
 
@@ -65,8 +65,8 @@ func generateAuthToken(handler authHandler, credentials *base.AuthCredentials, r
 
 func (h *authHandlerBase) authScheme() AuthScheme        { return h.scheme }
 func (h *authHandlerBase) realm() string                 { return h.realmValue }
-func (h *authHandlerBase) score() int                    { return h.scoreValue }
 func (h *authHandlerBase) challenge() string             { return h.challengeValue }
+func (h *authHandlerBase) score() int                    { return h.scoreValue }
 func (*authHandlerBase) needsIdentity() bool             { return true }
 func (*authHandlerBase) allowsDefaultCredentials() bool  { return false }
 func (*authHandlerBase) allowsExplicitCredentials() bool { return true }

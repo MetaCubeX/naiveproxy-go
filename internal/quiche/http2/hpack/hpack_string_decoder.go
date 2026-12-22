@@ -97,10 +97,7 @@ func (d *HpackStringDecoder) onStringStart(cb HpackStringDecoderListener, status
 }
 
 func (d *HpackStringDecoder) decodeString(db *DecodeBuffer, cb HpackStringDecoderListener) DecodeStatus {
-	n := uint64(db.Remaining())
-	if n > d.remaining {
-		n = d.remaining
-	}
+	n := min(d.remaining, uint64(db.Remaining()))
 	if n > 0 {
 		cb.OnStringData(db.Cursor()[:n])
 		db.AdvanceCursor(int(n))

@@ -94,7 +94,7 @@ func (t *hufDTable) decompress4X1UsingDTableInternalBody(dst, cSrc []byte) int {
 		return ret
 	}
 
-	if oend-op4 >= 8 {
+	if oend-op4 >= bitContainerBytes {
 		for endSignal && op4 < olimit {
 			for j := 0; j < 4; j++ {
 				dst[op1] = t.decodeSymbolX1(&bitD1)
@@ -182,7 +182,7 @@ func (t *hufDTable) decodeLastSymbolX2(dst []byte, dStream *bitDStream) int {
 
 func (t *hufDTable) decodeStreamX2(dst []byte, bitD *bitDStream) int {
 	p, pEnd := 0, len(dst)
-	if pEnd-p >= 8 {
+	if pEnd-p >= bitContainerBytes {
 		if t.tableLog <= hufFastTableLog {
 			for bitD.reload() == unfinished && p < pEnd-9 {
 				p += t.decodeSymbolX2(dst[p:], bitD)
@@ -192,7 +192,7 @@ func (t *hufDTable) decodeStreamX2(dst []byte, bitD *bitDStream) int {
 				p += t.decodeSymbolX2(dst[p:], bitD)
 			}
 		} else {
-			for bitD.reload() == unfinished && p < pEnd-7 {
+			for bitD.reload() == unfinished && p < pEnd-(bitContainerBytes-1) {
 				p += t.decodeSymbolX2(dst[p:], bitD)
 				p += t.decodeSymbolX2(dst[p:], bitD)
 				p += t.decodeSymbolX2(dst[p:], bitD)
@@ -238,7 +238,7 @@ func (t *hufDTable) decompress4X2UsingDTableInternalBody(dst, cSrc []byte) int {
 	}
 	istart := cSrc
 	ostart, oend := 0, dstSize
-	olimit := oend - 7
+	olimit := oend - (bitContainerBytes - 1)
 	var bitD1, bitD2, bitD3, bitD4 bitDStream
 
 	length1 := int(le.Uint16(istart))
@@ -275,10 +275,10 @@ func (t *hufDTable) decompress4X2UsingDTableInternalBody(dst, cSrc []byte) int {
 		return ret
 	}
 
-	if oend-op4 >= 8 {
+	if oend-op4 >= bitContainerBytes {
 		for endSignal && op4 < olimit {
 			// The other streams may have emitted more bytes than stream four.
-			if op1 > oend-8 || op2 > oend-8 || op3 > oend-8 {
+			if op1 >= olimit || op2 >= olimit || op3 >= olimit {
 				return errCorruption
 			}
 			for j := 0; j < 4; j++ {

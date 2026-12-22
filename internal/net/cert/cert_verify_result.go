@@ -7,8 +7,8 @@ package cert
 import "github.com/metacubex/naiveproxy-go/internal/boringssl/pki"
 
 const (
-	crsRootIDPrivatelyTrustedRoot int32 = 1
-	crsRootIDUnknownID            int32 = 2
+	CRSRootIDPrivatelyTrustedRoot int32 = 1
+	CRSRootIDUnknownID            int32 = 2
 )
 
 type CertVerifyResult struct {
@@ -17,8 +17,8 @@ type CertVerifyResult struct {
 	PublicKeyHashes     [][32]byte
 	IsIssuedByKnownRoot bool
 	OCSPResult          pki.OCSPVerifyResult
-	SCTs                []signedCertificateTimestampAndStatus
-	PolicyCompliance    ctPolicyCompliance
+	SCTs                []SignedCertificateTimestampAndStatus
+	PolicyCompliance    CTPolicyCompliance
 	CTRequirementStatus ctRequirementsStatus
 	CRSRootID           int32 // Zero is reserved and denotes an absent ID.
 }
@@ -28,6 +28,19 @@ type CertVerifyResult struct {
 func NewCertVerifyResult() CertVerifyResult {
 	var r CertVerifyResult
 	r.reset()
+	return r
+}
+
+// DER buffers and the parsed fields are immutable. Give each consumer its own
+// containers for the verified chain and hashes.
+func (r CertVerifyResult) clone() CertVerifyResult {
+	if r.VerifiedCert != nil {
+		cert := *r.VerifiedCert
+		cert.CertBuffers = append(cert.CertBuffers[:0:0], cert.CertBuffers...)
+		r.VerifiedCert = &cert
+	}
+	r.PublicKeyHashes = append(r.PublicKeyHashes[:0:0], r.PublicKeyHashes...)
+	r.SCTs = append(r.SCTs[:0:0], r.SCTs...)
 	return r
 }
 
@@ -42,19 +55,6 @@ func (r *CertVerifyResult) reset() {
 	r.OCSPResult = pki.OCSPVerifyResult{RevocationStatus: pki.OCSPUnknown}
 
 	r.SCTs = nil
-	r.PolicyCompliance = ctPolicyComplianceDetailsNotAvailable
+	r.PolicyCompliance = CTPolicyComplianceDetailsNotAvailable
 	r.CTRequirementStatus = ctNotRequired
-}
-
-// DER buffers and the parsed fields are immutable. Give each consumer its own
-// containers for the verified chain and hashes.
-func (r CertVerifyResult) clone() CertVerifyResult {
-	if r.VerifiedCert != nil {
-		cert := *r.VerifiedCert
-		cert.CertBuffers = append(cert.CertBuffers[:0:0], cert.CertBuffers...)
-		r.VerifiedCert = &cert
-	}
-	r.PublicKeyHashes = append(r.PublicKeyHashes[:0:0], r.PublicKeyHashes...)
-	r.SCTs = append(r.SCTs[:0:0], r.SCTs...)
-	return r
 }

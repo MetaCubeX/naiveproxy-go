@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 func testFrameHeader(length uint64, kind FrameType) []byte {
@@ -231,7 +231,7 @@ func TestHTTP3Reference(t *testing.T) {
 		c.Output.Data(SerializeGoAwayFrame(GoAwayFrame{v}))
 		c.Output.Data(SerializePriorityUpdateFrame(PriorityUpdateFrame{v, string(noise)}))
 		c.Output.Data(SerializeDataFrameHeader(v))
-		greased, _ := SerializeGreasingFrame(random)
+		greased, _ := SerializeGreasingFrame(NewQuicheRandom(random))
 		stream := bytes.Join([][]byte{
 			SerializeSettingsFrame(SettingsFrame{0x1: v, 0x6: 65536, 0x33: 1}), greased,
 			SerializeDataFrameHeader(uint64(len(noise))), noise,

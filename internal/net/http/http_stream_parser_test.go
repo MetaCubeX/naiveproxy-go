@@ -3,13 +3,16 @@ package http
 import (
 	"bytes"
 	"io"
+	"net"
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
+	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
 type finalReadSocket struct {
-	io.Writer
+	net.Conn
 	data     string
 	finalErr error
 	reads    int
@@ -20,7 +23,7 @@ func (s *finalReadSocket) Read(buf []byte) (int, error) {
 	n := copy(buf, s.data)
 	s.data = s.data[n:]
 	if s.data == "" {
-		if n > 0 && s.finalErr != nil {
+		if n > 0 {
 			return n, s.finalErr
 		}
 		return n, io.EOF
@@ -28,17 +31,39 @@ func (s *finalReadSocket) Read(buf []byte) (int, error) {
 	return n, nil
 }
 
+func (*finalReadSocket) Write(b []byte) (int, error) { return len(b), nil }
+
+// Raw Go reads go through the same host binding as the CONNECT socket.
+// The parser may satisfy subsequent reads synchronously from buffered bytes.
+func hostHeaderReader(t *testing.T, socket net.Conn) (*streamParser, func() (*ResponseHeaders, error)) {
+	runner := testutil.NewTaskRunner()
+	t.Cleanup(runner.Close)
+	stream := &base.HostStream{Conn: socket, Runner: runner}
+	p := newStreamParser(stream, false, url.NewGURL("https://target.example:443"), "CONNECT", new(base.GrowableIOBuffer))
+	p.response = new(responseInfo)
+	return p, func() (*ResponseHeaders, error) {
+		info := p.response
+		_, err := testutil.Await(runner, func(done func(int, error)) (int, error) {
+			return 0, p.readResponseHeaders(func(err error) { done(0, err) })
+		})
+		if err != nil {
+			return nil, err
+		}
+		return info.headers, nil
+	}
+}
+
 func TestInterimHeaderAndDeferredReadError(t *testing.T) {
 	const early = "HTTP/1.1 103 Early Hints\r\n\r\n"
 	const final = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 	for _, tail := range []string{"", final[:10], final} {
 		socket := &finalReadSocket{data: early + tail, finalErr: io.ErrUnexpectedEOF}
-		parser := newTestStreamParser(socket, 443)
-		first, err := parser.readTestHeaders()
+		parser, readHeaders := hostHeaderReader(t, socket)
+		first, err := readHeaders()
 		if err != nil || first == nil || first.StatusCode != 103 || parser.response == nil || first != parser.response.headers {
 			t.Fatalf("interim header: %+v, %v", first, err)
 		}
-		last, err := parser.readTestHeaders()
+		last, err := readHeaders()
 		if tail == final {
 			if err != nil || last == nil || last.StatusCode != 200 {
 				t.Fatalf("buffered final header: %+v, %v", last, err)
@@ -64,19 +89,19 @@ func TestFinalHeaderReadWithEOF(t *testing.T) {
 		{ok, nil},
 		{early + ok, nil},
 	} {
-		socket := &finalReadSocket{Writer: io.Discard, data: tc.data}
-		parser := newTestStreamParser(socket, 443)
-		headers, err := parser.readTestHeaders()
+		socket := &finalReadSocket{data: tc.data, finalErr: io.EOF}
+		parser, readHeaders := hostHeaderReader(t, socket)
+		headers, err := readHeaders()
 		if tc.data == early+ok {
 			if err != nil || headers.StatusCode != 103 || parser.responseHeaderStartOffset != -1 || parser.responseBodyLength != -1 || !parser.isMoreDataBuffered() {
 				t.Fatalf("interim response: %+v %v", headers, err)
 			}
-			headers, err = parser.readTestHeaders()
+			headers, err = readHeaders()
 		}
 		if err != tc.err || err == nil && (headers.StatusCode != 200 || parser.isMoreDataBuffered()) {
 			t.Fatalf("wire %q: %+v %v", tc.data, headers, err)
 		}
-		if _, err := parser.readTestHeaders(); err != base.ERR_CONNECTION_CLOSED {
+		if _, err := readHeaders(); err != base.ERR_CONNECTION_CLOSED {
 			t.Fatalf("parser was not done: %v", err)
 		}
 	}
@@ -143,10 +168,11 @@ func TestStreamParserSendCallbackCanStartRead(t *testing.T) {
 
 type noProgressHeaders struct {
 	*finalReadSocket
+	emptyReads int
 }
 
 func (s *noProgressHeaders) Read(buf []byte) (int, error) {
-	if s.reads == 0 {
+	if s.reads < s.emptyReads {
 		s.reads++
 		return 0, nil
 	}
@@ -154,18 +180,26 @@ func (s *noProgressHeaders) Read(buf []byte) (int, error) {
 }
 
 func TestConnectEmptyReadIsNotEOF(t *testing.T) {
-	socket := &noProgressHeaders{&finalReadSocket{data: "HTTP/1.1 200 OK\r\n\r\n"}}
-	p := newTestStreamParser(socket, 443)
-	h, err := p.readTestHeaders()
+	socket := &noProgressHeaders{&finalReadSocket{data: "HTTP/1.1 200 OK\r\n\r\n"}, 1}
+	_, readHeaders := hostHeaderReader(t, socket)
+	h, err := readHeaders()
 	if err != nil || h.StatusCode != 200 || socket.reads != 2 {
 		t.Fatalf("read reply after zero progress: %v %v reads=%d", h, err, socket.reads)
+	}
+}
+
+func TestConnectEmptyReadNoProgress(t *testing.T) {
+	socket := &noProgressHeaders{&finalReadSocket{}, 100}
+	_, readHeaders := hostHeaderReader(t, socket)
+	if _, err := readHeaders(); err != io.ErrNoProgress || socket.reads != 100 {
+		t.Fatalf("repeated empty reads: %v, reads=%d", err, socket.reads)
 	}
 }
 
 func TestStreamParserResponseOwnership(t *testing.T) {
 	const early = "HTTP/1.1 103 Early Hints\r\n\r\n"
 	const final = "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
-	socket := &finalReadSocket{Writer: io.Discard, data: early + final}
+	socket := &finalReadSocket{data: early + final}
 	p := newTestStreamParser(socket, 443)
 	var response responseInfo
 	if err := p.sendRequest("CONNECT target.example:443 HTTP/1.1\r\n", nil, &response, unexpectedCompletion); err != nil {

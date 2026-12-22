@@ -17,13 +17,21 @@ type sequenceManagerImpl struct {
 	nextSequenceNumber uint64
 }
 
-func (m *sequenceManagerImpl) setDefaultTaskQueue(q *taskQueueImpl) {
-	m.defaultTaskQueue = q
-	q.sequenceManager = m
+func createUnboundSequenceManager() *sequenceManagerImpl {
+	// The embedded controller is unbound until BindToMessagePump.
+	return newSequenceManagerImpl()
+}
+
+func newSequenceManagerImpl() *sequenceManagerImpl {
+	m := &sequenceManagerImpl{
+		nowTicks:           TimeTicksNow,
+		nextSequenceNumber: 2, // EnqueueOrder::kFirst
+	}
+	m.controller.taskSource = m
+	return m
 }
 
 func (m *sequenceManagerImpl) bindToMessagePump(pump *messagePump) {
-	m.controller.taskSource = m
 	m.controller.bindToCurrentThread(pump)
 }
 
@@ -92,4 +100,12 @@ func (m *sequenceManagerImpl) getNextSequenceNumber() uint64 {
 	n := m.nextSequenceNumber
 	m.nextSequenceNumber++
 	return n
+}
+
+func (m *sequenceManagerImpl) setDefaultTaskQueue(q *taskQueueImpl) {
+	m.defaultTaskQueue = q
+}
+
+func (m *sequenceManagerImpl) createTaskQueue() *taskQueueImpl {
+	return newTaskQueueImpl(m)
 }

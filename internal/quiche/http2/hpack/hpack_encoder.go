@@ -123,9 +123,7 @@ func (e *HpackEncoder) ApplyHeaderTableSizeSetting(sizeSetting uint64) {
 		return
 	}
 	if sizeSetting < e.headerTable.SettingsSizeBound() {
-		if sizeSetting < e.minTableSizeSettingReceived {
-			e.minTableSizeSettingReceived = sizeSetting
-		}
+		e.minTableSizeSettingReceived = min(sizeSetting, e.minTableSizeSettingReceived)
 	}
 	e.headerTable.SetSettingsHeaderTableSize(sizeSetting)
 	if sizeSetting > e.tableSizeUpperBound {
@@ -158,10 +156,7 @@ func (e *HpackEncoder) encodeRepresentations(iter *representationIterator) []byt
 func (e *HpackEncoder) SetHeaderTableSizeBound(maxSize uint64) {
 	e.tableSizeUpperBound = maxSize
 	e.enableDynamicTable = e.tableSizeUpperBound != 0
-	newDynamicTableSize := e.headerTable.SettingsSizeBound()
-	if e.tableSizeUpperBound < newDynamicTableSize {
-		newDynamicTableSize = e.tableSizeUpperBound
-	}
+	newDynamicTableSize := min(e.tableSizeUpperBound, e.headerTable.SettingsSizeBound())
 	if e.headerTable.MaxSize() != newDynamicTableSize {
 		e.headerTable.SetMaxSize(newDynamicTableSize)
 		e.shouldEmitTableSize = true
@@ -222,10 +217,7 @@ func (e *HpackEncoder) maybeEmitTableSize() {
 	if !e.shouldEmitTableSize {
 		return
 	}
-	targetSize := e.CurrentHeaderTableSizeSetting()
-	if targetSize > e.tableSizeUpperBound {
-		targetSize = e.tableSizeUpperBound
-	}
+	targetSize := min(e.CurrentHeaderTableSizeSetting(), e.tableSizeUpperBound)
 	if e.minTableSizeSettingReceived < targetSize {
 		e.outputStream.AppendPrefix(HeaderTableSizeUpdateOpcode)
 		e.outputStream.AppendUint32(uint32(e.minTableSizeSettingReceived))
@@ -271,6 +263,8 @@ type encoderator struct {
 	hasNext  bool
 }
 
+func (p *encoderator) HasNext() bool { return p.hasNext }
+
 func newEncoderator(headerSet *common.HttpHeaderBlock, encoder *HpackEncoder) *encoderator {
 	p := &encoderator{encoder: encoder, hasNext: true}
 	var pseudoHeaders, regularHeaders common.Headers
@@ -314,8 +308,6 @@ func newEncoderatorFromRepresentations(representations common.Headers, encoder *
 	return p
 }
 
-func (p *encoderator) HasNext() bool { return p.hasNext }
-
 func (p *encoderator) Next(maxEncodedBytes int) []byte {
 	// Sample the table policy once per fragment, before invoking listeners.
 	enableDynamicTable := p.encoder.enableDynamicTable
@@ -345,4 +337,12 @@ func (e *HpackEncoder) EncodeHeaderSet(headerSet *common.HttpHeaderBlock) Progre
 
 func (e *HpackEncoder) EncodeRepresentations(representations common.Headers) ProgressiveEncoder {
 	return newEncoderatorFromRepresentations(representations, e)
+}
+
+// Go 1.20 equivalent of std::min for HPACK sizes.
+func min(a, b uint64) uint64 {
+	if a < b {
+		return a
+	}
+	return b
 }

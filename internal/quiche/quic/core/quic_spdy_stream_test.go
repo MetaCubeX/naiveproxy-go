@@ -99,8 +99,8 @@ func TestOversizedTrailersAfterHeaders(t *testing.T) {
 		o.deliver(httpHex("01030000d9")) // :status 200, exactly 42 bytes
 		o.fin = fin
 		o.deliver(httpHex("01040000d9c2")) // oversized, illegal :status in trailers
-		if o.streamError.internal != HeadersTooLarge || o.trailers != nil {
-			t.Fatalf("FIN %t reset %#x, trailers %+v", fin, o.streamError.internal, o.trailers)
+		if o.streamError.internal != HeadersTooLarge || o.TrailersDecompressed() {
+			t.Fatalf("FIN %t reset %#x, trailers %+v", fin, o.streamError.internal, &o.ReceivedTrailers)
 		}
 		// OnStreamHeaderList tests IsDoneReading after the size reset.
 		// Only the FIN case with no outstanding body skips trailer parsing.
@@ -174,11 +174,11 @@ func TestH3RequestStreamBodyCredits(t *testing.T) {
 			if finFirst {
 				o.onFin()
 			}
-			if s.Err() != nil || o.streamError.internal != 0 || !st.FinishedReadingHeaders() || o.trailers == nil || !st.HasBytesToRead() {
+			if s.Err() != nil || o.streamError.internal != 0 || !st.FinishedReadingHeaders() || !o.TrailersDecompressed() || !st.HasBytesToRead() {
 				t.Fatalf("response state %+v %v", st, s.Err())
 			}
-			if it := o.trailers.Find("x"); it == nil || it.Value() != "y" {
-				t.Fatalf("trailers %+v", headerblock.Consolidated(o.trailers))
+			if it := o.ReceivedTrailers.Find("x"); it == nil || it.Value() != "y" {
+				t.Fatalf("trailers %+v", headerblock.Consolidated(&o.ReceivedTrailers))
 			}
 			read := func(want string, expected int) {
 				t.Helper()
@@ -190,7 +190,7 @@ func TestH3RequestStreamBodyCredits(t *testing.T) {
 			read("", len(headers)+2)
 			read("ab", len(headers)+4)
 			read("c", len(headers)+len(before)+len(between)+2)
-			if st.IsDoneReading() || o.SequencerClosed() {
+			if st.IsDoneReading() || o.IsSequencerClosed() {
 				t.Fatal("FIN completed the body before the final DATA was consumed")
 			}
 			read("fg", len(wire))
@@ -260,15 +260,16 @@ func TestH3CancelBlockedHeaders(t *testing.T) {
 
 func TestSequencerResetCancelsQpack(t *testing.T) {
 	transport := activeTestSession(t)
-	s := NewSpdySession(transport)
+	s := transport.testClient().SpdySession
 	s.initializeTestCodecs()
 	transport.application = s
 	transport.writer = &chromiumPacketWriter{pending: make(chan []byte, 1)}
 	var instructions capturedStream
 	s.Decoder.SetQpackStreamSenderDelegate(newQpackSendStream(&instructions, QpackDecoderStream))
-	raw := transport.createStream(0)
-	stream := NewSpdyStream(s, raw, nil)
-	raw.SetClientStream(&spdyTestClient{stream})
+	stream := NewSpdyStream(0, s)
+	stream.SetClientStream(&spdyTestClient{stream})
+	raw := stream.Stream
+	transport.ActivateStream(raw)
 
 	// Marking unread bytes as consumed is a sequencer error. The reset
 	// must go through QuicSpdyStream before QuicStream sends the frames.
@@ -297,7 +298,7 @@ func TestH3PeerResetThenLocalReset(t *testing.T) {
 		if fin {
 			o.onFin()
 		}
-		st.onStreamReset(quicFrame{typ: frameRSTStream, id: st.id, offset: o.nextOffset, value: 0x10c, resetCode: rStreamCancelled})
+		st.onStreamReset(rstStreamFrame{streamID: st.id, byteOffset: o.nextOffset, ietfErrorCode: 0x10c, errorCode: rStreamCancelled})
 		if err := st.session.err; err != nil {
 			t.Fatal(err)
 		}
@@ -382,15 +383,15 @@ func TestHTTP3LocalStaticStreamSequencers(t *testing.T) {
 	for i, typ := range []uint64{ControlStream, QpackDecoderStream, QpackEncoderStream} {
 		s := activeTestSession(t)
 		s.ietfStreamIDManager.unidirectional.outgoingMaxStreams = 3
-		spdy := NewSpdySession(s)
+		spdy := s.testClient().SpdySession
 		spdy.initializeTestCodecs()
 		spdy.MaybeInitializeHttp3UnidirectionalStreams()
 		st := s.streamMap[2+uint32(i)*4]
-		if st == nil || st.id != 2+uint32(i)*4 || !st.isStatic || testSendStreamType(st) != typ ||
+		if st == nil || st.id != 2+uint32(i)*4 || !st.isStatic || st.ClientStream() != nil || testSendStreamType(st) != typ ||
 			!st.readSideClosed || st.writeSideClosed || st.sequencer.levelTriggered {
 			t.Fatalf("unexpected send-only stream for type %d", typ)
 		}
-		st.OnStreamFrame(quicFrame{typ: frameStream, id: st.id, dataLength: 1, data: []byte{'x'}})
+		st.OnStreamFrame(streamFrame{streamID: st.id, dataLength: 1, dataBuffer: []byte{'x'}})
 		err := s.err
 		var ce *ConnectionError
 		if !errors.As(err, &ce) || ce.internal != qDataReceivedOnWriteUnidirectionalStream ||
@@ -421,18 +422,13 @@ func TestHTTP3StreamSequencerNotifications(t *testing.T) {
 			if len(tc.prefix) > 0 {
 				s.application = v
 			} else {
-				if tc.id == 0 {
-					s.ietfStreamIDManager.bidirectional.outgoingMaxStreams = 1
-					v.stream = s.CreateOutgoingReliableStreamImpl()
-				} else {
-					v.stream = s.createIncomingReliableStreamImpl(tc.id)
-				}
+				v.stream = s.createTestSpdyStream(tc.id).Stream
 				v.stream.sequencer.stream = &pendingStreamObserver{v.stream.frameHandler(), v}
 			}
 			prefix := uint64(len(tc.prefix))
 			send := func(pn, off uint64, data []byte, calls int) {
 				t.Helper()
-				f := quicFrame{typ: frameStream, id: tc.id, offset: off, data: data, dataLength: uint16(len(data))}
+				f := streamFrame{streamID: tc.id, offset: off, dataBuffer: data, dataLength: uint16(len(data))}.quicFrame()
 				if err := s.receiveTestFrames(t, pn, f); err != nil || v.calls != calls {
 					t.Fatalf("packet %d got %d calls, want %d, err %v", pn, v.calls, calls, err)
 				}
@@ -474,11 +470,11 @@ func (r *recordingStreamAckListener) onPacketRetransmitted(n int32) {
 }
 
 func (s *Session) createTestSpdyStream(id uint32) *SpdyStream {
-	raw := s.createStream(id)
-	session := NewSpdySession(s)
+	session := s.testClient().SpdySession
 	session.initializeTestCodecs()
-	stream := NewSpdyStream(session, raw, nil)
-	raw.SetClientStream(&spdyTestClient{stream})
+	stream := NewSpdyStream(id, session)
+	stream.SetClientStream(&spdyTestClient{stream})
+	s.ActivateStream(stream.Stream)
 	return stream
 }
 
@@ -495,9 +491,7 @@ func TestSpdyAckExcludesFrameHeaders(t *testing.T) {
 	if len(s.writer.pending) != 1 {
 		t.Fatal("missing HEADERS packet")
 	}
-	if err := s.writer.onWriteComplete(datagramWrite{n: len(<-s.writer.pending)}); err != nil {
-		t.Fatal(err)
-	}
+	s.writer.onWriteComplete(datagramWrite{n: len(<-s.writer.pending)})
 	st.WriteOrBufferBody([]byte("body"), true)
 	if s.err != nil {
 		t.Fatal(s.err)
@@ -513,7 +507,7 @@ func TestSpdyAckExcludesFrameHeaders(t *testing.T) {
 		t.Fatal("buffered data not sent")
 	}
 	ack := func(offset, length uint64, fin bool) bool {
-		return s.onFrameAcked(quicFrame{typ: frameStream, id: st.id, offset: offset, dataLength: uint16(length), fin: fin}, 5*time.Millisecond, s.stats.start, false)
+		return s.onFrameAcked(streamFrame{streamID: st.id, offset: offset, dataLength: uint16(length), fin: fin}.quicFrame(), 5*time.Millisecond, s.stats.start, false)
 	}
 	if !ack(1, 5, false) || ack(1, 5, false) || len(r.acked) != 1 || r.acked[0] != 3 || r.delay != 5*time.Millisecond {
 		t.Fatal("partial and duplicate ACK", r, s.err)
@@ -564,11 +558,11 @@ func TestDetachedProxyDecoder(t *testing.T) {
 	st.setTestClientStream(func() {
 		called = true
 		data, err := st.peekTestRegion(0)
-		if err != nil || string(data) != "late" || st.SequencerClosed() {
+		if err != nil || string(data) != "late" || st.sequencer.isClosed() {
 			t.Fatal("pending stream data", string(data), err)
 		}
 		st.sequencer.MarkConsumed(uint64(len(data)))
-		if !st.SequencerClosed() {
+		if !st.sequencer.isClosed() {
 			t.Fatal("final offset not observed synchronously")
 		}
 	}, nil)
@@ -580,13 +574,17 @@ func TestDetachedProxyDecoder(t *testing.T) {
 	if st.WriteSideClosed() || len(s.controlFrameManager.testFrames()) != 0 {
 		t.Fatal("detached handle reset a live decoder")
 	}
-	st.OnStreamFrame(quicFrame{typ: frameStream, id: st.id, data: []byte("late"), dataLength: 4, fin: true})
+	st.OnStreamFrame(streamFrame{streamID: st.id, dataBuffer: []byte("late"), dataLength: 4, fin: true})
 	if s.err != nil || !called {
 		t.Fatal("late STREAM did not reach decoder", s.err)
 	}
 	st.ResetWithError(resetErrorFromIETF(0x10d))
 	frames := s.controlFrameManager.testFrames()
-	if !st.WriteSideClosed() || len(frames) != 2 || frames[0].typ != frameStopSending || frames[1].typ != frameRSTStream || frames[0].value != 0x10d || frames[1].value != 0x10d {
+	if !st.WriteSideClosed() ||
+		len(frames) != 2 ||
+		frames[0].typ != frameStopSending ||
+		frames[1].typ != frameRSTStream || frames[0].stopSendingFrame.ietfErrorCode != 0x10d ||
+		frames[1].rstStreamFrame.ietfErrorCode != 0x10d {
 		t.Fatal("decoder reset lost after detachment", frames)
 	}
 }
@@ -603,7 +601,7 @@ func TestSpdyResetBundlesControlBeforeClose(t *testing.T) {
 		}
 		st := s.createTestSpdyStream(4)
 		qpack := newStream(6, s, true)
-		s.activateStream(qpack)
+		s.ActivateStream(qpack)
 		if state == "inflight" {
 			st.WriteOrBufferBody([]byte{'x'}, false)
 			if err := st.session.err; err != nil {
@@ -632,19 +630,27 @@ func TestSpdyResetBundlesControlBeforeClose(t *testing.T) {
 			st.ResetWithError(resetErrorFromIETF(0x10e))
 			s.closeConnection(qInvalidHeadersStreamData, "Trailers are malformed", sendConnectionClosePacket)
 		}, nil)
-		packet := peerPacket(t, s, 1, quicFrame{typ: frameStream, id: 4, dataLength: 8, data: []byte("trailers")})
+		packet := peerPacket(t, s, 1, streamFrame{streamID: 4, dataLength: 8, dataBuffer: []byte("trailers")}.quicFrame())
 		ok := s.onPacket(s.reader, packet, s.stats.start)
 		e, closeErr := s.err.(*ConnectionError)
-		if ok || !closeErr || e.internal != qInvalidHeadersStreamData || bundled != 1 || writer.isWriteBlocked() != blocked || len(writer.pending) != 0 {
+		if ok || !closeErr || e.internal != qInvalidHeadersStreamData || bundled != 1 || !writer.isWriteBlocked() {
 			t.Fatal("packet callback", blocked, bundled, s.err)
 		}
-		dst := writer.buffer[:]
+		// A completion posted during the read callback cannot run until
+		// the next task. A blocked path discards the serialized close but
+		// still records the frames accepted by the packet creator.
+		wire := writer.finalPackets()
 		if blocked {
-			dst = make([]byte, maxOutgoingPacketSize)
-		}
-		wire := s.sendConnectionClosePacket(e, dst, s.stats.start)
-		if blocked && string(writer.packet) != "pending" {
-			t.Fatal("overwrote outstanding datagram")
+			if string(writer.packet) != "pending" || len(wire) != 0 || !s.bufferedPackets.Empty() {
+				t.Fatal("replaced an outstanding datagram or retained the close")
+			}
+			packets := &s.sentPacketManager.unackedPackets
+			frames := packets.getTransmissionInfo(packets.largestSentPacket).retransmittableFrames
+			if len(frames) != 1 || frames[0].typ != frameConnectionClose || frames[0].connectionCloseFrame.internal != qInvalidHeadersStreamData ||
+				!s.controlFrameManager.willingToWrite() || qpack.BufferedDataBytes() != 2 {
+				t.Fatal("blocked reset entered the close packet", state, frames)
+			}
+			continue
 		}
 		if len(wire) != 1 {
 			t.Fatal("expected a single closing datagram", len(wire))
@@ -656,17 +662,12 @@ func TestSpdyResetBundlesControlBeforeClose(t *testing.T) {
 				frames = append(frames, frame)
 			}
 		}
-		// A completion posted during the read callback cannot run until
-		// the next task. QUICHE only bundles frames already accepted by
-		// the packet creator, never those still in the control manager.
-		if blocked {
-			if len(frames) != 1 || frames[0].typ != frameConnectionClose || frames[0].close.internal != qInvalidHeadersStreamData ||
-				!s.controlFrameManager.willingToWrite() || qpack.BufferedDataBytes() != 2 {
-				t.Fatal("blocked reset entered the close packet", state, frames)
-			}
-			continue
-		}
-		if len(frames) != 4 || frames[0].typ != frameStream || frames[0].id != 6 || string(frames[0].data) != "\x03\x44" || frames[1].typ != frameStopSending || frames[1].value != 0x107 || frames[2].typ != frameRSTStream || frames[2].value != 0x107 || frames[3].typ != frameConnectionClose || frames[3].close.internal != qInvalidHeadersStreamData {
+		if len(frames) != 4 ||
+			frames[0].typ != frameStream || frames[0].streamFrame.streamID != 6 ||
+			string(frames[0].streamFrame.dataBuffer) != "\x03\x44" ||
+			frames[1].typ != frameStopSending || frames[1].stopSendingFrame.ietfErrorCode != 0x107 ||
+			frames[2].typ != frameRSTStream || frames[2].rstStreamFrame.ietfErrorCode != 0x107 ||
+			frames[3].typ != frameConnectionClose || frames[3].connectionCloseFrame.internal != qInvalidHeadersStreamData {
 			t.Fatal("missing or reordered reset frames", blocked, frames)
 		}
 	}
@@ -680,7 +681,7 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 	copy(writer.packet, "pending")
 	st := s.createStream(4)
 	qpack := newStream(6, s, true)
-	s.activateStream(qpack)
+	s.ActivateStream(qpack)
 	write := func(b []byte) {
 		qpack.WriteOrBufferData(b, false)
 		if err := qpack.session.err; err != nil {
@@ -697,30 +698,28 @@ func TestSpdyResetWhileWriterBlocked(t *testing.T) {
 		st.ResetWithError(resetErrorFromIETF(0x107))
 		write([]byte{0x44})
 	}, nil)
-	packet := peerPacket(t, s, 1, quicFrame{typ: frameStream, id: 4, dataLength: 7, data: []byte("headers")})
+	packet := peerPacket(t, s, 1, streamFrame{streamID: 4, dataLength: 7, dataBuffer: []byte("headers")}.quicFrame())
 	ok := s.onPacket(s.reader, packet, s.stats.start)
 	if !ok || string(writer.packet) != "pending" || !qpack.HasBufferedData() || len(writer.pending) != 0 {
 		t.Fatal("overwrote busy writer or dropped nested write", s.err, qpack.BufferedDataBytes())
 	}
-	if err := writer.onWriteComplete(datagramWrite{n: 7}); err != nil {
-		t.Fatal(err)
-	}
+	writer.onWriteComplete(datagramWrite{n: 7})
 	// QuicSession::OnCanWrite drains the control frame manager before
 	// writing the blocked decoder stream. All three bytes are pending.
-	wire := s.quicConnection.captureOnCanWrite(s.stats.start)
-	if s.err != nil || len(wire) == 0 {
-		t.Fatal("missing cancellation", s.err)
+	s.quicConnection.onCanWrite()
+	if s.err != nil || len(writer.pending) != 1 || writer.batch != nil {
+		t.Fatal("expected a single cancellation datagram", s.err)
 	}
-	_, all := readApplicationFrames(t, s, wire)
+	_, all := readApplicationFrames(t, s, <-writer.pending)
 	var frames []quicFrame
 	for _, frame := range all {
 		if frame.typ != frameAck {
 			frames = append(frames, frame)
 		}
 	}
-	if len(frames) != 3 || frames[0].typ != frameStopSending || frames[0].id != 4 || frames[0].value != 0x107 ||
-		frames[1].typ != frameRSTStream || frames[1].id != 4 || frames[1].value != 0x107 ||
-		frames[2].typ != frameStream || frames[2].id != 6 || frames[2].offset != 0 || string(frames[2].data) != "\x03\x44\x44" {
+	if len(frames) != 3 || frames[0].typ != frameStopSending || frames[0].stopSendingFrame.streamID != 4 || frames[0].stopSendingFrame.ietfErrorCode != 0x107 ||
+		frames[1].typ != frameRSTStream || frames[1].rstStreamFrame.streamID != 4 || frames[1].rstStreamFrame.ietfErrorCode != 0x107 ||
+		frames[2].typ != frameStream || frames[2].streamFrame.streamID != 6 || frames[2].streamFrame.offset != 0 || string(frames[2].streamFrame.dataBuffer) != "\x03\x44\x44" {
 		t.Fatal("unexpected cancellation", frames)
 	}
 	if qpack.HasBufferedData() || s.controlFrameManager.willingToWrite() || s.hasStreamWrites() {
@@ -795,7 +794,6 @@ func TestProxyWriteCompletionOrder(t *testing.T) {
 					}
 				case "connection":
 					s.closeConnection(qInternalError, "closed", sendConnectionClosePacket)
-					s.onConnectionClosed()
 				}
 				want := 0
 				if order == "write-first" || order == "continuation" {
@@ -821,14 +819,14 @@ func TestResetFromOnCanWriteWithAnotherStream(t *testing.T) {
 	for _, blocked := range []bool{false, true} {
 		s := activeTestSession(t)
 		first, next := s.createStream(0), s.createStream(4)
-		var completed []uint64
+		var completed []uint32
 		first.setTestClientStream(nil, func() {
 			completed = append(completed, first.ID())
 			first.ResetWithError(resetErrorFromIETF(0x10c))
 		})
 		next.setTestClientStream(nil, func() { completed = append(completed, next.ID()) })
 		if blocked {
-			s.writer = &chromiumPacketWriter{forceWriteBlocked: true}
+			s.writer = &chromiumPacketWriter{forceWriteBlocked: true, pending: make(chan []byte, 1)}
 		}
 		for _, st := range []*Stream{first, next} {
 			st.WriteOrBufferData([]byte("body"), false)
@@ -843,30 +841,44 @@ func TestResetFromOnCanWriteWithAnotherStream(t *testing.T) {
 		var delivered []uint32
 		for i := 0; i < 4 && len(completed) < 2; i++ {
 			// The blocked list schedules the next write on the send alarm.
-			s.alarms.fireAlarms(s.stats.start)
+			s.alarms.fireAlarms()
 			if s.err != nil {
 				t.Fatal(s.err)
 			}
-			wire := s.quicConnection.captureOnCanWrite(s.stats.start)
-			if s.err != nil || len(wire) == 0 {
-				t.Fatalf("blocked=%t: datagram %d: %d bytes, %v", blocked, i, len(wire), s.err)
-			}
 			var packets [][]byte
-			if blocked && s.writer.batch != nil {
-				for j := 0; j < s.writer.batch.count; j++ {
-					packets = append(packets, s.writer.batch.packet(j))
+			if blocked {
+				s.quicConnection.onCanWrite()
+				if s.err != nil || len(s.writer.pending) != 1 {
+					t.Fatalf("blocked writer did not submit batch %d: %v", i, s.err)
 				}
+				first := <-s.writer.pending
+				if b := s.writer.batch; b != nil {
+					for j := 0; j < b.count; j++ {
+						packets = append(packets, b.packet(j))
+					}
+				} else {
+					packets = append(packets, first)
+				}
+			} else {
+				wire := s.quicConnection.captureOnCanWrite(s.stats.start)
+				if s.err != nil || len(wire) == 0 {
+					t.Fatalf("datagram %d: %d bytes, %v", i, len(wire), s.err)
+				}
+				packets = append(packets, wire)
 			}
-			for _, datagram := range append(packets, wire) {
+			for _, datagram := range packets {
 				_, frames := readApplicationFrames(t, s, datagram)
 				for _, frame := range frames {
 					if frame.typ == frameStream {
-						if string(frame.data) != "body" {
-							t.Fatalf("stream %d: %q", frame.id, frame.data)
+						if string(frame.streamFrame.dataBuffer) != "body" {
+							t.Fatalf("stream %d: %q", frame.streamFrame.streamID, frame.streamFrame.dataBuffer)
 						}
-						delivered = append(delivered, frame.id)
+						delivered = append(delivered, frame.streamFrame.streamID)
 					}
 				}
+			}
+			if blocked {
+				s.writer.onWriteComplete(datagramWrite{})
 			}
 		}
 		if len(completed) != 2 || completed[0] != 0 || completed[1] != 4 || !first.rstSent ||
@@ -908,7 +920,7 @@ func TestProxyWriteFromOnCanWrite(t *testing.T) {
 		}
 		want := 1
 		if blocked {
-			st.onWindowUpdateFrame(quicFrame{offset: 64})
+			st.onWindowUpdateFrame(windowUpdateFrame{maxData: 64})
 			if err := st.session.err; err != nil {
 				t.Fatal(err)
 			}

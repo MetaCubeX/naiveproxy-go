@@ -76,10 +76,7 @@ func createFromBuffer(certBuffer []byte, intermediates [][]byte) *X509Certificat
 	if !parsed.initialize(certBuffer) {
 		return nil
 	}
-	return &X509Certificate{
-		CertBuffers:  certBuffersFromCertAndIntermediates(certBuffer, intermediates),
-		parsedFields: parsed,
-	}
+	return newX509Certificate(parsed, certBuffer, intermediates)
 }
 
 // CreateFromDERCertChain uses CreateFromDERCertChainUnsafeOptions with the
@@ -141,25 +138,24 @@ func createCertificateListFromBytes(data []byte, format certificateFormat) []*X5
 }
 
 func (c *X509Certificate) cloneWithDifferentIntermediates(intermediates [][]byte) *X509Certificate {
-	same := len(intermediates) == len(c.CertBuffers)-1
-	if same {
-		// Chromium compares CRYPTO_BUFFER identities. A parsed certificate
-		// has nonempty DER, so its span is identified by its address and length.
-		for i, buf := range intermediates {
-			prev := c.CertBuffers[i+1]
-			if len(buf) == 0 || len(buf) != len(prev) || &buf[0] != &prev[0] {
-				same = false
-				break
-			}
-		}
-	}
-	if same {
+	if sameCertBuffers(intermediates, c.CertBuffers[1:]) {
 		return c
 	}
-	return &X509Certificate{
-		CertBuffers:  certBuffersFromCertAndIntermediates(c.CertBuffers[0], intermediates),
-		parsedFields: c.parsedFields.clone(),
+	return newX509Certificate(c.parsedFields.clone(), c.CertBuffers[0], intermediates)
+}
+
+// Vector equality compares CRYPTO_BUFFER identities. Two different buffers
+// with identical DER still require a new vector. Parsed DER is nonempty.
+func sameCertBuffers(a, b [][]byte) bool {
+	if len(a) != len(b) {
+		return false
 	}
+	for i, buf := range a {
+		if len(buf) == 0 || len(buf) != len(b[i]) || &buf[0] != &b[i][0] {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *X509Certificate) GetSubjectAltName() ([]string, []der.Input) {
@@ -301,6 +297,15 @@ func isSelfSigned(buf der.Input) bool {
 		return false
 	}
 	return pki.VerifyCertificateIsSelfSigned(parsed, nil, nil)
+}
+
+// Both X509Certificate constructors keep a reference to the leaf. The
+// copy constructor also copies ParsedFields before replacing the chain.
+func newX509Certificate(parsed parsedFields, certBuffer []byte, intermediates [][]byte) *X509Certificate {
+	return &X509Certificate{
+		CertBuffers:  certBuffersFromCertAndIntermediates(certBuffer, intermediates),
+		parsedFields: parsed,
+	}
 }
 
 // ParsedFields' copy constructor retains the serial-number view into the

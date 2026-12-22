@@ -16,6 +16,24 @@ type systemTrustStore struct {
 	nonCRSStores pki.TrustStoreCollection
 }
 
+func createSSLSystemTrustStoreChromeRoot(chrome *trustStoreChrome, bundle []byte) (*systemTrustStore, error) {
+	s := &systemTrustStore{chrome: chrome}
+	// An explicit RootCAs bundle replaces default trust anchors for this
+	// verifier only. The compiled Chrome store still identifies public roots.
+	// No certificates are read from system files or platform APIs.
+	if bundle != nil {
+		local := new(pki.TrustStoreInMemory)
+		if !addCertificatesFromBytes(bundle, local) {
+			return nil, errors.New("naive: no usable certificate in RootCAs")
+		}
+		s.stores.AddTrustStore(local)
+		s.nonCRSStores.AddTrustStore(local)
+	} else {
+		s.stores.AddTrustStore(s.chrome)
+	}
+	return s, nil
+}
+
 func (s *systemTrustStore) getTrustStore() pki.TrustStore { return &s.stores }
 
 func (s *systemTrustStore) isKnownRoot(c *pki.ParsedCertificate) bool {
@@ -56,22 +74,4 @@ func addCertificatesFromBytes(data []byte, store *pki.TrustStoreInMemory) bool {
 		}
 	}
 	return certsOK
-}
-
-func createSSLSystemTrustStoreChromeRoot(chrome *trustStoreChrome, bundle []byte) (*systemTrustStore, error) {
-	s := &systemTrustStore{chrome: chrome}
-	// An explicit RootCAs bundle replaces default trust anchors for this
-	// verifier only. The compiled Chrome store still identifies public roots.
-	// No certificates are read from system files or platform APIs.
-	if bundle != nil {
-		local := new(pki.TrustStoreInMemory)
-		if !addCertificatesFromBytes(bundle, local) {
-			return nil, errors.New("naive: no usable certificate in RootCAs")
-		}
-		s.stores.AddTrustStore(local)
-		s.nonCRSStores.AddTrustStore(local)
-	} else {
-		s.stores.AddTrustStore(s.chrome)
-	}
-	return s, nil
 }

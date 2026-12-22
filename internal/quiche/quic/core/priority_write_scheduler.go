@@ -91,7 +91,10 @@ func (s *priorityWriteScheduler) shouldYield(id uint32) bool {
 
 func (s *priorityWriteScheduler) markStreamReady(id uint32, addToFront bool) {
 	info := s.streamInfos[id]
-	if info == nil || info.ready {
+	if info == nil {
+		return
+	}
+	if info.ready {
 		return
 	}
 	ready := &s.priorityInfos[info.priority.Urgency]

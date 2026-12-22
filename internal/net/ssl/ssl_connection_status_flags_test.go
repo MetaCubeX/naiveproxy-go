@@ -1,6 +1,11 @@
 package ssl
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"github.com/metacubex/naiveproxy-go/internal/net/cert"
+)
 
 func TestSSLConnectionStatus(t *testing.T) {
 	for version := ConnectionVersionTLS1; version <= ConnectionVersionQUIC; version++ {
@@ -23,7 +28,8 @@ func TestSSLConnectionStatus(t *testing.T) {
 func TestGetSSLInfoBeforePeerCertificate(t *testing.T) {
 	c := &Conn{}
 	info := Info{ConnectionStatus: -1, HandshakeType: HandshakeResume, EncryptedClientHello: true}
-	if c.GetSSLInfo(&info) || info != (Info{}) {
+	info.PublicKeyHashes = [][32]byte{{1}}
+	if c.GetSSLInfo(&info) || !reflect.DeepEqual(info, Info{CTPolicyCompliance: cert.CTPolicyComplianceDetailsNotAvailable}) {
 		t.Fatal("GetSSLInfo must reset its result and report no certificate")
 	}
 }

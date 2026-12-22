@@ -74,11 +74,18 @@ func ecBits(key *PKey) int {
 	return group.Curve.Params().N.BitLen()
 }
 
+// The verifier constructs its context from a key. pkey_ec_init receives
+// no key generation algorithm, so EC_PKEY_CTX starts with a null digest.
+type ecPKeyContext struct {
+	md *digest.MD
+}
+
 func (p *PKeyContext) pkeyECVerify(sig, tbs []byte) bool {
-	return ecdsa.Verify(tbs, sig, p.key.EC)
+	return ecdsa.Verify(tbs, sig, p.pkey.EC)
 }
 
 func (p *PKeyContext) pkeyECCtrl(cmd pkeyControl, _ int, md *digest.MD) bool {
+	dctx := &p.ec
 	if cmd != ctrlMD {
 		return false
 	}
@@ -87,7 +94,7 @@ func (p *PKeyContext) pkeyECCtrl(cmd pkeyControl, _ int, md *digest.MD) bool {
 		mdType != digest.NIDSHA384 && mdType != digest.NIDSHA512 {
 		return false
 	}
-	p.md = md
+	dctx.md = md
 	return true
 }
 

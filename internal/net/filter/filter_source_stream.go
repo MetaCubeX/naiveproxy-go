@@ -64,17 +64,6 @@ func (s *filterSourceStream) ReadData(outputBuffer []byte, callback func(int, er
 	return n, err
 }
 
-func (s *filterSourceStream) onIOComplete(n int, err error) {
-	n, err = s.doLoop(n, err)
-	if err == netbase.ERR_IO_PENDING {
-		return
-	}
-	s.outputBuffer = nil
-	callback := s.callback
-	s.callback = nil
-	callback(n, err)
-}
-
 // The entries of kEncodingMap in the order used by MakeFixedFlatMap.
 var encodingMap = [...]struct {
 	name string
@@ -198,6 +187,17 @@ func (s *filterSourceStream) doFilterData() (int, error) {
 		s.nextState = stateReadData
 	}
 	return 0, nil
+}
+
+func (s *filterSourceStream) onIOComplete(n int, err error) {
+	n, err = s.doLoop(n, err)
+	if err == netbase.ERR_IO_PENDING {
+		return
+	}
+	s.outputBuffer = nil
+	callback := s.callback
+	s.callback = nil
+	callback(n, err)
 }
 
 func (s *filterSourceStream) needMoreData() bool {

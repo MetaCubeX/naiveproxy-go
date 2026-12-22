@@ -19,14 +19,72 @@ type pathState struct {
 	statelessResetToken []byte
 }
 
-func (conn *quicConnection) getRetryTimeout(writer *chromiumPacketWriter, now time.Time) time.Time {
-	if writer == conn.writer {
-		return now.Add(conn.sentPacketManager.ptoDelay())
+func (conn *quicConnection) onSuccessfulMigration() {
+	if conn.isPathDegrading {
+		conn.onForwardProgressMade()
 	}
-	return now.Add(3 * initialRTT)
+	if conn.defaultPath.selfAddress == conn.alternativePath.selfAddress {
+		conn.alternativePath = pathState{}
+	}
+	// A local port change preserves the congestion controller and RTT.
 }
 
-func (conn *quicConnection) validatePath(path *pathValidationContext, now time.Time) {
+func (conn *quicConnection) maybeClearQueuedPacketsOnPathChange() {
+	if conn.peerIssuedCIDManager.activeConnectionIDLimit != 0 && conn.hasQueuedPackets() {
+		conn.clearQueuedPackets()
+	}
+}
+
+func (conn *quicConnection) findOnPathConnectionIDs(reader *chromiumPacketReader) (clientID, serverID connectionID) {
+	if conn.isDefaultPath(reader) {
+		return conn.defaultPath.clientConnectionID, conn.defaultPath.serverConnectionID
+	}
+	if conn.isAlternativePath(reader) {
+		return conn.alternativePath.clientConnectionID, conn.alternativePath.serverConnectionID
+	}
+	return "", ""
+}
+
+func (conn *quicConnection) writePacketUsingWriter(packet *serializedPacket, writer *chromiumPacketWriter, measureRTT bool) bool {
+	packetSendTime := conn.clock.now()
+	status := conn.sendPacketToWriter(packet.encryptedBuffer, writer)
+	if status == writeStatusOK {
+		status = writer.flush()
+	}
+	if status == writeStatusBlocked {
+		return false
+	}
+	conn.sentPacketManager.onPacketSent(packet, packetSendTime, false, measureRTT)
+	return true
+}
+
+func (conn *quicConnection) sendPathChallenge(path *pathValidationContext, data pathFrameBuffer) bool {
+	if conn.framer.encrypter[application] == nil {
+		return conn.connected()
+	}
+	clientID, serverID := conn.findOnPathConnectionIDs(path.reader)
+	// The client probes a newly dialed socket with its own writer.
+	if !path.writer.isWriteBlocked() {
+		defer conn.packetCreator.scopedPeerAddressContext(clientID, serverID).restore()
+		if !conn.connected() {
+			return false
+		}
+		packet, ok := conn.packetCreator.serializePathChallengeConnectivityProbingPacket(path.writer.getNextWriteLocation(maxOutgoingPacketSize), data)
+		if ok {
+			path.wroteChallenge = conn.writePacketUsingWriter(&packet, path.writer, false)
+		}
+	}
+	return conn.connected()
+}
+
+func (conn *quicConnection) getRetryTimeout(writer *chromiumPacketWriter) time.Time {
+	if writer == conn.writer {
+		return conn.clock.approximateNow().Add(conn.sentPacketManager.ptoDelay())
+	}
+	return conn.clock.approximateNow().Add(3 * initialRTT)
+}
+
+func (conn *quicConnection) validatePath(path *pathValidationContext) {
 	if conn.pathValidator.hasPendingPathValidation() {
 		conn.pathValidator.cancelPathValidation()
 	}
@@ -43,51 +101,16 @@ func (conn *quicConnection) validatePath(path *pathValidationContext, now time.T
 	}
 	conn.alternativePath = alternativePath
 	conn.stats.numClientProbingAttempts++
-	conn.pathValidator.startPathValidation(path, now)
+	conn.pathValidator.startPathValidation(path)
 }
 
-func (conn *quicConnection) onPathValidationFailureAtClient() {
-	conn.alternativePath = pathState{}
-	conn.retirePeerIssuedConnectionIDsNoLongerOnPath()
-}
-
-func (conn *quicConnection) findOnPathConnectionIDs(reader *chromiumPacketReader) (clientID, serverID connectionID) {
-	if conn.isDefaultPath(reader) {
-		return conn.defaultPath.clientConnectionID, conn.defaultPath.serverConnectionID
-	}
-	if conn.isAlternativePath(reader) {
-		return conn.alternativePath.clientConnectionID, conn.alternativePath.serverConnectionID
-	}
-	return "", ""
-}
-
-func (conn *quicConnection) sendPathChallenge(path *pathValidationContext, data []byte, now time.Time) bool {
-	if conn.framer.encrypter[application] == nil {
-		return conn.err == nil
-	}
-	clientID, serverID := conn.findOnPathConnectionIDs(path.reader)
-	// The client probes a newly dialed socket with its own writer.
-	if !path.writer.isWriteBlocked() {
-		defer conn.packetCreator.scopedPeerAddressContext(clientID, serverID).restore()
-		if conn.err != nil {
-			return false
-		}
-		packet, ok := conn.packetCreator.serializePathChallengeConnectivityProbingPacket(path.writer.buffer[:], data)
-		if ok {
-			path.wroteChallenge = true
-			conn.writePacketUsingWriter(&packet, path.writer, now, false)
-		}
-	}
-	return conn.err == nil
-}
-
-func (conn *quicConnection) sendPathResponse(data []byte, reader *chromiumPacketReader, now time.Time) bool {
+func (conn *quicConnection) sendPathResponse(data pathFrameBuffer, reader *chromiumPacketReader) bool {
 	if conn.framer.encrypter[application] == nil {
 		return false
 	}
 	clientID, serverID := conn.findOnPathConnectionIDs(reader)
 	defer conn.packetCreator.scopedPeerAddressContext(clientID, serverID).restore()
-	if conn.err != nil {
+	if !conn.connected() {
 		return false
 	}
 	if conn.isDefaultPath(reader) {
@@ -97,14 +120,8 @@ func (conn *quicConnection) sendPathResponse(data []byte, reader *chromiumPacket
 		if conn.packetCreator.addPathResponseFrame(data) {
 			return true
 		}
-		// v154 drops a reverse challenge if a preceding PATH_RESPONSE
-		// in this packet just promoted the socket. Retain it until
-		// WriteToNewSocket releases the forced block, unless the writer
-		// already owns a different probe.
-		path := conn.lastReceivedPacketInfo.validatedPath
-		if path != nil && path.reader == reader && path.writer.forceWriteBlocked &&
-			path.writer.packet == nil && path.pendingResponse == nil && conn.err == nil {
-			path.pendingResponse = bytes.Clone(data)
+		if path := conn.lastReceivedPacketInfo.validatedPath; path != nil && path.reader == reader && conn.connected() {
+			path.deferPathResponse(data)
 		}
 		return false
 	}
@@ -114,24 +131,16 @@ func (conn *quicConnection) sendPathResponse(data []byte, reader *chromiumPacket
 	path := conn.pathValidator.path
 	writer := path.writer
 	if writer.isWriteBlocked() {
-		// A Go Write may have reached the peer before its completion is posted.
-		if path.wroteChallenge && !writer.retryTimer.IsRunning() && path.pendingResponse == nil {
-			path.pendingResponse = bytes.Clone(data)
-		}
+		path.deferPathResponse(data)
 		return true
 	}
-	packet, ok := conn.packetCreator.serializePathResponseConnectivityProbingPacket(writer.buffer[:], [][]byte{data}, true)
+	packet, ok := conn.packetCreator.serializePathResponseConnectivityProbingPacket(writer.getNextWriteLocation(maxOutgoingPacketSize), []pathFrameBuffer{data}, true)
 	if !ok {
 		return false
 	}
 	path.wroteChallenge = false
-	conn.writePacketUsingWriter(&packet, writer, now, false)
+	conn.writePacketUsingWriter(&packet, writer, false)
 	return true
-}
-
-func (conn *quicConnection) writePacketUsingWriter(packet *serializedPacket, writer *chromiumPacketWriter, now time.Time, measureRTT bool) {
-	writer.writePacket(packet.encryptedBuffer)
-	conn.sentPacketManager.onPacketSent(packet, now, false, measureRTT)
 }
 
 // This client promotes only the validated alternative path to the same peer.
@@ -147,8 +156,8 @@ func (conn *quicConnection) updateConnectionIDsOnMigration() bool {
 	return true
 }
 
-func (conn *quicConnection) migratePath(path *pathValidationContext, now time.Time) bool {
-	if conn.err != nil {
+func (conn *quicConnection) migratePath(path *pathValidationContext) bool {
+	if !conn.connected() {
 		return false
 	}
 	if !conn.updateConnectionIDsOnMigration() {
@@ -156,7 +165,7 @@ func (conn *quicConnection) migratePath(path *pathValidationContext, now time.Ti
 	}
 	if len(conn.packetCreator.serverConnectionID) != len(conn.defaultPath.serverConnectionID) {
 		conn.packetCreator.flushCurrentPacket()
-		if conn.err != nil {
+		if !conn.connected() {
 			return false
 		}
 	}
@@ -167,24 +176,13 @@ func (conn *quicConnection) migratePath(path *pathValidationContext, now time.Ti
 		conn.setQuicPacketWriter(path.writer)
 	}
 	conn.maybeClearQueuedPacketsOnPathChange()
-	conn.onSuccessfulMigration(now)
+	conn.onSuccessfulMigration()
 	return true
 }
 
-func (conn *quicConnection) maybeClearQueuedPacketsOnPathChange() {
-	if conn.peerIssuedCIDManager.activeConnectionIDLimit != 0 && conn.hasQueuedPackets() {
-		conn.clearQueuedPackets()
-	}
-}
-
-func (conn *quicConnection) onSuccessfulMigration(now time.Time) {
-	if conn.isPathDegrading {
-		conn.onForwardProgressMade(now)
-	}
-	if conn.defaultPath.selfAddress == conn.alternativePath.selfAddress {
-		conn.alternativePath = pathState{}
-	}
-	// A local port change preserves the congestion controller and RTT.
+func (conn *quicConnection) onPathValidationFailureAtClient() {
+	conn.alternativePath = pathState{}
+	conn.retirePeerIssuedConnectionIDsNoLongerOnPath()
 }
 
 // Connected sockets pin the peer to the resolved address. The reader

@@ -19,15 +19,15 @@ package common
 
 import "math/bits"
 
-// The Abseil decimal parser and formatter only multiply 64-bit factors,
-// add a single word, and shift the product by less than one word.
+// The decimal parser and formatter use a shift of less than one word,
+// addition of a single word, and multiplication of two 64-bit factors.
 type uint128 struct {
 	high, low uint64
 }
 
-func multiply64(a, b uint64) uint128 {
-	high, low := bits.Mul64(a, b)
-	return uint128{high, low}
+func (v *uint128) shiftRight(amount int) {
+	v.low = v.low>>amount | v.high<<(64-amount)
+	v.high >>= amount
 }
 
 func (v *uint128) add64(word uint64) {
@@ -36,7 +36,7 @@ func (v *uint128) add64(word uint64) {
 	v.high += carry
 }
 
-func (v *uint128) shiftRight(amount int) {
-	v.low = v.low>>amount | v.high<<(64-amount)
-	v.high >>= amount
+func multiply64(a, b uint64) uint128 {
+	high, low := bits.Mul64(a, b)
+	return uint128{high, low}
 }

@@ -12,7 +12,7 @@ import (
 )
 
 type mySSLConfigService struct {
-	config  sslContextConfig
+	config  ContextConfig
 	echMode base.EchMode
 }
 
@@ -25,15 +25,21 @@ func NewNaiveConfigService() ConfigService {
 // The Go host can require ECH for its single configured proxy.
 func NewNaiveConfigServiceWithECHMode(mode base.EchMode) ConfigService {
 	s := &mySSLConfigService{config: newSSLContextConfig(), echMode: mode}
-	ids := cert.GetTrustAnchorIDsFromCompiledInRootStore()
-	s.config.trustAnchorIDs = cert.EncodeTLSRequestedTrustAnchorIDList(ids)
+	if base.TLSTrustAnchorIDs {
+		var trustAnchorIDs [][]byte
+		if base.NonMTCTrustAnchorIDs {
+			trustAnchorIDs = cert.GetTrustAnchorIDsFromCompiledInRootStore()
+		}
+		// kVerifyMTCs is disabled in this build.
+		s.config.trustAnchorIDs = cert.EncodeTLSRequestedTrustAnchorIDList(trustAnchorIDs)
+	}
 	return s
 }
 
-func (s *mySSLConfigService) getSSLContextConfig() sslContextConfig {
+func (s *mySSLConfigService) GetSSLContextConfig() ContextConfig {
 	return s.config.clone()
 }
 
-func (s *mySSLConfigService) getEchMode(string) base.EchMode {
+func (s *mySSLConfigService) GetEchMode(string) base.EchMode {
 	return s.echMode
 }

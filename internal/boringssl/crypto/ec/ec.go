@@ -3,11 +3,28 @@
 // Licensed under the Apache License, Version 2.0. See licenses/boringssl.txt.
 // Go translation of crypto/fipsmodule/ec/ec.cc.inc at ac39ea6853833c1f18fd23614091d11855e71752.
 
+// Package ec decodes elliptic curve identifiers and public points.
 package ec
 
-import "math/big"
+import (
+	"crypto/elliptic"
+	"math/big"
+)
 
 const MaxBytes = 66 // EC_MAX_BYTES in fipsmodule/ec/internal.h.
+
+// Group holds the OID and named-curve operations used by the client
+// from ec_group_st in fipsmodule/ec/internal.h.
+type Group struct {
+	OID   string
+	Curve elliptic.Curve
+}
+
+var (
+	P256 = Group{"\x2a\x86\x48\xce\x3d\x03\x01\x07", elliptic.P256()}
+	P384 = Group{"\x2b\x81\x04\x00\x22", elliptic.P384()}
+	P521 = Group{"\x2b\x81\x04\x00\x23", elliptic.P521()}
+)
 
 func ySqrFromX(group *Group, x *big.Int) *big.Int {
 	params := group.Curve.Params()

@@ -5,18 +5,21 @@ this script. Tested with Python 3.11, aioquic 1.9.3, pylsqpack and cryptography.
 """
 
 import asyncio
+import secrets
 import socket
 import sys
 from pathlib import Path
 
 import pylsqpack
+from aioquic import tls
 from aioquic.asyncio import QuicConnectionProtocol, serve
-from aioquic.buffer import encode_uint_var
+from aioquic.buffer import Buffer, encode_uint_var
 from aioquic.h3.connection import H3Connection, encode_frame
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import (
     ConnectionTerminated,
+    HandshakeCompleted,
     ProtocolNegotiated,
     StopSendingReceived,
     StreamDataReceived,
@@ -69,6 +72,23 @@ class Proxy(QuicConnectionProtocol):
         super().transmit()
 
     def quic_event_received(self, event):
+        if isinstance(event, HandshakeCompleted) and "two-tickets" in sys.argv:
+            # aioquic emits one ticket. Send another from the same handshake,
+            # with a distinct ticket identity, nonce and resumption secret.
+            ctx = self._quic.tls
+            ticket = tls.NewSessionTicket(
+                ticket_lifetime=86400,
+                ticket_age_add=secrets.randbits(32),
+                ticket_nonce=b"\x01",
+                ticket=secrets.token_bytes(64),
+                max_early_data_size=0xFFFFFFFF,
+            )
+            buf = Buffer(capacity=256)
+            tls.push_new_session_ticket(buf, ticket)
+            ctx.new_session_ticket_cb(
+                ctx._build_session_ticket(ticket, ctx.handshake_extensions)
+            )
+            self._quic._crypto_streams[tls.Epoch.ONE_RTT].sender.write(buf.data)
         if isinstance(event, ProtocolNegotiated):
             self.h3 = H3Connection(
                 self._quic,
@@ -474,6 +494,8 @@ async def main(errors):
         for peer in limited:
             if command == b"+":
                 peer._quic._local_max_streams_bidi.value = 2
+            elif command == b"F":
+                peer._quic._local_max_streams_bidi.value = 12
             elif command == b"-":
                 peer.send_control(7, encode_uint_var(0))
             peer.transmit()

@@ -11,10 +11,10 @@ type chaosProtector struct {
 	remainingPaddingBytes                int32
 	frames                               []quicFrame
 	framer                               *quicFramer
-	random                               *quicheRandom
+	random                               *QuicheRandom
 }
 
-func newChaosProtector(packetSize int, level encryptionLevel, framer *quicFramer, random *quicheRandom) chaosProtector {
+func newChaosProtector(packetSize int, level encryptionLevel, framer *quicFramer, random *QuicheRandom) chaosProtector {
 	return chaosProtector{packetSize: packetSize, level: level, framer: framer, random: random}
 }
 
@@ -23,20 +23,20 @@ func (c *chaosProtector) ingestFrames(frames []quicFrame) bool {
 	var maxCryptoData uint64
 	for _, frame := range frames {
 		if frame.typ == frameCrypto {
-			if c.level != frame.level {
+			if c.level != frame.cryptoFrame.level {
 				return false
 			}
 			if !hasCryptoFrame {
-				c.cryptoDataLength = uint64(frame.dataLength)
-				c.cryptoBufferOffset = frame.offset
+				c.cryptoDataLength = uint64(frame.cryptoFrame.dataLength)
+				c.cryptoBufferOffset = frame.cryptoFrame.offset
 				maxCryptoData = c.cryptoBufferOffset + c.cryptoDataLength
 			} else {
-				c.cryptoBufferOffset = min(c.cryptoBufferOffset, frame.offset)
-				maxCryptoData = max(maxCryptoData, frame.offset+uint64(frame.dataLength))
+				c.cryptoBufferOffset = min(c.cryptoBufferOffset, frame.cryptoFrame.offset)
+				maxCryptoData = max(maxCryptoData, frame.cryptoFrame.offset+uint64(frame.cryptoFrame.dataLength))
 				c.cryptoDataLength = maxCryptoData - c.cryptoBufferOffset
 			}
 			hasCryptoFrame = true
-			c.frames = append(c.frames, frame)
+			c.frames = append(c.frames, frame.cryptoFrame.quicFrame())
 			continue
 		}
 		if frame.typ == framePadding {
@@ -44,7 +44,7 @@ func (c *chaosProtector) ingestFrames(frames []quicFrame) bool {
 				return false
 			}
 			hasPaddingFrame = true
-			c.remainingPaddingBytes = int32(int16(frame.value))
+			c.remainingPaddingBytes = frame.paddingFrame.numPaddingBytes
 			if c.remainingPaddingBytes <= 0 {
 				return false
 			}
@@ -78,7 +78,7 @@ func (c *chaosProtector) splitCryptoFrame() {
 		if c.frames[frameToSplitIndex].typ != frameCrypto {
 			continue
 		}
-		frameToSplit := &c.frames[frameToSplitIndex]
+		frameToSplit := c.frames[frameToSplitIndex].cryptoFrame
 		if frameToSplit.dataLength <= 1 {
 			continue
 		}
@@ -87,7 +87,7 @@ func (c *chaosProtector) splitCryptoFrame() {
 		newFrameDataLength := frameToSplit.dataLength - frameToSplitNewDataLength
 		newFrameOffset := frameToSplit.offset + uint64(frameToSplitNewDataLength)
 		frameToSplit.dataLength -= newFrameDataLength
-		c.frames = append(c.frames, quicFrame{typ: frameCrypto, level: c.level, offset: newFrameOffset, dataLength: newFrameDataLength})
+		c.frames = append(c.frames, cryptoFrame{level: c.level, offset: newFrameOffset, dataLength: newFrameDataLength}.quicFrame())
 		frameToSplitNewOverhead := getMinCryptoFrameSize(frameToSplit.offset, int(frameToSplit.dataLength))
 		newFrameOverhead := getMinCryptoFrameSize(newFrameOffset, int(newFrameDataLength))
 		c.remainingPaddingBytes -= int32(newFrameOverhead)
@@ -103,7 +103,7 @@ func (c *chaosProtector) addPingFrames() {
 	const minAddedPingFrames, maxAddedPingFrames = 2, 10
 	numPingFrames := min(minAddedPingFrames+c.random.insecureRandUint64()%(maxAddedPingFrames+1-minAddedPingFrames), uint64(c.remainingPaddingBytes))
 	for i := uint64(0); i < numPingFrames; i++ {
-		c.frames = append(c.frames, quicFrame{typ: framePing})
+		c.frames = append(c.frames, pingFrame{}.quicFrame())
 	}
 	c.remainingPaddingBytes -= int32(numPingFrames)
 }
@@ -128,12 +128,12 @@ func (c *chaosProtector) spreadPadding() {
 		}
 		c.frames = append(c.frames, quicFrame{})
 		copy(c.frames[i+1:], c.frames[i:])
-		c.frames[i] = quicFrame{typ: framePadding, value: uint64(paddingBytes)}
+		c.frames[i] = paddingFrame{numPaddingBytes: paddingBytes}.quicFrame()
 		i++
 		c.remainingPaddingBytes -= paddingBytes
 	}
 	if c.remainingPaddingBytes > 0 {
-		c.frames = append(c.frames, quicFrame{typ: framePadding, value: uint64(c.remainingPaddingBytes)})
+		c.frames = append(c.frames, paddingFrame{numPaddingBytes: c.remainingPaddingBytes}.quicFrame())
 	}
 }
 

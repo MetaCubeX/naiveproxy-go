@@ -11,6 +11,7 @@ import (
 	"math"
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
 )
 
 const (
@@ -58,7 +59,7 @@ func (c *Conn) openRecord(outAlert *byte, in []byte) (outType byte, out []byte, 
 	}
 
 	var versionOK bool
-	if c.readAEAD.isNull() {
+	if c.aeadReadCtx.isNull() {
 		versionOK = version>>8 == 3
 	} else {
 		versionOK = version == c.recordVersion()
@@ -81,7 +82,8 @@ func (c *Conn) openRecord(outAlert *byte, in []byte) (outType byte, out []byte, 
 	header := in[:recordHeaderLength]
 	consumed = len(in) - cbs.Len()
 
-	if c.version >= TLS13 && c.InInit() && !c.hs.isEarlyVersion && typ == recordChangeCipherSpec && body.Len() == 1 && body.Data()[0] == 1 {
+	if c.hasFinalVersion() && c.version >= TLS13 && c.InInit() &&
+		typ == recordChangeCipherSpec && body.Len() == 1 && body.Data()[0] == 1 {
 		c.emptyRecordCount++
 		if c.emptyRecordCount > maxEmptyRecords {
 			*outAlert = SSL_AD_UNEXPECTED_MESSAGE
@@ -91,19 +93,19 @@ func (c *Conn) openRecord(outAlert *byte, in []byte) (outType byte, out []byte, 
 		ret = openRecordDiscard
 		return
 	}
-	if c.readSeq == math.MaxUint64 {
+	if c.readSequence == math.MaxUint64 {
 		*outAlert = SSL_AD_INTERNAL_ERROR
 		err = fail(*outAlert, ERR_R_OVERFLOW)
 		return
 	}
-	out, err = c.readAEAD.open(typ, version, c.readSeq, header, body.Data())
+	out, err = c.aeadReadCtx.open(typ, version, c.readSequence, header, body.Data())
 	if err != nil {
 		*outAlert = SSL_AD_BAD_RECORD_MAC
 		err = fail(*outAlert, SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC)
 		return
 	}
-	c.readSeq++
-	hasPadding := !c.readAEAD.isNull() && c.version >= TLS13
+	c.readSequence++
+	hasPadding := !c.aeadReadCtx.isNull() && c.version >= TLS13
 	limit := maxPlainLength
 	if hasPadding {
 		limit++
@@ -160,12 +162,12 @@ func (c *Conn) openRecord(outAlert *byte, in []byte) (outType byte, out []byte, 
 
 func (c *Conn) doSealRecord(out []byte, typ byte, in []byte) error {
 	var extra []byte
-	if !c.writeAEAD.isNull() && c.version >= TLS13 {
+	if !c.aeadWriteCtx.isNull() && c.version >= TLS13 {
 		extra = []byte{typ}
 	}
-	ciphertextLen, err := c.writeAEAD.ciphertextLen(len(in), len(extra))
+	ciphertextLen, err := c.aeadWriteCtx.ciphertextLen(len(in), len(extra))
 	if err != nil {
-		return err
+		return SSL_R_RECORD_TOO_LARGE
 	}
 	if len(out) != recordHeaderLength+ciphertextLen {
 		return internalError("incorrect TLS record length")
@@ -179,35 +181,35 @@ func (c *Conn) doSealRecord(out []byte, typ byte, in []byte) error {
 	version := c.recordVersion()
 	binary.BigEndian.PutUint16(header[1:], version)
 	binary.BigEndian.PutUint16(header[3:], uint16(ciphertextLen))
-	if c.writeSeq == math.MaxUint64 {
+	if c.writeSequence == math.MaxUint64 {
 		return ERR_R_OVERFLOW
 	}
-	if err := c.writeAEAD.sealScatter(out[recordHeaderLength:], header[0], version, c.writeSeq, header, in, extra); err != nil {
+	if err := c.aeadWriteCtx.sealScatter(out[recordHeaderLength:], header[0], version, c.writeSequence, header, in, extra); err != nil {
 		return err
 	}
-	c.writeSeq++
+	c.writeSequence++
 	return nil
 }
 
 // Record splitting is only possible before TLS 1.1. The client's TLS
 // versions always write a single header and explicit nonce.
 func (c *Conn) sealScatterPrefixLen() int {
-	return recordHeaderLength + c.writeAEAD.explicitNonceLen()
+	return recordHeaderLength + c.aeadWriteCtx.explicitNonceLen()
 }
 
 func (c *Conn) sealScatterSuffixLen(inLen int) (int, bool) {
 	extraInLen := 0
-	if !c.writeAEAD.isNull() && c.version >= TLS13 {
+	if !c.aeadWriteCtx.isNull() && c.version >= TLS13 {
 		extraInLen = 1
 	}
-	return c.writeAEAD.suffixLen(inLen, extraInLen)
+	return c.aeadWriteCtx.suffixLen(inLen, extraInLen)
 }
 
-// sealRecord receives disjoint storage from the write buffer or pending
-// flight. As in tls_seal_record, the caller bounds the output before sealing.
+// tls_seal_record requires disjoint input and output. The handshake and
+// application writers split plaintext into fragments before calling it.
 func (c *Conn) sealRecord(out []byte, typ byte, in []byte) (int, error) {
-	if len(in) > maxPlainLength {
-		return 0, SSL_R_RECORD_TOO_LARGE
+	if mem.BuffersAlias(in, out) {
+		return 0, SSL_R_OUTPUT_ALIASES_INPUT
 	}
 	prefixLen := c.sealScatterPrefixLen()
 	suffixLen, ok := c.sealScatterSuffixLen(len(in))
@@ -238,7 +240,7 @@ func (c *Conn) processAlert(outAlert *byte, in []byte) (openRecordResult, error)
 			c.readShutdown = shutdownCloseNotify
 			return openRecordCloseNotify, io.EOF
 		}
-		if (c.hs == nil || !c.hs.isEarlyVersion) && c.version >= TLS13 && alertDescr != SSL_AD_USER_CANCELLED {
+		if c.hasFinalVersion() && c.version >= TLS13 && alertDescr != SSL_AD_USER_CANCELLED {
 			*outAlert = SSL_AD_DECODE_ERROR
 			return openRecordError, fail(*outAlert, SSL_R_BAD_ALERT)
 		}
@@ -260,8 +262,8 @@ func (c *Conn) processAlert(outAlert *byte, in []byte) (openRecordResult, error)
 // SSL_max_seal_overhead. TLS 1.2 and later never split CBC records.
 func (c *Conn) maxSealOverhead() int {
 	ret := recordHeaderLength
-	ret += c.writeAEAD.maxOverhead()
-	if !c.writeAEAD.isNull() && c.version >= TLS13 {
+	ret += c.aeadWriteCtx.maxOverhead()
+	if !c.aeadWriteCtx.isNull() && c.version >= TLS13 {
 		ret++
 	}
 	return ret

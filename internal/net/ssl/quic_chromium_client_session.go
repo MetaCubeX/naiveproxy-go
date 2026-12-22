@@ -11,15 +11,11 @@ import (
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
-func (c *ClientContext) GetQUICSSLConfig(hostname string, echConfigList []byte) qcrypto.SSLConfig {
-	echMode := c.getEchMode(hostname)
+// GetQUICSSLConfig takes a fresh service snapshot for each QUIC session.
+// The mode was selected for the session's host before creating the crypto stream.
+func GetQUICSSLConfig(sslConfigService ConfigService, echMode base.EchMode, echConfigList []byte) qcrypto.SSLConfig {
 	var config qcrypto.SSLConfig
-	var contextConfig sslContextConfig
-	if c.sslConfigService != nil {
-		contextConfig = c.sslConfigService.getSSLContextConfig()
-	} else {
-		contextConfig = c.sslContextConfig.clone()
-	}
+	sslContextConfig := sslConfigService.GetSSLContextConfig()
 	switch echMode {
 	case base.EchDisabled:
 	case base.EchStrict:
@@ -29,9 +25,10 @@ func (c *ClientContext) GetQUICSSLConfig(hostname string, echConfigList []byte) 
 		config.ECHGreaseEnabled = true
 		config.ECHConfigList = bytes.Clone(echConfigList)
 	}
-	if contextConfig.ShouldAdvertiseTrustAnchorIDs() {
+	if sslContextConfig.ShouldAdvertiseTrustAnchorIDs() {
 		// The temporary context snapshot already owns these bytes.
-		config.TrustAnchorIDs = contextConfig.selectAllTrustAnchorIDs()
+		config.TrustAnchorIDs = sslContextConfig.SelectAllTrustAnchorIDs()
 	}
+	config.ServerPaddingToRequest = sslContextConfig.RequestServerPadding()
 	return config
 }

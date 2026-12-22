@@ -2,6 +2,7 @@ package quic
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,7 +19,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
-func (s *Session) hasActiveStream(id uint64) bool {
+func (s *Session) hasActiveStream(id uint32) bool {
 	found := false
 	s.PerformActionOnActiveStreams(func(st *core.Stream) bool {
 		found = st.ID() == id
@@ -59,10 +60,7 @@ func newTestClientSession(t *testing.T, max uint64) *Session {
 	pool := testSessionPool(t)
 	a, b := net.Pipe()
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
-	random, err := core.NewQuicheRandom(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	random := core.NewQuicheRandom(nil)
 	// Keep transport alarms on an unstarted pump. This fixture steps the
 	// stream callbacks by hand and can inspect a stream pending destruction.
 	executor := chromium.NewSingleThreadTaskExecutor()
@@ -73,7 +71,7 @@ func newTestClientSession(t *testing.T, max uint64) *Session {
 	key := testSessionAliasKey(443)
 	handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
 	t.Cleanup(handle.release)
-	s, err := newClientSession(c, a, pool, key, &pool.Config, false, cert.VerifyDisableNetworkFetches, handle, nil)
+	s, err := newClientSession(c, a, pool, key, &pool.config, false, cert.VerifyDisableNetworkFetches, handle, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +85,44 @@ func newTestClientSession(t *testing.T, max uint64) *Session {
 }
 
 func newTestClientStream(s *Session) *testStream {
-	st := newStream(s, s.CreateOutgoingReliableStreamImpl())
+	st := s.createOutgoingReliableStreamImpl(0)
 	return &testStream{Stream: st, streamHandle: st.createHandle(), sessionHandle: s.createHandle(), closed: make(chan struct{})}
+}
+
+func TestClientSessionStreamCreation(t *testing.T) {
+	s := newTestClientSession(t, 256<<10)
+	if s.numTotalStreams != 0 {
+		t.Fatal("counted static streams")
+	}
+	first := s.createOutgoingReliableStreamImpl(0)
+	incoming := s.CreateIncomingReliableStreamImpl(3)
+	second := s.createOutgoingReliableStreamImpl(0)
+	if first.ID() != 0 || second.ID() != 4 || !incoming.WriteSideClosed() || s.numTotalStreams != 3 {
+		t.Fatal("unexpected stream IDs, direction or count", first.ID(), incoming.ID(), second.ID(), s.numTotalStreams)
+	}
+	var active int
+	s.PerformActionOnActiveStreams(func(raw *core.Stream) bool {
+		client, ok := raw.ClientStream().(*Stream)
+		if !ok || client.Stream != raw || client.session != s || client.handle != nil {
+			t.Fatalf("incomplete request stream %d", raw.ID())
+		}
+		active++
+		return true
+	})
+	if active != 3 {
+		t.Fatalf("found %d active streams", active)
+	}
+}
+
+func TestProxyHandleRequiresBidirectionalRequest(t *testing.T) {
+	s := newTestClientSession(t, 256<<10)
+	incoming := s.CreateIncomingReliableStreamImpl(3).ClientStream().(*Stream)
+	defer func() {
+		if recover() != "cannot create a handle for an incoming stream" || incoming.handle != nil {
+			t.Fatal("an incoming stream can receive callbacks but cannot own a proxy handle")
+		}
+	}()
+	incoming.createHandle()
 }
 
 func TestCompletedPreambleHandle(t *testing.T) {
@@ -133,7 +167,7 @@ func TestWriteStreamDataFin(t *testing.T) {
 	s := newTestClientSession(t, quicMaxHeaderListSize)
 	st := newTestClientStream(s)
 	// No packet pump runs in this fixture. FIN is buffered but not yet sent.
-	if rv := st.WriteStreamData([]byte("last"), true, func(error) { t.Error("unexpected completion") }); rv != base.ERR_IO_PENDING {
+	if rv := st.WriteStreamData([]byte("last"), true, func(int, error) { t.Error("unexpected completion") }); rv != base.ERR_IO_PENDING {
 		t.Fatalf("write with FIN = %v", rv)
 	}
 	if !st.FinBuffered() || st.FinSent() || st.WriteSideClosed() {
@@ -151,7 +185,7 @@ func TestCloseWriteWhileBodyBuffered(t *testing.T) {
 	s := newTestClientSession(t, quicMaxHeaderListSize)
 	st := newTestClientStream(s)
 	called := 0
-	if err := st.WriteStreamData([]byte("body"), false, func(error) { called++ }); err != base.ERR_IO_PENDING {
+	if err := st.WriteStreamData([]byte("body"), false, func(int, error) { called++ }); err != base.ERR_IO_PENDING {
 		t.Fatalf("buffering data: %v", err)
 	}
 	size := st.BufferedDataBytes()
@@ -170,15 +204,35 @@ func TestCloseWriteWhileBodyBuffered(t *testing.T) {
 }
 
 func TestInvalidGoAwayDoesNotRetryRequests(t *testing.T) {
-	s := newTestClientSession(t, quicMaxHeaderListSize)
-	newTestClientStream(s)
-	st := newTestClientStream(s)
-	// A server-initiated stream is not a valid boundary. Stream 4 would
-	// otherwise be marked retryable before the deferred connection close.
-	s.ControlStreamVisitor.OnHttp3GoAway(1)
-	if s.IsConnected() || st.handle == nil {
-		t.Fatal("invalid GOAWAY was processed as a retry boundary")
-	}
+	pool, key := testSessionPool(t), testSessionAliasKey(443)
+	s := activateTestSession(t, pool, key)
+	pool.Runner.Call(func() {
+		// This fixture has no running packet pump to dispose of the socket.
+		defer s.RequestClose(core.QUICConnectionCancelled, "test cleanup")
+		first, second := newTestClientStream(s), newTestClientStream(s)
+		// A server-initiated stream is not a valid boundary. The connection
+		// must close both handles before GOAWAY could mark stream 4 retryable.
+		s.ControlStreamVisitor.OnHttp3GoAway(1)
+		if s.IsConnected() || s.activeStreamCount() != 0 || pool.hasActiveSession(key.SessionKey) || pool.findExistingSession(key.SessionKey) != nil {
+			t.Error("invalid GOAWAY left a usable connection")
+		}
+		if _, owned := pool.allSessions[s]; !owned {
+			t.Error("session destroyed during the GOAWAY callback")
+		}
+		for _, st := range []*testStream{first, second} {
+			if st.handle != nil || st.sessionHandle.IsConnected() {
+				t.Error("invalid GOAWAY did not close the handles synchronously")
+			}
+			if err := st.streamHandle.err; !errors.Is(err, base.ERR_QUIC_PROTOCOL_ERROR) || !errors.Is(err, s.SpdySession.Err()) || errors.Is(err, base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED) {
+				t.Errorf("invalid GOAWAY result: %v", err)
+			}
+		}
+	})
+	pool.Runner.Call(func() {
+		if _, owned := pool.allSessions[s]; owned {
+			t.Error("closed session survived the posted close notification")
+		}
+	})
 }
 
 func TestReleaseStreamHandleWithoutReset(t *testing.T) {
@@ -203,7 +257,7 @@ func TestDetachedHandleState(t *testing.T) {
 	first, second := newTestClientStream(s), newTestClientStream(s)
 	handle := second.streamHandle
 	id, local, remote := second.ID(), second.LocalAddr(), second.RemoteAddr()
-	s.OnHttp3GoAway(id)
+	s.OnHttp3GoAway(uint64(id))
 	if id == first.ID() || !s.IsConnected() {
 		t.Fatal("missing stream boundary")
 	}
@@ -228,24 +282,24 @@ func TestProxyHandleCleanFin(t *testing.T) {
 	// detached the handle. A buffered FIN is not a sent FIN.
 	h := &streamHandle{err: base.ERR_QUIC_PROTOCOL_ERROR}
 	h.finReceived = true
-	if h.handleIOComplete(nil) != h.err {
+	if n, err := h.handleIOComplete(3, nil); n != 0 || err != h.err {
 		t.Fatal("missing local FIN")
 	}
 	h.finSent, h.finReceived = true, false
-	if h.handleIOComplete(nil) != h.err {
+	if n, err := h.handleIOComplete(3, nil); n != 0 || err != h.err {
 		t.Fatal("missing peer FIN")
 	}
 	h.finReceived = true
-	if h.handleIOComplete(nil) != nil {
+	if n, err := h.handleIOComplete(3, nil); n != 3 || err != nil {
 		t.Fatal("both directions finished without an error")
 	}
 	h.streamError = core.StreamCancelled
-	if h.handleIOComplete(nil) != h.err {
+	if n, err := h.handleIOComplete(3, nil); n != 0 || err != h.err {
 		t.Fatal("stream error after FIN")
 	}
 	h.streamError = core.StreamNoError
 	h.connectionError = core.HTTPFrameError
-	if h.handleIOComplete(nil) != h.err {
+	if n, err := h.handleIOComplete(3, nil); n != 0 || err != h.err {
 		t.Fatal("connection error after FIN")
 	}
 }
@@ -256,10 +310,10 @@ func TestDetachedHandleWrites(t *testing.T) {
 	st.OnError(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
 	// WriteHeaders on a detached handle returns zero. The saved error
 	// surfaces on the read, while a body writer sees it immediately.
-	if err := st.streamHandle.WriteHeaders(new(common.HttpHeaderBlock), false); err != nil {
+	if n, err := st.streamHandle.WriteHeaders(new(common.HttpHeaderBlock), false); n != 0 || err != nil {
 		t.Fatal(err)
 	}
-	if response, err := st.ReadInitialHeaders(nil); response != nil || err != st.err {
+	if response, err := st.ReadInitialHeaders(new(common.HttpHeaderBlock), nil); response != 0 || err != st.err {
 		t.Fatal(response, err)
 	}
 	if err := st.WriteStreamData([]byte("data"), false, nil); err != st.err {
@@ -308,7 +362,7 @@ func TestClosedStreamRetainsBlockedSectionUntilDestruction(t *testing.T) {
 	// The section depends on the first dynamic entry. FIN suppresses
 	// cancellation, and Chromium's OnClose bypasses QuicSpdyStream::OnClose.
 	headers := []byte{1, 4, 2, 0x80, 0xd9, 0x10}
-	st.OnStreamFrame(core.NewStreamFrame(uint32(st.ID()), true, 0, headers))
+	st.OnStreamFrame(core.NewStreamFrame(st.ID(), true, 0, headers))
 	if err := s.SpdySession.Err(); err != nil || !st.BlockedOnDecodingHeaders() {
 		t.Fatal("expected a blocked section at FIN", err)
 	}
@@ -322,11 +376,41 @@ func TestClosedStreamRetainsBlockedSectionUntilDestruction(t *testing.T) {
 	}
 }
 
+// QuicSpdyStream::OnStreamHeaderList dispatches to the derived stream
+// before that stream calls the base trailer validation method.
+type trailerObserver struct {
+	*Stream
+	decompressedAtDispatch bool
+	frameLen               uint64
+}
+
+func (o *trailerObserver) OnTrailingHeadersComplete(frameLen uint64, headers qpack.QuicHeaderList) {
+	o.decompressedAtDispatch = o.TrailersDecompressed()
+	o.frameLen = frameLen
+	o.Stream.OnTrailingHeadersComplete(frameLen, headers)
+}
+
+func TestTrailingHeadersDispatch(t *testing.T) {
+	s := newTestClientSession(t, quicMaxHeaderListSize)
+	st := newTestClientStream(s)
+	observer := &trailerObserver{Stream: st.Stream}
+	st.SetClientStream(observer)
+	// Response HEADERS (:status 200) followed by trailing HEADERS (x: y).
+	wire := []byte{1, 3, 0, 0, 0xd9, 1, 6, 0, 0, 0x21, 'x', 1, 'y'}
+	st.OnStreamFrame(core.NewStreamFrame(st.ID(), true, 0, wire))
+	if observer.frameLen != 6 || observer.decompressedAtDispatch || !st.TrailersDecompressed() {
+		t.Fatal("trailer dispatch order", observer.frameLen, observer.decompressedAtDispatch, st.TrailersDecompressed())
+	}
+	if it := st.ReceivedTrailers.Find("x"); it == nil || it.Value() != "y" {
+		t.Fatal("missing validated trailer")
+	}
+}
+
 func TestBodyCallbacksOnHandleDetach(t *testing.T) {
 	s := newTestClientSession(t, quicMaxHeaderListSize)
 	st := newTestClientStream(s)
 	st.SpdyStream.OnHeadersDecoded(qpack.QuicHeaderList{Headers: common.Headers{{Name: ":status", Value: "200"}}}, false)
-	if _, err := st.ReadInitialHeaders(nil); err != nil {
+	if _, err := st.ReadInitialHeaders(new(common.HttpHeaderBlock), nil); err != nil {
 		t.Fatal(err)
 	}
 	// A notification can be spurious. It must neither complete the
@@ -369,10 +453,11 @@ func TestBodyCallbacksOnHandleDetach(t *testing.T) {
 func TestPostedStreamCallbacks(t *testing.T) {
 	s := newTestClientSession(t, quicMaxHeaderListSize)
 	var order string
-	open := func(id uint64) *testStream {
+	open := func(id uint32) *testStream {
 		st := newTestClientStream(s)
-		onHeaders := func(response *common.HttpHeaderBlock, rv error) {
-			if id == 0 && rv == nil && response != nil {
+		response := new(common.HttpHeaderBlock)
+		onHeaders := func(_ int, rv error) {
+			if id == 0 && rv == nil && response.Len() > 0 {
 				order += "headers "
 			} else if id == 4 && rv == base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED {
 				order += "close "
@@ -380,7 +465,7 @@ func TestPostedStreamCallbacks(t *testing.T) {
 				t.Errorf("stream %d: %v %v", id, response, rv)
 			}
 		}
-		if _, err := st.ReadInitialHeaders(onHeaders); err != base.ERR_IO_PENDING {
+		if _, err := st.ReadInitialHeaders(response, onHeaders); err != base.ERR_IO_PENDING {
 			t.Fatal("unexpected synchronous response")
 		}
 		return st
@@ -397,7 +482,7 @@ func TestPostedStreamCallbacks(t *testing.T) {
 	}
 	for _, st := range []*testStream{accepted, rejected} {
 		st.SpdyStream.OnHeadersDecoded(qpack.QuicHeaderList{Headers: common.Headers{{Name: ":status", Value: "200"}}}, false)
-		st.OnStreamFrame(core.NewStreamFrame(uint32(st.ID()), false, 0, []byte{0, 4, 'b', 'o', 'd', 'y'}))
+		st.OnStreamFrame(core.NewStreamFrame(st.ID(), false, 0, []byte{0, 4, 'b', 'o', 'd', 'y'}))
 		if err := s.SpdySession.Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -536,7 +621,7 @@ func TestInitialResponseHeaders(t *testing.T) {
 			}
 			emit(tt.first)
 			if tt.reset {
-				if transport.firstReset() != core.BadApplicationPayload || st.initialHeaders != nil {
+				if transport.firstReset() != core.BadApplicationPayload || st.initialHeaders.Len() != 0 {
 					t.Fatalf("reset %#x response %+v", transport.firstReset(), st.initialHeaders)
 				}
 				return
@@ -544,11 +629,11 @@ func TestInitialResponseHeaders(t *testing.T) {
 			if transport.firstReset() != 0 || st.SpdyStream.FinishedReadingHeaders() == tt.interim {
 				t.Fatalf("stream %+v", st.SpdyStream)
 			}
-			var r *common.HttpHeaderBlock
+			r := new(common.HttpHeaderBlock)
 			var err error
-			r, err = st.ReadInitialHeaders(func(h *common.HttpHeaderBlock, rv error) { r, err = h, rv })
+			_, err = st.ReadInitialHeaders(r, func(_ int, rv error) { err = rv })
 			if tt.response == 0 {
-				if err != base.ERR_IO_PENDING || r != nil {
+				if err != base.ERR_IO_PENDING || r.Len() != 0 {
 					t.Fatalf("expected pending read, got %+v %v", r, err)
 				}
 			} else if err != nil || (headerblock.Get(headerblock.Consolidated(r), ":status") != strconv.Itoa(tt.response)) {
@@ -609,6 +694,51 @@ func TestALPSOnlyClientHintsAndOrigins(t *testing.T) {
 	}
 }
 
+func TestReadInitialHeadersFrameLength(t *testing.T) {
+	// A 103 with a literal a:b, followed by a 200. Return each QPACK
+	// payload length, without the HTTP/3 frame type and length.
+	wire := []byte{1, 7, 0, 0, 0xd8, 0x21, 'a', 1, 'b', 1, 3, 0, 0, 0xd9}
+	for _, pending := range []bool{false, true} {
+		s := newTestClientSession(t, quicMaxHeaderListSize)
+		st := newTestClientStream(s)
+		var hints, final common.HttpHeaderBlock
+		var calls int
+		onFinal := func(n int, err error) {
+			calls++
+			if status := final.Find(":status"); n != 3 || err != nil || status == nil || status.Value() != "200" {
+				t.Fatalf("final HEADERS = %d, %v, %+v", n, err, final)
+			}
+		}
+		onHints := func(n int, err error) {
+			calls++
+			if status := hints.Find(":status"); n != 7 || err != nil || status == nil || status.Value() != "103" ||
+				st.readHeadersCallback != nil || st.readHeadersBuffer != nil {
+				t.Fatalf("early HEADERS = %d, %v, %+v", n, err, hints)
+			}
+			// The first completion can immediately arm the next read.
+			n, err = st.ReadInitialHeaders(&final, onFinal)
+			if err != base.ERR_IO_PENDING {
+				onFinal(n, err)
+			}
+		}
+		if pending {
+			if n, err := st.ReadInitialHeaders(&hints, onHints); n != 0 || err != base.ERR_IO_PENDING {
+				t.Fatal(n, err)
+			}
+		}
+		st.OnStreamFrame(core.NewStreamFrame(st.ID(), true, 0, wire))
+		if !pending {
+			onHints(st.ReadInitialHeaders(&hints, onHints))
+		} else if calls != 1 {
+			t.Fatalf("expected only Early Hints before yielding, got %d callbacks", calls)
+		}
+		s.runPostedTasks()
+		if a := hints.Find("a"); calls != 2 || st.readHeadersCallback != nil || st.readHeadersBuffer != nil || a == nil || a.Value() != "b" {
+			t.Fatalf("pending=%v: calls=%d, hints=%+v", pending, calls, hints)
+		}
+	}
+}
+
 func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 	for _, pending := range []bool{false, true} {
 		for _, withHints := range []bool{false, true} {
@@ -617,10 +747,10 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 			if st.readHeadersCallback != nil {
 				t.Fatal("headers requested before ReadInitialHeaders")
 			}
-			var response *common.HttpHeaderBlock
+			response := new(common.HttpHeaderBlock)
 			var err error
 			if pending {
-				if r, err := st.ReadInitialHeaders(func(h *common.HttpHeaderBlock, rv error) { response, err = h, rv }); r != nil || err != base.ERR_IO_PENDING || st.readHeadersCallback == nil {
+				if r, err := st.ReadInitialHeaders(response, func(_ int, rv error) { err = rv }); r != 0 || err != base.ERR_IO_PENDING || st.readHeadersCallback == nil {
 					t.Fatalf("read did not enter pending state: %v, %v", r, err)
 				}
 			}
@@ -629,7 +759,7 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 					{Name: ":status", Value: code},
 					{Name: "x-sequence", Value: marker},
 				}}, false)
-				if code == "200" && !withHints && response != nil {
+				if code == "200" && !withHints && response.Len() != 0 {
 					t.Fatal("final response delivered before yielding to the task runner")
 				}
 				s.runPostedTasks()
@@ -640,19 +770,20 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 				emit("103", "second")
 			}
 			emit("200", "final")
-			if !pending && response != nil {
+			if !pending && response.Len() != 0 {
 				t.Fatal("unrequested headers were delivered")
 			}
 			if !pending {
-				response, err = st.ReadInitialHeaders(nil)
+				_, err = st.ReadInitialHeaders(response, nil)
 			}
 			if err != nil || st.readHeadersCallback != nil || st.headersDelivered == withHints {
 				t.Fatalf("pending %v hints %v response %+v, error %v", pending, withHints, response, err)
 			}
 			if withHints {
+				hint := st.earlyHints.Front()
 				if headerblock.Get(headerblock.Consolidated(response), ":status") != "103" || headerblock.Get(headerblock.Consolidated(response), "x-sequence") != "first" ||
-					len(st.earlyHints) != 1 || headerblock.Get(headerblock.Consolidated(st.earlyHints[0]), "x-sequence") != "second" ||
-					st.initialHeaders == nil || headerblock.Get(headerblock.Consolidated(st.initialHeaders), ":status") != "200" {
+					st.earlyHints.Size() != 1 || headerblock.Get(headerblock.Consolidated(&hint.headers), "x-sequence") != "second" ||
+					headerblock.Get(headerblock.Consolidated(&st.initialHeaders), ":status") != "200" {
 					t.Fatal("103 responses lost their original order")
 				}
 			} else if headerblock.Get(headerblock.Consolidated(response), ":status") != "200" || headerblock.Get(headerblock.Consolidated(response), "x-sequence") != "final" {
@@ -660,7 +791,8 @@ func TestInitialHeadersBeforeOrAfterRead(t *testing.T) {
 			}
 			if withHints {
 				for _, marker := range []string{"second", "final"} {
-					next, rv := st.ReadInitialHeaders(nil)
+					next := new(common.HttpHeaderBlock)
+					_, rv := st.ReadInitialHeaders(next, nil)
 					if rv != nil || headerblock.Get(headerblock.Consolidated(next), "x-sequence") != marker {
 						t.Fatalf("expected %s, got %v, %v", marker, next, rv)
 					}
@@ -677,19 +809,18 @@ func TestDeliverEmptyInitialHeaders(t *testing.T) {
 		var calls int
 		var err error
 		if pending {
-			if _, rv := st.ReadInitialHeaders(func(_ *common.HttpHeaderBlock, rv error) { calls++; err = rv }); rv != base.ERR_IO_PENDING {
+			if _, rv := st.ReadInitialHeaders(new(common.HttpHeaderBlock), func(_ int, rv error) { calls++; err = rv }); rv != base.ERR_IO_PENDING {
 				t.Fatal("empty request unexpectedly completed")
 			}
 		}
 		st.initialHeadersArrived = true
-		st.initialHeaders = new(common.HttpHeaderBlock)
 		st.notifyHandleOfInitialHeadersAvailableLater()
 		s.runPostedTasks()
 		if s.pendingTasks() != 0 || st.headersDelivered != pending {
 			t.Fatalf("remaining notifications %d, delivered %v", s.pendingTasks(), st.headersDelivered)
 		}
 		if !pending {
-			_, err = st.ReadInitialHeaders(nil)
+			_, err = st.ReadInitialHeaders(new(common.HttpHeaderBlock), nil)
 		}
 		if err != base.ERR_INVALID_RESPONSE || !st.headersDelivered {
 			t.Fatalf("read with pending=%v returned %v", pending, err)
@@ -724,13 +855,13 @@ func TestStreamRequestStates(t *testing.T) {
 }
 
 func TestStreamRequestFailureIsPosted(t *testing.T) {
-	s := &Session{SpdySession: core.NewSpdySession(new(core.Session)), runner: &manualRunner{}}
+	s := &Session{SpdySession: &core.SpdySession{Session: new(core.Session)}, runner: &manualRunner{}}
 	for _, cancel := range []bool{true, false} {
 		h := s.createHandle()
 		var result error
 		r := &streamRequest{session: h, callback: func(err error) { result = err }}
 		h.streamRequest = r
-		r.OnRequestCompleteFailure(base.ERR_CONNECTION_CLOSED)
+		r.onRequestCompleteFailure(base.ERR_CONNECTION_CLOSED)
 		if result != nil || s.pendingTasks() != 1 {
 			t.Fatal("failure reentered the closing session")
 		}
@@ -753,7 +884,7 @@ func TestInformationalFinDuringReset(t *testing.T) {
 				s := newTestClientSession(t, max)
 				stream := newTestClientStream(s)
 				transport := observeResets(stream)
-				stream.OnStreamFrame(core.NewStreamFrame(uint32(stream.ID()), fin, 0, []byte{1, 3, 0, 0, status}))
+				stream.OnStreamFrame(core.NewStreamFrame(stream.ID(), fin, 0, []byte{1, 3, 0, 0, status}))
 				if (transport.firstReset() == core.HeadersTooLarge) != (max == 41) {
 					t.Errorf("status %#x max %d FIN %t: reset %x", status, max, fin, transport.firstReset())
 				}
@@ -776,7 +907,7 @@ func TestHandleReadStateAtDetach(t *testing.T) {
 		st.SpdyStream.OnHeadersDecoded(qpack.QuicHeaderList{Headers: common.Headers{{Name: ":status", Value: "200"}}}, false)
 		// IsClosed can already be true before the packet loop delivers its
 		// final OnDataAvailable call. GOAWAY can also precede that FIN.
-		fin := core.NewStreamFrame(uint32(st.ID()), true, 0, nil)
+		fin := core.NewStreamFrame(st.ID(), true, 0, nil)
 		if finBefore {
 			st.OnStreamFrame(fin)
 			if err := s.SpdySession.Err(); err != nil {

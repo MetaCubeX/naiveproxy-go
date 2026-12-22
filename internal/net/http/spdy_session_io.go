@@ -15,20 +15,12 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
-type readState uint8
-
-const (
-	readStateDoRead readState = iota
-	readStateDoReadComplete
-)
-
 // An idle TLS connection releases its 8 KiB read buffer while waiting for
 // readiness, as SpdySession::DoRead clears read_buffer_ on ERR_IO_PENDING.
 var readBuffers = sync.Pool{New: func() any { return new([readBufferSize]byte) }}
 
 func (s *spdySession) pumpReadLoop(expectedReadState readState, result int, err error) {
 	chromium.Check(!s.inIOLoop, "SpdySession.pumpReadLoop re-entered during I/O")
-	s.waitingForRead = false
 	if s.availabilityState == draining {
 		return
 	}
@@ -39,29 +31,19 @@ func (s *spdySession) doReadLoop(expectedReadState readState, result int, err er
 	chromium.Check(!s.inIOLoop, "unexpected SpdySession read callback")
 	chromium.Check(s.readState == expectedReadState, "unexpected SpdySession read callback")
 	s.inIOLoop = true
-	defer func() { s.inIOLoop = false }()
 
 	bytesReadWithoutYielding := 0
 	yieldAfterTime := s.timeFunc().Add(YieldAfterDuration)
 	for {
 		switch s.readState {
 		case readStateDoRead:
-			if err != nil {
-				return s.doReadComplete(0, err)
-			}
+			chromium.Check(result == 0 && err == nil, "SpdySession expected read readiness")
 			result, err = s.doRead()
 		case readStateDoReadComplete:
 			if result > 0 {
 				bytesReadWithoutYielding += result
 			}
-			// A Go read may deliver a final frame with the terminal error.
-			if result > 0 && err != nil {
-				if rv := s.doReadComplete(result, nil); rv != nil {
-					return rv
-				}
-				result = 0
-			}
-			err = s.doReadComplete(result, err)
+			result, err = 0, s.doReadComplete(result, err)
 		default:
 			panic("invalid SpdySession read state")
 		}
@@ -78,24 +60,27 @@ func (s *spdySession) doReadLoop(expectedReadState readState, result int, err er
 			break
 		}
 	}
+	chromium.Check(s.inIOLoop, "SpdySession left the I/O loop")
+	s.inIOLoop = false
 	return err
 }
 
 func (s *spdySession) doRead() (int, error) {
 	chromium.Check(s.inIOLoop, "SpdySession.doRead outside I/O loop")
-	chromium.Check(s.conn != nil, "SpdySession read without socket")
+	chromium.Check(s.socket != nil, "SpdySession read without socket")
 	s.readState = readStateDoReadComplete
 	s.readBuffer = readBuffers.Get().(*[readBufferSize]byte)
-	n, err := s.conn.ReadIfReady(s.readBuffer[:], func(err error) { s.pumpReadLoop(readStateDoRead, 0, err) })
+	n, err := s.socket.ReadIfReady(s.readBuffer[:], func(n int, err error) {
+		s.pumpReadLoop(readStateDoRead, n, err)
+	})
 	if err == base.ERR_IO_PENDING {
 		readBuffers.Put(s.readBuffer)
 		s.readBuffer = nil
 		s.readState = readStateDoRead
-		s.waitingForRead = true
 		return 0, base.ERR_IO_PENDING
 	}
 	if err == base.ERR_READ_IF_READY_NOT_IMPLEMENTED {
-		return s.conn.ReadAsync(s.readBuffer[:], func(n int, err error) {
+		return s.socket.ReadAsync(s.readBuffer[:], func(n int, err error) {
 			s.pumpReadLoop(readStateDoReadComplete, n, err)
 		})
 	}
@@ -104,12 +89,10 @@ func (s *spdySession) doRead() (int, error) {
 
 func (s *spdySession) doReadComplete(result int, err error) error {
 	chromium.Check(s.inIOLoop, "SpdySession.doReadComplete outside I/O loop")
-	if s.readBuffer != nil {
-		defer func() {
-			readBuffers.Put(s.readBuffer)
-			s.readBuffer = nil
-		}()
-	}
+	defer func() {
+		readBuffers.Put(s.readBuffer)
+		s.readBuffer = nil
+	}()
 	if result == 0 && (err == nil || errors.Is(err, io.EOF)) {
 		s.doDrainSession(base.ERR_CONNECTION_CLOSED, "Connection closed")
 		return base.ERR_CONNECTION_CLOSED
@@ -144,14 +127,6 @@ func (s *spdySession) doReadComplete(result int, err error) error {
 	return nil
 }
 
-type writeState uint8
-
-const (
-	writeStateIdle writeState = iota
-	writeStateDoWrite
-	writeStateDoWriteComplete
-)
-
 func (s *spdySession) pumpWriteLoop(expectedWriteState writeState, result int, err error) {
 	chromium.Check(!s.inIOLoop, "SpdySession.pumpWriteLoop re-entered during I/O")
 	if s.transportClosed {
@@ -175,32 +150,27 @@ func (s *spdySession) doWriteLoop(expectedWriteState writeState, result int, err
 	chromium.Check(!s.inIOLoop, "unexpected SpdySession write callback")
 	chromium.Check(s.writeState == expectedWriteState, "unexpected SpdySession write callback")
 	s.inIOLoop = true
-	defer func() { s.inIOLoop = false }()
 
 	for {
 		switch s.writeState {
 		case writeStateDoWrite:
+			chromium.Check(result == 0 && err == nil, "SpdySession expected write readiness")
 			result, err = s.doWrite()
 		case writeStateDoWriteComplete:
-			// Account for the accepted prefix before discarding the rest.
-			if result < 0 || result > s.inFlightWrite.GetRemainingSize() || result == 0 && err == nil {
-				result, err = 0, io.ErrShortWrite
-			}
-			if result > 0 && err != nil {
-				s.doWriteComplete(result, nil)
-				result = 0
-			}
-			err = s.doWriteComplete(result, err)
+			result, err = 0, s.doWriteComplete(result, err)
 		default:
 			panic("invalid SpdySession write state")
 		}
 		if s.writeState == writeStateIdle {
+			chromium.Check(err == base.ERR_IO_PENDING, "idle SpdySession without pending write loop")
 			break
 		}
 		if err == base.ERR_IO_PENDING {
 			break
 		}
 	}
+	chromium.Check(s.inIOLoop, "SpdySession left the I/O loop")
+	s.inIOLoop = false
 	return err
 }
 
@@ -236,7 +206,7 @@ func (s *spdySession) doWrite() (int, error) {
 	}
 	s.writeState = writeStateDoWriteComplete
 	writeIOBuffer := s.inFlightWrite.GetIOBufferForRemainingData()
-	return s.conn.WriteAsync(writeIOBuffer, func(n int, err error) {
+	return s.socket.WriteAsync(writeIOBuffer, func(n int, err error) {
 		s.pumpWriteLoop(writeStateDoWriteComplete, n, err)
 	})
 }
@@ -285,25 +255,10 @@ func (s *spdySession) onDrain() {
 	s.checkPingStatusTimer = nil
 	s.streamSendUnstallQueue = sendStallQueues{}
 	s.pendingCreateStreamQueues = streamQueues{}
-	if s.waitingForRead {
-		s.waitingForRead = false
-		_ = s.conn.CancelReadIfReady()
-	}
 	s.drainTimer = s.runner.PostCancelableDelayedTask(func() { s.pool.removeUnavailableSession(s) }, hungInterval)
 }
 
 func (s *spdySession) abort(err error) {
 	s.doDrainSession(err, "")
 	s.writeQueue.clear()
-}
-
-// Detach the TLS socket while still on the network sequence. Only the
-// underlying host Close may block behind another proxy.
-func (s *spdySession) destroy() {
-	if s.transportClosed {
-		return
-	}
-	s.transportClosed = true
-	s.drainTimer.CancelTask()
-	_ = s.conn.Close()
 }

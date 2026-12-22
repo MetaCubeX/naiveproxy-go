@@ -45,7 +45,7 @@ func (p *pacingSender) onPacketSent(sentTime time.Time, bytesInFlight, packetNum
 
 	// quic_pacing_remove_non_initial_burst is disabled in Chromium.
 	if bytesInFlight == 0 && !p.sender.inRecovery() {
-		p.burstTokens = uint32(min(uint64(p.initialBurstSize), p.sender.getCongestionWindow()/defaultTCPMSS))
+		p.burstTokens = min(p.initialBurstSize, uint32(p.sender.getCongestionWindow()/defaultTCPMSS))
 	}
 	if p.burstTokens > 0 {
 		p.burstTokens--
@@ -56,8 +56,8 @@ func (p *pacingSender) onPacketSent(sentTime time.Time, bytesInFlight, packetNum
 
 	delay := p.pacingRate(bytesInFlight + bytes).transferTime(bytes)
 	if !p.pacingLimited || p.lumpyTokens == 0 {
-		p.lumpyTokens = uint32(max(1, min(lumpyPacingSize,
-			uint64(float64(p.sender.getCongestionWindow())*lumpyPacingCwndFraction/defaultTCPMSS))))
+		p.lumpyTokens = max(1, min(lumpyPacingSize,
+			uint32(float64(p.sender.getCongestionWindow())*lumpyPacingCwndFraction/defaultTCPMSS)))
 		if p.sender.bandwidthEstimate() < bandwidthFromKBitsPerSecond(lumpyPacingMinBandwidthKbps) {
 			p.lumpyTokens = 1
 		}
@@ -80,7 +80,7 @@ func (p *pacingSender) onApplicationLimited() {
 
 func (p *pacingSender) setBurstTokens(burstTokens uint32) {
 	p.initialBurstSize = burstTokens
-	p.burstTokens = uint32(min(uint64(p.initialBurstSize), p.sender.getCongestionWindow()/defaultTCPMSS))
+	p.burstTokens = min(p.initialBurstSize, uint32(p.sender.getCongestionWindow()/defaultTCPMSS))
 }
 
 func (p *pacingSender) timeUntilSend(now time.Time, bytesInFlight uint64) time.Duration {
@@ -98,11 +98,7 @@ func (p *pacingSender) timeUntilSend(now time.Time, bytesInFlight uint64) time.D
 
 func (p *pacingSender) pacingRate(bytesInFlight uint64) bandwidth {
 	if p.maxPacingRate != 0 {
-		rate := p.sender.pacingRate(bytesInFlight)
-		if p.maxPacingRate < rate {
-			return p.maxPacingRate
-		}
-		return rate
+		return min(p.maxPacingRate, p.sender.pacingRate(bytesInFlight))
 	}
 	return p.sender.pacingRate(bytesInFlight)
 }

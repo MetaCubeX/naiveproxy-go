@@ -14,13 +14,16 @@ import (
 )
 
 func newTestSpdySession(max uint64) *SpdySession {
-	s := NewSpdySession(new(Session))
-	s.visitor = s.Session
-	s.framer = newQuicFramer()
-	s.application = s
-	s.alarmFactory = testAlarmFactory()
-	config := initializeQuicConfig()
-	s.constructSession(&config, expectedUnidirectionalStaticStreams)
+	transport := new(Session)
+	transport.writer = newChromiumPacketWriter(nil)
+	transport.visitor = transport
+	transport.framer = newQuicFramer()
+	transport.sentPacketManager = newTestSentPacketManager(transport, &transport.stats)
+	transport.alarmFactory = testAlarmFactory()
+	transport.initTestAlarms()
+	config := testQuicConfig()
+	s := NewSpdySession(transport, &config)
+	transport.application = s
 	s.SetMaxInboundHeaderListSize(max)
 	s.initializeTestCodecs()
 	return s
@@ -29,7 +32,7 @@ func newTestSpdySession(max uint64) *SpdySession {
 func (s *SpdySession) useTestTransport(t *testing.T) {
 	t.Helper()
 	s.Session = activeTestSession(t)
-	s.cryptoStream = &s.Session.cryptoStream
+	s.testClient().SpdySession = s
 	s.application = s
 }
 
@@ -43,21 +46,23 @@ func (s *SpdySession) initializeTestCodecs() {
 
 type spdyTestClient struct{ *SpdyStream }
 
-func (*spdyTestClient) OnError(error) {}
+func (*spdyTestClient) OnError(error)    {}
+func (*spdyTestClient) OnBodyAvailable() {}
 
 type datagramRecorder struct {
-	streamID uint64
+	streamID uint32
 	payload  string
 	calls    int
 }
 
-func (r *datagramRecorder) OnHTTP3Datagram(id uint64, payload []byte) {
+func (r *datagramRecorder) OnHTTP3Datagram(id uint32, payload []byte) {
 	r.streamID, r.payload = id, string(payload)
 	r.calls++
 }
 
 func TestHTTPDatagramDispatch(t *testing.T) {
 	s := newTestSpdySession(1 << 18)
+	s.useTestTransport(t)
 	invalid := httpHex("c000000040000000") // 1 << 30
 	s.OnDatagramReceived(invalid)
 	if s.SupportsH3Datagram() || s.Err() != nil {
@@ -66,11 +71,11 @@ func TestHTTPDatagramDispatch(t *testing.T) {
 	if !s.OnSettingsFrame(SettingsFrame{SettingsH3Datagram: 1}) || !s.SupportsH3Datagram() {
 		t.Fatal("missing negotiated datagram support", s.Err())
 	}
-	stream := NewSpdyStream(s, &Stream{id: 4}, nil)
+	stream := NewSpdyStream(4, s)
 	rec := new(datagramRecorder)
 	stream.datagramVisitor = rec
 	stream.SetClientStream(&spdyTestClient{stream})
-	s.streamMap[4] = stream.Stream
+	s.ActivateStream(stream.Stream)
 	s.streamMap[8] = &Stream{id: 8, isStatic: true}
 	for _, d := range [][]byte{nil, {0x40}, {0xc0, 0}, {2}, {1, 'x'}} {
 		s.OnDatagramReceived(d)
@@ -85,11 +90,11 @@ func TestHTTPDatagramDispatch(t *testing.T) {
 	}
 	stream.datagramVisitor = nil
 	s.OnDatagramReceived([]byte{1, 'x'})
-	last := NewSpdyStream(s, &Stream{id: 1<<32 - 4}, nil)
+	last := NewSpdyStream(1<<32-4, s)
 	last.datagramVisitor = rec
 	last.headersDecompressed = true
 	last.SetClientStream(&spdyTestClient{last})
-	s.streamMap[1<<32-4] = last.Stream
+	s.ActivateStream(last.Stream)
 	s.OnDatagramReceived(httpHex("bfffffff"))
 	if rec.calls != 2 || rec.streamID != 1<<32-4 || s.Err() != nil {
 		t.Fatal("visitor or stream ID limit", rec, s.Err())
@@ -139,18 +144,17 @@ type headerObserver struct {
 	nextOffset           uint64
 	fin                  bool
 	available, unblocked int
-	block, trailers      *common.HttpHeaderBlock
+	block                *common.HttpHeaderBlock
 }
 
-func (o *headerObserver) newStream(t *testing.T, session *SpdySession, id uint64) *SpdyStream {
+func (o *headerObserver) newStream(t *testing.T, session *SpdySession, id uint32) *SpdyStream {
 	t.Helper()
 	if session.sentPacketManager == nil {
 		session.useTestTransport(t)
 	}
-	raw := newSpdyStream(uint32(id), session.Session)
-	session.activateStream(raw)
-	o.SpdyStream = NewSpdyStream(session, raw, o)
-	raw.SetClientStream(o)
+	o.SpdyStream = NewSpdyStream(id, session)
+	o.SetClientStream(o)
+	session.ActivateStream(o.Stream)
 	return o.SpdyStream
 }
 
@@ -174,21 +178,17 @@ func (o *headerObserver) OnClose() {
 func (o *headerObserver) OnError(error)    {}
 func (o *headerObserver) OnBodyAvailable() { o.available++ }
 
-func (o *headerObserver) OnInitialHeadersComplete(headers qpack.QuicHeaderList, frameLen uint64) {
+func (o *headerObserver) OnInitialHeadersComplete(frameLen uint64, headers qpack.QuicHeaderList) {
 	// OnHeadersDecoded clears the blocked bit after delivering the headers.
 	if o.SpdyStream.BlockedOnDecodingHeaders() {
 		o.unblocked++
 	}
-	o.SpdyStream.OnInitialHeadersComplete(headers, frameLen)
+	o.SpdyStream.OnInitialHeadersComplete(frameLen, headers)
 	if o.streamError.internal != 0 {
 		return
 	}
 	o.block = headerblock.New(headers.Headers)
 	o.SpdyStream.ConsumeHeaderList()
-}
-
-func (o *headerObserver) OnTrailingHeadersComplete(trailers *common.HttpHeaderBlock, _ uint64) {
-	o.trailers = trailers
 }
 
 func httpHex(s string) []byte {
@@ -209,12 +209,12 @@ func TestNaiveCapture(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	transport, err := (*QuicSessionPool)(nil).newTestClientSession(a, SessionKey{}, false, testClientConfig(), qcrypto.SSLConfig{})
+	transport, err := newTestClientSession(a, nil, testServerID(443), false, testClientConfig(), qcrypto.SSLConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	transport.alarmFactory = testAlarmFactory()
-	s := NewSpdySession(transport)
+	s := transport.testClient().SpdySession
 	if s.MaxInboundHeaderListSize != DefaultMaxUncompressedHeaderSize || len(s.settings) != 0 {
 		t.Fatal("settings initialized before the Chromium header limit")
 	}
@@ -234,7 +234,7 @@ func TestNaiveCapture(t *testing.T) {
 	// Retain the session's SETTINGS. Capture the writes at the encoder
 	// and control stream boundaries, before packet protection.
 	s.SendControlStream.staticStreamWriter = &commands
-	s.SendControlStream.random = bytes.NewReader(httpHex("e7a98c426be4e41849c3d393be"))
+	s.SendControlStream.random = NewQuicheRandom(bytes.NewReader(httpHex("e7a98c426be4e41849c3d393be")))
 	s.QpackDecoderSendStream = newQpackSendStream(&decoder, QpackDecoderStream)
 	s.Decoder.SetQpackStreamSenderDelegate(s.QpackDecoderSendStream)
 	s.QpackEncoderSendStream = newQpackSendStream(&encoder, QpackEncoderStream)

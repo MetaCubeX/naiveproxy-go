@@ -15,16 +15,16 @@ type HeadersHandler interface {
 }
 
 type BlockedStreamLimitEnforcer interface {
-	OnStreamBlocked(streamID uint64) bool
-	OnStreamUnblocked(streamID uint64)
+	OnStreamBlocked(streamID uint32) bool
+	OnStreamUnblocked(streamID uint32)
 }
 
 type DecodingCompletedVisitor interface {
-	OnDecodingCompleted(streamID, requiredInsertCount uint64)
+	OnDecodingCompleted(streamID uint32, requiredInsertCount uint64)
 }
 
 type ProgressiveDecoder struct {
-	streamID                 uint64
+	streamID                 uint32
 	maxBufferedData          uint64
 	prefixDecoder            InstructionDecoder
 	instructionDecoder       InstructionDecoder
@@ -43,7 +43,7 @@ type ProgressiveDecoder struct {
 	cancelled                bool
 }
 
-func newProgressiveDecoder(streamID, maxBufferedData uint64,
+func newProgressiveDecoder(streamID uint32, maxBufferedData uint64,
 	enforcer BlockedStreamLimitEnforcer, visitor DecodingCompletedVisitor,
 	headerTable *QpackDecoderHeaderTable, handler HeadersHandler) *ProgressiveDecoder {
 	d := new(ProgressiveDecoder)

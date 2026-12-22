@@ -73,7 +73,7 @@ func TestALPS(t *testing.T) {
 	}
 	d := NewAlpsDecoder()
 	malformed := f.SerializeUnknown(http2.NewUnknownIR(0, http2.AcceptCH, 0, []byte("\x00\x01x\x00")))
-	if d.Decode(bytes.Join([][]byte{a, accept, b, malformed}, nil)) != AlpsNoError || d.ErrorBypass() != AlpsAcceptCHMalformed || d.SettingsFrameCount() != 2 || d.Settings()[decoder.MaxFrameSize] != 65536 || d.Settings()[0xaa] != 27 || !reflect.DeepEqual(d.AcceptCH(), []AcceptCH{{"a", "b"}}) {
+	if d.Decode(bytes.Join([][]byte{a, accept, b, malformed}, nil)) != AlpsNoError || d.acceptCHParser.errorBypass != AlpsAcceptCHMalformed || d.SettingsFrameCount() != 2 || d.GetSettings()[decoder.MaxFrameSize] != 65536 || d.GetSettings()[0xaa] != 27 || !reflect.DeepEqual(d.GetAcceptCH(), []AcceptCH{{"a", "b"}}) {
 		t.Fatal("settings merge or ACCEPT_CH")
 	}
 }

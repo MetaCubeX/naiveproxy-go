@@ -35,9 +35,6 @@ func spdyHeadersToHttpResponse(headers *common.HttpHeaderBlock, response *respon
 }
 
 func spdyHeadersToHttpResponseHeadersUsingRawString(headers *common.HttpHeaderBlock) (*ResponseHeaders, error) {
-	if headers == nil {
-		return nil, netbase.ERR_INCOMPLETE_HTTP2_HEADERS
-	}
 	it := headers.Find(wire.HTTP2StatusHeader)
 	if it == nil {
 		return nil, netbase.ERR_INCOMPLETE_HTTP2_HEADERS

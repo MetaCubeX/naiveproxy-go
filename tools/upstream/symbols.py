@@ -142,6 +142,8 @@ def check_mappings(repo):
                 + name
                 + r"\([^;{}]*?\)[^;{}]*\{"
             )
+            # Function-like macros can be the source of a Go function.
+            macro = r"^[ \t]*#[ \t]*define[ \t]+" + name + r"\("
             # BoringSSL defines the EVP digest accessors with this macro.
             method_function = (
                 r"^DEFINE_METHOD_FUNCTION\(\w+,\s*" + re.escape(symbol) + r"\)\s*\{"
@@ -149,7 +151,7 @@ def check_mappings(repo):
             code = upstream(unit)
             if not any(
                 re.search(expr, code, re.MULTILINE)
-                for expr in (definition, pattern, method_function)
+                for expr in (definition, pattern, macro, method_function)
             ):
                 raise SystemExit(f"{unit}: missing source symbol {symbol}")
             if method not in methods(target):

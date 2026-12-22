@@ -15,6 +15,7 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 // A transport whose reads and writes complete only when the test releases
@@ -107,9 +108,10 @@ func runRelay(t *testing.T, typ paddingType, now func() time.Time) (*connection,
 		p.now = now
 		p.nullTicks = time.Time{}
 	}
+	socket := &base.HostStream{Conn: peer, Runner: p.session.Runner}
 	c := &connection{proxy: p,
-		clientSocket: newClientSocket(), server: newPaddingSocket(base.HostStream{Conn: peer, Runner: p.session.Runner}, typ, serverSide)}
-	c.serverSocketHandle.Socket = base.HostStream{Conn: peer, Runner: p.session.Runner}
+		clientSocket: newClientSocket(), server: newPaddingSocket(socket, typ, serverSide)}
+	c.serverSocketHandle.Socket = socket
 	p.session.Runner.Call(func() {
 		p.tunnels = []tunnel{{nak: c.nak}}
 		p.connectionByID[c.id] = c
@@ -225,13 +227,15 @@ func TestRelayReadBudgetAndDeadline(t *testing.T) {
 	if !lastWrite().Equal(stamp) {
 		t.Fatal("application read changed Push timestamp")
 	}
-	c.proxy.sweep(stamp.Add(c.proxy.idleTimeout))
+	elapsed.Store(int64(stamp.Add(c.proxy.idleTimeout).Sub(start)))
+	c.proxy.session.Runner.Call(c.proxy.cleanUpIdleConnections)
 	select {
 	case <-peer.closed:
 		t.Fatal("idle expired at equality")
 	default:
 	}
-	c.proxy.sweep(stamp.Add(c.proxy.idleTimeout + time.Microsecond))
+	elapsed.Add(int64(time.Microsecond))
+	c.proxy.session.Runner.Call(c.proxy.cleanUpIdleConnections)
 	receive(t, peer.closed)
 }
 
@@ -401,7 +405,7 @@ func (e *relayEndpoint) Close() error             { return nil }
 func (e *relayEndpoint) connection(now func() time.Time) *connection {
 	p := &Proxy{now: now}
 	c := newConnection(0, p, base.NetworkAnonymizationKey{})
-	c.serverSocketHandle.Socket = base.HostStream{Conn: e}
+	c.serverSocketHandle.Socket = &base.HostStream{Conn: e}
 	c.server = inlinePaddingSocket(e, paddingNone, serverSide)
 	return c
 }
@@ -419,19 +423,34 @@ func push(write func([]byte) (int, error), data []byte) (int, error) {
 func TestRelayShortWriteCompletion(t *testing.T) {
 	for _, last := range []int{-1, 0, 1, 4} {
 		calls := 0
-		accepted, err := push(func(p []byte) (int, error) {
+		e := &relayEndpoint{write: func(p []byte) (int, error) {
 			calls++
 			if calls == 1 {
 				return 2, nil
 			}
 			if calls != 2 || string(p) != "cde" {
-				t.Fatalf("write %d: %q", calls, p)
+				t.Errorf("write %d: %q", calls, p)
+				return 0, io.ErrUnexpectedEOF
 			}
 			if last == 1 {
 				return last, io.ErrClosedPipe
 			}
 			return last, nil
-		}, []byte("abcde"))
+		}}
+		runner := testutil.NewTaskRunner()
+		t.Cleanup(runner.Close)
+		c := newConnection(0, &Proxy{now: time.Now}, base.NetworkAnonymizationKey{})
+		transport := &base.HostStream{Conn: e, Runner: runner}
+		c.serverSocketHandle.Socket = transport
+		c.server = newPaddingSocket(transport, paddingNone, serverSide)
+		done := make(chan error, 1)
+		runner.Call(func() {
+			c.runCallback = func(_ *connection, err error) { done <- err }
+			c.readBuffers[clientSide] = relayBuffers.Get().(*relayBuffer)
+			c.onPullComplete(clientSide, serverSide, copy(c.readBuffers[clientSide][:], "abcde"), nil)
+		})
+		err := receive(t, done)
+		accepted := e.accepted
 		if last == 1 {
 			if accepted != 3 || err != io.ErrClosedPipe {
 				t.Fatal(accepted, err)

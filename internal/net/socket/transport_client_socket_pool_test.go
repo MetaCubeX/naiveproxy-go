@@ -784,8 +784,8 @@ func TestAssignLastUsableIdleSocket(t *testing.T) {
 	if !p.assignIdleSocketToRequest(&Request{handle: &first}, g) || first.Socket != &sockets[1] || p.idleSocketCount != 0 {
 		t.Fatal("first usable socket was not retained")
 	}
-	p.releaseSocket(g, last.passSocket(), true)
-	p.releaseSocket(g, first.passSocket(), true)
+	p.releaseSocket(g, last.passSocket(), false)
+	p.releaseSocket(g, first.passSocket(), false)
 }
 
 func TestJobAssignmentFollowsPendingPriorities(t *testing.T) {

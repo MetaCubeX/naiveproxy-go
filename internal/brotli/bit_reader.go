@@ -197,7 +197,6 @@ func (br *bitReader) readBits32(nBits int) int {
 	return br.takeBits(nBits)
 }
 
-// BrotliSafeReadBits and BrotliSafeReadBits32 have the same 64-bit path.
 func (br *bitReader) safeReadBits(nBits int) (int, bool) {
 	for br.getAvailableBits() < nBits {
 		if !br.pullByte() {
@@ -205,6 +204,12 @@ func (br *bitReader) safeReadBits(nBits int) (int, bool) {
 		}
 	}
 	return br.takeBits(nBits), true
+}
+
+func (br *bitReader) safeReadBits32(nBits int) (int, bool) {
+	// BrotliSafeReadBits32 takes the same path as BrotliSafeReadBits
+	// when the accumulator is 64 bits.
+	return br.safeReadBits(nBits)
 }
 
 func (br *bitReader) jumpToByteBoundary() bool {

@@ -11,60 +11,9 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
 )
 
-const (
-	defaultSessionTimeout = 2 * 60 * 60
-	defaultPSKTimeout     = 2 * 24 * 60 * 60
-	defaultAuthTimeout    = 7 * 24 * 60 * 60
-)
-
-type sessionDupFlags uint8
-
-const (
-	sessionDupAuthOnly    sessionDupFlags = 0
-	sessionIncludeTicket  sessionDupFlags = 1
-	sessionIncludeNonAuth sessionDupFlags = 2
-	sessionDupAll                         = sessionIncludeTicket | sessionIncludeNonAuth
-)
-
-type x509VerifyResult int
-
-const (
-	x509VOK                         x509VerifyResult = 0
-	x509VErrApplicationVerification x509VerifyResult = 50
-	x509VErrInvalidCall             x509VerifyResult = 65
-)
-
-type sessionType uint8
-
-const (
-	sessionNotResumable sessionType = iota
-	sessionID
-	sessionTicket
-	sessionPSK
-)
-
-// Session is an immutable client cache entry after publication to NewSessionCallback.
-// The cache never receives an unauthenticated or partially built session.
-type Session struct {
-	version, groupID, peerSignatureAlgorithm              uint16
-	secret, sessionID                                     []byte
-	certs                                                 [][]byte
-	verifyResult                                          x509VerifyResult
-	timeout, authTimeout                                  uint32
-	created                                               uint64
-	cipher                                                *Cipher
-	ticket, scts, ocsp                                    []byte
-	originalHandshakeHash                                 []byte
-	ticketLifetimeHint, ticketAgeAdd, ticketMaxEarlyData  uint32
-	earlyALPN                                             string
-	localApplicationSettings, peerApplicationSettings     []byte
-	extendedMasterSecret, notResumable, ticketAgeAddValid bool
-	isQUIC, hasApplicationSettings, resumableAcrossNames  bool
-}
-
 func (s *Session) duplicate(dupFlags sessionDupFlags) *Session {
 	newSession := new(Session)
-	newSession.version = s.version
+	newSession.sslVersion = s.sslVersion
 	newSession.isQUIC = s.isQUIC
 	newSession.secret = bytes.Clone(s.secret)
 	newSession.cipher = s.cipher
@@ -73,12 +22,12 @@ func (s *Session) duplicate(dupFlags sessionDupFlags) *Session {
 		newSession.certs = append([][]byte(nil), s.certs...)
 	}
 	newSession.verifyResult = s.verifyResult
-	newSession.ocsp = s.ocsp
-	newSession.scts = s.scts
+	newSession.ocspResponse = s.ocspResponse
+	newSession.signedCertTimestampList = s.signedCertTimestampList
 	newSession.peerSignatureAlgorithm = s.peerSignatureAlgorithm
 	newSession.timeout = s.timeout
 	newSession.authTimeout = s.authTimeout
-	newSession.created = s.created
+	newSession.time = s.time
 
 	if dupFlags&sessionIncludeNonAuth != 0 {
 		newSession.sessionID = bytes.Clone(s.sessionID)
@@ -100,15 +49,16 @@ func (s *Session) duplicate(dupFlags sessionDupFlags) *Session {
 	return newSession
 }
 
-func (s *Session) rebaseTime(now uint64) {
-	if s.created > now {
-		s.created = now
+func (s *Session) rebaseTime(ssl *Conn) {
+	now := uint64(ssl.ctx.getCurrentTime().Unix())
+	if s.time > now {
+		s.time = now
 		s.timeout = 0
 		s.authTimeout = 0
 		return
 	}
-	delta := now - s.created
-	s.created = now
+	delta := now - s.time
+	s.time = now
 	if uint64(s.timeout) < delta {
 		s.timeout = 0
 	} else {
@@ -121,8 +71,8 @@ func (s *Session) rebaseTime(now uint64) {
 	}
 }
 
-func (s *Session) renewTimeout(now uint64, timeout uint32) {
-	s.rebaseTime(now)
+func (s *Session) renewTimeout(ssl *Conn, timeout uint32) {
+	s.rebaseTime(ssl)
 	if s.timeout > timeout {
 		return
 	}
@@ -139,13 +89,13 @@ func (s *Session) digest() *digest.MD {
 func (h *handshake) getNewSession() {
 	ssl := h.ssl
 	session := new(Session)
-	session.version = ssl.version
+	session.sslVersion = ssl.version
 	session.isQUIC = ssl.isQUIC()
 	now := ssl.ctx.getCurrentTime()
-	session.created = uint64(now.Unix())
+	session.time = uint64(now.Unix())
 	if ssl.version >= TLS13 {
 		session.timeout = ssl.ctx.sessionPSKDHETimeout
-		session.authTimeout = defaultAuthTimeout
+		session.authTimeout = defaultSessionAuthTimeout
 	} else {
 		session.timeout = ssl.ctx.SessionTimeout
 		session.authTimeout = ssl.ctx.SessionTimeout
@@ -156,42 +106,11 @@ func (h *handshake) getNewSession() {
 	ssl.setSession(nil)
 }
 
-// SetSession retains the session offered for the initial handshake.
-func (c *Conn) SetSession(session *Session) {
-	if c.initialHandshakeComplete || c.hs == nil || c.hs.state != stateStartConnect {
-		panic("SSL_set_session after handshake start")
-	}
-	c.setSession(session)
-}
-
-func (c *Conn) setSession(session *Session) {
-	if c.session == session {
-		return
-	}
-	c.session = session
-}
-
-// GetSession follows SSL_get_session. The caller serializes access while
-// TCP False Start or QUIC early data may still be in progress.
-func (c *Conn) GetSession() *Session {
-	if c.established != nil {
-		return c.established
-	}
-	h := c.hs
-	if h == nil {
-		return nil
-	}
-	if h.earlySession != nil {
-		return h.earlySession
-	}
-	return h.session()
-}
-
 func (s *Session) sessionType() sessionType {
 	if s == nil || s.notResumable {
 		return sessionNotResumable
 	}
-	if s.version >= TLS13 {
+	if s.sslVersion >= TLS13 {
 		if len(s.ticket) == 0 {
 			return sessionNotResumable
 		}
@@ -206,39 +125,27 @@ func (s *Session) sessionType() sessionType {
 	return sessionNotResumable
 }
 
-func (s *Session) timeValid(now uint64) bool {
+func (s *Session) timeValid(ssl *Conn) bool {
 	if s == nil {
 		return false
 	}
-	if now < s.created {
+	now := uint64(ssl.ctx.getCurrentTime().Unix())
+	if now < s.time {
 		return false
 	}
-	return uint64(s.timeout) > now-s.created
+	return uint64(s.timeout) > now-s.time
 }
 
-func (s *Session) ShouldBeSingleUse() bool { return s.version >= TLS13 }
-func (s *Session) Time() uint64 {
-	if s == nil {
-		return 0
+func (c *Conn) setSession(session *Session) {
+	if c.session == session {
+		return
 	}
-	return s.created
-}
-func (s *Session) Timeout() uint32     { return s.timeout }
-func (s *Session) Get0Cipher() *Cipher { return s.cipher }
-
-func (s *Session) CopyWithoutEarlyData() *Session {
-	if s.version < TLS13 || s.ticketMaxEarlyData == 0 {
-		return s
-	}
-	n := s.duplicate(sessionDupAll)
-	n.ticketMaxEarlyData = 0
-	n.notResumable = s.notResumable
-	return n
+	c.session = session
 }
 
 // Client sessions are stored by the context's NewSessionCallback.
 func (c *Conn) updateCache() {
-	session := c.established
+	session := c.establishedSession
 	if session.sessionType() == sessionNotResumable {
 		return
 	}
@@ -250,6 +157,56 @@ func (c *Conn) updateCache() {
 // The Naive client uses X.509 certificates and retains the peer chain.
 func (s *Session) hasPeerCred() bool {
 	return len(s.certs) > 0
+}
+
+func (s *Session) Timeout() uint32 { return s.timeout }
+
+func (s *Session) Time() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.time
+}
+
+func (s *Session) ShouldBeSingleUse() bool { return s.sslVersion >= TLS13 }
+func (s *Session) Get0Cipher() *Cipher     { return s.cipher }
+
+func (s *Session) earlyDataCapable() bool {
+	return s.sslVersion >= TLS13 && s.ticketMaxEarlyData != 0
+}
+
+func (s *Session) CopyWithoutEarlyData() *Session {
+	if !s.earlyDataCapable() {
+		return s
+	}
+	n := s.duplicate(sessionDupAll)
+	n.ticketMaxEarlyData = 0
+	n.notResumable = s.notResumable
+	return n
+}
+
+// GetSession follows SSL_get_session. The caller serializes access while
+// TCP False Start or QUIC early data may still be in progress.
+func (c *Conn) GetSession() *Session {
+	if c.establishedSession != nil {
+		return c.establishedSession
+	}
+	h := c.hs
+	if h == nil {
+		return nil
+	}
+	if h.earlySession != nil {
+		return h.earlySession
+	}
+	return h.session()
+}
+
+// SetSession retains the session offered for the initial handshake.
+func (c *Conn) SetSession(session *Session) {
+	if c.initialHandshakeComplete || c.hs == nil || c.hs.state != stateStartConnect {
+		panic("SSL_set_session after handshake start")
+	}
+	c.setSession(session)
 }
 
 // SSL_CTX_set_timeout returns the previous timeout.

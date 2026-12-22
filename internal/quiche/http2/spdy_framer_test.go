@@ -7,8 +7,8 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/hpack"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 type trace struct {

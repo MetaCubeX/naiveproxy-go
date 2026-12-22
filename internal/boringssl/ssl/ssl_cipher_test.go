@@ -174,5 +174,8 @@ func TestClientCipherListContextFallback(t *testing.T) {
 	if cfg.SetStrictCipherList("ALL:!ALL") {
 		t.Fatal("empty cipher list accepted")
 	}
+	if err := c.hs.addClientHello(); err != SSL_R_NO_CIPHERS_AVAILABLE {
+		t.Fatalf("empty TLS 1.2 cipher list: got %v, want SSL_R_NO_CIPHERS_AVAILABLE", err)
+	}
 	check(nil)
 }

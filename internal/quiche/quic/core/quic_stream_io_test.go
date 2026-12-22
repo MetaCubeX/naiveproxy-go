@@ -13,8 +13,9 @@ import (
 )
 
 type StreamError struct {
-	ID, Code uint64
-	Remote   bool
+	ID     uint32
+	Code   uint64
+	Remote bool
 }
 
 func (e *StreamError) Error() string {
@@ -108,7 +109,6 @@ func (r *testStreamReader) Read(dst []byte) (int, error) {
 }
 
 func (st *Stream) CancelRead(code uint64) {
-	s := st.session
 	if st.readSideClosed {
 		return
 	}
@@ -117,7 +117,6 @@ func (st *Stream) CancelRead(code uint64) {
 	} else {
 		st.onFinRead()
 	}
-	s.signal()
 }
 
 func (st *Stream) CancelWrite(code uint64) {

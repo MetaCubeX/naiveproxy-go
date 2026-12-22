@@ -72,13 +72,8 @@ func (s *hybridSlowStart) shouldExitSlowStart(latestRTT, minRTT time.Duration, c
 	}
 	if s.rttSampleCount == hybridStartMinSamples {
 		minRTTIncreaseThresholdUS := minRTT.Microseconds() >> hybridStartDelayFactorExp
-		if minRTTIncreaseThresholdUS > hybridStartDelayMaxThresholdUS {
-			minRTTIncreaseThresholdUS = hybridStartDelayMaxThresholdUS
-		}
-		if minRTTIncreaseThresholdUS < hybridStartDelayMinThresholdUS {
-			minRTTIncreaseThresholdUS = hybridStartDelayMinThresholdUS
-		}
-		minRTTIncreaseThreshold := microseconds(minRTTIncreaseThresholdUS)
+		minRTTIncreaseThresholdUS = min(minRTTIncreaseThresholdUS, hybridStartDelayMaxThresholdUS)
+		minRTTIncreaseThreshold := microseconds(max(minRTTIncreaseThresholdUS, hybridStartDelayMinThresholdUS))
 		if s.currentMinRTT > minRTT+minRTTIncreaseThreshold {
 			s.hystartFound = hystartDelay
 		}

@@ -19,16 +19,6 @@ func (l *blockedStreamList) pushBack(obj *streamRecord) {
 	l.insertLink(&l.sentinel, obj)
 }
 
-func (*blockedStreamList) insertLink(nextLink, obj *streamRecord) *streamRecord {
-	objLink := &obj.blockedStreamLink
-	objLink.next = nextLink
-	initialNextPrev := nextLink.prev
-	objLink.prev = initialNextPrev
-	initialNextPrev.next = obj
-	nextLink.prev = obj
-	return obj
-}
-
 func (*blockedStreamList) erase(obj *streamRecord) *streamRecord {
 	objLink := &obj.blockedStreamLink
 	objLink.next.prev = objLink.prev
@@ -46,4 +36,14 @@ func (*blockedStreamList) isLinked(obj *streamRecord) bool {
 func (l *blockedStreamList) clear() {
 	l.sentinel.next = &l.sentinel
 	l.sentinel.prev = &l.sentinel
+}
+
+func (*blockedStreamList) insertLink(nextLink, obj *streamRecord) *streamRecord {
+	objLink := &obj.blockedStreamLink
+	objLink.next = nextLink
+	initialNextPrev := nextLink.prev
+	objLink.prev = initialNextPrev
+	initialNextPrev.next = obj
+	nextLink.prev = obj
+	return obj
 }

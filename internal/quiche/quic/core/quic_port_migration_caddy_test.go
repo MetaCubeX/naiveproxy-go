@@ -55,7 +55,7 @@ https://:%d {
 }
 `, port)
 	})
-	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: testClientConfigWithVerifier(v), port: port}
+	return &interopServer{runner: newTestRunner(t), key: testServerID(port), c: testClientConfigWithVerifier(v), port: port}
 }
 
 func expectSourcePort(t *testing.T, s *Session, st *Stream, port uint16) {

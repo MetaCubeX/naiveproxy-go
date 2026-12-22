@@ -455,7 +455,7 @@ func (s *spdySession) resumeSendStalledStreams() {
 }
 
 func (s *spdySession) popStreamToPossiblyResume() uint32 {
-	for i := netbase.Highest; i >= netbase.Throttled; i-- {
+	for i := netbase.MaximumPriority; i >= netbase.MinimumPriority; i-- {
 		queue := &s.streamSendUnstallQueue[i]
 		if !queue.Empty() {
 			streamID := queue.Front()

@@ -1,4 +1,4 @@
-// Package reference compares QUICHE test operations with pinned C++
+// Package reference compares Chromium and QUICHE test operations with pinned C++
 // implementations.
 package reference
 

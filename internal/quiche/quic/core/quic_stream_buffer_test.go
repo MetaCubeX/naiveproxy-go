@@ -286,14 +286,14 @@ func TestSequencerScatterGatherWrap(t *testing.T) {
 type sequencerObserver struct {
 	code          QuicErrorCode
 	details       string
-	id            uint64
+	id            uint32
 	notifications int
 	consumed      uint64
 	finAt         uint64
 	reset         ResetStreamError
 }
 
-func (o *sequencerObserver) ID() uint64       { return o.id }
+func (o *sequencerObserver) ID() uint32       { return o.id }
 func (o *sequencerObserver) OnDataAvailable() { o.notifications++ }
 func (o *sequencerObserver) onUnrecoverableError(code QuicErrorCode, details string) {
 	o.code, o.details = code, details
@@ -331,15 +331,15 @@ func TestStreamSequencerEvents(t *testing.T) {
 	}
 	stream := &sequencerObserver{id: maxQuicStreamID}
 	s := newStreamSequencer(stream)
-	s.onCryptoFrame(quicFrame{offset: 3, data: []byte("d"), dataLength: 1})
+	s.onCryptoFrame(cryptoFrame{offset: 3, dataBuffer: []byte("d"), dataLength: 1})
 	if stream.notifications != 0 || stream.code != qNoError {
 		t.Fatal(stream.notifications, stream.details)
 	}
-	s.onCryptoFrame(quicFrame{data: []byte("abc"), dataLength: 3})
+	s.onCryptoFrame(cryptoFrame{dataBuffer: []byte("abc"), dataLength: 3})
 	if stream.notifications != 1 || stream.code != qNoError {
 		t.Fatal(stream.notifications, stream.details)
 	}
-	s.onCryptoFrame(quicFrame{offset: 4, data: []byte("e"), dataLength: 1})
+	s.onCryptoFrame(cryptoFrame{offset: 4, dataBuffer: []byte("e"), dataLength: 1})
 	if stream.notifications != 1 || stream.code != qNoError {
 		t.Fatal(stream.notifications, stream.details)
 	}
@@ -393,7 +393,7 @@ func TestStreamSequencerErrors(t *testing.T) {
 	}
 	stream = &sequencerObserver{id: maxQuicStreamID}
 	crypto := newStreamSequencer(stream)
-	crypto.onCryptoFrame(quicFrame{offset: streamReceiveWindowLimit, data: []byte("x"), dataLength: 1})
+	crypto.onCryptoFrame(cryptoFrame{offset: streamReceiveWindowLimit, dataBuffer: []byte("x"), dataLength: 1})
 	if stream.code != qInternalError || stream.details != "Stream 4294967295: QUIC_INTERNAL_ERROR: Received data beyond available range." {
 		t.Fatal(stream)
 	}
@@ -401,7 +401,7 @@ func TestStreamSequencerErrors(t *testing.T) {
 
 func TestStreamIDBoundaries(t *testing.T) {
 	var s Session
-	if isClientInitiatedStreamID(invalidStreamID) || isServerInitiatedStreamID(invalidStreamID) || s.isIncomingStream(invalidStreamID) {
+	if isClientInitiatedStreamID(getInvalidStreamID()) || isServerInitiatedStreamID(getInvalidStreamID()) || s.isIncomingStream(getInvalidStreamID()) {
 		t.Fatal("invalid stream ID is not initiated by either endpoint")
 	}
 	for id, want := range []streamType{bidirectional, bidirectional, writeUnidirectional, readUnidirectional} {
@@ -412,11 +412,11 @@ func TestStreamIDBoundaries(t *testing.T) {
 		}
 	}
 	m := newStreamIDManager(nil, false, 0, 0)
-	if !m.maybeAllowNewOutgoingStreams(maxQuicStreamCount) || m.outgoingMaxStreams != maxStreamCount {
+	if !m.maybeAllowNewOutgoingStreams(maxQuicStreamCount) || m.outgoingMaxStreams != getMaxStreamCount() {
 		t.Fatal("max stream count")
 	}
 	m.nextOutgoingStreamID = maxQuicStreamID - 3
-	m.outgoingStreamCount = maxStreamCount - 1
+	m.outgoingStreamCount = getMaxStreamCount() - 1
 	if !m.canOpenNextOutgoingStream() || m.getNextOutgoingStreamID() != maxQuicStreamID-3 || m.canOpenNextOutgoingStream() || m.nextOutgoingStreamID != 0 {
 		t.Fatal("32-bit outgoing stream ID boundary")
 	}
@@ -424,7 +424,8 @@ func TestStreamIDBoundaries(t *testing.T) {
 
 func TestStreamIDs(t *testing.T) {
 	var rc referenceCases
-	session := &Session{isConfigured: true}
+	session := &Session{}
+	session.isConfigured = true
 	session.controlFrameManager = newControlFrameManager(session)
 	control := &session.controlFrameManager
 	m := newStreamIDManager(session, true, 23, 103)
@@ -473,7 +474,7 @@ func TestStreamIDs(t *testing.T) {
 func TestPendingStreamConsumesOnlyReadableBytes(t *testing.T) {
 	s := activeTestSession(t)
 	st := newPendingStream(3, s)
-	st.onStreamFrame(quicFrame{typ: frameStream, id: 3, data: []byte{0x40}, dataLength: 1})
+	st.onStreamFrame(streamFrame{streamID: 3, dataBuffer: []byte{0x40}, dataLength: 1})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}

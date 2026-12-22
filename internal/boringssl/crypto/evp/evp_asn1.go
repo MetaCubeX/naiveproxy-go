@@ -6,63 +6,7 @@
 // algorithm.
 package evp
 
-import (
-	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
-	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/ec"
-	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/fipsmodule/mldsa"
-	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/rsa"
-)
-
-type KeyID int
-
-const (
-	KeyRSA     KeyID = 6
-	KeyEC      KeyID = 408
-	KeyEd25519 KeyID = 949
-	KeyMLDSA44 KeyID = 967
-	KeyMLDSA65 KeyID = 968
-	KeyMLDSA87 KeyID = 969
-)
-
-type decodeResult int
-
-const (
-	decodeError decodeResult = iota
-	decodeOK
-	decodeUnsupported
-)
-
-// The SPKI decoder selects an ASN.1 method and, for EC, a named group.
-// A verification context takes its operation method from the decoded key.
-type PKeyAlgorithm struct {
-	method *pkeyASN1Method
-	group  *ec.Group
-}
-
-type pkeyASN1Method struct {
-	id         KeyID
-	oid        string
-	pkeyMethod *pkeyMethod
-	pubDecode  func(*PKeyAlgorithm, *PKey, *bs.CBS, *bs.CBS) decodeResult
-	pubEncode  func(*bs.CBB, *PKey) bool
-	pkeySize   func(*PKey) int
-	pkeyBits   func(*PKey) int
-	mlDSA      mlDSATraits
-}
-
-// pkeyData represents the single type-specific pointer in EvpPkey.
-// set0 replaces the entire value when installing a key.
-type pkeyData struct {
-	RSA     *rsa.PublicKey
-	EC      *ec.PublicKey
-	Ed25519 *[32]byte
-	MLDSA   *mldsa.PublicKey
-}
-
-type PKey struct {
-	pkeyData
-	ameth *pkeyASN1Method
-}
+import bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 
 func PKeyFromSubjectPublicKeyInfo(in []byte, algs []*PKeyAlgorithm) *PKey {
 	var cbs, spki, algorithm, oid, key bs.CBS
@@ -105,13 +49,6 @@ func MarshalPublicKey(b *bs.CBB, key *PKey) bool {
 		return false
 	}
 	return key.ameth.pubEncode(b, key)
-}
-
-// GetDefaultEVPAlgorithms in crypto/evp/internal.h, restricted to the SPKI
-// algorithms in the TLS peer and PKI paths. The PKI signature verifier passes
-// its own narrower list to PKeyFromSubjectPublicKeyInfo.
-func getDefaultEVPAlgorithms() []*PKeyAlgorithm {
-	return []*PKeyAlgorithm{ECP256, ECP384, ECP521, Ed25519, RSA, MLDSA44, MLDSA65, MLDSA87}
 }
 
 func ParsePublicKey(in *bs.CBS) *PKey {

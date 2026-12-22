@@ -12,11 +12,10 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/base"
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 )
 
 func TestSNIAndVerifyPolicy(t *testing.T) {
-	c := NewClientContext(NewNaiveConfigService(), nil)
+	c := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	for _, tc := range []struct {
 		host      string
 		tcp, quic bool
@@ -27,21 +26,17 @@ func TestSNIAndVerifyPolicy(t *testing.T) {
 		{"127.0.0.1", false, false}, {"0x7f.0.0.1", false, false}, {"::1", false, false},
 	} {
 		tcp := c.tlsConfig(nil, tc.host, 443, false)
-		h := new(core.TLSClientHandshaker)
 		quicConfig := c.testQUICConfig(map[string]struct{}{tc.host: {}})
-		quic, _, err := initQUICHandshake(h, quicConfig, tc.host, c.GetQUICSSLConfig(tc.host, nil), []byte{4, 2, 0x40, 64}, new(quicRecording))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if (tcp.tls.ServerName() != "") != tc.tcp || (h.SSL.ServerName() != "") != tc.quic {
-			t.Errorf("host %q TCP SNI %q QUIC SNI %q", tc.host, tcp.tls.ServerName(), h.SSL.ServerName())
+		h, quic, _ := initQUICHandshake(t, quicConfig, tc.host, GetQUICSSLConfig(c.sslConfigService, c.getEchMode(tc.host), nil), new(quicRecording))
+		if (tcp.ssl.ServerName() != "") != tc.tcp || (h.SSL.ServerName() != "") != tc.quic {
+			t.Errorf("host %q TCP SNI %q QUIC SNI %q", tc.host, tcp.ssl.ServerName(), h.SSL.ServerName())
 		}
 		const tcpModes = bssl.SSL_MODE_CBC_RECORD_SPLITTING | bssl.SSL_MODE_ENABLE_FALSE_START
-		if !clientSSLContext.ReverifyOnResume || !quicConfig.TLS.ReverifyOnResume || tcp.tls.EnableEarlyData || !h.SSL.EnableEarlyData ||
-			tcp.tls.GetMode()&tcpModes != tcpModes || h.SSL.GetMode()&tcpModes != 0 {
+		if !clientSSLContext.ReverifyOnResume || !quicConfig.TLS.ReverifyOnResume || tcp.ssl.EnableEarlyData || !h.SSL.EnableEarlyData ||
+			tcp.ssl.GetMode()&tcpModes != tcpModes || h.SSL.GetMode()&tcpModes != 0 {
 			t.Fatal("wrong resumption policy")
 		}
-		for cfg, conn := range map[*bssl.Config]*bssl.Conn{tcp.Config: tcp.tls, quic: h.SSL} {
+		for cfg, conn := range map[*bssl.Config]*bssl.Conn{tcp.Config: tcp.ssl, quic: h.SSL} {
 			alert := bssl.SSL_AD_CERTIFICATE_UNKNOWN
 			if cfg.CustomVerifyCallback == nil || cfg.CustomVerifyCallback(context.Background(), conn, &alert) == nil {
 				t.Fatal("missing verifier should fail closed")
@@ -83,7 +78,7 @@ func TestSessionPeerIP(t *testing.T) {
 		{testAddr("123.4.5.6:443"), "123.4.5.6"}, {testAddr("[2001:db8::1]:443"), "2001:db8::1"},
 		{&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}, "192.0.2.1"},
 	} {
-		if got := peerIP(peerWithAddr{addr: tc.addr}); got != tc.ip {
+		if got := peerIP(&netbase.HostStream{Conn: peerWithAddr{addr: tc.addr}}); got != tc.ip {
 			t.Fatalf("addr %v got %q want %q", tc.addr, got, tc.ip)
 		}
 	}
@@ -94,7 +89,7 @@ func testCacheKey(i int) sessionKey {
 }
 
 func TestSessionCacheLRUAndGeneration(t *testing.T) {
-	c := newClientSessionCache()
+	c := NewClientSessionCache()
 	// A zero Session has expired and is sufficient to exercise eviction,
 	// generations, and sweeps without exporting a synthetic ticket constructor.
 	s := new(bssl.Session)
@@ -129,7 +124,7 @@ func TestSessionCacheLRUAndGeneration(t *testing.T) {
 }
 
 func TestSessionCacheDisabled(t *testing.T) {
-	c := &clientSessionCache{cache: base.NewLRUCache[sessionKey, sessionEntry](0)}
+	c := &ClientSessionCache{cache: base.NewLRUCache[sessionKey, sessionEntry](0)}
 	key := testCacheKey(1)
 	c.insert(0, key, new(bssl.Session))
 	if !c.cache.Empty() {
@@ -142,7 +137,7 @@ func TestSessionCacheTicketOrderReference(t *testing.T) {
 	keys := generateCertificate(t, false)
 	server := launchServer(t, keys, serverSetup{13, bssl.GroupX25519, "0x1301", "h2", "-", 1})
 	client := testClientContext(t, keys.roots)
-	c := client.cache
+	c := client.sslClientSessionCache
 	c.insert(0, testCacheKey(0), new(bssl.Session))
 	raw := server.dial(t)
 	var tickets []*bssl.Session
@@ -179,7 +174,8 @@ func TestSessionCacheTicketOrderReference(t *testing.T) {
 }
 
 func TestSessionCacheAcrossPartitions(t *testing.T) {
-	root := NewClientContext(NewNaiveConfigService(), nil)
+	cache := NewClientSessionCache()
+	root := NewClientContext(NewNaiveConfigService(), nil, cache)
 	server := netbase.HostPortPair{Host: "proxy.example", Port: 443}
 	bind := func(key netbase.NetworkAnonymizationKey) *Conn {
 		cfg := root.testSocketConfig(false)
@@ -188,7 +184,7 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 	}
 	a, b := bind(netbase.CreateTransient()), bind(netbase.CreateTransient())
 	first, second := a.getSessionCacheKey(""), b.getSessionCacheKey("")
-	if a.context != b.context || a.context.cache != b.context.cache ||
+	if a.context != b.context || a.context.sslClientSessionCache != cache || b.context.sslClientSessionCache != cache ||
 		first == second || first == a.getSessionCacheKey("192.0.2.1") ||
 		first != bind(first.networkAnonymizationKey).getSessionCacheKey("") ||
 		first == bind(netbase.NetworkAnonymizationKey{}).getSessionCacheKey("") {
@@ -204,7 +200,7 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 	// must evict the least recently used key from the same 1024-entry LRU.
 	expired := new(bssl.Session)
 	insert := func(conn *Conn) {
-		conn.context.cache.insert(conn.initialSessionCacheGenerationNumber, conn.getSessionCacheKey(""), expired)
+		conn.context.sslClientSessionCache.insert(conn.initialSessionCacheGenerationNumber, conn.getSessionCacheKey(""), expired)
 	}
 	insert(a)
 	insert(b)
@@ -213,7 +209,6 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 	}
 	insert(a)
 	insert(bind(netbase.CreateTransient()))
-	cache := root.cache
 	if cache.cache.Size() != maxEntries || cache.cache.Peek(first) == nil || cache.cache.Peek(second) != nil {
 		t.Fatal("TCP session limit or recency was partitioned")
 	}
@@ -233,7 +228,7 @@ func TestSessionCacheAcrossPartitions(t *testing.T) {
 	if !cache.cache.Empty() || cache.lookupsSinceFlush != 0 {
 		t.Fatal("partition lookup did not sweep expired sessions")
 	}
-	b.context.cache.flush()
+	b.context.sslClientSessionCache.flush()
 	insert(a)
 	if !cache.cache.Empty() {
 		t.Fatal("flush accepted a stale callback from another partition")
@@ -258,18 +253,14 @@ func TestConfigureCertificateCompressionPreservesOtherAlgorithms(t *testing.T) {
 }
 
 func TestQUICCryptoDefaultsArePerPartition(t *testing.T) {
-	c := NewClientContext(NewNaiveConfigService(), nil)
+	c := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	initial := c.SelectAllTrustAnchorIDs()
 	cfg := c.testQUICConfig(nil)
 	if cfg == nil || len(cfg.TLS.CertCompression) == 0 || len(initial) == 0 || cfg.TLS.CustomVerifyCallback == nil || cfg.ProofVerifier == nil {
 		t.Fatal("incomplete QUIC defaults")
 	}
 	for _, host := range []string{"proxy.example", "other.example"} {
-		h := new(core.TLSClientHandshaker)
-		options, _, err := initQUICHandshake(h, cfg, host, c.GetQUICSSLConfig(host, nil), []byte{4, 2, 0x40, 64}, new(quicRecording))
-		if err != nil {
-			t.Fatal(err)
-		}
+		h, options, _ := initQUICHandshake(t, cfg, host, GetQUICSSLConfig(c.sslConfigService, c.getEchMode(host), nil), new(quicRecording))
 		if h.SSL.ServerName() != host || options.Groups[0] != bssl.GroupX25519MLKEM768 ||
 			options.KeyShares[0] != bssl.GroupX25519MLKEM768 || !bytes.Equal(options.RequestedTrustAnchors, initial) {
 			t.Fatal("handshake state leaked into the QUIC crypto config")
@@ -286,16 +277,12 @@ func TestQUICCryptoDefaultsArePerPartition(t *testing.T) {
 }
 
 func BenchmarkQUICClientInit(b *testing.B) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	owner := client.testQUICConfig(nil)
-	params := []byte{4, 2, 0x40, 64}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		h := new(core.TLSClientHandshaker)
-		if _, _, err := initQUICHandshake(h, owner, "proxy.example", client.GetQUICSSLConfig("proxy.example", nil), params, new(quicRecording)); err != nil {
-			b.Fatal(err)
-		}
+		h, _, _ := initQUICHandshake(b, owner, "proxy.example", GetQUICSSLConfig(client.sslConfigService, client.getEchMode("proxy.example"), nil), new(quicRecording))
 		h.Close()
 	}
 }
@@ -306,31 +293,27 @@ func TestConcurrentSSLContextFlights(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			// Clients share the process SSL_CTX but own their ticket caches.
-			client := NewClientContext(NewNaiveConfigService(), nil)
+			client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 			owner := client.testQUICConfig(nil)
 			originalAnchors := client.SelectAllTrustAnchorIDs()
 			ctx := context.Background()
 			tcp := client.tlsConfig(nil, name, 443, false)
 			wire := new(helloSocket)
-			tcp.tls.SetBIO(ctx, wire)
-			tcp.tls.SetConnectState()
-			defer tcp.tls.Abort()
-			if err := tcp.tls.Handshake(); err != io.ErrUnexpectedEOF {
+			tcp.ssl.SetBIO(ctx, wire)
+			tcp.ssl.SetConnectState()
+			defer tcp.ssl.Abort()
+			if err := tcp.ssl.Handshake(); err != io.ErrUnexpectedEOF {
 				t.Fatalf("first TCP flight: %v", err)
 			}
 
-			h := new(core.TLSClientHandshaker)
 			rec := new(quicRecording)
-			quic, _, err := initQUICHandshake(h, owner, name, client.GetQUICSSLConfig(name, nil), []byte{4, 2, 0x40, 64}, rec)
-			if err != nil {
-				t.Fatal(err)
-			}
+			h, quic, _ := initQUICHandshake(t, owner, name, GetQUICSSLConfig(client.sslConfigService, client.getEchMode(name), nil), rec)
 			defer h.Close()
 			h.AdvanceHandshake()
-			if err := h.Err(); err != nil {
+			if err := rec.session.Err(); err != nil {
 				t.Fatal(err)
 			}
-			if tcp.tls.ServerName() != name || h.SSL.ServerName() != name ||
+			if tcp.ssl.ServerName() != name || h.SSL.ServerName() != name ||
 				!bytes.Contains(wire.output.Bytes(), []byte(name)) ||
 				!bytes.Contains(rec.flight[bssl.EncryptionInitial], []byte(name)) {
 				t.Fatal("ClientHello sent another connection's SNI")
@@ -345,7 +328,7 @@ func TestConcurrentSSLContextFlights(t *testing.T) {
 				options.RequestedTrustAnchors[0] ^= 1
 			}
 			if owner.TLS.CustomVerifyCallback == nil ||
-				owner.TLS.CertCallback == nil || clientSSLContext.CustomVerifyCallback == nil || getClientSocketFromSSL(tcp.tls) != tcp.Conn ||
+				owner.TLS.CertCallback == nil || clientSSLContext.CustomVerifyCallback == nil || getClientSocketFromSSL(tcp.ssl) != tcp.Conn ||
 				!bytes.Equal(client.SelectAllTrustAnchorIDs(), originalAnchors) {
 				t.Fatal("private callbacks or trust anchors leaked into shared state")
 			}

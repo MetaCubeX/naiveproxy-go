@@ -126,13 +126,16 @@ func ChaCha20Poly1305() *AEAD         { return &chaCha20Poly1305 }
 func (a *AEAD) ID() uint16            { return a.id }
 func (a *AEAD) AEAD() *aead.Algorithm { return a.aeadFunc() }
 
+// EVP_HPKE_CTX in include/openssl/hpke.h.
 type Context struct {
-	kem       *KEM
-	kdf       *KDF
-	aead      *AEAD
-	aeadCtx   aead.Context
-	baseNonce []byte
-	seq       uint64
+	kem            *KEM
+	aead           *AEAD
+	kdf            *KDF
+	aeadCtx        aead.Context
+	baseNonce      []byte
+	exporterSecret []byte
+	seq            uint64
+	isSender       bool
 }
 
 func (c *Context) fullSuiteID() [10]byte {
@@ -186,7 +189,10 @@ func (c *Context) keySchedule(mode byte, sharedSecret, info []byte) error {
 	if c.baseNonce == nil {
 		return errors.New("HPKE: nonce derivation failed")
 	}
-	// The ECH sender never exports key material.
+	c.exporterSecret = labeledExpand(hkdfMD, secret, suiteID[:], "exp", context, digest.Size(hkdfMD))
+	if c.exporterSecret == nil {
+		return errors.New("HPKE: exporter secret derivation failed")
+	}
 	return nil
 }
 
@@ -199,7 +205,11 @@ func (c *Context) SetupSender(kem *KEM, kdf *KDF, algorithm *AEAD, peerPublicKey
 }
 
 func (c *Context) setupSenderWithSeed(kem *KEM, kdf *KDF, algorithm *AEAD, peerPublicKey, info []byte, seed *[curve25519.PrivateKeyLen]byte) ([]byte, error) {
-	*c = Context{kem: kem, kdf: kdf, aead: algorithm}
+	*c = Context{}
+	c.isSender = true
+	c.kem = kem
+	c.kdf = kdf
+	c.aead = algorithm
 	enc, secret, err := kem.encapWithSeed(kem, peerPublicKey, seed)
 	if err != nil {
 		*c = Context{}
@@ -227,6 +237,9 @@ func (c *Context) nonce(out []byte) {
 }
 
 func (c *Context) Seal(out, in, ad []byte) (int, error) {
+	if !c.isSender {
+		return 0, errors.New("HPKE: not a sender")
+	}
 	if c.seq == math.MaxUint64 {
 		return 0, errors.New("HPKE: sequence number overflow")
 	}

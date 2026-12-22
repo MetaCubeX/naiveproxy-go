@@ -10,7 +10,7 @@ import (
 
 func TestChaosProtector(t *testing.T) {
 	var rc referenceCases
-	random := quicheRandom{state: [4]uint64{1, 2, 3, 4}}
+	random := QuicheRandom{state: [4]uint64{1, 2, 3, 4}}
 	rnd := rand.New(rand.NewSource(65))
 	for i := 0; i < 1024; i++ {
 		offset := uint64(rnd.Intn(700))
@@ -19,9 +19,9 @@ func TestChaosProtector(t *testing.T) {
 		ack := i%3 == 0
 		var frames []quicFrame
 		if ack {
-			frames = append(frames, quicFrame{typ: frameAck, ack: &ackFrame{}})
+			frames = append(frames, (&ackFrame{}).quicFrame())
 		}
-		frames = append(frames, quicFrame{typ: frameCrypto, offset: offset, dataLength: uint16(n)}, quicFrame{typ: framePadding, value: uint64(pad)})
+		frames = append(frames, cryptoFrame{offset: offset, dataLength: uint16(n)}.quicFrame(), paddingFrame{numPaddingBytes: int32(pad)}.quicFrame())
 		var description strings.Builder
 		c := chaosProtector{random: &random}
 		if !c.ingestFrames(frames) {
@@ -34,9 +34,9 @@ func TestChaosProtector(t *testing.T) {
 		for _, f := range c.frames {
 			switch f.typ {
 			case frameCrypto:
-				fmt.Fprintf(&description, "c%d+%d", f.offset, f.dataLength)
+				fmt.Fprintf(&description, "c%d+%d", f.cryptoFrame.offset, f.cryptoFrame.dataLength)
 			case framePadding:
-				fmt.Fprintf(&description, "p%d", f.value)
+				fmt.Fprintf(&description, "p%d", f.paddingFrame.numPaddingBytes)
 			case frameAck:
 				description.WriteByte('a')
 			case framePing:
@@ -49,11 +49,11 @@ func TestChaosProtector(t *testing.T) {
 }
 
 func TestMultiPacketChaos(t *testing.T) {
-	random := quicheRandom{state: [4]uint64{1, 2, 3, 4}}
+	random := QuicheRandom{state: [4]uint64{1, 2, 3, 4}}
 	q := newQuicFramer()
 	k := testPeerFramer(nil)
 	cid := connectionID("serverid")
-	if err := k.visitor.installInitialCrypters(cid); err != nil {
+	if err := k.testConnection().installInitialCrypters(cid); err != nil {
 		t.Fatal(err)
 	}
 	k.decrypter[initial] = k.encrypter[initial]
@@ -105,7 +105,7 @@ func TestMultiPacketChaos(t *testing.T) {
 			r = newReader(plain)
 			err := q.collectIETFFrameData(&r, initial, func(f quicFrame) error {
 				if f.typ == frameCrypto {
-					seq.onCryptoFrame(f)
+					seq.onCryptoFrame(*f.cryptoFrame)
 				}
 				return nil
 			})

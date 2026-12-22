@@ -14,24 +14,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/rsa"
 )
 
-const signRSAPKCS1MD5SHA1 uint16 = 0xff01
-
-const (
-	SignRSAPKCS1SHA1     uint16 = 0x0201
-	SignRSAPKCS1SHA256   uint16 = 0x0401
-	SignRSAPKCS1SHA384   uint16 = 0x0501
-	SignRSAPKCS1SHA512   uint16 = 0x0601
-	SignECDSAP256SHA256  uint16 = 0x0403
-	SignECDSAP384SHA384  uint16 = 0x0503
-	SignECDSAP521SHA512  uint16 = 0x0603
-	SignRSAPSSRSAESHA256 uint16 = 0x0804
-	SignRSAPSSRSAESHA384 uint16 = 0x0805
-	SignRSAPSSRSAESHA512 uint16 = 0x0806
-	SignMLDSA44          uint16 = 0x0904
-	SignMLDSA65          uint16 = 0x0905
-	SignMLDSA87          uint16 = 0x0906
-)
-
 type signatureAlgorithm struct {
 	sigalg                     uint16
 	keyType                    evp.KeyID

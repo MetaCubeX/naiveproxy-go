@@ -19,7 +19,7 @@ type quicChromeAlarm struct {
 }
 
 func (a *quicChromeAlarm) setImpl() {
-	delayUS := time.Until(a.deadline).Microseconds()
+	delayUS := a.deadline.Sub(chromiumClock.now()).Microseconds()
 	a.timer.Start(a.runner, time.Duration(delayUS)*time.Microsecond, a.onAlarm)
 }
 
@@ -28,8 +28,7 @@ func (a *quicChromeAlarm) cancelImpl() {
 }
 
 func (a *quicChromeAlarm) onAlarm() {
-	// The task clock and transport clock can round at different points.
-	if time.Now().Before(a.deadline) {
+	if chromiumClock.now().Before(a.deadline) {
 		a.setImpl()
 		return
 	}

@@ -6,13 +6,6 @@ package base
 
 import "strings"
 
-// StrCat is StrCatT for a span of byte string views.
-func StrCat(pieces []string) string {
-	var result strings.Builder
-	strAppendT(&result, pieces)
-	return result.String()
-}
-
 func strAppendT(dest *strings.Builder, pieces []string) {
 	initialSize := dest.Len()
 	totalSize := initialSize
@@ -25,6 +18,13 @@ func strAppendT(dest *strings.Builder, pieces []string) {
 	for _, str := range pieces {
 		dest.WriteString(str)
 	}
+}
+
+// StrCat is StrCatT for a span of byte string views.
+func StrCat(pieces []string) string {
+	var result strings.Builder
+	strAppendT(&result, pieces)
+	return result.String()
 }
 
 func StrAppend(dest *strings.Builder, pieces []string) {

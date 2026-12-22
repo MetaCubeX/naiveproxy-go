@@ -46,8 +46,8 @@ type ParsedCertificate struct {
 type ParsedCertificateList []*ParsedCertificate
 
 func getSequenceValue(tlv der.Input, value *der.Input) bool {
-	p := der.NewParser(tlv)
-	return p.ReadTag(bs.Sequence, value) && !p.HasMore()
+	parser := der.NewParser(tlv)
+	return parser.ReadTag(bs.Sequence, value) && !parser.HasMore()
 }
 
 func (c *ParsedCertificate) GetExtension(oid der.Input, out *ParsedExtension) bool {
@@ -78,20 +78,21 @@ func CreateParsedCertificateFromBuffer(data []byte, options ParseCertificateOpti
 	if alg, ok := ParseSignatureAlgorithm(result.SignatureAlgorithmTLV); ok {
 		result.SignatureAlgorithm = &alg
 	}
-	var subject, issuer der.Input
-	if !getSequenceValue(result.TBS.SubjectTLV, &subject) {
+	var subjectValue der.Input
+	if !getSequenceValue(result.TBS.SubjectTLV, &subjectValue) {
 		errors.AddError(kFailedReadingIssuerOrSubject)
 		return nil
 	}
-	if !NormalizeName(subject, &result.NormalizedSubject, errors) {
+	if !NormalizeName(subjectValue, &result.NormalizedSubject, errors) {
 		errors.AddError(kFailedNormalizingSubject)
 		return nil
 	}
-	if !getSequenceValue(result.TBS.IssuerTLV, &issuer) {
+	var issuerValue der.Input
+	if !getSequenceValue(result.TBS.IssuerTLV, &issuerValue) {
 		errors.AddError(kFailedReadingIssuerOrSubject)
 		return nil
 	}
-	if !NormalizeName(issuer, &result.NormalizedIssuer, errors) {
+	if !NormalizeName(issuerValue, &result.NormalizedIssuer, errors) {
 		errors.AddError(kFailedNormalizingIssuer)
 		return nil
 	}
@@ -100,24 +101,24 @@ func CreateParsedCertificateFromBuffer(data []byte, options ParseCertificateOpti
 			errors.AddError(kFailedParsingExtensions)
 			return nil
 		}
-		var ext ParsedExtension
-		if result.GetExtension(der.Input(kBasicConstraintsOid), &ext) {
+		var extension ParsedExtension
+		if result.GetExtension(der.Input(kBasicConstraintsOid), &extension) {
 			result.HasBasicConstraints = true
-			if !ParseBasicConstraints(ext.Value, &result.BasicConstraints) {
+			if !ParseBasicConstraints(extension.Value, &result.BasicConstraints) {
 				errors.AddError(kFailedParsingBasicConstraints)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kKeyUsageOid), &ext) {
+		if result.GetExtension(der.Input(kKeyUsageOid), &extension) {
 			result.HasKeyUsage = true
-			if !ParseKeyUsage(ext.Value, &result.KeyUsage) {
+			if !ParseKeyUsage(extension.Value, &result.KeyUsage) {
 				errors.AddError(kFailedParsingKeyUsage)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kExtKeyUsageOid), &ext) {
+		if result.GetExtension(der.Input(kExtKeyUsageOid), &extension) {
 			result.HasExtendedKeyUsage = true
-			if !ParseEKUExtension(ext.Value, &result.ExtendedKeyUsage) {
+			if !ParseEKUExtension(extension.Value, &result.ExtendedKeyUsage) {
 				errors.AddError(kFailedParsingEku)
 				return nil
 			}
@@ -128,13 +129,13 @@ func CreateParsedCertificateFromBuffer(data []byte, options ParseCertificateOpti
 				errors.AddError(kFailedParsingSubjectAltName)
 				return nil
 			}
-			if len(subject) == 0 && !result.SubjectAltNamesExtension.Critical {
+			if len(subjectValue) == 0 && !result.SubjectAltNamesExtension.Critical {
 				errors.AddError(kSubjectAltNameNotCritical)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kNameConstraintsOid), &ext) {
-			result.NameConstraints = CreateNameConstraints(ext.Value, ext.Critical, errors)
+		if result.GetExtension(der.Input(kNameConstraintsOid), &extension) {
+			result.NameConstraints = CreateNameConstraints(extension.Value, extension.Critical, errors)
 			if result.NameConstraints == nil {
 				errors.AddError(kFailedParsingNameConstraints)
 				return nil
@@ -147,44 +148,44 @@ func CreateParsedCertificateFromBuffer(data []byte, options ParseCertificateOpti
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kCertificatePoliciesOid), &ext) {
+		if result.GetExtension(der.Input(kCertificatePoliciesOid), &extension) {
 			result.HasPolicyOIDs = true
-			if !ParseCertificatePoliciesExtensionOids(ext.Value, false, &result.PolicyOIDs, errors) {
+			if !ParseCertificatePoliciesExtensionOids(extension.Value, false, &result.PolicyOIDs, errors) {
 				errors.AddError(kFailedParsingPolicies)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kPolicyConstraintsOid), &ext) {
+		if result.GetExtension(der.Input(kPolicyConstraintsOid), &extension) {
 			result.HasPolicyConstraints = true
-			if !ParsePolicyConstraints(ext.Value, &result.PolicyConstraints) {
+			if !ParsePolicyConstraints(extension.Value, &result.PolicyConstraints) {
 				errors.AddError(kFailedParsingPolicyConstraints)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kPolicyMappingsOid), &ext) {
+		if result.GetExtension(der.Input(kPolicyMappingsOid), &extension) {
 			result.HasPolicyMappings = true
-			if !ParsePolicyMappings(ext.Value, &result.PolicyMappings) {
+			if !ParsePolicyMappings(extension.Value, &result.PolicyMappings) {
 				errors.AddError(kFailedParsingPolicyMappings)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kInhibitAnyPolicyOid), &ext) {
-			result.InhibitAnyPolicy = ParseInhibitAnyPolicy(ext.Value)
+		if result.GetExtension(der.Input(kInhibitAnyPolicyOid), &extension) {
+			result.InhibitAnyPolicy = ParseInhibitAnyPolicy(extension.Value)
 			if result.InhibitAnyPolicy == nil {
 				errors.AddError(kFailedParsingInhibitAnyPolicy)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kSubjectKeyIdentifierOid), &ext) {
+		if result.GetExtension(der.Input(kSubjectKeyIdentifierOid), &extension) {
 			result.SubjectKeyIdentifier = new(der.Input)
-			if !ParseSubjectKeyIdentifier(ext.Value, result.SubjectKeyIdentifier) {
+			if !ParseSubjectKeyIdentifier(extension.Value, result.SubjectKeyIdentifier) {
 				errors.AddError(kFailedParsingSubjectKeyIdentifier)
 				return nil
 			}
 		}
-		if result.GetExtension(der.Input(kAuthorityKeyIdentifierOid), &ext) {
+		if result.GetExtension(der.Input(kAuthorityKeyIdentifierOid), &extension) {
 			result.AuthorityKeyIdentifier = new(ParsedAuthorityKeyIdentifier)
-			if !ParseAuthorityKeyIdentifier(ext.Value, result.AuthorityKeyIdentifier) {
+			if !ParseAuthorityKeyIdentifier(extension.Value, result.AuthorityKeyIdentifier) {
 				errors.AddError(kFailedParsingAuthorityKeyIdentifier)
 				return nil
 			}

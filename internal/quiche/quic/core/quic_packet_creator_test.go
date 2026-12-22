@@ -107,10 +107,11 @@ func (rc *referenceCases) creator(t *testing.T, enc *quicCrypter, mode, maximum,
 	t.Helper()
 	var in strings.Builder
 	fmt.Fprintf(&in, "G %d %d %d %d %d %d %d", mode, maximum, pn, soft, prefix, budget, len(writes))
-	rnd := &quicheRandom{state: [4]uint64{1, 2, 3, 4}}
+	rnd := &QuicheRandom{state: [4]uint64{1, 2, 3, 4}}
 	writer := &creatorWriter{budget: budget, coalesce: mode != 0, collect: mode == 4}
 	framer := newQuicFramer()
-	producer := &Session{streamMap: make(map[uint32]*Stream)}
+	producer := &Session{}
+	producer.streamMap = make(map[uint32]*Stream)
 	framer.dataProducer = producer
 	creator := newPacketCreator("abcdefgh", framer, rnd, writer)
 	writer.creator = &creator
@@ -135,11 +136,11 @@ func (rc *referenceCases) creator(t *testing.T, enc *quicCrypter, mode, maximum,
 		var ok bool
 		switch prefix {
 		case -1:
-			ok = creator.addFrame(quicFrame{typ: framePing}, notRetransmission)
+			ok = creator.addFrame(pingFrame{}.quicFrame(), notRetransmission)
 		case -2:
-			ok = creator.addPathResponseFrame(make([]byte, 8))
+			ok = creator.addPathResponseFrame(pathFrameBuffer{})
 		default:
-			ok = creator.addFrame(quicFrame{typ: framePadding, value: uint64(prefix)}, notRetransmission)
+			ok = creator.addFrame(paddingFrame{numPaddingBytes: int32(prefix)}.quicFrame(), notRetransmission)
 		}
 		if !ok {
 			t.Fatalf("test prefix %s", in.String())
@@ -216,31 +217,32 @@ func TestPacketCreatorFrameRetries(t *testing.T) {
 				s.SetMaxPacketLength(1250)
 				// The reference writer accepts every packet while open,
 				// including a retry after filling the first datagram.
-				s.writer = &chromiumPacketWriter{}
+				s.writer = &chromiumPacketWriter{pending: make(chan []byte, 1)}
 				switch gate {
 				case "blocked":
 					s.writer.packet = []byte("pending")
 				case "paced":
 					s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 				}
-				f := s.scopedPacketFlusher(make([]byte, 1250), s.stats.start)
+				f := s.scopedPacketFlusher()
 				p := &s.packetCreator
-				if padding != 0 && !p.addFrame(quicFrame{typ: framePadding, value: uint64(padding)}, notRetransmission) {
+				if padding != 0 && !p.addFrame(paddingFrame{numPaddingBytes: int32(padding)}.quicFrame(), notRetransmission) {
 					t.Fatal("padding")
 				}
 				var ok bool
 				switch typ {
 				case framePathResponse:
-					ok = p.addPathResponseFrame(make([]byte, 8))
+					ok = p.addPathResponseFrame(pathFrameBuffer{})
 				case frameAck:
 					ack := &ackFrame{largestAcked: 23, packets: packetNumberQueue{{23, 24}}}
-					ok = s.packetCreator.flushAckFrame(quicFrame{typ: frameAck, ack: ack})
+					ok = s.packetCreator.flushAckFrame(ack.quicFrame())
 				case frameWindowUpdate:
-					ok = s.packetCreator.consumeRetransmittableControlFrame(quicFrame{typ: typ, controlID: 1, id: 4, offset: 100})
+					frame := windowUpdateFrame{controlFrameID: 1, streamID: 4, maxData: 100}
+					ok = s.packetCreator.consumeRetransmittableControlFrame(frame.quicFrame())
 				case framePing:
-					ok = s.packetCreator.consumeRetransmittableControlFrame(quicFrame{typ: typ})
+					ok = s.packetCreator.consumeRetransmittableControlFrame(pingFrame{}.quicFrame())
 				}
-				wire := f.flush()
+				f.flush()
 				if s.err != nil {
 					t.Fatal(s.err)
 				}
@@ -253,9 +255,8 @@ func TestPacketCreatorFrameRetries(t *testing.T) {
 						printWire(batch.packet(i))
 					}
 					s.writer.releaseBatch()
-				}
-				if len(wire) > 0 {
-					printWire(wire)
+				} else if len(s.writer.pending) != 0 {
+					printWire(<-s.writer.pending)
 				}
 				for !s.bufferedPackets.Empty() {
 					printWire(s.popBufferedPacket())
@@ -283,7 +284,7 @@ func TestPacketCreatorDataGates(t *testing.T) {
 			}
 			for _, gate := range gates {
 				s := initialTestHandshaker(t).session
-				s.packetCreator.random = &quicheRandom{state: [4]uint64{1, 2, 3, 4}}
+				s.packetCreator.random = &QuicheRandom{state: [4]uint64{1, 2, 3, 4}}
 				s.replaceInitialServerConnectionID("abcdefgh")
 				s.packetCreator.setEncrypter(level, creatorKeys(t))
 				s.SetMaxPacketLength(1250)
@@ -306,11 +307,12 @@ func TestPacketCreatorDataGates(t *testing.T) {
 					s.sentPacketManager.pendingTimerTransmissionCount = 1
 					budget = 1
 				case "open", "retry":
+					s.writer = singlePacketWriter()
 					budget = 1
 				}
 				p := s.packetCreator.prepareTestPacket(level, 1, 1250)
 				s.coalescedPacket.limit = 1250
-				p.delegate, s.flusher.now = &s.quicConnection, s.stats.start
+				p.delegate = &s.quicConnection
 				if gate == "retry" {
 					s.packetCreator.setTransmissionType(handshakeRetransmission)
 				}
@@ -326,7 +328,7 @@ func TestPacketCreatorDataGates(t *testing.T) {
 					consumed, fin = s.packetCreator.consumeData(0, uint64(n), 0, true)
 				}
 				var out strings.Builder
-				wire := s.flusher.packet
+				wire := s.firstTestPacket()
 				if level == initial && s.coalescedPacket.initialPacket != nil {
 					wire = s.coalescedPacket.initialPacket.encryptedBuffer
 				}
@@ -492,19 +494,23 @@ func TestCoalescedDataReference(t *testing.T) {
 
 func TestWriteWhileCoalescingBehindQueuedDatagram(t *testing.T) {
 	s := activeTestSession(t)
+	s.writer.forceWriteBlocked = false
 	s.bufferedPackets.PushBack([]byte("older"))
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.scopedPacketFlusher()
 	defer f.clear()
-	if s.canWrite(noRetransmittableData, s.stats.start) || s.shouldGeneratePacket(hasRetransmittableData, notHandshake) {
-		t.Fatal("started a new datagram before draining the queue")
+	// CanWrite permits ACKs and probes even when a packet is queued.
+	// GetSerializedPacketFate must keep them behind the queued datagram.
+	if !s.canWrite(noRetransmittableData) || s.getSerializedPacketFate(application) != bufferPacket ||
+		s.shouldGeneratePacket(hasRetransmittableData, notHandshake) {
+		t.Fatal("queued datagram did not preserve ACK priority and ordering")
 	}
 	f.conn.coalescedPacket.length = 80
 	s.writer = &chromiumPacketWriter{packet: []byte("pending")}
-	if s.canWrite(noRetransmittableData, s.stats.start) || s.canWrite(hasRetransmittableData, s.stats.start) {
+	if s.canWrite(noRetransmittableData) || s.canWrite(hasRetransmittableData) {
 		t.Fatal("ignored a blocked socket while coalescing")
 	}
 	s.writer.packet = nil
-	if !s.canWrite(hasRetransmittableData, s.stats.start) || !s.shouldGeneratePacket(hasRetransmittableData, notHandshake) {
+	if !s.canWrite(hasRetransmittableData) || !s.shouldGeneratePacket(hasRetransmittableData, notHandshake) {
 		t.Fatal("failed to fill a datagram after flushing the preceding one")
 	}
 	if string(s.popBufferedPacket()) != "older" {
@@ -518,19 +524,19 @@ func TestOnSerializedPacketAccountsForTruncatedAck(t *testing.T) {
 	base := s.packetCreator.prepareTestPacket(application, 2, 0)
 	limit := base.packetSize() + authTagSize + s.framer.getIETFAckFrameSize(a) - 1
 	p := s.packetCreator.prepareTestPacket(application, 2, limit)
-	if !p.addFrame(quicFrame{typ: frameAck, ack: a}, notRetransmission) {
+	if !p.addFrame(a.quicFrame(), notRetransmission) {
 		t.Fatal("ACK did not fit")
 	}
 	c := &s.coalescedPacket
 	c.limit = uint16(limit)
-	p.delegate, s.flusher.now = &s.quicConnection, s.stats.start
+	p.delegate = &s.quicConnection
 	p.flushCurrentPacket()
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
-	reserved := len(s.flusher.packet)
+	reserved := len(s.firstTestPacket())
 	ok := s.flushCoalescedPacket()
-	wire := s.flusher.packet
+	wire := s.firstTestPacket()
 	info := s.sentPacketManager.unackedPackets.getTransmissionInfo(s.packetCreator.packet.packetNumber)
 	if !ok || s.err != nil || len(wire) >= limit || len(wire) != reserved || c.length != 0 || info == nil || info.bytesSent != uint16(len(wire)) {
 		t.Fatalf("reserved %d, coalesced %d, actual %d, sent %+v, err %v", limit, reserved, len(wire), info, s.err)
@@ -572,15 +578,16 @@ func TestInitialAckReserializationBoundary(t *testing.T) {
 			if !s.packetCreator.flushAckFrame(m.getUpdatedAckFrame(s.stats.start)) {
 				t.Fatal("ACK did not fit")
 			}
-			p.delegate, s.flusher.now = &s.quicConnection, s.stats.start
+			p.delegate = &s.quicConnection
 			p.flushCurrentPacket()
 			if s.err != nil {
 				t.Fatal(s.err)
 			}
+			s.writer = newChromiumPacketWriter(nil)
 			length := int(s.coalescedPacket.length)
 			ok := s.flushCoalescedPacket()
-			wire := s.flusher.packet
-			if length != tc.firstLength[i] || len(wire) != want || ok != (want != 0) || (s.err != nil) != (want == 0) || s.silent != (want == 0) || s.coalescedPacket.length != 0 {
+			wire := s.firstTestPacket()
+			if length != tc.firstLength[i] || len(wire) != want || ok != (want != 0) || (s.err != nil) != (want == 0) || s.writer.finalWrite || s.coalescedPacket.length != 0 {
 				t.Fatalf("ranges=%d pn=%d limit=%d initial=%d final=%d err=%v", tc.ranges, tc.pn, limit, length, len(wire), s.err)
 			}
 		}
@@ -655,7 +662,7 @@ func TestPacketCreatorNumberAndLength(t *testing.T) {
 	if c.nextSendingPacketNumber() != 65 || c.packet.packetNumber != 64 || c.packet.packetNumberLength != 2 {
 		t.Fatal("packet size estimation assigned a number or lost its width")
 	}
-	if !c.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+	if !c.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 		t.Fatal("ping")
 	}
 	c.updatePacketNumberLength(65, 1)
@@ -680,15 +687,18 @@ func TestSerializedPacketFrameAccounting(t *testing.T) {
 	p := s.packetCreator.prepareTestPacket(application, 1, 1200)
 	a := &ackFrame{largestAcked: 3, packets: packetNumberQueue{{1, 4}}, ecnCounters: &ecnCounts{ect0: 3}}
 	ackSize := s.framer.getIETFAckFrameSize(a)
-	if !p.addFrame(quicFrame{typ: frameAck, ack: a}, notRetransmission) ||
-		!p.addFrame(quicFrame{typ: frameStream, id: 4, dataLength: 5}, lossRetransmission) ||
-		!p.addFrame(quicFrame{typ: frameStream, id: 4, offset: 5, dataLength: 9, fin: true}, lossRetransmission) {
+	if !p.addFrame(a.quicFrame(), notRetransmission) ||
+		!p.addFrame(streamFrame{streamID: 4, dataLength: 5}.quicFrame(), lossRetransmission) ||
+		!p.addFrame(streamFrame{streamID: 4, offset: 5, dataLength: 9, fin: true}.quicFrame(), lossRetransmission) {
 		t.Fatal("could not queue frames")
 	}
 	if !p.packet.hasAck || !p.packet.hasAckECN || p.packet.largestAcked != 3 || p.packet.hasCryptoHandshake || p.packet.transmissionType != lossRetransmission || p.packet.bytesNotRetransmitted != uint64(ackSize) {
 		t.Fatalf("mixed packet %+v", p.packet)
 	}
-	if len(p.packet.retransmittableFrames) != 1 || p.packet.retransmittableFrames[0].dataLength != 14 || !p.packet.retransmittableFrames[0].fin {
+	if len(p.packet.nonretransmittableFrames) != 1 || p.packet.nonretransmittableFrames[0].ackFrame != a {
+		t.Fatalf("missing application ACK: %+v", p.packet.nonretransmittableFrames)
+	}
+	if len(p.packet.retransmittableFrames) != 1 || p.packet.retransmittableFrames[0].streamFrame.dataLength != 14 || !p.packet.retransmittableFrames[0].streamFrame.fin {
 		t.Fatalf("coalesced frame %+v", p.packet.retransmittableFrames)
 	}
 	if p.packetSize() != s.packetCreator.packetHeaderSize()+ackSize+2+14 || p.maxPlaintextSize != 1200-authTagSize {
@@ -697,14 +707,15 @@ func TestSerializedPacketFrameAccounting(t *testing.T) {
 	// ScopedSerializationFailureHandler drops the frame queue, but
 	// quic_clear_packet_on_serialization_failure is off in this revision.
 	p.delegate = &s.quicConnection
-	if p.serializePacket(make([]byte, 1), false) || s.err == nil || !s.silent || s.err.(*ConnectionError).internal != qFailedToSerializePacket ||
+	s.writer = newChromiumPacketWriter(nil)
+	if p.serializePacket(make([]byte, 1), false) || s.err == nil || s.writer.finalWrite || s.err.(*ConnectionError).internal != qFailedToSerializePacket ||
 		p.hasPendingFrames() || len(p.packet.retransmittableFrames) != 1 {
 		t.Fatal("incorrect packet state after failed serialization", s.err)
 	}
 	s = activeTestSession(t)
 	p = s.packetCreator.prepareTestPacket(initial, 1, 1200)
 	p.delegate = &s.quicConnection
-	if p.addFrame(quicFrame{typ: frameStream, dataLength: 1}, notRetransmission) || s.err == nil || s.err.(*ConnectionError).internal != qAttemptToSendUnencryptedStreamData {
+	if p.addFrame(streamFrame{dataLength: 1}.quicFrame(), notRetransmission) || s.err == nil || s.err.(*ConnectionError).internal != qAttemptToSendUnencryptedStreamData {
 		t.Fatal("attempted to send STREAM on Initial", s.err)
 	}
 }
@@ -714,10 +725,10 @@ func TestInitialCoalescingOwnsAckRanges(t *testing.T) {
 	s.framer.encrypter[initial] = s.framer.encrypter[application]
 	p := s.packetCreator.prepareTestPacket(initial, 1, 1200)
 	ack := &ackFrame{largestAcked: 4, packets: packetNumberQueue{{1, 5}}, ecnCounters: &ecnCounts{ect1: 1}}
-	if !s.packetCreator.flushAckFrame(quicFrame{typ: frameAck, ack: ack}) || !p.addFrame(quicFrame{typ: framePing}, ptoRetransmission) {
+	if !s.packetCreator.flushAckFrame(ack.quicFrame()) || !p.addFrame(pingFrame{}.quicFrame(), ptoRetransmission) {
 		t.Fatal("queue")
 	}
-	p.packet.fate = coalescePacket
+	p.delegate = &creatorWriter{creator: p, coalesce: true}
 	c := coalescedPacket{limit: 1200}
 
 	buffer := make([]byte, p.maxPacketLength)
@@ -730,21 +741,30 @@ func TestInitialCoalescingOwnsAckRanges(t *testing.T) {
 	original := *p
 	p.packet.retransmittableFrames[0].typ = frameHandshakeDone
 	p.clearPacket()
-	saved := c.initialPacket.nonretransmittableFrames[0].ack
+	saved := c.initialPacket.nonretransmittableFrames[0].ackFrame
 	if saved.largestAcked != 4 || saved.packets.max() != 4 || saved.ecnCounters.ect1 != 1 || c.initialPacket.retransmittableFrames[0].typ != framePing {
 		t.Fatal("coalesced Initial retained changed frame state", saved)
 	}
-	probe, ok := s.packetCreator.serializePathChallengeConnectivityProbingPacket(make([]byte, maxOutgoingPacketSize), []byte("12345678"))
+	probe, ok := s.packetCreator.serializePathChallengeConnectivityProbingPacket(make([]byte, maxOutgoingPacketSize), pathFrameBuffer([]byte("12345678")))
 	if !ok || probe.packetNumber != original.packet.packetNumber+1 {
 		t.Fatal("missing intervening probe")
 	}
 	next := s.packetCreator.nextSendingPacketNumber()
-	if s.packetCreator.reserializeInitialPacketInCoalescedPacket(c.initialPacket, 0, buffer[:1]) != 0 || s.packetCreator.nextSendingPacketNumber() != next {
-		t.Fatal("failed Initial reserialization changed the packet number")
+	p.packet.packetNumberLength = 4
+	p.packet.encryptionLevel = handshake
+	writer := &creatorWriter{creator: p, coalesce: true}
+	p.delegate = writer
+	if p.reserializeInitialPacketInCoalescedPacket(c.initialPacket, 0, buffer[:1]) != 0 ||
+		p.nextSendingPacketNumber() != next || p.packet.packetNumberLength != 4 || p.packet.encryptionLevel != handshake {
+		t.Fatal("failed Initial reserialization changed the packet context")
 	}
+	if e, ok := writer.err.(*ConnectionError); !ok || e.internal != qFailedToSerializePacket || e.Reason != "Failed to SerializePacket." {
+		t.Fatal("serialization failure did not reach the creator delegate", writer.err)
+	}
+	writer.err = nil
 	n := s.packetCreator.serializeCoalescedPacket(&c, buffer)
-	if n != 1200 {
-		t.Fatalf("reserialize length=%d", n)
+	if n != 1200 || writer.err != nil || p.packet.packetNumberLength != 4 || p.packet.encryptionLevel != handshake {
+		t.Fatalf("reserialize length=%d, error=%v", n, writer.err)
 	}
 	wire := buffer[:n]
 	s.framer.decrypter[initial] = s.framer.encrypter[initial]
@@ -762,7 +782,7 @@ func TestInitialCoalescingOwnsAckRanges(t *testing.T) {
 }
 
 func TestCryptoRequiresProducerForChaos(t *testing.T) {
-	random := &quicheRandom{state: [4]uint64{1, 2, 3, 4}}
+	random := &QuicheRandom{state: [4]uint64{1, 2, 3, 4}}
 	q := newQuicFramer()
 	q.encrypter[initial] = creatorKeys(t)
 	creator := newPacketCreator("serverid", q, random, nil)
@@ -770,7 +790,7 @@ func TestCryptoRequiresProducerForChaos(t *testing.T) {
 	if n, _ := creator.multiPacketChaosProtect(initial, 1600, 0); n != 0 {
 		t.Fatal("split without a data producer")
 	}
-	if !p.addFrame(quicFrame{typ: frameCrypto, level: initial, dataLength: 2, data: []byte("hi")}, notRetransmission) {
+	if !p.addFrame(cryptoFrame{level: initial, dataLength: 2, dataBuffer: []byte("hi")}.quicFrame(), notRetransmission) {
 		t.Fatal("crypto")
 	}
 	p.needsFullPadding = true
@@ -783,6 +803,7 @@ func TestCryptoRequiresProducerForChaos(t *testing.T) {
 
 func TestConsumeDataChecksWindowBeforeFIN(t *testing.T) {
 	s := activeTestSession(t)
+	s.writer.forceWriteBlocked = false
 	st := s.createStream(0)
 	st.sendBuffer.saveStreamData([]byte("test"))
 	st.flowController.sendWindowOffset = 1
@@ -793,10 +814,10 @@ func TestConsumeDataChecksWindowBeforeFIN(t *testing.T) {
 	}
 	// SetTransmissionType precedes the packet or encryption level switch.
 	// A retransmission can fill a new packet without consuming the send window.
-	outer := s.scopedPacketFlusher(nil, s.stats.start)
+	outer := s.captureFlusher(s.stats.start)
 	s.packetCreator.setTransmissionType(lossRetransmission)
-	nested := s.scopedPacketFlusher(nil, s.stats.start)
-	if wire := nested.flush(); len(wire) != 0 || s.err != nil {
+	nested := s.captureFlusher(s.stats.start)
+	if wire := nested.capture(); len(wire) != 0 || s.err != nil {
 		t.Fatalf("nested flush = %x, %v", wire, s.err)
 	}
 	s.packetCreator.prepareTestPacket(application, 1, 1200)
@@ -804,9 +825,10 @@ func TestConsumeDataChecksWindowBeforeFIN(t *testing.T) {
 	if n, fin := s.packetCreator.consumeData(0, 4, 0, true); n != 4 || !fin {
 		t.Fatalf("retransmit consumed=%d FIN=%v", n, fin)
 	}
-	if wire := outer.flush(); len(wire) == 0 || s.err != nil {
+	if wire := outer.capture(); len(wire) == 0 || s.err != nil {
 		t.Fatalf("outer flush = %x, %v", wire, s.err)
 	}
+	s.writer.forceWriteBlocked = false
 	s.packetCreator.prepareTestPacket(application, 1, 1200)
 	s.packetCreator.delegate = &s.quicConnection
 	if n, fin := s.packetCreator.consumeData(0, 4, 0, true); n != 1 || fin {
@@ -826,14 +848,14 @@ func TestCoalescedPacketCiphertextLifetime(t *testing.T) {
 	c.limit = 1200
 	for _, l := range []encryptionLevel{initial, handshake} {
 		p := s.packetCreator.prepareTestPacket(l, 2, int(c.limit-c.length))
-		s.cryptoStream.writeCryptoData(l, []byte("saved"))
+		s.cryptoStream.substreams[getPacketNumberSpace(l)].sendBuffer.saveStreamData([]byte("saved"))
 		if s.err != nil {
 			t.Fatal(s.err)
 		}
-		if !p.addFrame(quicFrame{typ: frameCrypto, level: l, dataLength: 5}, notRetransmission) {
+		if !p.addFrame(cryptoFrame{level: l, dataLength: 5}.quicFrame(), notRetransmission) {
 			t.Fatal("add")
 		}
-		p.delegate, s.flusher.now = &s.quicConnection, s.stats.start
+		p.delegate = &s.quicConnection
 		p.flushCurrentPacket()
 		if s.err != nil {
 			t.Fatal(s.err)
@@ -843,8 +865,8 @@ func TestCoalescedPacketCiphertextLifetime(t *testing.T) {
 	s.framer.discard(initial)
 	s.framer.encrypter[handshake] = nil
 	ok := s.flushCoalescedPacket()
-	wire := s.flusher.packet
-	if !ok || s.err != nil || !bytes.Equal(wire, protected) || c.containsPacketOfEncryptionLevel(initial) || c.containsPacketOfEncryptionLevel(handshake) || c.length != 0 || len(protected) == 0 || s.flusher.buffer != nil {
+	wire := s.firstTestPacket()
+	if !ok || s.err != nil || !bytes.Equal(wire, protected) || c.containsPacketOfEncryptionLevel(initial) || c.containsPacketOfEncryptionLevel(handshake) || c.length != 0 || len(protected) == 0 || !s.writer.isWriteBlocked() {
 		t.Fatal("failed to discard Initial while retaining protected Handshake", s.err)
 	}
 }
@@ -855,7 +877,7 @@ func TestSoftLimitOnlyRemovedFromEmptyPacket(t *testing.T) {
 	if !p.setSoftMaxPacketLength(p.packetSize()+authTagSize+2) || !p.hasRoomForStreamFrame(0, 0, 4) || int(p.maxPacketLength) != 1200 || p.hasSoftMaxPacketLength() {
 		t.Fatal("empty packet did not recover its hard limit")
 	}
-	if !p.setSoftMaxPacketLength(p.packetSize()+authTagSize+3) || !p.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+	if !p.setSoftMaxPacketLength(p.packetSize()+authTagSize+3) || !p.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 		t.Fatal("prefix")
 	}
 	var frame quicFrame
@@ -866,25 +888,25 @@ func TestSoftLimitOnlyRemovedFromEmptyPacket(t *testing.T) {
 
 func TestMaxPacketLengthChangeWithQueuedFrame(t *testing.T) {
 	s := activeTestSession(t)
-	old := s.maxPacketLength()
-	f := s.scopedPacketFlusher(make([]byte, old), s.stats.start)
+	old := s.MaxPacketLength()
+	f := s.captureFlusher(s.stats.start)
 	p := &s.packetCreator
-	if p.packet.encryptionLevel != application || !p.addPaddedSavedFrame(quicFrame{typ: framePing}, notRetransmission) {
+	if p.packet.encryptionLevel != application || !p.addPaddedSavedFrame(pingFrame{}.quicFrame(), notRetransmission) {
 		t.Fatal("failed to queue a PING")
 	}
 	s.SetMaxPacketLength(1220)
 	s.SetMaxPacketLength(1200)
-	if s.maxPacketLength() != old || s.packetCreator.nextMaxPacketLength != 1200 || s.packetCreator.maxPlaintextSize != old-authTagSize {
+	if s.MaxPacketLength() != old || s.packetCreator.nextMaxPacketLength != 1200 || s.packetCreator.maxPlaintextSize != old-authTagSize {
 		t.Fatal("length changed with a queued frame")
 	}
-	wire := f.flush()
+	wire := f.capture()
 	if s.err != nil || len(wire) != old {
 		t.Fatal("previous packet", len(wire), s.err)
 	}
-	if s.maxPacketLength() != 1200 || s.packetCreator.nextMaxPacketLength != 0 || s.packetCreator.maxPlaintextSize != 1200-authTagSize {
+	if s.MaxPacketLength() != 1200 || s.packetCreator.nextMaxPacketLength != 0 || s.packetCreator.maxPlaintextSize != 1200-authTagSize {
 		t.Fatal("new limit not applied after delivery")
 	}
-	next := s.scopedPacketFlusher(nil, s.stats.start)
+	next := s.scopedPacketFlusher()
 	defer next.clear()
 	if p.maxPacketLength != 1200 || p.maxPlaintextSize != 1200-authTagSize {
 		t.Fatal("packet creator retained stale limit")
@@ -921,15 +943,16 @@ func TestCoalescedCloseWithPendingApplicationPacket(t *testing.T) {
 	s.sentPacketManager.handshakeFinished = false
 	s.framer.encrypter[handshake] = s.framer.encrypter[application]
 	s.framer.decrypter[handshake] = s.framer.decrypter[application]
-	f := s.scopedPacketFlusher(nil, s.stats.start)
+	s.writer = newChromiumPacketWriter(nil)
+	f := s.scopedPacketFlusher()
 	p := &s.packetCreator
-	if p.packet.encryptionLevel != application || !p.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+	if p.packet.encryptionLevel != application || !p.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 		t.Fatal("failed to queue application packet")
 	}
 	e := newConnectionCloseFrame(qInternalError, 0, "close", 0)
-	s.closeWithError(e, false)
-	f.finishReceive()
-	datagrams := s.sendConnectionClosePacket(e, make([]byte, maxOutgoingPacketSize), s.stats.start)
+	s.closeWithError(e, sendConnectionClosePacket)
+	f.flush()
+	datagrams := s.writer.finalPackets()
 	if len(datagrams) != 2 {
 		t.Fatal("closing datagrams", len(datagrams))
 	}
@@ -959,17 +982,17 @@ func TestMaxPacketLengthChangeWithEmptyPacket(t *testing.T) {
 			if coalescing {
 				s.cryptoStream.state = handshakeComplete
 			}
-			f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+			f := s.captureFlusher(s.stats.start)
 			p := &s.packetCreator
 			if p.packet.encryptionLevel != application {
 				t.Fatal("no packet")
 			}
 			s.SetMaxPacketLength(uint64(limit))
-			if !p.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+			if !p.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 				t.Fatal("failed to queue a PING")
 			}
 			p.pendingPaddingBytes = uint64(p.bytesFreeForPadding())
-			wire := f.flush()
+			wire := f.capture()
 			if s.err != nil || len(wire) != limit || s.stats.bytesSent != uint64(limit) {
 				t.Errorf("coalescing %v, new limit %d, datagram %d, sent %d, s.err %v", coalescing, limit, len(wire), s.stats.bytesSent, s.err)
 			}
@@ -988,7 +1011,7 @@ func TestMaxPacketLengthChangeUnderSoftLimit(t *testing.T) {
 			}
 			s.packetCreator.serverConnectionID = "abcdefgh"
 			s.packetCreator.setEncrypter(application, creatorKeys(t))
-			f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+			f := s.captureFlusher(s.stats.start)
 			p := &s.packetCreator
 			if p.packet.encryptionLevel != application || !p.setSoftMaxPacketLength(128) {
 				t.Fatal("failed to apply soft limit")
@@ -998,7 +1021,7 @@ func TestMaxPacketLengthChangeUnderSoftLimit(t *testing.T) {
 			if !queued {
 				s.SetMaxPacketLength(1200)
 			}
-			if !p.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+			if !p.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 				t.Fatal("failed to queue a PING")
 			}
 			p.pendingPaddingBytes = uint64(p.bytesFreeForPadding())
@@ -1013,9 +1036,9 @@ func TestMaxPacketLengthChangeUnderSoftLimit(t *testing.T) {
 			if int(p.maxPacketLength) != want || p.maxPlaintextSize != want-authTagSize {
 				t.Fatal("active packet", queued, int(p.maxPacketLength), p.maxPlaintextSize)
 			}
-			wire := f.flush()
-			if s.err != nil || len(wire) != want || s.maxPacketLength() != next || fmt.Sprintf("%x", sha256.Sum256(wire)) != digest {
-				t.Fatalf("coalescing=%v queued=%v: len=%d next=%d hash=%x err=%v", coalescing, queued, len(wire), s.maxPacketLength(), sha256.Sum256(wire), s.err)
+			wire := f.capture()
+			if s.err != nil || len(wire) != want || s.MaxPacketLength() != next || fmt.Sprintf("%x", sha256.Sum256(wire)) != digest {
+				t.Fatalf("coalescing=%v queued=%v: len=%d next=%d hash=%x err=%v", coalescing, queued, len(wire), s.MaxPacketLength(), sha256.Sum256(wire), s.err)
 			}
 		}
 	}
@@ -1026,10 +1049,10 @@ func TestCoalescingUpdatesPacketNumberLength(t *testing.T) {
 	// the *remaining* capacity. A fixed-width creator never does this.
 	s := activeTestSession(t)
 	s.cryptoStream.state = handshakeComplete
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.scopedPacketFlusher()
 	defer f.clear()
 	p := &s.packetCreator
-	if p.packet.packetNumberLength != 1 || !p.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+	if p.packet.packetNumberLength != 1 || !p.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 		t.Fatal("initial packet")
 	}
 	p.pendingPaddingBytes = uint64(p.bytesFreeForPadding() - 64)
@@ -1054,25 +1077,25 @@ func TestMaxPacketLengthAfterPeerNegotiation(t *testing.T) {
 		want := min(peer, DefaultMaxPacketSize)
 		for _, state := range []handshakeState{handshakeComplete, handshakeConfirmed} {
 			s.cryptoStream.state = state
-			f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+			f := s.captureFlusher(s.stats.start)
 			p := &s.packetCreator
-			if p.packet.encryptionLevel != application || !p.addFrame(quicFrame{typ: framePing}, notRetransmission) {
+			if p.packet.encryptionLevel != application || !p.addFrame(pingFrame{}.quicFrame(), notRetransmission) {
 				t.Fatal("failed to queue a PING")
 			}
 			p.pendingPaddingBytes = uint64(p.bytesFreeForPadding())
-			wire := f.flush()
-			if s.err != nil || uint64(len(wire)) != want || uint64(s.maxPacketLength()) != want {
-				t.Fatal("negotiated packet size", peer, state, len(wire), s.maxPacketLength(), s.err)
+			wire := f.capture()
+			if s.err != nil || uint64(len(wire)) != want || uint64(s.MaxPacketLength()) != want {
+				t.Fatal("negotiated packet size", peer, state, len(wire), s.MaxPacketLength(), s.err)
 			}
 		}
 	}
 }
 
-// Wire fixtures can exercise a creator without its connection delegate.
+// Wire fixtures use the same delegate as the standalone reference creator.
 func (p *packetCreator) prepareTestPacket(level encryptionLevel, width uint8, limit int) *packetCreator {
 	p.clearPacket()
 	p.removeSoftMaxPacketLength()
-	p.delegate = nil
+	p.delegate = &creatorWriter{creator: p, budget: -1, window: maxStreamLength}
 	p.packet.encryptionLevel = level
 	p.packet.packetNumberLength = width
 	if limit != 0 {

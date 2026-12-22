@@ -43,12 +43,6 @@ func (d *QuicheCircularDeque[T]) Reserve(newCapacity int) {
 	}
 }
 
-// Clear discards live entries but retains the buffer.
-func (d *QuicheCircularDeque[T]) Clear() {
-	d.destroyRange(d.begin, d.end)
-	d.begin, d.end = 0, 0
-}
-
 func (d *QuicheCircularDeque[T]) Empty() bool { return d.begin == d.end }
 
 func (d *QuicheCircularDeque[T]) Size() int {
@@ -91,6 +85,12 @@ func (d *QuicheCircularDeque[T]) PopBack() {
 	d.end = d.indexPrev(d.end)
 	var empty T
 	d.data[d.end] = empty
+}
+
+// Clear discards live entries but retains the buffer.
+func (d *QuicheCircularDeque[T]) Clear() {
+	d.destroyRange(d.begin, d.end)
+	d.begin, d.end = 0, 0
 }
 
 func (d *QuicheCircularDeque[T]) maybeExpandCapacity(numAdditionalElements int) {

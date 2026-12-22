@@ -15,7 +15,7 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-func peerIP(conn net.Conn) string {
+func peerIP(conn *base.HostStream) string {
 	if conn == nil {
 		return ""
 	}
@@ -38,17 +38,17 @@ func peerIP(conn net.Conn) string {
 
 // Go-specific transport state. All callbacks run on the network sequence.
 type socketIO struct {
-	connectCallback func(error)
-	stopWatching    func()
-	alertTimer      *chromium.DelayedTaskHandle
-	alertPending    bool
-	connectErr      error
-	observeIdle     bool
-	closeWrite      bool
+	stopWatching       func()
+	alertTimer         *chromium.DelayedTaskHandle
+	alertPending       bool
+	connectErr         error
+	observeIdle        bool
+	idleByte           [1]byte
+	closeWriteCallback func(int, error)
 }
 
 func (c *Conn) cancelConnectCallback() {
-	c.connectCallback = nil
+	c.userConnectCallback = nil
 	c.alertPending = false
 	if c.stopWatching != nil {
 		c.stopWatching()
@@ -63,8 +63,8 @@ func (c *Conn) cancelConnectCallback() {
 func (c *Conn) finishHandshake(rv error) error {
 	c.connectErr = rv
 	var alert *bssl.AlertError
-	if rv != nil && errors.As(rv, &alert) && !alert.Remote && c.bio.writeErr == base.ERR_IO_PENDING {
-		if _, async := c.streamSocket.(asyncWriteSocket); !async {
+	if rv != nil && errors.As(rv, &alert) && !alert.Remote && c.transportAdapter.writeError == base.ERR_IO_PENDING {
+		if _, async := c.streamSocket.Conn.(base.AsyncWriteSocket); !async {
 			c.alertPending = true
 			c.alertTimer = c.context.Runner.PostCancelableDelayedTask(func() {
 				c.doConnectCallback(c.connectErr)
@@ -76,97 +76,83 @@ func (c *Conn) finishHandshake(rv error) error {
 }
 
 func (c *Conn) postHandshakePeek() {
-	if !c.closed {
+	if !c.disconnected {
 		c.doPeek()
 		c.probeIdleTransport()
 	}
 }
 
-func (c *Conn) ReadIfReady(buf []byte, ready func(error)) (int, error) {
-	if len(buf) == 0 || ready == nil {
-		return 0, base.ERR_INVALID_ARGUMENT
-	}
-	return c.readIfReady(buf, func(_ int, err error) { ready(err) })
-}
-
 // CloseWriteAsync drains close_notify after all accepted application data.
 func (c *Conn) CloseWriteAsync(callback func(int, error)) error {
-	if c.closed {
+	if c.disconnected {
 		return net.ErrClosed
 	}
-	if c.userWriteCallback != nil {
+	if c.userWriteCallback != nil || c.closeWriteCallback != nil {
 		return base.ERR_UNEXPECTED
 	}
 	c.observeIdle = false
-	_, rv := c.flushCloseWrite()
+	rv := c.flushCloseWrite()
 	if rv == base.ERR_IO_PENDING {
-		c.closeWrite = true
-		c.userWriteCallback = callback
-		return base.ERR_IO_PENDING
+		c.closeWriteCallback = callback
 	}
 	return rv
 }
 
-func (c *Conn) flushCloseWrite() (int, error) {
-	if err := c.tls.CloseWrite(); err != nil {
-		return 0, mapPayloadError(err)
+func (c *Conn) flushCloseWrite() error {
+	if err := c.ssl.CloseWrite(); err != nil {
+		return mapPayloadError(err)
 	}
-	if c.bio.writeErr != nil && c.bio.writeErr != base.ERR_IO_PENDING {
-		return 0, mapPayloadError(c.bio.writeErr)
+	if c.transportAdapter.writeError != nil && c.transportAdapter.writeError != base.ERR_IO_PENDING {
+		return mapPayloadError(c.transportAdapter.writeError)
 	}
-	if c.bio.writeUsed != 0 {
-		return 0, base.ERR_IO_PENDING
+	if c.transportAdapter.writeBufferUsed != 0 {
+		return base.ERR_IO_PENDING
 	}
-	return 0, nil
+	return nil
 }
 
-// A blocking host may still own a fatal alert or close_notify after
-// BoringSSL has handed it to the BIO. A drained ring completes that wait
-// without waking a pending read. OnWriteReady already retried full rings.
+// Retry a partially buffered close_notify only after the host has drained
+// the BIO. A read event cannot complete a local half-close.
 func (c *Conn) onWriteDrained() {
 	if c.alertPending {
 		c.doConnectCallback(c.connectErr)
-	} else if c.closeWrite {
-		if n, err := c.flushCloseWrite(); err != base.ERR_IO_PENDING {
-			c.doWriteCallback(n, err)
+	} else if callback := c.closeWriteCallback; callback != nil {
+		if err := c.flushCloseWrite(); err != base.ERR_IO_PENDING {
+			c.closeWriteCallback = nil
+			callback(0, err)
 		}
 	}
 }
 
-// A retry must release its old connection before starting another attempt.
-func (c *Conn) DisconnectForRetry(done func()) error {
-	if conn := c.detach(); conn != nil {
-		return base.CloseHost(c.context.Runner, conn, done)
-	}
-	return nil
-}
-
-func (c *Conn) Close() error {
-	if conn := c.detach(); conn != nil {
-		base.CloseHost(c.context.Runner, conn, nil)
-	}
-	return nil
-}
-
-func (c *Conn) detach() net.Conn {
-	if c.closed {
+// CloseAsync invalidates protocol callbacks on the network sequence.
+// A retry waits for the old host connection to close before dialing again.
+func (c *Conn) CloseAsync(done func()) error {
+	if c.disconnected {
 		return nil
 	}
 	c.disconnect()
-	return c.streamSocket
+	if c.streamSocket == nil {
+		return nil
+	}
+	return c.streamSocket.CloseAsync(done)
 }
 
-func (c *Conn) LocalAddr() net.Addr  { return c.streamSocket.LocalAddr() }
+func (c *Conn) Close() error {
+	_ = c.CloseAsync(nil)
+	return nil
+}
+
 func (c *Conn) RemoteAddr() net.Addr { return c.streamSocket.RemoteAddr() }
+func (c *Conn) LocalAddr() net.Addr  { return c.streamSocket.LocalAddr() }
 
 // ObserveIdleTransport arms a single-byte transport read for a parked
 // socket when the host cannot inspect its receive queue. A subsequent
 // application read can use the same outstanding BIO operation.
 func (c *Conn) ObserveIdleTransport() {
-	if !c.completedConnect || c.closed || c.userReadCallback != nil || c.userWriteCallback != nil {
+	if !c.completedConnect || c.disconnected || c.userReadCallback != nil || c.userWriteCallback != nil || c.closeWriteCallback != nil {
 		return
 	}
-	if _, ok := c.streamSocket.(interface{ IsConnectedAndIdle() bool }); ok {
+	if _, ok := c.streamSocket.Conn.(interface{ IsConnectedAndIdle() bool }); ok {
 		return
 	}
 	c.observeIdle = true
@@ -177,10 +163,11 @@ func (c *Conn) ObserveIdleTransport() {
 // carries no data, so retry the probe when it fires. A blocking Read
 // leaves its byte in the BIO, where only SSL_read can consume it.
 func (c *Conn) probeIdleTransport() {
-	a := c.bio
-	if c.observeIdle && c.peekComplete && a.readResult == 0 && a.readErr == nil && (a.writeErr == nil || a.writeErr == base.ERR_IO_PENDING) {
-		// A zero-length destination leaves the probe byte in the BIO.
-		_, _ = a.bioRead(nil, 1)
+	a := c.transportAdapter
+	if c.observeIdle && c.peekComplete && a.readResult == 0 && a.readError == nil && (a.writeError == nil || a.writeError == base.ERR_IO_PENDING) {
+		// Supply storage but no output. Even a synchronous ReadIfReady
+		// leaves the byte at readOffset for the next TLS record.
+		a.bioRead(nil, c.idleByte[:])
 	}
 }
 

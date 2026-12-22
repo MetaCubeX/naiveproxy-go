@@ -8,12 +8,11 @@ import (
 	"context"
 
 	"github.com/metacubex/naiveproxy-go/internal/base"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 )
 
 type quicJob struct {
 	pool               *SessionPool
-	key                core.SessionAliasKey
+	key                SessionAliasKey
 	cryptoConfigHandle cryptoClientConfigHandle
 	requests           map[*SessionRequest]struct{}
 
@@ -21,7 +20,7 @@ type quicJob struct {
 	cancel context.CancelFunc
 }
 
-func newQuicJob(pool *SessionPool, key core.SessionAliasKey, cryptoConfigHandle cryptoClientConfigHandle) quicJob {
+func newQuicJob(pool *SessionPool, key SessionAliasKey, cryptoConfigHandle cryptoClientConfigHandle) quicJob {
 	return quicJob{
 		pool:               pool,
 		key:                key,

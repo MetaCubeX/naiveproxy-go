@@ -155,7 +155,7 @@ func TestQUICInteropPortMigrationDelayedWrite(t *testing.T) {
 				}
 				return g.wrap(c), nil
 			})
-			original := socketAddress(s.LocalAddr())
+			original := SocketAddress(s.LocalAddr())
 			expectSourcePort(t, s, nil, original.Port())
 			st, err := s.OpenStream(context.Background())
 			if err != nil {
@@ -178,7 +178,7 @@ func TestQUICInteropPortMigrationDelayedWrite(t *testing.T) {
 				expectSourcePort(t, s, nil, original.Port())
 				close(g.release)
 				awaitProbe(t, s, 1)
-				current := socketAddress(s.LocalAddr())
+				current := SocketAddress(s.LocalAddr())
 				if current == original {
 					t.Fatal("reply failed to validate path after write completion")
 				}
@@ -195,7 +195,7 @@ func TestQUICInteropPortMigrationOriginalSocket(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			g := newMigrationGate()
 			s := dialWrappedMigrationSession(t, p, g.wrap, loopbackRedial)
-			original := socketAddress(s.LocalAddr())
+			original := SocketAddress(s.LocalAddr())
 			expectSourcePort(t, s, nil, original.Port())
 			st, err := s.OpenStream(context.Background())
 			if err != nil {
@@ -215,7 +215,7 @@ func TestQUICInteropPortMigrationOriginalSocket(t *testing.T) {
 				triggerPathDegrading(s)
 			}
 			awaitProbe(t, s, 1)
-			current := socketAddress(s.LocalAddr())
+			current := SocketAddress(s.LocalAddr())
 			if current == original {
 				t.Fatal("path did not migrate")
 			}
@@ -244,18 +244,18 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, c := pathTestSession(t, true)
 			s.createStream(0)
-			s.finishStartProbing(c, nil, s.stats.start)
+			s.finishStartProbing(c, nil)
 			m := s.migration
 			path := s.pathValidator.path
 			path.reader.completed <- datagramRead{n: 7}
-			r, packet := m.readIfReady(s.stats.start, s.pathValidator.path)
+			r, packet := m.readIfReady(s.pathValidator.path)
 			if r != path.reader || packet.n != 7 {
 				t.Fatal("a pending write held the reply behind newer packets")
 			}
 			s.lastReceivedPacketInfo.reader = r
 			nonce := []byte("12345678")
 			challenge := func() {
-				if !s.onPathChallengeFrame(quicFrame{data: nonce}) {
+				if !s.onPathChallengeFrame(pathChallengeFrame{dataBuffer: pathFrameBuffer(nonce)}) {
 					t.Fatal(s.err)
 				}
 				nonce[0] = 'x' // the reader can reuse its buffer immediately
@@ -263,7 +263,7 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 			if mode == "challenge-first" {
 				challenge()
 			}
-			if !s.onPathResponseFrame(quicFrame{data: s.pathValidator.probingData[0][:]}) {
+			if !s.onPathResponseFrame(pathResponseFrame{dataBuffer: s.pathValidator.probingData[0]}) {
 				t.Fatal(s.err)
 			}
 			if mode != "challenge-first" {
@@ -271,7 +271,7 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 			}
 			s.lastReceivedPacketInfo.reader = nil
 
-			if !path.validated || !s.pathValidator.retryTimer.isSet() || s.reader == path.reader || string(path.pendingResponse) != "12345678" {
+			if !path.validated || !s.pathValidator.retryTimer.isSet() || s.reader == path.reader || path.pendingResponse == nil || string(path.pendingResponse[:]) != "12345678" {
 				t.Fatal("lost reverse challenge, write deadline, or original path")
 			}
 			if mode == "timeout" {
@@ -290,7 +290,7 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 			}
 			s.framer.expectedClientConnectionIDLength = uint8(len(s.packetCreator.serverConnectionID))
 			_, frames := readApplicationFrames(t, s, path.writer.packet)
-			if len(frames) != 2 || frames[0].typ != framePathResponse || string(frames[0].data) != "12345678" || frames[1].typ != framePadding {
+			if len(frames) != 2 || frames[0].typ != framePathResponse || string(frames[0].pathResponseFrame.dataBuffer[:]) != "12345678" || frames[1].typ != framePadding {
 				t.Fatal("missing padded response on the candidate socket", frames)
 			}
 			finishProbeWrite(t, path)
@@ -304,44 +304,59 @@ func TestPortMigrationProbeReaderDeliveryOrder(t *testing.T) {
 func TestPortMigrationReaderYield(t *testing.T) {
 	for _, mode := range []string{"validating", "migrated"} {
 		t.Run(mode, func(t *testing.T) {
-			deadline := time.Now().Add(time.Hour)
-
+			runner := newTestRunner(t)
+			s := activeTestSession(t)
 			m := new(clientMigration)
-			s := &Session{migration: m}
+			s.migration = m
 			var readers []*chromiumPacketReader
-			add := func() *pathValidationContext {
-				reader := &chromiumPacketReader{completed: make(chan datagramRead, 1), yieldAfter: deadline}
-				readers = append(readers, reader)
-				return &pathValidationContext{reader: reader, writer: new(chromiumPacketWriter)}
+			add := func(count int) *pathValidationContext {
+				r := &chromiumPacketReader{visitor: s, readPending: true,
+					completed: make(chan datagramRead, count), resume: make(chan struct{}, count)}
+				for i := 0; i < count; i++ {
+					r.completed <- datagramRead{}
+				}
+				readers = append(readers, r)
+				return &pathValidationContext{reader: r, writer: &chromiumPacketWriter{forceWriteBlocked: true}}
 			}
-			m.packetReaders = []*pathValidationContext{add()}
+			// One asynchronous completion, a full synchronous burst and
+			// one packet that must wait for the other readers' callbacks.
+			m.packetReaders = []*pathValidationContext{add(yieldAfterPacketsRead + 2)}
 			if mode == "validating" {
-				s.pathValidator.path = add()
+				s.pathValidator.path = add(1)
 			} else {
-				m.packetReaders = append(m.packetReaders, add(), add())
+				m.packetReaders = append(m.packetReaders, add(1), add(1))
 			}
 			active := m.packetReaders[len(m.packetReaders)-1]
 			s.reader, s.writer = active.reader, active.writer
-			count := make([]int, len(readers))
-			// Every socket stays readable. A continuous synchronous burst on
-			// one reader must eventually yield to all other posted callbacks.
-			for i := 0; i < (yieldAfterPacketsRead+1)*len(readers); i++ {
-				for index, r := range readers {
-					if len(r.completed) == 0 {
-						r.completed <- datagramRead{n: index + 1}
-					}
+			s.taskRunner = runner
+			s.io.active.Store(true)
+			// All readers have signaled before the first task runs. Observe
+			// one posted task per socket without injecting any more wake-ups.
+			next := 0
+			done := make(chan struct{})
+			var observe func()
+			observe = func() {
+				if len(readers[0].completed) == 0 || len(readers[next].resume) == 0 {
+					t.Errorf("reader %d did not get a turn before the first reader resumed", next)
 				}
-				x := s.pollCompletions()
-				if x.packetReader == nil || x.incoming.n < 1 || x.incoming.n > len(readers) {
-					t.Fatal("missing a ready datagram")
+				next++
+				if next < len(readers) {
+					runner.PostTask(observe)
+					return
 				}
-				count[x.incoming.n-1]++
+				close(done)
 			}
-			for index, n := range count {
-				if n != yieldAfterPacketsRead+1 {
-					t.Fatalf("reader %d received %d callbacks, distribution: %v", index, n, count)
+			runner.Call(func() {
+				s.signal()
+				runner.PostTask(observe)
+			})
+			<-done
+			runner.Call(func() {
+				s.io.active.Store(false)
+				if len(readers[0].completed) != 0 {
+					t.Error("first reader failed to resume after yielding")
 				}
-			}
+			})
 		})
 	}
 }

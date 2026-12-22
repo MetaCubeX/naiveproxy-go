@@ -84,5 +84,5 @@ func (d *HpackEntryTypeDecoder) Resume(db *DecodeBuffer) DecodeStatus {
 	return d.varintDecoder.Resume(db)
 }
 
-func (d *HpackEntryTypeDecoder) Varint() uint64            { return d.varintDecoder.Value() }
 func (d *HpackEntryTypeDecoder) EntryType() HpackEntryType { return d.entryType }
+func (d *HpackEntryTypeDecoder) Varint() uint64            { return d.varintDecoder.Value() }

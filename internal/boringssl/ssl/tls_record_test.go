@@ -40,10 +40,10 @@ func recordConn(t testing.TB, id uint16) *Conn {
 		}
 		return a
 	}
-	c := &Conn{config: &Config{}, ssl3State: ssl3State{version: v, readAEAD: newAEAD(aead.Open), writeAEAD: newAEAD(aead.Seal), established: &Session{version: v, cipher: suite}}}
+	c := &Conn{config: &Config{}, ssl3State: ssl3State{version: v, aeadReadCtx: newAEAD(aead.Open), aeadWriteCtx: newAEAD(aead.Seal), establishedSession: &Session{sslVersion: v, cipher: suite}}}
 	if v == TLS13 {
-		c.readSecret = bytes.Repeat([]byte{9}, digest.Size(suite.handshakeDigest()))
-		c.writeSecret = bytes.Clone(c.readSecret)
+		c.readTrafficSecret = bytes.Repeat([]byte{9}, digest.Size(suite.handshakeDigest()))
+		c.writeTrafficSecret = bytes.Clone(c.readTrafficSecret)
 	}
 	c.SetConnectState()
 	c.initialHandshakeComplete = true
@@ -58,6 +58,46 @@ func sealForTest(t *testing.T, c *Conn, typ byte, in []byte) []byte {
 		t.Fatal(err)
 	}
 	return b[:n]
+}
+
+func TestSealRecordBuffers(t *testing.T) {
+	c := recordConn(t, 0x1301)
+	out := bytes.Repeat([]byte{0x51}, 64)
+	before := bytes.Clone(out)
+	for _, in := range [][]byte{out[:1], out[1:10], out[62:]} {
+		n, err := c.sealRecord(out, recordApplicationData, in)
+		if n != 0 || err != SSL_R_OUTPUT_ALIASES_INPUT || c.writeSequence != 0 || !bytes.Equal(out, before) {
+			t.Fatalf("overlap: n=%d, err=%v, seq=%d", n, err, c.writeSequence)
+		}
+	}
+	if _, err := c.sealRecord(out[:48], recordApplicationData, out[48:]); err != nil {
+		t.Fatal("adjacent buffers", err)
+	}
+}
+
+func TestSealScatterBuffers(t *testing.T) {
+	for _, id := range []uint16{0xc02f, 0x1301} {
+		a := recordConn(t, id).aeadWriteCtx
+		size, err := a.ciphertextLen(16, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := bytes.Repeat([]byte{0xab}, size)
+		before := bytes.Clone(out)
+		prefix := a.explicitNonceLen()
+		for _, start := range []int{0, prefix + 1, size - 16} {
+			if start == prefix {
+				continue
+			}
+			err = a.sealScatter(out, recordApplicationData, TLS12, 0, make([]byte, 5), out[start:start+16], nil)
+			if err != SSL_R_OUTPUT_ALIASES_INPUT || !bytes.Equal(out, before) {
+				t.Fatalf("%04x: overlap at %d: %v", id, start, err)
+			}
+		}
+		if err := a.sealScatter(out, recordApplicationData, TLS12, 0, make([]byte, 5), out[prefix:prefix+16], nil); err != nil {
+			t.Fatalf("%04x: in-place seal: %v", id, err)
+		}
+	}
 }
 
 func TestRecordCipherSuites(t *testing.T) {
@@ -88,11 +128,11 @@ func TestRecordCipherSuites(t *testing.T) {
 				}
 				_, _, _, _, err = c.openRecord(new(byte), orig)
 				expectAlert(t, err, SSL_AD_BAD_RECORD_MAC)
-				if c.readSeq != c.writeSeq {
+				if c.readSequence != c.writeSequence {
 					t.Fatal("replaying a record changed read sequence")
 				}
 			}
-			if _, err := c.sealRecord(make([]byte, maxEncryptedLength), recordApplicationData, make([]byte, maxPlainLength+1)); err == nil {
+			if _, err := c.doTLSWrite(recordApplicationData, make([]byte, maxPlainLength+1)); err == nil {
 				t.Fatal("oversize record")
 			}
 			for _, off := range []int{0, 1, -1} {
@@ -133,12 +173,12 @@ func TestRecordLengthsAndVersion(t *testing.T) {
 		_, _, _, _, err := plain.openRecord(new(byte), b)
 		expectAlert(t, err, SSL_AD_RECORD_OVERFLOW)
 	}
-	c.writeSeq = math.MaxUint64
+	c.writeSequence = math.MaxUint64
 	_, err := c.sealRecord(make([]byte, 1+c.maxSealOverhead()), recordApplicationData, []byte("x"))
 	if err != ERR_R_OVERFLOW {
 		t.Fatalf("seal error = %v", err)
 	}
-	c.readSeq = math.MaxUint64
+	c.readSequence = math.MaxUint64
 	_, _, _, _, err = c.openRecord(new(byte), []byte{23, 3, 3, 0, 0})
 	expectAlert(t, err, SSL_AD_INTERNAL_ERROR)
 }
@@ -156,12 +196,12 @@ func TestRecordTLS13PaddingAndOuterType(t *testing.T) {
 		{23, make([]byte, maxPlainLength+2), SSL_AD_RECORD_OVERFLOW},
 	} {
 		c := recordConn(t, 0x1301)
-		n, err := c.writeAEAD.ciphertextLen(len(tc.body), 0)
+		n, err := c.aeadWriteCtx.ciphertextLen(len(tc.body), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		b := append([]byte{tc.outer, 3, 3, byte(n >> 8), byte(n)}, make([]byte, n)...)
-		if err = c.writeAEAD.sealScatter(b[5:], tc.outer, TLS12, 0, b[:5], tc.body, nil); err != nil {
+		if err = c.aeadWriteCtx.sealScatter(b[5:], tc.outer, TLS12, 0, b[:5], tc.body, nil); err != nil {
 			t.Fatal(err)
 		}
 		typ, body, _, _, err := c.openRecord(new(byte), b)
@@ -197,7 +237,7 @@ func TestEmptyFragmentsAndCCS(t *testing.T) {
 				t.Fatalf("ccs=%t empty record %d: %v", ccs, i, err)
 			}
 		}
-		if ccs && c.readSeq != 0 {
+		if ccs && c.readSequence != 0 {
 			t.Fatal("CCS changed read sequence")
 		}
 	}
@@ -272,7 +312,7 @@ func TestHandshakeRecordBoundaries(t *testing.T) {
 	if _, ok := c.getMessage(); !ok {
 		t.Fatal("missing KeyUpdate")
 	}
-	expectAlert(t, c.setReadState(EncryptionApplication, c.readAEAD, nil), SSL_AD_UNEXPECTED_MESSAGE)
+	expectAlert(t, c.setReadState(EncryptionApplication, c.aeadReadCtx, nil), SSL_AD_UNEXPECTED_MESSAGE)
 	c.nextMessage()
 	if !bytes.Equal(c.hsBuf, []byte{mtKeyUpdate}) {
 		t.Fatalf("discarded fragment %x", c.hsBuf)
@@ -290,15 +330,15 @@ func TestKeyUpdateLimits(t *testing.T) {
 		expectAlert(t, c.doPostHandshake(messageForTest(mtKeyUpdate, b...)), SSL_AD_DECODE_ERROR)
 	}
 	c = recordConn(t, 0x1301)
-	read, write := bytes.Clone(c.readSecret), bytes.Clone(c.writeSecret)
+	read, write := bytes.Clone(c.readTrafficSecret), bytes.Clone(c.writeTrafficSecret)
 	for i := 0; i < maxKeyUpdates; i++ {
 		if err := c.doPostHandshake(messageForTest(mtKeyUpdate, 1)); err != nil {
 			t.Fatalf("update %d: %v", i, err)
 		}
-		if !c.keyUpdatePending || bytes.Equal(read, c.readSecret) || bytes.Equal(write, c.writeSecret) != (i > 0) {
+		if !c.keyUpdatePending || bytes.Equal(read, c.readTrafficSecret) || bytes.Equal(write, c.writeTrafficSecret) != (i > 0) {
 			t.Fatalf("update %d invalid key transition", i)
 		}
-		read, write = bytes.Clone(c.readSecret), bytes.Clone(c.writeSecret)
+		read, write = bytes.Clone(c.readTrafficSecret), bytes.Clone(c.writeTrafficSecret)
 	}
 	expectAlert(t, c.doPostHandshake(messageForTest(mtKeyUpdate, 0)), SSL_AD_UNEXPECTED_MESSAGE)
 	expectAlert(t, c.doPostHandshake(messageForTest(mtHelloRequest)), SSL_AD_UNEXPECTED_MESSAGE)
@@ -356,7 +396,7 @@ func TestHandshakeBufferLifetime(t *testing.T) {
 func TestHandshakeRequiresTranscript(t *testing.T) {
 	c := testClientConnection(&testOptions{}, nil, nil)
 	h := c.hs
-	h.newSession = &Session{version: TLS12, cipher: GetCipherByValue(0xc02f)}
+	h.newSession = &Session{sslVersion: TLS12, cipher: GetCipherByValue(0xc02f)}
 	if h.recordHandshakeHashesForChannelID() {
 		t.Error("recorded a missing handshake digest")
 	}
@@ -385,14 +425,14 @@ func TestTLS13TrafficKeyOwnership(t *testing.T) {
 			if quic {
 				c.quicMethod = &quicTestCallbacks{}
 			}
-			secret := bytes.Repeat([]byte{0xa1}, digest.Size(c.established.digest()))
+			secret := bytes.Repeat([]byte{0xa1}, digest.Size(c.establishedSession.digest()))
 			for _, direction := range []aead.Direction{aead.Seal, aead.Open} {
-				if err := c.setTrafficKey(EncryptionApplication, direction, c.established, secret); err != nil {
+				if err := c.setTrafficKey(EncryptionApplication, direction, c.establishedSession, secret); err != nil {
 					t.Fatal(err)
 				}
 			}
 			secret[0] = 0x01
-			if c.readSecret[0] != 0xa1 || c.writeSecret[0] != 0xa1 || &c.readSecret[0] == &c.writeSecret[0] {
+			if c.readTrafficSecret[0] != 0xa1 || c.writeTrafficSecret[0] != 0xa1 || &c.readTrafficSecret[0] == &c.writeTrafficSecret[0] {
 				t.Fatal("record state retained a borrowed traffic secret")
 			}
 		}
@@ -411,7 +451,7 @@ func TestHandshakeErrorRestored(t *testing.T) {
 }
 
 func TestSealScatterRejectsShortOutput(t *testing.T) {
-	for _, a := range []aeadContext{{}, recordConn(t, 0xc02f).writeAEAD, recordConn(t, 0x1301).writeAEAD} {
+	for _, a := range []aeadContext{{}, recordConn(t, 0xc02f).aeadWriteCtx, recordConn(t, 0x1301).aeadWriteCtx} {
 		in := []byte("hello")
 		size, err := a.ciphertextLen(len(in), 0)
 		if err != nil {
@@ -459,17 +499,31 @@ func TestUnexpectedHandshakeMessage(t *testing.T) {
 }
 
 func TestSealRecordOutputBounds(t *testing.T) {
+	// tls_seal_record checks the encoded length. The plaintext fragment
+	// limit is enforced by the calling handshake and application writers.
+	plain := &Conn{}
+	in := make([]byte, 0xffff)
+	out := make([]byte, recordHeaderLength+len(in))
+	for _, size := range []int{maxPlainLength + 1, 0xfffe} {
+		if n, err := plain.sealRecord(out, recordHandshake, in[:size]); n != recordHeaderLength+size || err != nil {
+			t.Fatalf("plaintext length %d: %d, %v", size, n, err)
+		}
+	}
+	if n, err := plain.sealRecord(out, recordHandshake, in); n != 0 || err != SSL_R_RECORD_TOO_LARGE || plain.writeSequence != 2 {
+		t.Fatalf("oversize ciphertext: %d, %v, seq=%d", n, err, plain.writeSequence)
+	}
+
 	for _, id := range clientCipherIDs(true, false) {
 		c := recordConn(t, id)
 		in := []byte("sample")
 		exact := len(sealForTest(t, c, recordHandshake, in))
 		out := bytes.Repeat([]byte{0x64}, exact+1)
 		original := bytes.Clone(out)
-		seq := c.writeSeq
-		if n, err := c.sealRecord(out[:exact-1], recordHandshake, in); n != 0 || err == nil || !bytes.Equal(out, original) || c.writeSeq != seq {
+		seq := c.writeSequence
+		if n, err := c.sealRecord(out[:exact-1], recordHandshake, in); n != 0 || err == nil || !bytes.Equal(out, original) || c.writeSequence != seq {
 			t.Fatalf("%04x: short output was accepted or modified", id)
 		}
-		if n, err := c.sealRecord(out, recordHandshake, in); n != exact || err != nil || out[exact] != 0x64 || c.writeSeq != seq+1 {
+		if n, err := c.sealRecord(out, recordHandshake, in); n != exact || err != nil || out[exact] != 0x64 || c.writeSequence != seq+1 {
 			t.Fatalf("%04x: seal wrote %d, want %d, error %v", id, n, exact, err)
 		}
 	}
@@ -479,14 +533,14 @@ func TestTrafficKeyContextLifetime(t *testing.T) {
 	for _, id := range []uint16{0x1301, 0x1302} {
 		c := recordConn(t, id)
 		msg := []byte("application data")
-		priorRead, priorWrite := c.readAEAD, c.writeAEAD
+		priorRead, priorWrite := c.aeadReadCtx, c.aeadWriteCtx
 		before := sealForTest(t, c, recordApplicationData, msg)
 		for _, direction := range []aead.Direction{aead.Open, aead.Seal} {
 			if err := c.rotateTrafficKey(direction); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if c.readSeq != 0 || c.writeSeq != 0 {
+		if c.readSequence != 0 || c.writeSequence != 0 {
 			t.Fatal("new traffic key retained a sequence number")
 		}
 		// The detached flight still belongs to the old key. The old key must

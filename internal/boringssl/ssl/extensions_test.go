@@ -69,6 +69,30 @@ func extHandshake(version uint16) *handshake {
 	return h
 }
 
+func TestNoTicketOption(t *testing.T) {
+	for _, version := range []uint16{TLS12, TLS13} {
+		c := testClientConnection(earlyConfig(), nil, nil)
+		c.SetOptions(SSL_OP_NO_TICKET)
+		s := testPSK()
+		s.isQUIC = false
+		if version == TLS12 {
+			s.sslVersion = TLS12
+			s.cipher = GetCipherByValue(0xc02f)
+		}
+		c.SetSession(s)
+		if wait, err := c.hs.doStartConnect(); wait != hsFlush || err != nil {
+			t.Fatalf("%x: ClientHello: %v, %v", version, wait, err)
+		}
+		if c.hs.extensionsSent&(1<<extensionFind(extSessionTicket)) != 0 {
+			t.Errorf("%x: sent session_ticket with SSL_OP_NO_TICKET", version)
+		}
+		// TLS 1.3 offers the session as a PSK, independent of RFC 5077.
+		if (c.session != nil) != (version == TLS13) {
+			t.Errorf("%x: unexpected session retention", version)
+		}
+	}
+}
+
 func TestServerHelloExtensions(t *testing.T) {
 	alpn := alpnForTest("h2")
 	alps := extForTest(extALPS, []byte{3, 4})
@@ -122,7 +146,7 @@ func TestServerHelloExtensions(t *testing.T) {
 	if err := h.parseServerHelloExtensions(cbsForTest(joined(alps, anchors, alpn))); err != nil {
 		t.Fatal(err)
 	}
-	if h.ssl.alpn != "h2" || !h.newSession.hasApplicationSettings || !bytes.Equal(h.newSession.localApplicationSettings, []byte{1, 2}) || !bytes.Equal(h.newSession.peerApplicationSettings, []byte{3, 4}) || !bytes.Equal(h.peerAvailableTrustAnchors, []byte{1, 42}) {
+	if h.ssl.alpnSelected != "h2" || !h.newSession.hasApplicationSettings || !bytes.Equal(h.newSession.localApplicationSettings, []byte{1, 2}) || !bytes.Equal(h.newSession.peerApplicationSettings, []byte{3, 4}) || !bytes.Equal(h.peerAvailableTrustAnchors, []byte{1, 42}) {
 		t.Fatal("lost ALPS or trust anchor settings")
 	}
 	h = extHandshake(TLS12)
@@ -130,7 +154,7 @@ func TestServerHelloExtensions(t *testing.T) {
 	if err := h.parseServerHelloExtensions(cbsForTest(joined(ems, ticket, status, sct, extForTest(extRenegotiate, []byte{0})))); err != nil {
 		t.Fatal(err)
 	}
-	if !h.ticketExpected || !h.extendedMasterSecret || !h.certificateStatusExpected || !h.ssl.secureRenegotiation || !bytes.Equal(h.newSession.scts, sct[4:]) {
+	if !h.ticketExpected || !h.extendedMasterSecret || !h.certificateStatusExpected || !h.ssl.sendConnectionBinding || !bytes.Equal(h.newSession.signedCertTimestampList, sct[4:]) {
 		t.Fatal("lost TLS 1.2 settings")
 	}
 	h = extHandshake(TLS12)
@@ -324,7 +348,7 @@ func TestTLS13CertificateExtensions(t *testing.T) {
 	for i := range msg.body.Data() {
 		msg.body.Data()[i] = 0
 	}
-	if len(h.newSession.certs) != 2 || !bytes.Equal(h.newSession.certs[0], leaf) || !bytes.Equal(h.newSession.ocsp, []byte{42, 34}) || !bytes.Equal(h.newSession.scts, sct[4:]) || !h.ssl.PeerMatchedTrustAnchor() {
+	if len(h.newSession.certs) != 2 || !bytes.Equal(h.newSession.certs[0], leaf) || !bytes.Equal(h.newSession.ocspResponse, []byte{42, 34}) || !bytes.Equal(h.newSession.signedCertTimestampList, sct[4:]) || !h.ssl.PeerMatchedTrustAnchor() {
 		t.Fatal("lost certificate extension data")
 	}
 	h.ssl.hs = nil
@@ -394,7 +418,7 @@ func TestVerifyPeerAndReverify(t *testing.T) {
 	expectAlert(t, h.verifyPeerCert(), SSL_AD_CERTIFICATE_UNKNOWN)
 	h.newSession.certs = [][]byte{{42}}
 	expectAlert(t, h.verifyPeerCert(), SSL_AD_CERTIFICATE_UNKNOWN)
-	h.newSession.ocsp, h.newSession.scts = []byte{11}, []byte{12}
+	h.newSession.ocspResponse, h.newSession.signedCertTimestampList = []byte{11}, []byte{12}
 	h.ssl.ctx.Now = func() time.Time {
 		t.Fatal("certificate verification must not sample the TLS session clock")
 		return time.Time{}
@@ -434,10 +458,10 @@ func TestVerifyPeerAndReverify(t *testing.T) {
 
 func TestExtensionResponseForMissingEMS(t *testing.T) {
 	h := extHandshake(TLS12)
-	h.ssl.established = &Session{extendedMasterSecret: true}
+	h.ssl.establishedSession = &Session{extendedMasterSecret: true}
 	expectAlert(t, h.parseServerHelloExtensions(cbsForTest(nil)), SSL_AD_ILLEGAL_PARAMETER)
 	h = extHandshake(TLS12)
-	h.ssl.established = &Session{}
+	h.ssl.establishedSession = &Session{}
 	expectAlert(t, h.parseServerHelloExtensions(cbsForTest(extForTest(extExtendedMasterSecret))), SSL_AD_ILLEGAL_PARAMETER)
 }
 
@@ -811,6 +835,22 @@ func TestServerHelloExtensionDiagnostics(t *testing.T) {
 	expectAlert(t, err, SSL_AD_MISSING_EXTENSION)
 	if !strings.Contains(err.Error(), "missing extension 57") {
 		t.Fatal(err)
+	}
+}
+
+func TestQUICTransportParameterCodepoint(t *testing.T) {
+	for _, typ := range []uint16{extQUICTransportParameters, extQUICTransportParametersLegacy} {
+		q := newTestQUICClient(earlyConfig(), []byte{1}, new(quicTestCallbacks))
+		q.SetQUICUseLegacyCodepoint(typ == extQUICTransportParametersLegacy)
+		if err := q.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []uint16{extQUICTransportParameters, extQUICTransportParametersLegacy} {
+			if sent := q.hs.extensionsSent&(1<<extensionFind(id)) != 0; sent != (id == typ) {
+				t.Errorf("codepoint %x: extension %x sent=%v", typ, id, sent)
+			}
+		}
+		q.Abort()
 	}
 }
 

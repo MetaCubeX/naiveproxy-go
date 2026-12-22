@@ -21,19 +21,30 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/testutil/peer"
 )
 
+// The reference records Start calls. Capture them before HTTP/2 schedules
+// HEADERS by priority and check the resulting paths separately on the wire.
+type preambleTraceDelegate struct {
+	*proxyDelegate
+	paths []string
+}
+
+func (d *preambleTraceDelegate) OnBeforePreambleRequest(chain base.ProxyChain, proxyIndex, preambleIndex int, headers *http.RequestHeaders) {
+	d.proxyDelegate.OnBeforePreambleRequest(chain, proxyIndex, preambleIndex, headers)
+	path, _ := headers.GetHeader("_path")
+	d.paths = append(d.paths, path)
+}
+
 func resourceTrace(s string) []string {
 	ctx := context.Background()
 	origin := new(testOrigin)
-	d := newProxyDelegate(nil, []paddingType{paddingVariant1, paddingNone})
+	d := &preambleTraceDelegate{proxyDelegate: newProxyDelegate(nil, []paddingType{paddingVariant1, paddingNone})}
 	rng := sequenceReader(binary.LittleEndian.Uint64([]byte(s)))
 	d.entropy = &rng
 	params := http.NewNetworkSessionParams()
 	params.SocketPoolLimits = normalSocketPoolLimits()
 	session := http.NewNetworkSession(params, http.NetworkSessionContext{Runner: testutil.NewTaskRunner(), Chain: testProxyChain(base.SchemeHTTPS), ProxyDelegate: d, ClientSocketFactory: origin})
-	session.SpdySessionPool = origin
-	origin.runner = session.Runner
 	defer session.Close()
-	g := newPreambleGetter(ctx, session, base.CreateTransient(), d)
+	g := newPreambleGetter(ctx, session, base.CreateTransient(), d.proxyDelegate)
 	defer g.close()
 	// DoReadComplete is reached after the root request has obtained a
 	// multiplexed session. Finish one empty root to establish that session.
@@ -64,6 +75,7 @@ func resourceTrace(s string) []string {
 	for i := 0; i < 5; i++ {
 		_ = g.submit(ctx, -1, false)
 	}
+	g.wait()
 	ext := map[string]string{}
 	session.Runner.Call(func() {
 		for _, req := range g.requests {
@@ -71,14 +83,23 @@ func resourceTrace(s string) []string {
 		}
 	})
 	var trace strings.Builder
-	for i, req := range origin.log()[1:] {
-		path := headerblock.Get(req.Headers, ":path")
+	pending := map[string]int{}
+	for _, req := range origin.log()[1:] {
+		pending[headerblock.Get(req.Headers, ":path")]++
+	}
+	for i, path := range d.paths[1:] {
+		pending[path]--
 		if i < count {
 			trace.WriteByte('+')
 		} else {
 			trace.WriteByte('*')
 		}
 		trace.WriteString(strconv.Itoa(len(path)) + ":" + path + "," + ext[path])
+	}
+	for path, delta := range pending {
+		if delta != 0 {
+			panic("HTTP/2 request mismatch for " + path)
+		}
 	}
 	return []string{trace.String()}
 }
@@ -111,7 +132,6 @@ func rotationTrace(s string) []string {
 		IdleTimeout: seconds(2), TunnelTimeout: seconds(4),
 		Proxy: scheme + "://proxy.test:8443", InsecureConcurrency: int(s[0]),
 	}), http.NetworkSessionContext{ClientSocketFactory: transport})
-	origin.attach(p)
 	defer p.Close()
 	var instant atomic.Int64
 	instant.Store(1000000000)
@@ -161,7 +181,7 @@ func rotationTrace(s string) []string {
 			all[int(s[pos+3])%len(all)].lastWriteTime[serverSide] = p.now()
 		}
 		if flags&16 != 0 {
-			p.sweep(p.now())
+			p.session.Runner.Call(p.cleanUpIdleConnections)
 		}
 		trace.WriteByte('[')
 		for i, c := range all {

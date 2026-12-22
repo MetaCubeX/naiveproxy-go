@@ -52,9 +52,8 @@ type connection struct {
 	fullDuplex    bool
 	lastWriteTime [numDirections]time.Time
 
-	// Go can return data with a terminal error or receive EOF during CloseWrite.
-	serverReadErr error
-	finPending    bool
+	// The peer can finish its response while the local FIN is pending.
+	finPending bool
 }
 
 func newConnection(id uint32, proxy *Proxy, nak base.NetworkAnonymizationKey) *connection {
@@ -66,6 +65,13 @@ func newConnection(id uint32, proxy *Proxy, nak base.NetworkAnonymizationKey) *c
 		clientSocket:  newClientSocket(),
 		lastWriteTime: [numDirections]time.Time{proxy.nullTicks, proxy.nullTicks},
 	}
+}
+
+// DeleteSoon runs the destructor after the current callback. A failed
+// Connect may still own a socket even if no padding socket was installed.
+func (c *connection) destroy() {
+	c.disconnect(base.ERR_CONNECTION_CLOSED)
+	c.serverSocketHandle.Reset()
 }
 
 // DialContext has already supplied a connected application endpoint and its
@@ -86,6 +92,9 @@ func (c *connection) disconnect(reason error) {
 	// Closing both sides invalidates posted Pull and I/O callbacks before
 	// the proxy releases the connection on a later task.
 	c.fullDuplex = false
+	if c.dial != nil {
+		c.serverSocketHandle.CancelRequest(true)
+	}
 	c.disconnectSide(serverSide, reason)
 	c.disconnectSide(clientSide, reason)
 	c.nextState = connectNone
@@ -292,19 +301,19 @@ func (c *connection) onPushComplete(from, to direction, result int, err error) {
 	if !c.isConnected(to) {
 		return
 	}
-	buf := &c.writeBuffers[to]
-	// Chromium reenters OnPushComplete on a synchronous short write.
-	// Iterate to keep stack use bounded for one-byte writes.
-	for err == nil {
+	if err == nil && c.writePending[to] {
 		c.bytesPassedWithoutYielding[from] += result
+		buf := &c.writeBuffers[to]
 		buf.DidConsume(result)
 		size := buf.BytesRemaining()
-		if size == 0 {
-			break
-		}
-		result, err = c.write(to, buf.Data())
-		c.lastWriteTime[to] = c.proxy.now()
-		if err == base.ERR_IO_PENDING {
+		if size > 0 {
+			rv, err := c.write(to, buf.Data())
+			c.lastWriteTime[to] = c.proxy.now()
+			if err != base.ERR_IO_PENDING {
+				// A padded block can leave a suffix. Continue inline
+				// when the transport completed the short write inline.
+				c.onPushComplete(from, to, rv, err)
+			}
 			return
 		}
 	}

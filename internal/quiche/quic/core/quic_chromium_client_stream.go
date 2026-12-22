@@ -6,21 +6,25 @@
 
 package core
 
-import "github.com/metacubex/naiveproxy-go/internal/quiche/common"
+import (
+	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/qpack"
+)
 
 // ClientStream supplies the virtual methods of the HTTP/3 request stream.
 // A GOAWAY may detach its handle while the stream still decodes peer data.
 type ClientStream interface {
 	streamFrameHandler
+	OnInitialHeadersComplete(frameLen uint64, headerList qpack.QuicHeaderList)
+	OnTrailingHeadersComplete(frameLen uint64, headerList qpack.QuicHeaderList)
+	OnBodyAvailable()
 	onDatagramReceived(*common.DataReader)
 	OnError(error)
 	MaybeSendPriorityUpdateFrame()
 }
 
 func (st *Stream) SetClientStream(stream ClientStream) {
-	if st.typ == bidirectional && isOutgoingStreamID(st.id) {
-		st.sequencer.stream = stream
-	}
+	st.sequencer.stream = stream
 }
 
 // ClientStream is the Chromium request stream, when one is attached.

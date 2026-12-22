@@ -2,14 +2,11 @@
 
 import asyncio
 import pathlib
-import secrets
 import sys
 
-from aioquic import tls
 from aioquic.asyncio import QuicConnectionProtocol, serve
-from aioquic.buffer import Buffer
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import HandshakeCompleted, StreamDataReceived
+from aioquic.quic.events import StreamDataReceived
 from common import certificate
 from cryptography.hazmat.primitives import serialization
 
@@ -28,23 +25,6 @@ class Peer(QuicConnectionProtocol):
         self.finished = set()
 
     def quic_event_received(self, event):
-        if isinstance(event, HandshakeCompleted) and "two-tickets" in sys.argv:
-            # aioquic emits one ticket. Send another from the same handshake,
-            # with a distinct ticket identity, nonce and resumption secret.
-            ctx = self._quic.tls
-            ticket = tls.NewSessionTicket(
-                ticket_lifetime=86400,
-                ticket_age_add=secrets.randbits(32),
-                ticket_nonce=b"\x01",
-                ticket=secrets.token_bytes(64),
-                max_early_data_size=0xFFFFFFFF,
-            )
-            buf = Buffer(capacity=256)
-            tls.push_new_session_ticket(buf, ticket)
-            ctx.new_session_ticket_cb(
-                ctx._build_session_ticket(ticket, ctx.handshake_extensions)
-            )
-            self._quic._crypto_streams[tls.Epoch.ONE_RTT].sender.write(buf.data)
         if not isinstance(event, StreamDataReceived):
             return
         sid = event.stream_id

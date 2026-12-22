@@ -15,15 +15,16 @@ import (
 	"testing"
 	"time"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
 type interopServer struct {
-	pool *QuicSessionPool
-	key  SessionKey
-	c    *CryptoClientConfig
-	port int
+	runner *chromium.SingleThreadTaskRunner
+	key    qcrypto.ServerID
+	c      *CryptoClientConfig
+	port   int
 }
 
 func echoServer(t *testing.T, options ...string) *interopServer {
@@ -66,7 +67,7 @@ func echoServer(t *testing.T, options ...string) *interopServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &interopServer{pool: newRunningSessionPool(t), key: testProxyKey(port), c: testClientConfigWithVerifier(v), port: port}
+	return &interopServer{runner: newTestRunner(t), key: testServerID(port), c: testClientConfigWithVerifier(v), port: port}
 }
 
 func (p *interopServer) newTransport(t *testing.T, wrap func(net.Conn) net.Conn) *Session {
@@ -78,7 +79,7 @@ func (p *interopServer) newTransport(t *testing.T, wrap func(net.Conn) net.Conn)
 	if wrap != nil {
 		udp = wrap(udp)
 	}
-	s, err := p.pool.newTestTransport(udp, p.key, p.recentlyBroken(), p.c)
+	s, err := newTestTransport(udp, p.runner, p.key, false, p.c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,18 +212,14 @@ func TestQUICInteropEarlyData(t *testing.T) {
 			s.onTestSequence(func() { s.cryptoStream.SetServerApplicationStateForResumption([]byte("encoded settings")) })
 			p.echo(t, s, []byte("ticket"))
 			s.Close()
-			srtt := p.pool.getServerNetworkStatsSmoothedRTT(p.key).Microseconds()
-			if srtt <= 0 {
-				t.Fatal("no RTT cached")
-			}
 			gate := make(chan struct{})
 			s = p.dial(t, func(c net.Conn) net.Conn { return &earlyGate{Conn: c, gate: gate} })
-			if got := s.config().initialRoundTripTimeUS.sendValue; got != uint64(srtt) {
-				t.Fatalf("initial RTT = %d, want %d", got, srtt)
-			}
-			if state := string(testResult(s, s.EarlyApplicationState)); state != "encoded settings" {
-				t.Fatal("cached settings", state)
-			}
+			s.onTestSequence(func() {
+				if !s.attemptedZeroRTT || !s.GetCryptoStream().ResumptionAttempted() ||
+					string(s.cryptoStream.cachedState.ApplicationState) != "encoded settings" {
+					t.Error("cached settings missing from the 0-RTT attempt")
+				}
+			})
 			p.echo(t, s, bytes.Repeat([]byte("early bytes"), 3500))
 			select {
 			case <-gate:
@@ -232,7 +229,7 @@ func TestQUICInteropEarlyData(t *testing.T) {
 			if !testResult(s, s.OneRTTKeysAvailable) {
 				t.Fatal("handshake incomplete")
 			}
-			if accepted := testResult(s, s.EarlyDataAccepted); accepted != (mode != "reject") {
+			if accepted := testResult(s, s.GetCryptoStream().EarlyDataAccepted); accepted != (mode != "reject") {
 				t.Fatal("0-RTT outcome", accepted)
 			}
 			p.echo(t, s, []byte("after ticket"))
@@ -256,9 +253,9 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 				return &earlyGate{Conn: c, gate: gate, dropFirst: true}
 			})
 
-			waiting := make(map[uint64][]byte)
+			waiting := make(map[uint32][]byte)
 			for i, st := range testStaticStreams(s) {
-				id := uint64(2 + i*4)
+				id := uint32(2 + i*4)
 				data := []byte{[3]byte{0, 3, 2}[i], byte(id)}
 				if st.ID() != id {
 					t.Fatalf("stream %d got %d", id, st.ID())
@@ -271,7 +268,7 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			for id := range waiting {
-				echo, err := s.waitForTestStream(ctx, uint32(id))
+				echo, err := s.waitForTestStream(ctx, id)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -285,7 +282,7 @@ func TestQUICInteropEarlyStaticStreams(t *testing.T) {
 			default:
 				t.Fatal("no dropped 0-RTT datagram")
 			}
-			if accepted := testResult(s, s.EarlyDataAccepted); accepted != (mode == "accept") {
+			if accepted := testResult(s, s.GetCryptoStream().EarlyDataAccepted); accepted != (mode == "accept") {
 				t.Fatalf("0-RTT outcome: %v", accepted)
 			}
 		})
@@ -404,7 +401,7 @@ func (s *Session) openTestUniStream(ctx context.Context) (stream *Stream, err er
 			return
 		}
 		stream = newStream(s.getNextOutgoingUnidirectionalStreamID(), s, false)
-		s.activateStream(stream)
+		s.ActivateStream(stream)
 	})
 	return
 }
@@ -528,8 +525,7 @@ func TestQUICInteropPeerVerification(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	key := p.key
-	key.ServerID = qcrypto.NewServerID("another.example", uint16(p.port))
+	key := qcrypto.NewServerID("another.example", uint16(p.port))
 	s, err := dialTestClient(t, ctx, udp, key, p.c)
 	if s != nil {
 		s.Close()

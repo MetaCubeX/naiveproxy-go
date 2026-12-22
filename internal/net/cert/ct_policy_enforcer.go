@@ -7,14 +7,15 @@ package cert
 
 import "time"
 
-type ctPolicyCompliance int
+// net/cert/ct_policy_status.h
+type CTPolicyCompliance int
 
 const (
-	ctPolicyCompliesViaSCTs ctPolicyCompliance = iota
-	ctPolicyNotEnoughSCTs
-	ctPolicyNotDiverseSCTs
-	ctPolicyBuildNotTimely
-	ctPolicyComplianceDetailsNotAvailable
+	CTPolicyCompliesViaSCTs CTPolicyCompliance = iota
+	CTPolicyNotEnoughSCTs
+	CTPolicyNotDiverseSCTs
+	CTPolicyBuildNotTimely
+	CTPolicyComplianceDetailsNotAvailable
 )
 
 type ctRequirementsStatus int
@@ -34,7 +35,8 @@ type signedCertificateTimestamp struct {
 	timestamp time.Time
 }
 
-type signedCertificateTimestampAndStatus struct {
+// net/cert/signed_certificate_timestamp_and_status.h
+type SignedCertificateTimestampAndStatus struct {
 	sct    *signedCertificateTimestamp
 	status uint32
 }
@@ -43,25 +45,25 @@ type signedCertificateTimestampAndStatus struct {
 // DefaultCTPolicyEnforcer. There is no log list or RequireCTDelegate.
 type doNothingCTVerifier struct{}
 
-func (_ doNothingCTVerifier) verify(_ *X509Certificate, _, _ []byte, _ time.Time, outputSCTs *[]signedCertificateTimestampAndStatus) {
+func (_ doNothingCTVerifier) verify(_ *X509Certificate, _, _ []byte, _ time.Time, outputSCTs *[]SignedCertificateTimestampAndStatus) {
 	*outputSCTs = nil
 }
 
 type defaultCTPolicyEnforcer struct{}
 
-func (_ defaultCTPolicyEnforcer) checkCompliance(_ *X509Certificate, _ []*signedCertificateTimestamp, _ time.Time) ctPolicyCompliance {
-	return ctPolicyBuildNotTimely
+func (_ defaultCTPolicyEnforcer) checkCompliance(_ *X509Certificate, _ []*signedCertificateTimestamp, _ time.Time) CTPolicyCompliance {
+	return CTPolicyBuildNotTimely
 }
 
 func (_ defaultCTPolicyEnforcer) getLogDisqualificationTime(string) *time.Time { return nil }
 func (_ defaultCTPolicyEnforcer) isCTEnabled() bool                            { return false }
 func (_ defaultCTPolicyEnforcer) isLogDataTimely(time.Time) bool               { return false }
 
-func checkCTRequirements(_ string, isIssuedByKnownRoot bool, _ [][32]byte, _ *X509Certificate, policyCompliance ctPolicyCompliance) ctRequirementsStatus {
+func checkCTRequirements(_ string, isIssuedByKnownRoot bool, _ [][32]byte, _ *X509Certificate, policyCompliance CTPolicyCompliance) ctRequirementsStatus {
 	if !isIssuedByKnownRoot {
 		return ctNotRequired
 	}
-	if policyCompliance == ctPolicyCompliesViaSCTs || policyCompliance == ctPolicyBuildNotTimely {
+	if policyCompliance == CTPolicyCompliesViaSCTs || policyCompliance == CTPolicyBuildNotTimely {
 		return ctRequirementsMet
 	}
 	return ctRequirementsNotMetStatus

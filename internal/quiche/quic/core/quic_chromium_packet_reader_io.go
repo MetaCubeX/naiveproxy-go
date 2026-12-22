@@ -6,10 +6,15 @@ package core
 
 import (
 	"sync"
-	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
+
+type datagramRead struct {
+	n      int
+	err    error
+	packet *readBuffer
+}
 
 type readBuffer [maxIncomingPacketSize + 1]byte
 
@@ -21,33 +26,53 @@ func (d datagramRead) release() {
 	}
 }
 
-// Chromium can synchronously read a burst of datagrams before yielding.
-// Let one blocking Go reader supply up to one such burst.
-func (r *chromiumPacketReader) startReadLoop(wake func()) {
-	if r.completed != nil {
-		return
+// read gives the worker another slot. Only the sequence receives from
+// completed until it retires this reader. A ready packet can therefore
+// stay at the front of the queue while StartReading decides to yield.
+func (r *chromiumPacketReader) read() bool {
+	if r.resume == nil {
+		r.completed = make(chan datagramRead, yieldAfterPacketsRead)
+		r.resume = make(chan struct{}, yieldAfterPacketsRead)
+		for i := 0; i < yieldAfterPacketsRead; i++ {
+			r.resume <- struct{}{}
+		}
+		go r.readPackets()
+		return false
 	}
-	r.completed = make(chan datagramRead, yieldAfterPacketsRead)
-	r.resume = make(chan struct{}, yieldAfterPacketsRead)
-	for i := 1; i < yieldAfterPacketsRead; i++ {
-		r.resume <- struct{}{}
+	r.resume <- struct{}{}
+	return len(r.completed) != 0
+}
+
+func (r *chromiumPacketReader) readIfReady() (datagramRead, bool) {
+	select {
+	case d, ok := <-r.completed:
+		return d, ok
+	default:
+		return datagramRead{}, false
 	}
-	go r.readPackets(wake)
-	r.startReading(time.Now())
 }
 
 // Each token reserves a completion slot until the visitor returns and
 // StartReading permits the next Read. Only the sequence visits packets.
-func (r *chromiumPacketReader) readPackets(wake func()) {
+func (r *chromiumPacketReader) readPackets() {
 	defer close(r.completed)
 	for range r.resume {
 		d := datagramRead{packet: readBuffers.Get().(*readBuffer)}
 		d.n, d.err = r.socket.Read(d.packet[:])
-		r.completed <- d
-		if wake != nil {
-			wake()
+		terminal := d.err != nil && base.MapSystemError(d.err) != base.ERR_MSG_TOO_BIG
+		if terminal && d.n > 0 {
+			// Deliver a final datagram and its error as separate socket
+			// results. A truncated datagram stays with ERR_MSG_TOO_BIG.
+			r.completed <- datagramRead{packet: d.packet, n: d.n}
+			r.visitor.signal()
+			if _, ok := <-r.resume; !ok {
+				return
+			}
+			d = datagramRead{err: d.err}
 		}
-		if d.err != nil && base.MapSystemError(d.err) != base.ERR_MSG_TOO_BIG {
+		r.completed <- d
+		r.visitor.signal()
+		if terminal {
 			return
 		}
 	}

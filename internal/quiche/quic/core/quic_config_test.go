@@ -7,16 +7,27 @@ import (
 	"time"
 )
 
+// Supply explicit receive limits for transport fixtures. The real client
+// gets its configuration from net/quic.initializeQuicConfig.
+func testQuicConfig() QuicConfig {
+	c := NewQuicConfig()
+	c.SetIdleNetworkTimeout(30 * time.Second)
+	c.SetMaxUndecryptablePackets(100)
+	c.SetInitialSessionFlowControlWindowToSend(15 << 20)
+	c.SetInitialStreamFlowControlWindowToSend(6 << 20)
+	return c
+}
+
 func TestConfigSendTransportParameters(t *testing.T) {
-	c := initializeQuicConfig()
-	c.setIdleNetworkTimeout(0)
-	c.setIdleNetworkTimeout(-time.Second)
-	c.setIdleNetworkTimeout(time.Nanosecond)
-	if c.idleNetworkTimeout() != idleConnectionTimeout {
+	c := testQuicConfig()
+	c.SetIdleNetworkTimeout(0)
+	c.SetIdleNetworkTimeout(-time.Second)
+	c.SetIdleNetworkTimeout(time.Nanosecond)
+	if c.idleNetworkTimeout() != 30*time.Second {
 		t.Fatal(c.idleNetworkTimeout())
 	}
-	c.setInitialStreamFlowControlWindowToSend(1)
-	c.setInitialSessionFlowControlWindowToSend(0)
+	c.SetInitialStreamFlowControlWindowToSend(1)
+	c.SetInitialSessionFlowControlWindowToSend(0)
 	c.initialMaxStreamDataBytesOutgoingBidirectional.setSendValue(maxVarInt + 1)
 	c.initialMaxStreamDataBytesIncomingBidirectional.setSendValue(0)
 	c.initialRoundTripTimeUS.setSendValue(77)
@@ -38,7 +49,7 @@ func TestConfigSendTransportParameters(t *testing.T) {
 }
 
 func TestConfigInvalidTransportParameters(t *testing.T) {
-	c := initializeQuicConfig()
+	c := testQuicConfig()
 	p := newTransportParameters(IsServer)
 	p.statelessResetToken = []byte{1}
 	if code, details := c.processTransportParameters(p, false); code != qInternalError || details != "Bad stateless reset token length" {
@@ -56,7 +67,7 @@ func TestConfigInvalidTransportParameters(t *testing.T) {
 }
 
 func TestConfigReceiveTransportParameters(t *testing.T) {
-	c := initializeQuicConfig()
+	c := testQuicConfig()
 	original, initialID, retry := connectionID("original"), connectionID("initial"), connectionID("retry")
 	delay := uint64(12345)
 	p := newTransportParameters(IsServer)
@@ -111,17 +122,27 @@ func TestConfigReceiveTransportParameters(t *testing.T) {
 }
 
 func TestConfigTransportParameterOwnership(t *testing.T) {
-	c := initializeQuicConfig()
+	c := testQuicConfig()
 	if c.discardLengthReceived != -1 || c.discardLengthToSend != -1 {
 		t.Fatal("default discard length")
 	}
 	c.sconePacketInterval = time.Second
 	c.parseSconePackets = true
 	c.discardLengthToSend = 7
+	c.AddConnectionOptionsToSend(nil)
+	if c.connectionOptions.sendValues == nil {
+		t.Fatal("empty connection options were not set")
+	}
+	options := []uint32{3, 4}
+	c.AddConnectionOptionsToSend(options)
+	options[0] = 5
 	out := newTransportParameters(IsClient)
 	c.fillTransportParameters(out)
 	if out.discardLength != 7 || !out.sconeSupported {
 		t.Fatal("outgoing extension parameters", out)
+	}
+	if len(out.googleConnectionOptions) != 2 || out.googleConnectionOptions[0] != 3 {
+		t.Fatal("outgoing connection options", out)
 	}
 	p := newTransportParameters(IsServer)
 	p.preferredAddress = &preferredAddress{ipv6Address: [16]byte{15: 1}, ipv6Port: 443, ipv4Address: [4]byte{192, 0, 2, 1}, ipv4Port: 8443}
@@ -134,7 +155,7 @@ func TestConfigTransportParameterOwnership(t *testing.T) {
 	}
 	p.googleConnectionOptions[0] = 5
 	p.customParameters[1234][0] = 6
-	if c.receivedConnectionOptions[0] != 1 || c.receivedCustomTransportParameters[1234][0] != 3 || c.discardLengthReceived != 123 || c.sconePacketInterval != time.Second {
+	if c.connectionOptions.receiveValues[0] != 1 || c.receivedCustomTransportParameters[1234][0] != 3 || c.discardLengthReceived != 123 || c.sconePacketInterval != time.Second {
 		t.Fatal("resumed peer parameters", c)
 	}
 	if c.receivedAlternateServerAddressIPv6.IsValid() || c.receivedAlternateServerAddressIPv4.IsValid() {
@@ -150,7 +171,7 @@ func TestConfigTransportParameterOwnership(t *testing.T) {
 	if c.receivedAlternateServerAddressIPv6.String() != "[::1]:443" || c.receivedAlternateServerAddressIPv4.String() != "192.0.2.1:8443" || c.preferredAddressConnectionIDAndToken != nil {
 		t.Fatal("preferred address independent of CID", c)
 	}
-	if c.receivedConnectionOptions[0] != 1 || len(c.receivedCustomTransportParameters) != 0 || c.discardLengthReceived != -1 || c.sconePacketInterval != 0 {
+	if c.connectionOptions.receiveValues[0] != 1 || len(c.receivedCustomTransportParameters) != 0 || c.discardLengthReceived != -1 || c.sconePacketInterval != 0 {
 		t.Fatal("peer parameter replacement", c)
 	}
 }
@@ -166,25 +187,20 @@ func TestReceivedPreferredAddressAndDatagramSize(t *testing.T) {
 	for _, tc := range []struct {
 		local           net.Addr
 		preferred       string
-		maxPacket       int
 		datagram, limit uint64
 	}{
-		{&net.UDPAddr{IP: net.ParseIP("192.0.2.8"), Port: 4500}, "192.0.2.1:8443", 1250, 1200, 1200},
-		{&net.UDPAddr{IP: net.ParseIP("2001:db8::8"), Port: 4500}, "[2001:db8::1]:443", 1230, 1 << 32, 65535},
-		{literalUDPEndpoint("[::ffff:192.0.2.8]:4500"), "[2001:db8::1]:443", 1230, 1200, 1200},
+		{&net.UDPAddr{IP: net.ParseIP("192.0.2.8"), Port: 4500}, "192.0.2.1:8443", 1200, 1200},
+		{&net.UDPAddr{IP: net.ParseIP("2001:db8::8"), Port: 4500}, "[2001:db8::1]:443", 1 << 32, 65535},
+		{literalUDPEndpoint("[::ffff:192.0.2.8]:4500"), "[2001:db8::1]:443", 1200, 1200},
 	} {
 		a, b := net.Pipe()
 		t.Cleanup(func() { a.Close(); b.Close() })
-		s, err := newSession(a, nil, SessionKey{}, false, testClientConfig())
+		s, err := newSession(a, nil, testServerID(443), false, testClientConfig())
 		if err != nil {
 			t.Fatal(err)
 		}
 		s.local = tc.local
-		s.adjustPacketLengthForLocalAddress(s.local)
-		if got := s.maxPacketLength(); got != tc.maxPacket {
-			t.Errorf("local %s: maximum packet length %d, want %d", s.local, got, tc.maxPacket)
-		}
-		s.processUDPPacket(s.reader, []byte{0}, s.stats.start, s.stats.start)
+		s.processUDPPacket(s.reader, []byte{0}, s.stats.start)
 		if s.err != nil {
 			t.Fatal(s.err)
 		}
@@ -216,7 +232,7 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	local, peer := net.Pipe()
 	defer local.Close()
 	defer peer.Close()
-	s, err := newSession(local, nil, SessionKey{}, false, testClientConfig())
+	s, err := newSession(local, nil, testServerID(443), false, testClientConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,6 +242,9 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	s.lowestPacketSentInCurrentKeyPhase = 1
 	s.lastReceivedPacketInfo.decryptedLevel = application
 	s.sentPacketManager.unackedPackets.largestAckedPackets[applicationData] = 1
+	if s.idleTimeoutConnectionCloseBehavior != sendConnectionClosePacket {
+		t.Fatal("idle timeout must send CONNECTION_CLOSE during the handshake")
+	}
 	if s.isKeyUpdateAllowed() || s.framer.supportKeyUpdateForConnection {
 		t.Fatal("key updates before negotiation")
 	}
@@ -251,6 +270,9 @@ func TestConfigConnectionIDAndKeyUpdateLifetime(t *testing.T) {
 	}
 	if len(s.peerIssuedCIDManager.activeConnectionIDData) != 1 || &s.peerIssuedCIDManager.activeConnectionIDData[0] != initialID || len(s.peerIssuedCIDManager.unusedConnectionIDData) != 1 || s.peerIssuedCIDManager.unusedConnectionIDData[0].sequenceNumber != 1 {
 		t.Fatal("negotiation reset the CID manager", s.peerIssuedCIDManager)
+	}
+	if s.idleTimeoutConnectionCloseBehavior != silentClose {
+		t.Fatal("idle timeout must be silent after negotiation")
 	}
 	if !s.isKeyUpdateAllowed() || !s.framer.supportKeyUpdateForConnection ||
 		s.sentPacketManager.peerMaxAckDelay != 42*time.Millisecond || s.framer.peerAckDelayExponent != 5 {

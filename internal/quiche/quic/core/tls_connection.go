@@ -71,7 +71,7 @@ func createQUICSSLCtx(noAESHardware bool) *ssl.Context {
 	}
 	config.SetMinProtoVersion(ssl.TLS13)
 	config.SetMaxProtoVersion(ssl.TLS13)
-	config.SetQUICMethod(sslQUICMethod{})
+	config.SetQUICMethod(SSLQUICMethod{})
 	return config
 }
 
@@ -83,32 +83,32 @@ func verifyCallback(ctx context.Context, conn *ssl.Conn, outAlert *byte) error {
 	return connectionFromSSL(conn).delegate.verifyCert(ctx, outAlert)
 }
 
-// TlsConnection::kSslQuicMethod has no per-connection state. Each
+// SSLQUICMethod is the stateless TlsConnection::kSslQuicMethod. Each
 // callback obtains the owning TlsConnection from the SSL ex_data slot.
-type sslQUICMethod struct{}
+type SSLQUICMethod struct{}
 
-func (sslQUICMethod) SetReadSecret(conn *ssl.Conn, level ssl.EncryptionLevel, cipher *ssl.Cipher, secret []byte) bool {
+func (SSLQUICMethod) SetReadSecret(conn *ssl.Conn, level ssl.EncryptionLevel, cipher *ssl.Cipher, secret []byte) bool {
 	delegate := connectionFromSSL(conn).delegate
 	return delegate.setReadSecret(QuicEncryptionLevel(level), cipher, secret)
 }
 
-func (sslQUICMethod) SetWriteSecret(conn *ssl.Conn, level ssl.EncryptionLevel, cipher *ssl.Cipher, secret []byte) bool {
+func (SSLQUICMethod) SetWriteSecret(conn *ssl.Conn, level ssl.EncryptionLevel, cipher *ssl.Cipher, secret []byte) bool {
 	delegate := connectionFromSSL(conn).delegate
 	delegate.setWriteSecret(QuicEncryptionLevel(level), cipher, secret)
 	return true
 }
 
-func (sslQUICMethod) AddHandshakeData(conn *ssl.Conn, level ssl.EncryptionLevel, data []byte) bool {
+func (SSLQUICMethod) AddHandshakeData(conn *ssl.Conn, level ssl.EncryptionLevel, data []byte) bool {
 	connectionFromSSL(conn).delegate.writeMessage(QuicEncryptionLevel(level), data)
 	return true
 }
 
-func (sslQUICMethod) FlushFlight(conn *ssl.Conn) bool {
+func (SSLQUICMethod) FlushFlight(conn *ssl.Conn) bool {
 	connectionFromSSL(conn).delegate.flushFlight()
 	return true
 }
 
-func (sslQUICMethod) SendAlert(conn *ssl.Conn, level ssl.EncryptionLevel, desc uint8) bool {
+func (SSLQUICMethod) SendAlert(conn *ssl.Conn, level ssl.EncryptionLevel, desc uint8) bool {
 	connectionFromSSL(conn).delegate.sendAlert(QuicEncryptionLevel(level), desc)
 	return true
 }

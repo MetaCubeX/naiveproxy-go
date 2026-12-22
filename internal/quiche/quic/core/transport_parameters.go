@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
@@ -211,7 +210,7 @@ func (p *integerParameter) read(reader *dataReader) error {
 }
 
 // Fixed-size arrays enforce the address family and reset token length
-// checks in TransportParameters::AreValid by construction.
+// checks in ParseTransportParameters and TransportParameters::AreValid.
 type preferredAddress struct {
 	ipv4Address         [4]byte
 	ipv4Port            uint16
@@ -474,7 +473,7 @@ var knownParameterIDs = [...]transportParameterID{
 	kVersionInformation,
 }
 
-func serializeTransportParameters(in *transportParameters, random *quicheRandom) ([]byte, error) {
+func serializeTransportParameters(in *transportParameters, random *QuicheRandom) ([]byte, error) {
 	if err := in.areValid(); err != nil {
 		return nil, err
 	}
@@ -568,11 +567,8 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 		maxTransportParamLength += typeAndValueLength + len(value)
 		parameterIDs = append(parameterIDs, id)
 	}
-	// Neither flat_hash_map nor Go maps specify iteration order. Keep the
-	// input to the shuffle reproducible when a test supplies a fixed RNG.
-	extras := parameterIDs[len(knownParameterIDs):]
-	if len(extras) > 1 {
-		sort.Slice(extras, func(i, j int) bool { return extras[i] < extras[j] })
+	if err := random.initializeXoshiro256(); err != nil {
+		return nil, err
 	}
 	for i := len(parameterIDs) - 1; i > 0; i-- {
 		j := int(random.insecureRandUint64() % uint64(i+1))
@@ -759,7 +755,7 @@ func serializeTransportParameters(in *transportParameters, random *quicheRandom)
 			otherVersions := make([]uint32, len(in.versionInformation.otherVersions), len(in.versionInformation.otherVersions)+1)
 			copy(otherVersions, in.versionInformation.otherVersions)
 			greaseIndex := int(random.insecureRandUint64() % uint64(len(otherVersions)+1))
-			versionLabel, err := createRandomVersionLabelForNegotiation(random.secure)
+			versionLabel, err := createQuicVersionLabel(versionReservedForNegotiation, random)
 			if err != nil {
 				return nil, err
 			}

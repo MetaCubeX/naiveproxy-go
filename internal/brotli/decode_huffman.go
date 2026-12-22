@@ -34,7 +34,7 @@ func (s *Decoder) readSimpleHuffmanSymbols(alphabetSizeMax, alphabetSizeLimit in
 func (h *metablockHeaderArena) processSingleCodeLength(r *codeLengthState, codeLen int) {
 	r.repeat = 0
 	if codeLen != 0 {
-		h.symbolLists[h.nextSymbol[codeLen]+16] = uint16(r.symbol)
+		h.symbolLists[h.nextSymbol[codeLen]+symbolListsOffset] = uint16(r.symbol)
 		h.nextSymbol[codeLen] = r.symbol
 		r.prevCodeLen = codeLen
 		r.space -= 32768 >> codeLen
@@ -69,7 +69,7 @@ func (h *metablockHeaderArena) processRepeatedCodeLength(r *codeLengthState, cod
 		last := r.symbol + repeatDelta
 		next := h.nextSymbol[r.repeatCodeLen]
 		for r.symbol < last {
-			h.symbolLists[next+16] = uint16(r.symbol)
+			h.symbolLists[next+symbolListsOffset] = uint16(r.symbol)
 			next = r.symbol
 			r.symbol++
 		}
@@ -93,7 +93,7 @@ func (s *Decoder) readSymbolCodeLengths(alphabetSize int) Code {
 			return needInput
 		}
 		br.fillBitWindow16()
-		p := h.table[br.getBitsUnmasked()&bitMask(5)]
+		p := h.table[br.getBitsUnmasked()&bitMask(huffmanMaxCodeLengthCodeLength)]
 		br.dropBits(int(p.bits))
 		codeLen := int(p.value)
 		if codeLen < repeatPreviousCodeLength {
@@ -125,7 +125,7 @@ func (s *Decoder) safeReadSymbolCodeLengths(alphabetSize int) Code {
 		if availableBits != 0 {
 			bits = br.getBitsUnmasked()
 		}
-		p := h.table[bits&bitMask(5)]
+		p := h.table[bits&bitMask(huffmanMaxCodeLengthCodeLength)]
 		if int(p.bits) > availableBits {
 			getByte = true
 			continue
@@ -188,7 +188,7 @@ func (s *Decoder) readCodeLengthCodeLengths() Code {
 	return success
 }
 
-func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int) Code {
+func (s *Decoder) readHuffmanCode(alphabetSizeMax, alphabetSizeLimit int, table []huffmanCode, optTableSize *int) Code {
 	br, h := &s.br, &s.header
 	for {
 		switch h.substateHuffman {
@@ -201,7 +201,7 @@ func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int
 			if n != 1 {
 				h.space = 32
 				h.repeat = 0
-				for i := 0; i <= 5; i++ {
+				for i := 0; i <= huffmanMaxCodeLengthCodeLength; i++ {
 					h.codeLengthHisto[i] = 0
 				}
 				h.codeLengthCodeLengths = [codeLengthCodes]byte{}
@@ -219,7 +219,7 @@ func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int
 			h.subLoopCounter = 0
 			fallthrough
 		case hfSimpleRead:
-			if r := s.readSimpleHuffmanSymbols(max, limit); r != success {
+			if r := s.readSimpleHuffmanSymbols(alphabetSizeMax, alphabetSizeLimit); r != success {
 				return r
 			}
 			fallthrough
@@ -232,9 +232,9 @@ func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int
 				}
 				h.symbol += n
 			}
-			n := buildSimpleHuffmanTable(table, huffmanTableBits, h.symbolLists[:], h.symbol)
-			if size != nil {
-				*size = n
+			tableSize := buildSimpleHuffmanTable(table, huffmanTableBits, h.symbolLists[:], h.symbol)
+			if optTableSize != nil {
+				*optTableSize = tableSize
 			}
 			h.substateHuffman = hfNone
 			return success
@@ -244,8 +244,8 @@ func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int
 			}
 			buildCodeLengthsHuffmanTable(h.table[:], &h.codeLengthCodeLengths, &h.codeLengthHisto)
 			h.codeLengthHisto = [16]uint16{}
-			for i := 0; i <= 15; i++ {
-				h.nextSymbol[i] = i - 16
+			for i := 0; i <= huffmanMaxCodeLength; i++ {
+				h.nextSymbol[i] = i - symbolListsOffset
 				h.symbolLists[i] = 0xffff
 			}
 			h.symbol = 0
@@ -256,9 +256,9 @@ func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int
 			h.substateHuffman = hfLengthSymbols
 			fallthrough
 		case hfLengthSymbols:
-			r := s.readSymbolCodeLengths(limit)
+			r := s.readSymbolCodeLengths(alphabetSizeLimit)
 			if r == needInput {
-				r = s.safeReadSymbolCodeLengths(limit)
+				r = s.safeReadSymbolCodeLengths(alphabetSizeLimit)
 			}
 			if r != success {
 				return r
@@ -266,9 +266,9 @@ func (s *Decoder) readHuffmanCode(max, limit int, table []huffmanCode, size *int
 			if h.space != 0 {
 				return decoder_ERROR_FORMAT_HUFFMAN_SPACE
 			}
-			n := buildHuffmanTable(table, huffmanTableBits, h.symbolLists[:], &h.codeLengthHisto)
-			if size != nil {
-				*size = n
+			tableSize := buildHuffmanTable(table, huffmanTableBits, h.symbolLists[:], &h.codeLengthHisto)
+			if optTableSize != nil {
+				*optTableSize = tableSize
 			}
 			h.substateHuffman = hfNone
 			return success

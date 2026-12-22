@@ -27,6 +27,29 @@ type QpackHeaderTableBase[T interface{ Size() uint64 }] struct {
 	evictEntry                                                          func()
 }
 
+func (t *QpackHeaderTableBase[T]) DynamicTableSize() uint64     { return t.dynamicTableSize }
+func (t *QpackHeaderTableBase[T]) DynamicTableCapacity() uint64 { return t.dynamicTableCapacity }
+
+func (t *QpackHeaderTableBase[T]) MaximumDynamicTableCapacity() uint64 {
+	return t.maximumDynamicTableCapacity
+}
+
+func (t *QpackHeaderTableBase[T]) MaxEntries() uint64 { return t.maxEntries }
+
+func (t *QpackHeaderTableBase[T]) InsertedEntryCount() uint64 {
+	return uint64(t.dynamicEntries.Size()) + t.droppedEntryCount
+}
+
+func (t *QpackHeaderTableBase[T]) DroppedEntryCount() uint64 { return t.droppedEntryCount }
+
+func (t *QpackHeaderTableBase[T]) setDynamicTableEntryReferenced() {
+	t.dynamicTableEntryReferenced = true
+}
+
+func (t *QpackHeaderTableBase[T]) DynamicTableEntryReferenced() bool {
+	return t.dynamicTableEntryReferenced
+}
+
 func (t *QpackHeaderTableBase[T]) EntryFitsDynamicTableCapacity(name, value string) bool {
 	return hpack.EntrySize(name, value) <= t.dynamicTableCapacity
 }
@@ -69,10 +92,6 @@ func (t *QpackHeaderTableBase[T]) SetMaximumDynamicTableCapacity(maximumDynamicT
 	return maximumDynamicTableCapacity == t.maximumDynamicTableCapacity
 }
 
-func (t *QpackHeaderTableBase[T]) setDynamicTableEntryReferenced() {
-	t.dynamicTableEntryReferenced = true
-}
-
 func (t *QpackHeaderTableBase[T]) removeEntryFromEnd() {
 	entrySize := (*t.dynamicEntries.Front()).Size()
 	t.dynamicTableSize -= entrySize
@@ -84,25 +103,6 @@ func (t *QpackHeaderTableBase[T]) evictDownToCapacity(capacity uint64) {
 	for t.dynamicTableSize > capacity {
 		t.evictEntry()
 	}
-}
-
-func (t *QpackHeaderTableBase[T]) DynamicTableSize() uint64     { return t.dynamicTableSize }
-func (t *QpackHeaderTableBase[T]) DynamicTableCapacity() uint64 { return t.dynamicTableCapacity }
-
-func (t *QpackHeaderTableBase[T]) MaximumDynamicTableCapacity() uint64 {
-	return t.maximumDynamicTableCapacity
-}
-
-func (t *QpackHeaderTableBase[T]) MaxEntries() uint64 { return t.maxEntries }
-
-func (t *QpackHeaderTableBase[T]) InsertedEntryCount() uint64 {
-	return uint64(t.dynamicEntries.Size()) + t.droppedEntryCount
-}
-
-func (t *QpackHeaderTableBase[T]) DroppedEntryCount() uint64 { return t.droppedEntryCount }
-
-func (t *QpackHeaderTableBase[T]) DynamicTableEntryReferenced() bool {
-	return t.dynamicTableEntryReferenced
 }
 
 type MatchType int32

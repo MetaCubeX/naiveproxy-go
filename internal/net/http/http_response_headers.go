@@ -36,6 +36,7 @@ func parseStatus(status string, appendTo *strings.Builder) int {
 	appendTo.WriteString(status[:firstNonDigit])
 	// Oversized status codes use the saturated value even on overflow.
 	responseCode, _ := base.StringToInt(status[:firstNonDigit])
+	base.Check(responseCode >= 0, "negative HTTP response code")
 	status = status[firstNonDigit:]
 	removeLeadingSpaces(&status)
 	status = strings.TrimRight(status, " ")

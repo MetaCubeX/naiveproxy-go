@@ -66,7 +66,7 @@ func min[T int | uint64](a, b T) T {
 	return b
 }
 
-func (e *QpackEncoder) firstPassEncode(streamID uint64, headerList *common.HttpHeaderBlock,
+func (e *QpackEncoder) firstPassEncode(streamID uint32, headerList *common.HttpHeaderBlock,
 	referredIndices *IndexSet, encoderStreamSentByteCount *uint64) []InstructionWithValues {
 	initialEncoderStreamBufferedByteCount := e.encoderStreamSender.BufferedByteCount()
 	canWriteToEncoderStream := e.encoderStreamSender.CanWrite()
@@ -222,7 +222,7 @@ func (e *QpackEncoder) secondPassEncode(representations []InstructionWithValues,
 	return encodedHeaders
 }
 
-func (e *QpackEncoder) EncodeHeaderList(streamID uint64, headerList *common.HttpHeaderBlock, encoderStreamSentByteCount *uint64) []byte {
+func (e *QpackEncoder) EncodeHeaderList(streamID uint32, headerList *common.HttpHeaderBlock, encoderStreamSentByteCount *uint64) []byte {
 	referredIndices := NewIndexSet()
 	representations := e.firstPassEncode(streamID, headerList, &referredIndices, encoderStreamSentByteCount)
 	var requiredInsertCount uint64
@@ -267,14 +267,14 @@ func (e *QpackEncoder) OnInsertCountIncrement(increment uint64) {
 	}
 }
 
-func (e *QpackEncoder) OnHeaderAcknowledgement(streamID uint64) {
+func (e *QpackEncoder) OnHeaderAcknowledgement(streamID uint32) {
 	if !e.blockingManager.OnHeaderAcknowledgement(streamID) {
 		e.OnErrorDetected(DecoderStreamIncorrectAcknowledgement, fmt.Sprintf(
 			"Header Acknowledgement received for stream %d with no outstanding header blocks.", streamID))
 	}
 }
 
-func (e *QpackEncoder) OnStreamCancellation(streamID uint64) {
+func (e *QpackEncoder) OnStreamCancellation(streamID uint32) {
 	e.blockingManager.OnStreamCancellation(streamID)
 }
 

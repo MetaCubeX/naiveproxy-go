@@ -8,8 +8,6 @@ import "time"
 
 type packetNumberQueue intervalSet
 
-type ecnCounts struct{ ect0, ect1, ce uint64 }
-
 type ackFrame struct {
 	largestAcked uint64
 	ackDelayTime time.Duration

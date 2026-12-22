@@ -23,16 +23,6 @@ const (
 	expectedMaxUsers          = 8
 )
 
-// The standalone client sets these before building its request context.
-func normalSocketPoolLimits() socket.PoolLimits {
-	return socket.PoolLimits{
-		SocketSoftCapPerPool:    defaultMaxSocketsPerPool * expectedMaxUsers,
-		MaxSocketsPerProxyChain: defaultMaxSocketsPerPool * expectedMaxUsers,
-		MaxSocketsPerGroup:      defaultMaxSocketsPerGroup * expectedMaxUsers,
-		UsedIdleSocketTimeout:   60 * time.Second,
-	}
-}
-
 // Each proxy has one URLRequestContext. The delegate, HTTP auth cache
 // and socket pool survive rotation of transient network keys.
 type urlRequestContext struct {
@@ -78,6 +68,16 @@ func buildURLRequestContext(config Config, limits socket.PoolLimits, context htt
 		authCache.Add(k, http.AuthProxy, "", http.AuthSchemeBasic, base.NetworkAnonymizationKey{}, "Basic", v, "/")
 	}
 	return urlRequestContext{delegate: delegate, session: session}
+}
+
+// The standalone client sets these before building its request context.
+func normalSocketPoolLimits() socket.PoolLimits {
+	return socket.PoolLimits{
+		SocketSoftCapPerPool:    defaultMaxSocketsPerPool * expectedMaxUsers,
+		MaxSocketsPerProxyChain: defaultMaxSocketsPerPool * expectedMaxUsers,
+		MaxSocketsPerGroup:      defaultMaxSocketsPerGroup * expectedMaxUsers,
+		UsedIdleSocketTimeout:   60 * time.Second,
+	}
 }
 
 // NewProxy builds the request context and network session for a single client.

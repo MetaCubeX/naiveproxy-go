@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
@@ -23,10 +22,10 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 	defer job.ResetTimer(0)
 	client, peer := net.Pipe()
 	defer peer.Close()
-	var entry spdy.Session
+	var entry *spdySession
 	var err error
 	p.Runner.Call(func() {
-		entry, err = p.SpdySessionPool.CreateAvailableSessionFromSocket(job.createSpdySessionKey(), &testutil.SSLClientSocket{Conn: client, Runner: p.Runner})
+		entry, err = p.spdySessionPool.CreateAvailableSessionFromSocket(job.createSpdySessionKey(), &testutil.SSLClientSocket{Conn: client, Runner: p.Runner})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +39,7 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 		err = job.doSpdyProxyCreateStream()
 	})
 	p.Runner.Call(func() {
-		if p.SpdySessionPool.FindAvailableSession(job.createSpdySessionKey()) != entry {
+		if p.spdySessionPool.FindAvailableSession(job.createSpdySessionKey()) != entry {
 			t.Error("idle sweep removed the session with a created stream")
 		}
 	})
@@ -53,7 +52,7 @@ func TestIdleSweepAfterSessionLookup(t *testing.T) {
 func TestSessionKeyIncludesProxyAndChain(t *testing.T) {
 	p := newTestNetwork(testChain(base.SchemeHTTPS, 8443), nil)
 	defer p.Close()
-	h2 := p.SpdySessionPool
+	h2 := p.spdySessionPool
 	k := SpdySessionKey{HostPortPair: p.Chain.Last().HostPortPair(), ProxyChain: base.DirectProxyChain(), NetworkAnonymizationKey: p.networkAnonymizationKey}
 	client, peer := net.Pipe()
 	defer peer.Close()

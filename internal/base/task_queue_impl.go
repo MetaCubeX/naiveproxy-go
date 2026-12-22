@@ -13,9 +13,10 @@ import (
 // The client has a single default queue. The lock serializes host posts
 // with task selection. No task or host callback runs under it.
 type taskQueueImpl struct {
-	mu              sync.Mutex
-	sequenceManager *sequenceManagerImpl
-	unregistered    bool
+	mu                sync.Mutex
+	sequenceManager   *sequenceManagerImpl
+	defaultTaskRunner SingleThreadTaskRunner
+	unregistered      bool
 
 	immediateIncomingQueue CircularDeque[task]
 	delayedIncomingQueue   delayedIncomingQueue
@@ -62,6 +63,13 @@ func (r *TaskRunner) PostDelayedTask(callback func(), delay time.Duration) bool 
 
 func (r *SingleThreadTaskRunner) PostCancelableDelayedTask(callback func(), delay time.Duration) *DelayedTaskHandle {
 	return r.taskPoster.postCancelableTask(postedTask{callback: callback, delay: Nanoseconds(int64(delay))})
+}
+
+func newTaskQueueImpl(sequenceManager *sequenceManagerImpl) *taskQueueImpl {
+	q := &taskQueueImpl{sequenceManager: sequenceManager}
+	q.defaultTaskRunner.taskPoster.outer = q
+	q.defaultTaskRunner.done = make(chan struct{})
+	return q
 }
 
 // Host Call waits for its callback, so let the already runnable queues

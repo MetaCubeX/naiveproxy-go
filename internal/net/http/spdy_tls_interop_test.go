@@ -17,7 +17,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
@@ -67,14 +66,15 @@ func TestTLSConnect(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw.SetDeadline(time.Now().Add(12 * time.Second))
-			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), verifier)
+			client := ssl.NewClientContext(ssl.NewNaiveConfigService(), verifier, ssl.NewClientSessionCache())
 			client.Runner = testutil.NewTaskRunner()
 			defer client.Runner.Close()
 			cfg := ssl.SocketConfig{ALPNProtos: []string{"h2", "http/1.1"}, ApplicationSettings: map[string][]byte{"h2": {}}}
 			if client.ShouldAdvertiseTrustAnchorIDs() {
-				cfg.TrustAnchorIDs = client.SelectAllTrustAnchorIDs()
+				cfg.TrustAnchorIDs = bytes.Clone(client.SelectAllTrustAnchorIDs())
 			}
-			tls := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, cfg)
+			cfg.ServerPaddingToRequest = client.RequestServerPadding()
+			tls := client.CreateSSLClientSocket(&base.HostStream{Conn: raw, Runner: client.Runner}, base.HostPortPair{Host: "proxy.example", Port: uint16(port)}, cfg)
 			defer client.Runner.Call(func() { _ = tls.Close() })
 			req := testutil.Request{Priority: base.DefaultPriority, Headers: common.Headers{
 				{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: "127.0.0.1:" + strconv.Itoa(target)},
@@ -95,20 +95,19 @@ func TestTLSConnect(t *testing.T) {
 					queued <- fmt.Errorf("unexpected ALPN %q", tls.NegotiatedProtocol())
 					return
 				}
-				session, err := pool.CreateAvailableSessionFromSocket(SpdySessionKey{}, tls)
+				s, err = pool.CreateAvailableSessionFromSocket(SpdySessionKey{}, tls)
 				if err != nil {
 					queued <- err
 					return
 				}
-				s = session.(*spdySession)
-				request := s.NewStreamRequest()
-				if err := request.StartRequest(ctx, base.DefaultPriority, nil); err != nil {
+				var request spdyStreamRequest
+				if err := request.StartRequest(ctx, s, base.DefaultPriority, nil); err != nil {
 					queued <- err
 					return
 				}
-				first = bindTestStream(request.ReleaseStream().(*spdyStream))
+				first = bindTestStream(request.ReleaseStream())
 				first.waitForHeadersSent(written)
-				err = first.SendRequestHeaders(headerblock.New(req.Headers), spdy.MoreDataToSend)
+				err = first.SendRequestHeaders(headerblock.New(req.Headers), moreDataToSend)
 				if err != base.ERR_IO_PENDING {
 					written <- err
 				}

@@ -1,4 +1,4 @@
-package http2_test
+package spdy
 
 import (
 	"bytes"
@@ -7,12 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 type bufferedTrace struct {
@@ -112,7 +111,7 @@ func TestChromiumBufferedSpdyFramer(t *testing.T) {
 		c.Input.U32(limit)
 		c.Input.U32(table)
 		c.Input.U32(uint32(len(parts)))
-		d := spdy.NewBufferedFramer(limit, time.Now)
+		d := NewBufferedFramer(limit, time.Now)
 		d.SetVisitor(bufferedTrace{&c.Output, accept})
 		d.UpdateHeaderDecoderTableSize(table)
 		for _, part := range parts {
@@ -176,17 +175,17 @@ func TestChromiumALPS(t *testing.T) {
 	compare := func(data []byte) {
 		c.Op('A')
 		c.Input.Data(data)
-		d := spdy.NewAlpsDecoder()
+		d := NewAlpsDecoder()
 		c.Output.U8(byte(d.Decode(data)))
-		c.Output.U8(byte(d.ErrorBypass()))
+		c.Output.U8(byte(d.acceptCHParser.errorBypass))
 		c.Output.U32(uint32(d.SettingsFrameCount()))
-		c.Output.U32(uint32(len(d.Settings())))
-		for _, param := range d.Settings().InOrder() {
+		c.Output.U32(uint32(len(d.GetSettings())))
+		for _, param := range d.GetSettings().InOrder() {
 			c.Output.U32(uint32(param.Parameter))
 			c.Output.U32(param.Value)
 		}
-		c.Output.U32(uint32(len(d.AcceptCH())))
-		for _, hint := range d.AcceptCH() {
+		c.Output.U32(uint32(len(d.GetAcceptCH())))
+		for _, hint := range d.GetAcceptCH() {
 			c.Output.StringField(hint.Origin)
 			c.Output.StringField(hint.Value)
 		}
@@ -218,7 +217,7 @@ func TestChromiumHeaderCoalescer(t *testing.T) {
 		c.Op('H')
 		c.Input.U32(limit)
 		c.Input.U32(uint32(len(fields)))
-		h := spdy.NewHeaderCoalescer(limit)
+		h := NewHeaderCoalescer(limit)
 		h.OnHeaderBlockStart()
 		for _, f := range fields {
 			c.Input.StringField(f.Name)
@@ -247,7 +246,7 @@ func TestChromiumPriorityDependencies(t *testing.T) {
 	var c reference.Comparison
 	trace := bufferedTrace{&c.Output, true}
 	prng := rand.New(rand.NewSource(1173983))
-	var d spdy.PriorityDependencies
+	var d PriorityDependencies
 	for i := 0; i < 10000; i++ {
 		action := "CUUD"[prng.Intn(4)]
 		id := uint32(2*prng.Intn(63) + 1)
@@ -283,10 +282,10 @@ func TestChromiumSpdyReadQueue(t *testing.T) {
 	prng := rand.New(rand.NewSource(47621))
 	for i := 0; i < 320; i++ {
 		c.Op('Q')
-		var q spdy.ReadQueue
+		var q ReadQueue
 		const steps = 24
 		c.Input.U32(steps)
-		consume := func(n int, _ spdy.ConsumeSource) { c.Output.U32(uint32(n)) }
+		consume := func(n int, _ ConsumeSource) { c.Output.U32(uint32(n)) }
 		for step := 0; step < steps; step++ {
 			var data []byte
 			switch {
@@ -302,7 +301,7 @@ func TestChromiumSpdyReadQueue(t *testing.T) {
 				_, _ = prng.Read(payload)
 				c.Input.U8('E')
 				c.Input.Data(payload)
-				buffer := spdy.NewBuffer(payload)
+				buffer := NewBuffer(payload)
 				buffer.AddConsumeCallback(consume)
 				q.Enqueue(buffer)
 			default:

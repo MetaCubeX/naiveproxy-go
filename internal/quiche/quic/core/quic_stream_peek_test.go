@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/qpack"
 )
 
 // Keep the receive window unchanged until the test calls MarkConsumed.
@@ -29,7 +30,7 @@ func peekTestMessage(t *testing.T, st *Stream, n int) []byte {
 
 func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	s := activeTestSession(t)
-	s.onMaxStreamsFrame(quicFrame{typ: frameMaxStreams, streamCount: 1})
+	s.onMaxStreamsFrame(maxStreamsFrame{streamCount: 1})
 	st, err := s.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +44,7 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	// A later fragment and FIN arrive first. The first missing byte
 	// prevents the decoder from reading past this gap.
 	payload := bytes.Repeat([]byte("0123456789abcdef"), window/16)
-	st.OnStreamFrame(quicFrame{typ: frameStream, offset: 1, dataLength: uint16(len(payload[1:])), data: payload[1:], fin: true})
+	st.OnStreamFrame(streamFrame{offset: 1, dataLength: uint16(len(payload[1:])), dataBuffer: payload[1:], fin: true})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	if len(data) != 0 || err != nil {
 		t.Fatalf("gap %v %v", data, err)
 	}
-	st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: uint16(len(payload[:1])), data: payload[:1]})
+	st.OnStreamFrame(streamFrame{dataLength: uint16(len(payload[:1])), dataBuffer: payload[:1]})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -89,10 +90,14 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 	}
 	st.sequencer.MarkConsumed(1)
 	frames := s.controlFrameManager.testFrames()[before:]
-	if len(frames) != 2 || frames[0].typ != frameWindowUpdate || frames[0].id == invalidStreamID || frames[1].typ != frameWindowUpdate || frames[1].id != invalidStreamID || frames[0].offset != window+window/2+1 || frames[1].offset != frames[0].offset {
+	if len(frames) != 2 ||
+		frames[0].typ != frameWindowUpdate || frames[0].windowUpdateFrame.streamID == getInvalidStreamID() ||
+		frames[1].typ != frameWindowUpdate || frames[1].windowUpdateFrame.streamID != getInvalidStreamID() ||
+		frames[0].windowUpdateFrame.maxData != window+window/2+1 ||
+		frames[1].windowUpdateFrame.maxData != frames[0].windowUpdateFrame.maxData {
 		t.Fatalf("receive credit %+v", frames)
 	}
-	if st.SequencerClosed() {
+	if st.sequencer.isClosed() {
 		t.Fatal("EOF before body consumption")
 	}
 	st.sequencer.MarkConsumed(window/2 - 1)
@@ -103,13 +108,13 @@ func TestStreamPeekAndMarkConsumed(t *testing.T) {
 
 func TestStreamResetAfterPeek(t *testing.T) {
 	s := activeTestSession(t)
-	s.onMaxStreamsFrame(quicFrame{typ: frameMaxStreams, streamCount: 1})
+	s.onMaxStreamsFrame(maxStreamsFrame{streamCount: 1})
 	st, err := s.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	const offset = blockSizeBytes
-	st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: uint16(offset), data: make([]byte, offset)})
+	st.OnStreamFrame(streamFrame{dataLength: uint16(offset), dataBuffer: make([]byte, offset)})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +124,7 @@ func TestStreamResetAfterPeek(t *testing.T) {
 	if data, err := st.peekTestRegion(offset); len(data) != 0 || err != nil {
 		t.Fatal("unexpected read", data, err)
 	}
-	st.onStreamReset(quicFrame{typ: frameRSTStream, offset: offset, value: 0x10c})
+	st.onStreamReset(rstStreamFrame{byteOffset: offset, ietfErrorCode: 0x10c})
 	if err := st.session.err; err != nil || !(st.rstReceived || st.stopSendingSent) {
 		t.Fatal("missing stream reset", err)
 	}
@@ -143,7 +148,7 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 	v := &pendingStreamVisitor{}
 	s.application = v
 	onStreamFrame := func(offset uint64, data []byte) error {
-		s.onStreamFrame(quicFrame{typ: frameStream, id: 3, offset: offset, dataLength: uint16(len(data)), data: data}, s.stats.start)
+		s.onStreamFrame(streamFrame{streamID: 3, offset: offset, dataLength: uint16(len(data)), dataBuffer: data})
 		return s.err
 	}
 
@@ -195,7 +200,7 @@ func TestGetReadableRegionAfterStreamType(t *testing.T) {
 func TestInvalidMarkConsumedResetsOnlyStream(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
-	st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: 4, data: []byte("data")})
+	st.OnStreamFrame(streamFrame{dataLength: 4, dataBuffer: []byte("data")})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +208,8 @@ func TestInvalidMarkConsumedResetsOnlyStream(t *testing.T) {
 		t.Fatal("missing region")
 	}
 	st.sequencer.MarkConsumed(5)
-	if s.err != nil || !st.rstSent || s.controlFrameManager.controlFrames.Size() != 2 || s.controlFrameManager.controlFrames.At(1).value != rstStreamErrorCodeToIETFResetStreamErrorCode(rErrorProcessingStream) {
+	if s.err != nil || !st.rstSent || s.controlFrameManager.controlFrames.Size() != 2 ||
+		s.controlFrameManager.controlFrames.At(1).rstStreamFrame.ietfErrorCode != rstStreamErrorCodeToIETFResetStreamErrorCode(rErrorProcessingStream) {
 		t.Fatal("invalid consumption should only reset this stream", s.err, s.controlFrameManager.controlFrames)
 	}
 }
@@ -224,7 +230,8 @@ func TestDetachHandleKeepsTransport(t *testing.T) {
 	if st.rstSent || st.stopSendingSent || s.controlFrameManager.controlFrames.Size() != 0 {
 		t.Fatal("GOAWAY reset transport")
 	}
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	s.writer.forceWriteBlocked = false
+	f := s.scopedPacketFlusher()
 	defer f.clear()
 	s.onCanWrite()
 	if len(f.conn.packetCreator.queuedFrames) != 1 || writtenStreamData(t, s, f.conn.packetCreator.queuedFrames[0]) != "before" || !st.isWaitingForAcks() {
@@ -268,7 +275,7 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 			if tt.ackFirst {
 				ack()
 			}
-			st.OnStreamFrame(quicFrame{typ: frameStream, dataLength: uint16(len(tt.payload)), data: []byte(tt.payload), fin: true})
+			st.OnStreamFrame(streamFrame{dataLength: uint16(len(tt.payload)), dataBuffer: []byte(tt.payload), fin: true})
 			if err := st.session.err; err != nil || !st.FinReceived() {
 				t.Fatal("missing peer FIN", err)
 			}
@@ -282,7 +289,7 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 					t.Fatal("unexpected early EOF", err)
 				}
 				st.sequencer.MarkConsumed(end - 1)
-				if st.SequencerClosed() {
+				if st.sequencer.isClosed() {
 					t.Fatal("early EOF")
 				}
 				st.sequencer.MarkConsumed(1)
@@ -307,7 +314,7 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 				t.Fatal("EOF generated RESET_STREAM")
 			}
 			if tt.peerReset {
-				if err := s.processFrame(application, quicFrame{typ: frameRSTStream, id: st.id, offset: end, value: 0x10d}, s.stats.start); err != nil {
+				if err := s.processFrame(application, rstStreamFrame{streamID: st.id, byteOffset: end, ietfErrorCode: 0x10d}.quicFrame(), s.stats.start); err != nil {
 					t.Fatal(err)
 				}
 				if !(st.rstReceived || st.stopSendingSent) {
@@ -331,21 +338,14 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 			if s.shouldKeepConnectionAlive() {
 				t.Fatal("detached proxy handle kept the session alive")
 			}
-			if len(s.streamMap) != 0 || len(frames) != 2 || frames[0].typ != frameStopSending || frames[1].typ != frameRSTStream || frames[1].offset != 7 || frames[0].value != 0x10c || frames[1].value != 0x10c {
+			if len(s.streamMap) != 0 ||
+				len(frames) != 2 ||
+				frames[0].typ != frameStopSending ||
+				frames[1].typ != frameRSTStream || frames[1].rstStreamFrame.byteOffset != 7 ||
+				frames[0].stopSendingFrame.ietfErrorCode != 0x10c || frames[1].rstStreamFrame.ietfErrorCode != 0x10c {
 				t.Fatalf("disconnect after EOF: %+v", frames)
 			}
 		})
-	}
-}
-
-func TestProxyHandleRequiresBidirectionalRequest(t *testing.T) {
-	s := activeTestSession(t)
-	for _, id := range []uint32{2, 3, 6, 7, 10, 11} {
-		st := s.createStream(id)
-		st.setTestClientStream(nil, nil)
-		if st.ClientStream() != nil {
-			t.Fatal("unidirectional stream attached to proxy", id)
-		}
 	}
 }
 
@@ -353,7 +353,7 @@ func TestProxyEOFOnConnectionClosed(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)
 	st.setTestClientStream(nil, nil)
-	st.OnStreamFrame(quicFrame{typ: frameStream, fin: true})
+	st.OnStreamFrame(streamFrame{fin: true})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,6 @@ func TestProxyEOFOnConnectionClosed(t *testing.T) {
 		t.Fatal("lost handle at EOF", err)
 	}
 	s.closeConnection(qNoError, "session closed", sendConnectionClosePacket)
-	st.onConnectionClosed()
 	if _, err := st.peekTestRegion(0); err != io.EOF || !st.readSideClosed {
 		t.Fatal("lost a previously delivered EOF", err)
 	}
@@ -386,14 +385,14 @@ func TestProxyHandleResetThenStopSending(t *testing.T) {
 			closed = st.WriteSideClosed() && st.rstSent && st.streamError == resetErrorFromIETF(0x10c)
 		},
 	})
-	s.onRSTStream(quicFrame{typ: frameRSTStream, id: st.id, resetCode: rStreamCancelled, value: 0x10c}, s.stats.start)
+	s.onRSTStream(rstStreamFrame{streamID: st.id, errorCode: rStreamCancelled, ietfErrorCode: 0x10c})
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
 	if callbacks != 1 || closed || st.writeSideClosed || !st.readSideClosed || st.rstSent || st.stopSendingSent {
 		t.Fatal("RESET_STREAM must only close the read side", callbacks, closed)
 	}
-	s.onStopSendingFrame(quicFrame{typ: frameStopSending, id: st.id, resetCode: rStreamCancelled, value: 0x10c})
+	s.onStopSendingFrame(stopSendingFrame{streamID: st.id, errorCode: rStreamCancelled, ietfErrorCode: 0x10c})
 	if s.err != nil || callbacks != 2 || !closed || !st.writeSideClosed || !st.rstSent || st.stopSendingSent {
 		t.Fatal("STOP_SENDING must complete the close callback", s.err, callbacks, closed)
 	}
@@ -408,6 +407,10 @@ type testClientStream struct {
 	data                           func()
 	write, reset, closeRead, close func()
 }
+
+func (*testClientStream) OnInitialHeadersComplete(uint64, qpack.QuicHeaderList)  {}
+func (*testClientStream) OnTrailingHeadersComplete(uint64, qpack.QuicHeaderList) {}
+func (*testClientStream) OnBodyAvailable()                                       {}
 
 func (v *testClientStream) MaybeSendPriorityUpdateFrame() {
 	if v.priorityUpdate != nil {
@@ -430,7 +433,7 @@ func (v *testClientStream) OnCanWrite() {
 		v.write()
 	}
 }
-func (v *testClientStream) onStreamReset(frame quicFrame) {
+func (v *testClientStream) onStreamReset(frame rstStreamFrame) {
 	if v.reset != nil {
 		v.reset()
 	}

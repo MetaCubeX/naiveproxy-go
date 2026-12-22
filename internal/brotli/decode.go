@@ -64,11 +64,11 @@ func Decompress(input, output []byte) (int, Result) {
 // DecompressStream consumes only the current stream, leaving any following
 // bytes with the caller. The input and output can be reused on return.
 func (s *Decoder) DecompressStream(input, output []byte) (used, written int, status Result) {
+	result := success
+	br := &s.br
 	if s.errorCode < 0 {
 		return 0, 0, ResultError
 	}
-	result := success
-	br := &s.br
 	out := output
 	if s.bufferLength == 0 {
 		br.setInput(input, 0)
@@ -77,7 +77,6 @@ func (s *Decoder) DecompressStream(input, output []byte) (used, written int, sta
 		br.setInput(s.buffer[:s.bufferLength], 0)
 	}
 
-decode:
 	for {
 		if result != success {
 			if result == needInput {
@@ -198,23 +197,26 @@ decode:
 			s.state = stHuffmanCode1
 			fallthrough
 		case stHuffmanCode1:
-			alphabet := s.numBlockTypes[s.loopCounter] + 2
-			result = s.readHuffmanCode(alphabet, alphabet, s.blockTypeTrees[s.loopCounter*huffmanMaxSize258:], nil)
+			alphabetSize := s.numBlockTypes[s.loopCounter] + 2
+			treeOffset := s.loopCounter * huffmanMaxSize258
+			result = s.readHuffmanCode(alphabetSize, alphabetSize, s.blockTypeTrees[treeOffset:], nil)
 			if result != success {
 				break
 			}
 			s.state = stHuffmanCode2
 			fallthrough
 		case stHuffmanCode2:
-			alphabet := numBlockLenSymbols
-			result = s.readHuffmanCode(alphabet, alphabet, s.blockLenTrees[s.loopCounter*huffmanMaxSize26:], nil)
+			alphabetSize := numBlockLenSymbols
+			treeOffset := s.loopCounter * huffmanMaxSize26
+			result = s.readHuffmanCode(alphabetSize, alphabetSize, s.blockLenTrees[treeOffset:], nil)
 			if result != success {
 				break
 			}
 			s.state = stHuffmanCode3
 			fallthrough
 		case stHuffmanCode3:
-			if !s.safeReadBlockLength(&s.blockLength[s.loopCounter], s.blockLenTrees[s.loopCounter*huffmanMaxSize26:]) {
+			treeOffset := s.loopCounter * huffmanMaxSize26
+			if !s.safeReadBlockLength(&s.blockLength[s.loopCounter], s.blockLenTrees[treeOffset:]) {
 				result = needInput
 				break
 			}
@@ -307,9 +309,9 @@ decode:
 			s.state = stCommandBegin
 			fallthrough
 		case stCommandBegin, stCommandInner, stCommandPostDecodeLiterals, stCommandPostWrapCopy:
-			result = s.processCommandsInternal(false)
+			result = s.processCommands()
 			if result == needInput {
-				result = s.processCommandsInternal(true)
+				result = s.safeProcessCommands()
 			}
 		case stCommandInnerWrite, stCommandPostWrite1, stCommandPostWrite2:
 			result = s.writeRingBuffer(&out, false)
@@ -335,9 +337,9 @@ decode:
 					} else {
 						s.state = stCommandPostDecodeLiterals
 					}
-				} else {
-					s.state = stCommandInner
+					break
 				}
+				s.state = stCommandInner
 			}
 		case stMetablockDone:
 			if s.metaBlockRemainingLen < 0 {
@@ -366,7 +368,7 @@ decode:
 					break
 				}
 			}
-			break decode
+			return used, len(output) - len(out), s.saveErrorCode(result, used)
 		default:
 			result = decoder_ERROR_UNREACHABLE
 		}

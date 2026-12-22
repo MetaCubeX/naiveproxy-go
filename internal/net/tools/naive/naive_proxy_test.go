@@ -21,210 +21,170 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
+	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
+	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
+// The test peer operates at the TLS socket boundary. The real HTTP/2 pool
+// and session choose the stream IDs, priority order and stream lifetimes.
 type scriptedSession struct {
-	beforeHeaders func() <-chan struct{}
-	runner        *chromium.SingleThreadTaskRunner
-	key           http.SpdySessionKey
-	active        atomic.Int32
-	record        func(testutil.Request) *scriptedStream
-	goingAway     atomic.Bool
-	done          chan struct{}
-	once          sync.Once
+	testutil.SSLClientSocket
+	spdy.BufferedFramerVisitor
+	origin    *testOrigin
+	requests  *spdy.BufferedFramer
+	responses wire.Framer
+	input     bytes.Buffer
+	ready     func(int, error)
+	streams   map[uint32]*scriptedStream
+	done      chan struct{}
 }
 
-type scriptedRequest struct {
-	ctx      context.Context
-	delegate spdy.StreamDelegate
-	localFin bool
-	priority base.RequestPriority
-	*scriptedStream
-	session   *scriptedSession
-	closeOnce sync.Once
-}
-
-func (s *scriptedSession) NewStreamRequest() spdy.StreamRequest {
-	s.active.Add(1)
-	return &scriptedRequest{session: s}
-}
-
-func (r *scriptedRequest) StartRequest(ctx context.Context, priority base.RequestPriority, _ func(error)) error {
-	if err := ctx.Err(); err != nil {
-		_ = r.Close()
-		return err
+func (s *scriptedSession) ReadIfReady(b []byte, ready func(int, error)) (int, error) {
+	if s.input.Len() > 0 {
+		return s.input.Read(b)
 	}
-	r.ctx, r.priority = ctx, priority
-	return nil
+	s.ready = ready
+	return 0, base.ERR_IO_PENDING
 }
 
-func (r *scriptedRequest) CancelRequest() {}
-
-func (r *scriptedRequest) ReleaseStream() spdy.ClientStream { return r }
-
-func (r *scriptedRequest) SetPriority(priority base.RequestPriority) {
-	r.priority = priority
+func (s *scriptedSession) send(frame []byte) {
+	s.input.Write(frame)
+	if ready := s.ready; ready != nil {
+		s.ready = nil
+		s.Runner.PostTask(func() { ready(0, nil) })
+	}
 }
 
-func (r *scriptedRequest) SetDelegate(d spdy.StreamDelegate) { r.delegate = d }
-
-func (r *scriptedRequest) SendRequestHeaders(headers *common.HttpHeaderBlock, status spdy.SendStatus) error {
-	endStream := status == spdy.NoMoreDataToSend
-	r.localFin = endStream
-	if err := r.ctx.Err(); err != nil {
-		return err
+func (s *scriptedSession) WriteAsync(b []byte, done func(int, error)) (int, error) {
+	if bytes.HasPrefix(b, []byte(wire.ConnectionHeaderPrefix)) {
+		s.send(s.responses.SerializeSettings(&wire.SettingsIR{}))
+		return len(b), nil
 	}
-	send := func() {
-		if r.delegate == nil {
-			return
-		}
-		// Record submission in SendRequestHeaders. The write completion and
-		// any response arrive on the next turn of the network sequence.
-		r.scriptedStream = r.session.record(testutil.Request{Headers: headerblock.Consolidated(headers), Priority: r.priority, EndStream: endStream})
-		r.scriptedStream.request = r
-		r.session.runner.PostTask(r.onHeadersSent)
-	}
-	if before := r.session.beforeHeaders; before != nil {
-		if resume := before(); resume != nil {
-			go func() {
-				select {
-				case <-resume:
-					r.session.runner.PostTask(send)
-				case <-r.ctx.Done():
-				}
-			}()
-			return base.ERR_IO_PENDING
+	if decoder.FrameType(b[3]) == decoder.Headers {
+		if before := s.origin.beforeHeaders; before != nil {
+			if resume := before(); resume != nil {
+				go func() {
+					select {
+					case <-resume:
+						s.Runner.PostTask(func() { done(s.requests.ProcessInput(b), nil) })
+					case <-s.done:
+					}
+				}()
+				return 0, base.ERR_IO_PENDING
+			}
 		}
 	}
-	send()
-	return base.ERR_IO_PENDING
+	return s.requests.ProcessInput(b), nil
 }
 
-func (r *scriptedRequest) onHeadersSent() {
-	if r.delegate == nil {
-		return
+func (*scriptedSession) OnDataFrameHeader(uint32, int, bool)          {}
+func (*scriptedSession) OnStreamPadding(uint32, int)                  {}
+func (*scriptedSession) OnSettingsAck()                               {}
+func (*scriptedSession) OnGoAway(uint32, decoder.ErrorCode, string)   {}
+func (*scriptedSession) OnWindowUpdate(uint32, int)                   {}
+func (s *scriptedSession) OnRstStream(id uint32, _ decoder.ErrorCode) { s.finish(id) }
+func (s *scriptedSession) OnStreamFrameData(_ uint32, data []byte) {
+	if len(data) != 0 && s.origin.wrote != nil {
+		select {
+		case s.origin.wrote <- struct{}{}:
+		default:
+			panic("unexpected extra HTTP/2 data")
+		}
 	}
-	r.delegate.OnHeadersSent()
-	if r.delegate == nil {
-		return
+}
+
+func (s *scriptedSession) OnHeaders(id uint32, hasPriority bool, weight int, _ uint32, _, end bool, h *common.HttpHeaderBlock, _ time.Time) {
+	if !hasPriority {
+		panic("missing HTTP/2 priority")
 	}
-	if !r.responsePending {
-		r.onHeadersReceived(r.response)
-		return
-	}
-	go func() {
-		headers, err := r.ReadResponse(context.Background())
-		r.session.runner.PostTask(func() {
-			if r.delegate == nil {
-				return
+	priority := base.MaximumPriority - base.RequestPriority(wire.HTTP2WeightToSpdy3Priority(weight))
+	st := s.origin.record(testutil.Request{Headers: headerblock.Consolidated(h), Priority: priority, EndStream: end})
+	s.streams[id] = st
+	if !st.responsePending {
+		s.reply(id, st)
+	} else if st.allowHeaders != nil {
+		go func() {
+			select {
+			case <-st.allowHeaders:
+				s.Runner.PostTask(func() {
+					if s.streams[id] == st {
+						s.reply(id, st)
+					}
+				})
+			case <-st.closed:
 			}
-			if err != nil {
-				r.finish(err)
-				return
+		}()
+	}
+}
+
+func (*scriptedSession) OnStreamEnd(uint32) {}
+
+func (s *scriptedSession) reply(id uint32, st *scriptedStream) {
+	s.send(s.responses.SerializeHeaders(wire.NewHeadersIR(id, st.response)))
+	if st.readStarted != nil {
+		s.Runner.PostTask(func() {
+			if s.streams[id] == st {
+				close(st.readStarted)
 			}
-			r.onHeadersReceived(headers)
 		})
-	}()
-}
-
-func (r *scriptedRequest) onHeadersReceived(headers *common.HttpHeaderBlock) {
-	r.delegate.OnHeadersReceived(headers)
-	if r.delegate != nil {
-		r.receiveData()
+		return
 	}
+	if st.body == nil {
+		return
+	}
+	body, err := io.ReadAll(st.body)
+	if err != nil {
+		panic(err)
+	}
+	for len(body) > 16<<10 {
+		s.send(s.responses.SerializeData(wire.NewDataIR(id, body[:16<<10])))
+		body = body[16<<10:]
+	}
+	s.send(s.responses.SerializeData(&wire.DataIR{StreamID: id, Data: body, Fin: true}))
+	s.finish(id)
 }
 
-func (r *scriptedRequest) receiveData() {
-	buf := make([]byte, 16<<10)
-	base.HostStream{Conn: r, Runner: r.session.runner}.ReadAsync(buf, func(n int, err error) {
-		if r.delegate == nil {
-			return
-		}
-		if n > 0 {
-			r.delegate.OnDataReceived(spdy.NewBuffer(buf[:n]))
-		}
-		if r.delegate == nil {
-			return
-		}
-		if err == nil {
-			r.receiveData()
-		} else if err != io.EOF {
-			r.finish(err)
-		} else if r.reusable {
-			r.delegate.OnDataReceived(nil)
-		} else {
-			r.finish(nil)
-		}
-	})
-}
-
-func (r *scriptedRequest) SendData(b []byte, status spdy.SendStatus) {
-	r.localFin = status == spdy.NoMoreDataToSend
-	base.HostStream{Conn: r, Runner: r.session.runner}.WriteAsync(b, func(_ int, err error) {
-		if r.delegate == nil {
-			return
-		}
-		if err != nil {
-			r.finish(err)
-			return
-		}
-		r.delegate.OnDataSent()
-	})
-}
-
-func (r *scriptedRequest) Transport() base.StreamSocket {
-	return base.HostStream{Conn: r, Runner: r.session.runner}
-}
-func (r *scriptedRequest) IsOpen() bool                             { return r.delegate != nil && r.reusable }
-func (r *scriptedRequest) IsLocallyClosed() bool                    { return r.localFin }
-func (r *scriptedRequest) FinInFlight() bool                        { return false }
-func (r *scriptedRequest) PendingSendData() *base.DrainableIOBuffer { return nil }
-
-func (r *scriptedRequest) finish(err error) {
-	r.closeOnce.Do(func() {
-		d := r.delegate
-		r.delegate = nil
-		if r.scriptedStream != nil {
-			_ = r.scriptedStream.Close()
-		}
-		if d != nil {
-			d.OnClose(err)
-		}
-		if r.session.active.Add(-1) == 0 && r.session.goingAway.Load() {
-			_ = r.session.Close()
-		}
-	})
-}
-
-func (r *scriptedRequest) Cancel(err error) { r.finish(err) }
-
-func (r *scriptedRequest) Close() error {
-	r.finish(base.ERR_ABORTED)
-	return nil
+func (s *scriptedSession) finish(id uint32) {
+	if st := s.streams[id]; st != nil {
+		delete(s.streams, id)
+		close(st.closed)
+	}
 }
 
 func (s *scriptedSession) Close() error {
-	s.once.Do(func() { s.goingAway.Store(true); close(s.done) })
+	s.ready = nil
+	for id := range s.streams {
+		s.finish(id)
+	}
+	close(s.done)
 	return nil
 }
 
-func (s *scriptedSession) CanOpenStream() bool { return !s.goingAway.Load() }
+func (s *scriptedSession) goAway() {
+	s.Runner.Call(func() { s.send(s.responses.SerializeGoAway(wire.NewGoAwayIR(0x7fffffff, decoder.NoError, "drain"))) })
+	s.Runner.Call(func() {})
+}
+
+func (s *scriptedSession) isOpen() bool {
+	s.Runner.Call(func() {})
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
 
 type scriptedStream struct {
-	net.Conn
 	response        *common.HttpHeaderBlock
 	responsePending bool
 	allowHeaders    chan struct{}
-	reusable        bool
-	request         *scriptedRequest
 	closed          chan struct{}
-	once            sync.Once
 	body            io.Reader
 	readStarted     chan struct{}
-	wrote           chan struct{}
 }
 
 func readyStream() *scriptedStream {
@@ -233,50 +193,10 @@ func readyStream() *scriptedStream {
 	}
 }
 
-func (s *scriptedStream) CloseWrite() error { return nil }
-func (s *scriptedStream) Close() error      { s.once.Do(func() { close(s.closed) }); return nil }
-func (s *scriptedStream) ReadResponse(ctx context.Context) (*common.HttpHeaderBlock, error) {
-	if s.responsePending {
-		select {
-		case <-s.allowHeaders:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-s.closed:
-			return nil, net.ErrClosed
-		}
-	}
-	return s.response, nil
-}
-
-func (s *scriptedStream) Read(b []byte) (int, error) {
-	if s.readStarted != nil {
-		close(s.readStarted)
-		<-s.closed
-		return 0, net.ErrClosed
-	}
-	if s.body == nil {
-		<-s.closed
-		return 0, net.ErrClosed
-	}
-	return s.body.Read(b)
-}
-
-func (s *scriptedStream) Write(b []byte) (int, error) {
-	select {
-	case <-s.closed:
-		return 0, net.ErrClosed
-	default:
-		if s.wrote != nil {
-			s.wrote <- struct{}{}
-		}
-		return len(b), nil
-	}
-}
-
 type testOrigin struct {
 	beforeHeaders func() <-chan struct{}
 	runner        *chromium.SingleThreadTaskRunner
-	http.ClientSocketFactory
+	socket.Network
 	mu       sync.Mutex
 	sessions []*scriptedSession
 	requests []testutil.Request
@@ -294,15 +214,21 @@ func (o *testOrigin) record(r testutil.Request) *scriptedStream {
 	}
 	if headerblock.Get(r.Headers, ":method") == "CONNECT" {
 		st.body = nil
-		st.wrote = o.wrote
 	}
 	return st
 }
 
 func (o *testOrigin) NewTCPConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
-	st := readyStream()
-	st.body = io.MultiReader(strings.NewReader("HTTP/1.1 200 OK\r\n\r\n"), &scriptedStream{closed: st.closed})
-	return originJob(ctx, runner, &base.HostStream{Conn: st, Runner: runner}, nil)
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		var b [4096]byte
+		if _, err := server.Read(b[:]); err == nil {
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\n\r\n")
+			_, _ = io.Copy(io.Discard, server)
+		}
+	}()
+	return originJob(ctx, runner, &base.HostStream{Conn: client, Runner: runner}, nil)
 }
 
 func originJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner, conn socket.StreamSocket, rv error) *socket.ConnectJob {
@@ -314,51 +240,15 @@ func originJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner, con
 }
 
 func (o *testOrigin) NewSSLConnectJob(ctx context.Context, client *ssl.ClientContext, _ socket.SSLSocketParams) *socket.ConnectJob {
-	return originJob(ctx, client.Runner, &testutil.SSLClientSocket{Conn: &captureSocket{}}, nil)
-}
-
-// Keep the scripted proxy and its stream lifetime entirely in the test
-// peer. Real session insertion, drain and reuse use wire tests in http.
-func (o *testOrigin) FindAvailableSession(key http.SpdySessionKey) spdy.Session {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, s := range o.sessions {
-		if s.key == key && s.CanOpenStream() {
-			return s
-		}
+	s := &scriptedSession{
+		SSLClientSocket: testutil.SSLClientSocket{Runner: client.Runner, Conn: &captureSocket{}},
+		origin:          o, requests: spdy.NewBufferedFramer(256<<10, time.Now), streams: make(map[uint32]*scriptedStream), done: make(chan struct{}),
 	}
-	return nil
-}
-
-func (o *testOrigin) CreateAvailableSessionFromSocket(key http.SpdySessionKey, _ ssl.ClientSocket) (spdy.Session, error) {
+	s.requests.SetVisitor(s)
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	s := &scriptedSession{beforeHeaders: o.beforeHeaders, runner: o.runner, key: key, record: o.record, done: make(chan struct{})}
 	o.sessions = append(o.sessions, s)
-	return s, nil
-}
-
-func (o *testOrigin) CloseCurrentIdleSessions() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, s := range o.sessions {
-		if s.active.Load() == 0 {
-			_ = s.Close()
-		}
-	}
-}
-
-func (o *testOrigin) Close() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, s := range o.sessions {
-		_ = s.Close()
-	}
-}
-
-func (o *testOrigin) attach(p *Proxy) {
-	o.runner = p.session.Runner
-	p.session.SpdySessionPool = o
+	o.mu.Unlock()
+	return originJob(ctx, client.Runner, s, nil)
 }
 
 func mustParseOptions(o Options) Config {
@@ -374,7 +264,7 @@ func (o *testOrigin) proxy(t *testing.T, concurrency int) *Proxy {
 	p := NewProxy(mustParseOptions(Options{
 		Proxy: "https://demo:pass@proxy.test:8443", ExtraHeaders: "X-Extra: test", InsecureConcurrency: concurrency,
 	}), http.NetworkSessionContext{ClientSocketFactory: o})
-	o.attach(p)
+	o.runner = p.session.Runner
 	t.Cleanup(p.Close)
 	return p
 }
@@ -406,7 +296,7 @@ func dialProxy(t *testing.T, p *Proxy) net.Conn {
 }
 
 type blockedOrigin struct {
-	http.ClientSocketFactory
+	socket.Network
 	started chan struct{}
 }
 
@@ -567,7 +457,9 @@ func TestPreambleIndexAndEndpointPort(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("got %d requests", len(got))
 	}
-	for i, want := range []string{"/", "/last.png", "/"} {
+	// The uint16 wrap selects the root headers and their highest
+	// stream priority, so the root HEADERS precede the image on the wire.
+	for i, want := range []string{"/", "/", "/last.png"} {
 		if path := headerblock.Get(got[i].Headers, ":path"); path != want {
 			t.Fatalf("request %d path %q, want %q", i, path, want)
 		}
@@ -577,13 +469,16 @@ func TestPreambleIndexAndEndpointPort(t *testing.T) {
 func TestPreambleEmptyRead(t *testing.T) {
 	// First a Go read without progress, then a prefix and terminal error.
 	body := &preambleFinalRead{emptyFirst: true, err: io.ErrUnexpectedEOF}
-	r := &preambleGetterSourceStream{socket: inlineStream{body}}
+	runner := testutil.NewTaskRunner()
+	defer runner.Close()
+	r := &preambleGetterSourceStream{socket: &base.HostStream{Conn: body, Runner: runner}}
 	var dest [128]byte
-	n, err := r.ReadData(dest[:], nil)
+	read := func(done func(int, error)) (int, error) { return r.ReadData(dest[:], done) }
+	n, err := testutil.Await(runner, read)
 	if err != nil || string(dest[:n]) != "<script src='last.js'>" {
 		t.Fatalf("lost data after an empty read: %q, %v", dest[:n], err)
 	}
-	if n, err = r.ReadData(dest[:], nil); n != 0 || err != io.ErrUnexpectedEOF || body.calls != 1 {
+	if n, err = testutil.Await(runner, read); n != 0 || err != io.ErrUnexpectedEOF || body.calls != 1 {
 		t.Fatalf("lost terminal error: %d, %v, calls=%d", n, err, body.calls)
 	}
 }
@@ -604,7 +499,7 @@ func TestPreambleFinalRead(t *testing.T) {
 				return
 			}
 			req.nextState = preambleRead
-			req.upstream = &preambleGetterSourceStream{socket: base.HostStream{Conn: body, Runner: p.session.Runner}}
+			req.upstream = &preambleGetterSourceStream{socket: &base.HostStream{Conn: body, Runner: p.session.Runner}}
 			req.callback = func(rv error) { done <- rv }
 			g.onIOComplete(0, 0, nil)
 		})
@@ -715,7 +610,7 @@ func (o *testOrigin) writeAndWait(t *testing.T, c net.Conn, payload string) {
 func TestCustomIdleAndTunnelTimeout(t *testing.T) {
 	o := &testOrigin{wrote: make(chan struct{}, 1)}
 	p := NewProxy(mustParseOptions(Options{Proxy: "https://proxy.test:443", IdleTimeout: 7, TunnelTimeout: 3}), http.NetworkSessionContext{ClientSocketFactory: o})
-	o.attach(p)
+	o.runner = p.session.Runner
 	defer p.Close()
 	var elapsed atomic.Int64
 	start := time.Unix(1700000000, 0)
@@ -729,11 +624,11 @@ func TestCustomIdleAndTunnelTimeout(t *testing.T) {
 	}
 	o.writeAndWait(t, a, "x")
 	elapsed.Add(int64(700 * time.Millisecond))
-	p.sweep(p.now()) // expired even before the next dial
+	p.session.Runner.Call(p.cleanUpIdleConnections) // expired even before the next dial
 	if _, err := b.Write([]byte("expired")); err == nil {
 		t.Fatal("unused stream still live")
 	}
-	if !o.session(0).CanOpenStream() {
+	if !o.session(0).isOpen() {
 		t.Fatal("closed on exactly a tenth of the idle interval")
 	}
 	c := dialProxy(t, p)
@@ -742,13 +637,13 @@ func TestCustomIdleAndTunnelTimeout(t *testing.T) {
 	}
 	o.writeAndWait(t, c, "c")
 	elapsed.Add(999)
-	p.sweep(p.now())
-	if !o.session(0).CanOpenStream() {
+	p.session.Runner.Call(p.cleanUpIdleConnections)
+	if !o.session(0).isOpen() {
 		t.Fatal("closed during the same microsecond as the idle deadline")
 	}
 	elapsed.Add(1)
-	p.sweep(p.now())
-	if _, err := a.Write([]byte("expired")); err == nil || o.session(0).CanOpenStream() {
+	p.session.Runner.Call(p.cleanUpIdleConnections)
+	if _, err := a.Write([]byte("expired")); err == nil || o.session(0).isOpen() {
 		t.Fatal("retired stream retained")
 	}
 	o.writeAndWait(t, c, "active")
@@ -786,25 +681,25 @@ func TestTunnelRotationAndIdle(t *testing.T) {
 		t.Fatal("rotation must replace the slot key without changing existing connections")
 	}
 	o.writeAndWait(t, a, "a")
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	o.writeAndWait(t, a, "a")
 	n.Add(int64(p.idleTimeout / 10))
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	if _, err := b.Write([]byte("b")); err == nil {
 		t.Fatal("inactive old connection not expired")
 	}
 	o.writeAndWait(t, a, "a")
-	if !o.session(0).CanOpenStream() {
+	if !o.session(0).isOpen() {
 		t.Fatal("rotation closed active transport")
 	}
 	n.Add(int64(p.idleTimeout/10 + time.Microsecond))
-	p.sweep(p.now())
-	if o.session(0).CanOpenStream() {
+	p.session.Runner.Call(p.cleanUpIdleConnections)
+	if o.session(0).isOpen() {
 		t.Fatal("old transport retained after last stream")
 	}
 	o.writeAndWait(t, c, "c")
 	n.Add(int64(p.idleTimeout + time.Microsecond))
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	if _, err := c.Write([]byte("c")); err == nil {
 		t.Fatal("failed to clean up")
 	}
@@ -822,7 +717,7 @@ func TestGoAwayAndPartitioning(t *testing.T) {
 		t.Fatal("keys not partitioned")
 	}
 	first := o.session(0)
-	first.goingAway.Store(true)
+	first.goAway()
 	c := dialProxy(t, p)
 	if o.sessionCount() != 3 {
 		t.Fatal("GOAWAY session reused")
@@ -925,10 +820,10 @@ func TestIdleCleanupBeforeFirstWriteOnYoungClock(t *testing.T) {
 	c := dialProxy(t, p)
 	second := dialProxy(t, p)
 	elapsed.Store(int64(p.idleTimeout))
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	o.writeAndWait(t, c, "first")
 	elapsed.Add(int64(time.Microsecond))
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	if _, err := second.Write([]byte("late")); err == nil {
 		t.Fatal("unused stream outlived the monotonic timeout")
 	}
@@ -942,7 +837,7 @@ func TestIdleCleanupBeforeFirstWrite(t *testing.T) {
 	empty := dialProxy(t, p)
 	active := dialProxy(t, p)
 	o.writeAndWait(t, active, "a")
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	if _, err := empty.Write([]byte("late")); err == nil {
 		t.Fatal("null last write retained")
 	}
@@ -970,7 +865,7 @@ func TestIdleCleanupDuringConnect(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("CONNECT not started")
 	}
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	if err := <-result; !errors.Is(err, base.ERR_TIMED_OUT) {
 		t.Fatal(err)
 	}
@@ -1091,7 +986,7 @@ func TestCloseRemovesConnectionBeforeReleasingSlot(t *testing.T) {
 			if rv != nil {
 				t.Fatal(rv)
 			}
-			c.server = newPaddingSocket(base.HostStream{Conn: s, Runner: p.session.Runner}, paddingNone, serverSide)
+			c.server = newPaddingSocket(&base.HostStream{Conn: s, Runner: p.session.Runner}, paddingNone, serverSide)
 			c.fullDuplex = true
 			var result, err error
 			if how == "cancel connect" {
@@ -1101,8 +996,13 @@ func TestCloseRemovesConnectionBeforeReleasingSlot(t *testing.T) {
 				p.connectionByID[c.id] = c
 				c.dial = &dialRequest{conn: c, ctx: context.Background(), callback: func(rv error) { err = rv }}
 				p.handleConnectResult(c, result)
-				if result != nil && (p.findConnection(c.id) != nil || c.serverSocketHandle.Socket != s) {
-					t.Error("failed Connect must erase the connection and defer socket release")
+				if result != nil {
+					if p.findConnection(c.id) != nil || c.serverSocketHandle.Socket != s {
+						t.Error("failed Connect must erase the connection and defer socket release")
+					}
+					if !c.isConnected(serverSide) || !c.isConnected(clientSide) {
+						t.Error("failed Connect disconnected a live socket inside the callback")
+					}
 				}
 			})
 			if err != result {
@@ -1118,6 +1018,11 @@ func TestCloseRemovesConnectionBeforeReleasingSlot(t *testing.T) {
 			if receive(t, s.released) {
 				t.Fatal("socket released while the connection was still active")
 			}
+			p.session.Runner.Call(func() {
+				if c.isConnected(serverSide) || c.isConnected(clientSide) || c.serverSocketHandle.Socket != nil {
+					t.Error("DeleteSoon retained a socket")
+				}
+			})
 		})
 	}
 }
@@ -1135,7 +1040,7 @@ func reserveSlot(t *testing.T, session *http.NetworkSession, wantStalled bool) *
 	session.Runner.Call(func() {
 		rv = handle.Init(context.Background(), session.GetSocketPool(), id, base.Lowest, true,
 			func(ctx context.Context) *socket.ConnectJob {
-				return originJob(ctx, session.Runner, reservedSlot{}, nil)
+				return originJob(ctx, session.Runner, &reservedSlot{}, nil)
 			}, func(error) { t.Error("unexpected asynchronous slot assignment") })
 	})
 	if wantStalled {
@@ -1173,7 +1078,7 @@ func occupyRequestSlot(t *testing.T, g *preambleGetter, i, label int, order *[]i
 	id := targetGroup(t, base.CreateTransient())
 	g.session.Runner.Call(func() {
 		rv = g.requests[i].serverSocketHandle.Init(context.Background(), g.session.GetSocketPool(), id, base.Lowest, true,
-			func(ctx context.Context) *socket.ConnectJob { return originJob(ctx, g.session.Runner, s, nil) }, func(error) { t.Error("unexpected asynchronous request") })
+			func(ctx context.Context) *socket.ConnectJob { return originJob(ctx, g.session.Runner, &s, nil) }, func(error) { t.Error("unexpected asynchronous request") })
 	})
 	if rv != nil {
 		t.Fatal(rv)
@@ -1224,8 +1129,8 @@ func TestPreambleRequestDestructionOrder(t *testing.T) {
 				g.close()
 			}
 			g.session.Runner.Call(func() { job.onIOComplete(0, io.EOF) })
-			if job.ctx.Err() == nil {
-				t.Fatal("outstanding read was not cancelled")
+			if job.getter != nil {
+				t.Fatal("retired read still refers to its getter")
 			}
 			if len(order) != 6 {
 				t.Fatal(order)
@@ -1399,14 +1304,20 @@ func TestStartOneReturnsWithPendingHeaders(t *testing.T) {
 	}
 }
 
+// A GET sends END_STREAM, so a real HTTP/2 stream cannot deliver EOF and
+// still be open. Exercise the pool's reusable socket contract at the handle.
+type idlePreambleSocket struct {
+	socket.StreamSocket
+	disconnected, buffered, closed bool
+}
+
+func (s *idlePreambleSocket) IsConnected() bool        { return !s.disconnected && !s.closed }
+func (s *idlePreambleSocket) IsConnectedAndIdle() bool { return s.IsConnected() && !s.buffered }
+func (s *idlePreambleSocket) Close() error             { s.closed = true; return s.StreamSocket.Close() }
+
 func TestPreambleHandleReuseAndRetirement(t *testing.T) {
-	var peers []*scriptedStream
-	o := &testOrigin{respond: func(r testutil.Request) *scriptedStream {
-		st := readyStream()
-		st.reusable = true
-		peers = append(peers, st)
-		return st
-	}}
+	var peers []*idlePreambleSocket
+	o := new(testOrigin)
 	p := o.proxy(t, 1)
 	p.session.NormalSocketPoolManager.MaxSocketsPerProxyChain = 1
 	tunnel := newTestTunnel(p)
@@ -1418,8 +1329,16 @@ func TestPreambleHandleReuseAndRetirement(t *testing.T) {
 		if err := g.submit(ctx, 0, true); err != nil {
 			t.Fatal(err)
 		}
-		if len(peers) != want {
-			t.Fatalf("issued %d GETs, want %d", len(peers), want)
+		p.session.Runner.Call(func() {
+			h := &g.requests[0].serverSocketHandle
+			if _, ok := h.Socket.(*idlePreambleSocket); !ok {
+				st := &idlePreambleSocket{StreamSocket: h.Socket}
+				h.Socket = st
+				peers = append(peers, st)
+			}
+		})
+		if n := len(o.log()); n != want || len(peers) != want {
+			t.Fatalf("issued %d GETs, %d handles, want %d", n, len(peers), want)
 		}
 	}
 	start(1)
@@ -1432,22 +1351,19 @@ func TestPreambleHandleReuseAndRetirement(t *testing.T) {
 	}
 	// Holding a socket keeps its group active even though the body ended.
 	reserveSlot(t, p.session, true)
-	p.session.Runner.Call(func() { peers[0].request.finish(nil) })
+	p.session.Runner.Call(func() { peers[0].disconnected = true })
 	start(2)
-	select {
-	case <-peers[0].closed:
-	default:
+	if !peers[0].closed {
 		t.Fatal("stale socket retained")
 	}
-	// An already accepted stream can outlive GOAWAY. Only a fresh
-	// request, after that stream ends, must open a replacement session.
-	o.session(0).goingAway.Store(true)
+	// An already handed-out socket can outlive GOAWAY.
+	o.session(0).goAway()
 	start(2)
-	p.session.Runner.Call(func() { peers[1].request.finish(nil) })
-	g.releaseClosedStreams()
-	select {
-	case <-peers[1].closed:
-	default:
+	p.session.Runner.Call(func() {
+		peers[1].disconnected = true
+		g.releaseClosedStreams()
+	})
+	if !peers[1].closed {
 		t.Fatal("closed preamble stream retained after GOAWAY")
 	}
 	start(3)
@@ -1455,13 +1371,11 @@ func TestPreambleHandleReuseAndRetirement(t *testing.T) {
 		t.Fatal("unavailable session was reused")
 	}
 	start(3)
-	p.session.Runner.Call(func() { peers[2].request.delegate.OnDataReceived(spdy.NewBuffer([]byte{1})) })
+	p.session.Runner.Call(func() { peers[2].buffered = true })
 	start(4)
 	g.close()
 	for _, st := range peers {
-		select {
-		case <-st.closed:
-		default:
+		if !st.closed {
 			t.Fatal("socket leaked on getter shutdown")
 		}
 	}
@@ -1538,7 +1452,7 @@ func TestIdleDisconnectOrder(t *testing.T) {
 		c.dial = &dialRequest{conn: c, ctx: context.Background(), callback: func(error) { order = append(order, id) }}
 		p.connectionByID[id] = c
 	}
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	want := []uint32{0, 2, 3, 7, 9, ^uint32(0)}
 	if len(order) != len(want) {
 		t.Fatal(order)
@@ -1563,10 +1477,15 @@ func TestLateConnectCompletionAfterIdleCleanup(t *testing.T) {
 	defer cancel()
 	old := newConnection(7, p, tnl.nak)
 	var result error
-	old.dial = &dialRequest{conn: old, ctx: ctx, callback: func(rv error) { result = rv; cancel() }}
+	old.dial = &dialRequest{conn: old, ctx: ctx, callback: func(rv error) {
+		if p.findConnection(old.id) != nil || old.isConnected(clientSide) || old.isConnected(serverSide) {
+			t.Error("DialContext completed before the timed-out connection was retired")
+		}
+		result = rv
+		cancel()
+	}}
 	p.connectionByID[old.id] = old
-	defer old.disconnect(net.ErrClosed)
-	p.sweep(p.now())
+	p.session.Runner.Call(p.cleanUpIdleConnections)
 	if ctx.Err() == nil || p.connectionByID[old.id] != nil {
 		t.Fatal("pending CONNECT was not canceled and removed during cleanup")
 	}
@@ -1587,8 +1506,8 @@ func TestLateConnectCompletionAfterIdleCleanup(t *testing.T) {
 func TestLateRunCompletionAfterIDReuse(t *testing.T) {
 	p := NewProxy(NewConfig(), http.NetworkSessionContext{})
 	defer p.Close()
-	old := &connection{id: ^uint32(0)}
-	next := &connection{id: old.id}
+	old := newConnection(^uint32(0), p, base.CreateTransient())
+	next := newConnection(old.id, p, base.CreateTransient())
 	p.connectionByID[next.id] = next
 
 	p.onRunComplete(old, base.ERR_CONNECTION_CLOSED)
@@ -1605,11 +1524,18 @@ func TestLateRunCompletionAfterIDReuse(t *testing.T) {
 // each completion to observe the resulting set, including replacements.
 func (g *preambleGetter) wait() {
 	for {
-		var waiting <-chan struct{}
+		var waiting chan struct{}
 		g.session.Runner.Call(func() {
 			for _, req := range g.requests {
 				if req.pending != nil {
-					waiting = req.pending.ctx.Done()
+					waiting = make(chan struct{})
+					callback := req.callback
+					req.callback = func(rv error) {
+						if callback != nil {
+							callback(rv)
+						}
+						close(waiting)
+					}
 					return
 				}
 			}
@@ -1617,7 +1543,11 @@ func (g *preambleGetter) wait() {
 		if waiting == nil {
 			return
 		}
-		<-waiting
+		select {
+		case <-waiting:
+		case <-g.ctx.Done():
+			return
+		}
 	}
 }
 
@@ -1672,8 +1602,4 @@ func (g *preambleGetter) submit(ctx context.Context, index int, wait bool) error
 	case <-g.ctx.Done():
 		return g.ctx.Err()
 	}
-}
-
-func (p *Proxy) sweep(t time.Time) {
-	p.session.Runner.Call(func() { p.cleanUpIdleConnections(t) })
 }

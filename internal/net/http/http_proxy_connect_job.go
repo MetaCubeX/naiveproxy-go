@@ -17,7 +17,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/quic"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/url"
@@ -100,7 +99,7 @@ type httpProxyConnectJob struct {
 	hasEstablishedConnection bool
 	nestedConnectJob         *socket.ConnectJob
 	transportSocket          proxyClientSocket
-	spdyStreamRequest        spdy.StreamRequest
+	spdyStreamRequest        *spdyStreamRequest
 	quicSessionRequest       *quic.SessionRequest
 	quicSession              *quic.SessionHandle
 	httpAuthController       *authController
@@ -144,6 +143,10 @@ func (j *httpProxyConnectJob) HasEstablishedConnection() bool {
 	return false
 }
 
+func (j *httpProxyConnectJob) onConnectJobComplete(result error) {
+	j.onIOComplete(result)
+}
+
 // No NetworkQualityEstimator is installed for a Naive proxy.
 func alternateNestedConnectionTimeout() time.Duration {
 	var defaultAlternateTimeout time.Duration
@@ -151,10 +154,6 @@ func alternateNestedConnectionTimeout() time.Duration {
 		defaultAlternateTimeout = httpProxyConnectJobTunnelTimeout()
 	}
 	return defaultAlternateTimeout
-}
-
-func (j *httpProxyConnectJob) onConnectJobComplete(result error) {
-	j.onIOComplete(result)
 }
 
 func (j *httpProxyConnectJob) ConnectInternal() error {
@@ -234,7 +233,7 @@ func (j *httpProxyConnectJob) doTransportConnect() error {
 	if scheme == base.SchemeHTTP {
 		j.nestedConnectJob = s.ClientSocketFactory.NewTCPConnectJob(j.Context, s.Runner)
 	} else {
-		if s.SpdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
+		if s.spdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
 			j.hasEstablishedConnection = true
 			j.nextState = jobSpdyProxyCreateStream
 			return nil
@@ -326,7 +325,7 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
 		return err
 	}
 	key := j.createSpdySessionKey()
-	spdySession := s.SpdySessionPool.FindAvailableSession(key)
+	spdySession := s.spdySessionPool.FindAvailableSession(key)
 	// Another connection may have created the session during ALPN.
 	if spdySession != nil {
 		if j.nestedConnectJob != nil {
@@ -335,7 +334,7 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
 		}
 	} else {
 		var err error
-		spdySession, err = s.SpdySessionPool.CreateAvailableSessionFromSocket(key, j.nestedConnectJob.PassSocket().(ssl.ClientSocket))
+		spdySession, err = s.spdySessionPool.CreateAvailableSessionFromSocket(key, j.nestedConnectJob.PassSocket().(ssl.ClientSocket))
 		j.nestedConnectJob.Close()
 		j.nestedConnectJob = nil
 		if err != nil {
@@ -343,8 +342,8 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStream() error {
 		}
 	}
 	j.nextState = jobSpdyProxyCreateStreamComplete
-	j.spdyStreamRequest = spdySession.NewStreamRequest()
-	return j.spdyStreamRequest.StartRequest(j.Context, h2QUICTunnelPriority, j.onIOComplete)
+	j.spdyStreamRequest = new(spdyStreamRequest)
+	return j.spdyStreamRequest.StartRequest(j.Context, spdySession, h2QUICTunnelPriority, j.onIOComplete)
 }
 
 func (j *httpProxyConnectJob) doSpdyProxyCreateStreamComplete(result error) error {
@@ -358,7 +357,7 @@ func (j *httpProxyConnectJob) doSpdyProxyCreateStreamComplete(result error) erro
 	j.nextState = jobHTTPProxyConnectComplete
 	stream := j.spdyStreamRequest.ReleaseStream()
 	j.spdyStreamRequest = nil
-	j.transportSocket = newSpdyProxyClientSocket(j.Runner, stream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
+	j.transportSocket = newSpdyProxyClientSocket(stream, j.params.proxyChain, j.params.proxyChainIndex, j.params.endpoint, j.httpAuthController, j.session.ProxyDelegate)
 	return j.transportSocket.connect(j.onIOComplete)
 }
 

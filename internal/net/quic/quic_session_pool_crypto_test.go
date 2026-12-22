@@ -5,9 +5,7 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/socket"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
@@ -17,12 +15,12 @@ func TestCryptoConfigHandles(t *testing.T) {
 	key := testSessionAliasKey(443).SessionKey
 	firstKey := newQuicCryptoClientConfigKey(key)
 	first := pool.createCryptoConfigHandle(firstKey)
-	alternate := core.NewSessionKey(base.HostPortPair{Host: "other.test", Port: 8443}, key.ProxyChain, key.NetworkAnonymizationKey, true)
+	alternate := NewSessionKey(base.HostPortPair{Host: "other.test", Port: 8443}, key.ProxyChain, key.NetworkAnonymizationKey, true)
 	second := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(alternate))
 	if first.owner != second.owner || first.owner.numRefs != 2 {
 		t.Fatal("server ID must not partition the crypto configuration")
 	}
-	other := core.NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: 443}, base.DirectProxyChain(), key.NetworkAnonymizationKey, true)
+	other := NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: 443}, base.DirectProxyChain(), key.NetworkAnonymizationKey, true)
 	anotherChain := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(other))
 	if anotherChain.owner == first.owner {
 		t.Fatal("configuration reused across proxy chains")
@@ -70,6 +68,40 @@ func TestCryptoConfigHandles(t *testing.T) {
 	anotherChain.release()
 }
 
+type groupConfigService struct {
+	ssl.ConfigService
+	empty bool
+}
+
+func (s *groupConfigService) GetSSLContextConfig() ssl.ContextConfig {
+	if s.empty {
+		return ssl.ContextConfig{}
+	}
+	return s.ConfigService.GetSSLContextConfig()
+}
+
+func TestCryptoConfigGroupSnapshot(t *testing.T) {
+	pool := testSessionPool(t)
+	service := &groupConfigService{ConfigService: pool.sslConfigService}
+	pool.sslConfigService = service
+	key := newQuicCryptoClientConfigKey(testSessionAliasKey(443).SessionKey)
+	first := pool.createCryptoConfigHandle(key)
+	first.release()
+
+	service.empty = true
+	cached := pool.createCryptoConfigHandle(key)
+	defer cached.release()
+	if cfg := cached.getConfig(); len(cfg.PreferredGroups) == 0 || len(cfg.ClientKeyShares) == 0 {
+		t.Fatal("a reused QUIC partition lost its group preferences")
+	}
+	key.networkAnonymizationKey = base.CreateTransient()
+	fresh := pool.createCryptoConfigHandle(key)
+	defer fresh.release()
+	if cfg := fresh.getConfig(); len(cfg.PreferredGroups) != 0 || len(cfg.ClientKeyShares) != 0 {
+		t.Fatal("a new QUIC partition reused stale group preferences")
+	}
+}
+
 func TestCryptoConfigOriginSnapshot(t *testing.T) {
 	proxy := url.NewSchemeHostPort("https", "proxy.example", 443)
 	alias := url.NewSchemeHostPort("https", "other.test", 8443)
@@ -78,7 +110,7 @@ func TestCryptoConfigOriginSnapshot(t *testing.T) {
 	params.OriginsToForceQUICOn.Insert(proxy)
 	params.OriginsToForceQUICOn.Insert(earlier)
 	params.OriginsToForceQUICOn.Insert(proxy)
-	p := NewSessionPool(testutil.NewTaskRunner(), socket.Network{}, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), serverproperties.NewServerProperties(), params)
+	p := NewSessionPool(testutil.NewTaskRunner(), ssl.NewNaiveConfigService(), nil, nil, serverproperties.NewServerProperties(), params)
 	defer p.Runner.Close()
 	defer p.Close()
 	params.OriginsToForceQUICOn[1] = alias

@@ -13,7 +13,7 @@ import (
 // SSLBuffer::EnsureCap keeps the initial record header inline. Use the
 // Go allocator for smaller records and recycle full-size records. A peek
 // of one short record must not pin a maximum-size buffer on an idle socket.
-type recordStorage [recordHeaderLength + maxEncryptedLength]byte
+type recordStorage [maxPacketSize]byte
 
 var freeRecordStorage = sync.Pool{New: func() any { return new(recordStorage) }}
 
@@ -40,7 +40,6 @@ func (b *sslBuffer) clear() {
 }
 
 func (b *sslBuffer) ensureCap(newCap int) error {
-	const ssl3AlignPayload = 8
 	if newCap < 0 || newCap > 0xffff-(ssl3AlignPayload-1) {
 		return ERR_R_INTERNAL_ERROR
 	}

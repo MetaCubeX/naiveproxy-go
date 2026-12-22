@@ -4,12 +4,17 @@
 
 package core
 
-import "bytes"
+import (
+	"bytes"
+	"sort"
+)
 
 const (
 	bufferedDataThreshold    = 8 * 1024
 	sendBufferMaxInlinedSize = 15
 )
+
+func willInline(data []byte) bool { return len(data) <= sendBufferMaxInlinedSize }
 
 type bufferedSliceInlining struct {
 	slice  quicInlinedStringView
@@ -18,10 +23,6 @@ type bufferedSliceInlining struct {
 
 func newBufferedSliceInlining(slice []byte, offset uint64) bufferedSliceInlining {
 	return bufferedSliceInlining{slice: newQuicInlinedStringView(slice), offset: offset}
-}
-
-func (s *bufferedSliceInlining) interval() interval {
-	return interval{s.offset, s.offset + uint64(s.slice.size())}
 }
 
 type streamPendingRetransmission struct {
@@ -122,7 +123,9 @@ func (b *streamSendBufferInlining) isStreamDataOutstanding(offset, dataLength ui
 	return dataLength > 0 && !b.bytesAcked.containsRange(offset, offset+dataLength)
 }
 
-func willInline(data []byte) bool { return len(data) <= sendBufferMaxInlinedSize }
+func (s *bufferedSliceInlining) interval() interval {
+	return interval{s.offset, s.offset + uint64(s.slice.size())}
+}
 
 func (b *streamSendBufferInlining) saveStreamData(data []byte) {
 	if willInline(data) {
@@ -190,20 +193,16 @@ func (b *streamSendBufferInlining) freeMemSlices(start, end uint64) bool {
 		return false
 	}
 	if !it.value().interval().contains(start) {
-		// std::lower_bound with CompareOffset includes a slice ending
-		// exactly at start. Its iterator increment updates the search hint.
-		for count := d.size(); count > 0; {
-			step := count / 2
-			mid := it
-			mid.index += step
-			s := mid.value()
-			if s.offset+uint64(s.slice.size()) < start {
-				it = mid
-				it.advance()
-				count -= step + 1
-			} else {
-				count = step
-			}
+		// CompareOffset includes a slice ending exactly at start.
+		index := sort.Search(d.size(), func(i int) bool {
+			s := d.container.At(i)
+			return s.offset+uint64(s.slice.size()) >= start
+		})
+		// Only ++ updates the search hint in std::lower_bound. Its
+		// last increment subsumes all earlier ones.
+		if index > 0 {
+			it.index = index - 1
+			it.advance()
 		}
 	}
 	if it == d.dataEnd() || it.value().slice.empty() {

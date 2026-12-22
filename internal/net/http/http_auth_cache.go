@@ -242,6 +242,7 @@ func (c *AuthCache) evictLeastRecentlyUsedEntry() {
 			oldestLastUseTimeTicks = it.entry.lastUseTimeTicks
 		}
 	}
+	chromium.Check(oldest != len(c.entries), "evicting from an empty HttpAuthCache")
 	c.entries.erase(oldest)
 }
 

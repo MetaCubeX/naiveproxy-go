@@ -4,11 +4,6 @@
 
 package core
 
-import (
-	"bytes"
-	"time"
-)
-
 const maxPathValidationRetries = 2
 
 type pathValidator struct {
@@ -16,17 +11,15 @@ type pathValidator struct {
 	path        *pathValidationContext
 	retryTimer  quicChromeAlarm
 	retryCount  int
-	probingData [1 + maxPathValidationRetries][8]byte
+	probingData [1 + maxPathValidationRetries]pathFrameBuffer
 }
 
-func newPathValidator(conn *quicConnection) pathValidator {
-	return pathValidator{
-		conn:       conn,
-		retryTimer: conn.alarmFactory.createAlarm(conn.visitor.onPathValidationRetry),
-	}
+func (v *pathValidator) initialize(conn *quicConnection) {
+	v.conn = conn
+	v.retryTimer = conn.alarmFactory.createAlarm(v.onRetryTimeout)
 }
 
-func (v *pathValidator) onPathResponse(data []byte, reader *chromiumPacketReader) {
+func (v *pathValidator) onPathResponse(data pathFrameBuffer, reader *chromiumPacketReader) {
 	if !v.hasPendingPathValidation() {
 		return
 	}
@@ -36,24 +29,24 @@ func (v *pathValidator) onPathResponse(data []byte, reader *chromiumPacketReader
 	// A new host socket can reuse a previously probed local port. Only
 	// match challenges issued during this validation.
 	for i := 0; i <= v.retryCount; i++ {
-		if bytes.Equal(v.probingData[i][:], data) {
+		if v.probingData[i] == data {
 			v.path.validated = true
 			// Dispatch the result before parsing the next frame. A Go Write
 			// still holding the challenge buffer must complete or time out.
 			if !v.path.challengeWritePending() {
-				v.conn.visitor.onPathValidationSuccess(v.releaseContext(), v.conn.lastReceivedPacketInfo.now)
+				v.conn.visitor.onPathValidationSuccess(v.releaseContext())
 			}
 			return
 		}
 	}
 }
 
-func (v *pathValidator) startPathValidation(path *pathValidationContext, now time.Time) {
+func (v *pathValidator) startPathValidation(path *pathValidationContext) {
 	if v.path != nil {
-		v.cancelPathValidation()
+		v.resetPathValidation()
 	}
 	v.path = path
-	v.sendPathChallengeAndSetAlarm(now)
+	v.sendPathChallengeAndSetAlarm()
 }
 
 func (v *pathValidator) resetPathValidation() {
@@ -80,26 +73,26 @@ func (v *pathValidator) releaseContext() *pathValidationContext {
 	return path
 }
 
-func (v *pathValidator) generatePathChallengePayload() ([]byte, error) {
-	payload := v.probingData[v.retryCount][:]
-	err := v.conn.packetCreator.random.randBytes(payload)
-	return payload, err
+func (v *pathValidator) generatePathChallengePayload() (pathFrameBuffer, error) {
+	payload := &v.probingData[v.retryCount]
+	err := v.conn.packetCreator.random.randBytes(payload[:])
+	return *payload, err
 }
 
-func (v *pathValidator) onRetryTimeout(now time.Time) {
+func (v *pathValidator) onRetryTimeout() {
 	v.retryCount++
 	if v.retryCount > maxPathValidationRetries {
 		v.cancelPathValidation()
 		return
 	}
-	v.sendPathChallengeAndSetAlarm(now)
+	v.sendPathChallengeAndSetAlarm()
 }
 
-func (v *pathValidator) sendPathChallengeAndSetAlarm(now time.Time) {
+func (v *pathValidator) sendPathChallengeAndSetAlarm() {
 	payload, err := v.generatePathChallengePayload()
-	if err != nil || !v.conn.sendPathChallenge(v.path, payload, now) {
+	if err != nil || !v.conn.sendPathChallenge(v.path, payload) {
 		v.cancelPathValidation()
 		return
 	}
-	v.retryTimer.set(v.conn.getRetryTimeout(v.path.writer, now))
+	v.retryTimer.set(v.conn.getRetryTimeout(v.path.writer))
 }

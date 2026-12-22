@@ -10,7 +10,6 @@ import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 )
 
 type directJobState uint8
@@ -34,7 +33,7 @@ type directJob struct {
 	sessionAttempt *sessionAttempt
 }
 
-func newDirectJob(pool *SessionPool, key core.SessionAliasKey, handle cryptoClientConfigHandle, certVerifyFlags uint32) *directJob {
+func newDirectJob(pool *SessionPool, key SessionAliasKey, handle cryptoClientConfigHandle, certVerifyFlags uint32) *directJob {
 	return &directJob{
 		quicJob:         newQuicJob(pool, key, handle),
 		certVerifyFlags: certVerifyFlags,
@@ -57,6 +56,7 @@ func (j *directJob) doLoop(rv error) error {
 		j.ioState = directNone
 		switch state {
 		case directResolveHost:
+			chromium.Check(rv == nil, "unexpected error before QUIC host resolution")
 			rv = j.doResolveHost()
 		case directResolveHostComplete:
 			rv = j.doResolveHostComplete(rv)

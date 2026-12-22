@@ -131,7 +131,9 @@ or transport resumes that direction when the operation can progress.
 
 When a read fails, the relay closes the source and lets a pending write
 to the other endpoint finish before closing it. A failed transport write
-closes both endpoints. The [I/O adapter](../../internal/net/tools/naive/naive_connection_io.go)
+closes both endpoints, even if the host accepted part of a frame. The
+application counts the bytes it queued, and the relay never resends the
+failed frame. The [I/O adapter](../../internal/net/tools/naive/naive_connection_io.go)
 also handles half-closes and lets the application drain a completed HTTP
 response if the server has already stopped accepting uploads.
 

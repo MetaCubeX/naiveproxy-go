@@ -14,9 +14,9 @@ func newHpackBlockDecoder[L HpackEntryDecoderListener](listener L) HpackBlockDec
 	return HpackBlockDecoder[L]{listener: listener, beforeEntry: true}
 }
 
-func (d *HpackBlockDecoder[L]) errorCode() HpackDecodingError { return d.entryDecoder.err }
-
 func (d *HpackBlockDecoder[L]) Reset() { d.beforeEntry = true }
+
+func (d *HpackBlockDecoder[L]) errorCode() HpackDecodingError { return d.entryDecoder.err }
 
 func (d *HpackBlockDecoder[L]) Decode(db *DecodeBuffer) DecodeStatus {
 	if !d.beforeEntry {

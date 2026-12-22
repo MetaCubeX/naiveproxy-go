@@ -11,45 +11,45 @@ import (
 
 func sampleFrames() []quicFrame {
 	return []quicFrame{
-		{typ: framePadding, value: 4},
-		{typ: framePing},
-		{typ: frameAck, ack: &ackFrame{largestAcked: 1 << 31, packets: packetNumberQueue{{1, 2}, {3, 15}, {25, 123}, {1 << 31, 1<<31 + 1}}, ackDelayTime: 256 * time.Microsecond}},
-		{typ: frameAck, ack: &ackFrame{largestAcked: 99998, packets: packetNumberQueue{{62, 99999}}, ackDelayTime: 8 * time.Microsecond, ecnCounters: &ecnCounts{0, 1, 31}}},
-		{typ: frameRSTStream, id: 12, offset: 1 << 33, value: 0x10c},
-		{typ: frameStopSending, id: 13, value: 0x10a},
-		{typ: frameCrypto, offset: 30, dataLength: 5, data: []byte("hello")},
-		{typ: frameNewToken, data: []byte{0, 1, 2, 3}},
-		{typ: frameStream, id: 4},
-		{typ: frameStream, id: 0, offset: 33, dataLength: 3, data: []byte("xyz"), fin: true},
-		{typ: frameStream, id: 1 << 31, offset: 1<<32 + 34, dataLength: 65, data: bytes.Repeat([]byte{1}, 65)},
-		{typ: frameWindowUpdate, id: invalidStreamID, offset: 1 << 35},
-		{typ: frameWindowUpdate, id: 24, offset: 1 << 26},
-		{typ: frameMaxStreams, streamCount: 123},
-		{typ: frameMaxStreams, unidirectional: true, streamCount: 15},
-		{typ: frameBlocked, id: invalidStreamID, offset: 65536},
-		{typ: frameBlocked, id: 8, offset: 2},
-		{typ: frameStreamsBlocked, streamCount: 4095},
-		{typ: frameStreamsBlocked, unidirectional: true, streamCount: 1 << 30},
-		{typ: frameNewConnectionID, newID: &newConnectionIDFrame{sequenceNumber: 4, retirePriorTo: 3, connectionID: "abcdefgh"}},
-		{typ: frameRetireConnectionID, value: 9},
-		{typ: framePathChallenge, data: []byte("12345678")},
-		{typ: framePathResponse, data: []byte("87654321")},
-		{typ: frameConnectionClose, close: newConnectionCloseFrame(qProtocolViolation, 0, "message", fStream)},
-		{typ: frameConnectionClose, close: &ConnectionError{Code: 0x100, Application: true, Reason: "closed", internal: qIETFGQUICErrorMissing}},
-		{typ: frameHandshakeDone},
-		{typ: frameImmediateAck},
-		{typ: frameDatagram, data: []byte("abc")},
-		{typ: frameAckFrequency, frequency: &ackFrequencyFrame{sequenceNumber: 5, ackElicitingThreshold: 2, reorderingThreshold: 3, requestedMaxAckDelay: 25 * time.Millisecond}},
+		paddingFrame{numPaddingBytes: 4}.quicFrame(),
+		pingFrame{}.quicFrame(),
+		(&ackFrame{largestAcked: 1 << 31, packets: packetNumberQueue{{1, 2}, {3, 15}, {25, 123}, {1 << 31, 1<<31 + 1}}, ackDelayTime: 256 * time.Microsecond}).quicFrame(),
+		(&ackFrame{largestAcked: 99998, packets: packetNumberQueue{{62, 99999}}, ackDelayTime: 8 * time.Microsecond, ecnCounters: &ecnCounts{0, 1, 31}}).quicFrame(),
+		rstStreamFrame{streamID: 12, byteOffset: 1 << 33, ietfErrorCode: 0x10c}.quicFrame(),
+		stopSendingFrame{streamID: 13, ietfErrorCode: 0x10a}.quicFrame(),
+		cryptoFrame{offset: 30, dataLength: 5, dataBuffer: []byte("hello")}.quicFrame(),
+		newTokenFrame{token: []byte{0, 1, 2, 3}}.quicFrame(),
+		streamFrame{streamID: 4}.quicFrame(),
+		streamFrame{streamID: 0, offset: 33, dataLength: 3, dataBuffer: []byte("xyz"), fin: true}.quicFrame(),
+		streamFrame{streamID: 1 << 31, offset: 1<<32 + 34, dataLength: 65, dataBuffer: bytes.Repeat([]byte{1}, 65)}.quicFrame(),
+		windowUpdateFrame{streamID: getInvalidStreamID(), maxData: 1 << 35}.quicFrame(),
+		windowUpdateFrame{streamID: 24, maxData: 1 << 26}.quicFrame(),
+		maxStreamsFrame{streamCount: 123}.quicFrame(),
+		maxStreamsFrame{unidirectional: true, streamCount: 15}.quicFrame(),
+		blockedFrame{streamID: getInvalidStreamID(), offset: 65536}.quicFrame(),
+		blockedFrame{streamID: 8, offset: 2}.quicFrame(),
+		streamsBlockedFrame{streamCount: 4095}.quicFrame(),
+		streamsBlockedFrame{unidirectional: true, streamCount: 1 << 30}.quicFrame(),
+		newConnectionIDFrame{sequenceNumber: 4, retirePriorTo: 3, connectionID: "abcdefgh"}.quicFrame(),
+		retireConnectionIDFrame{sequenceNumber: 9}.quicFrame(),
+		pathChallengeFrame{dataBuffer: pathFrameBuffer([]byte("12345678"))}.quicFrame(),
+		pathResponseFrame{dataBuffer: pathFrameBuffer([]byte("87654321"))}.quicFrame(),
+		newConnectionCloseFrame(qProtocolViolation, 0, "message", fStream).quicFrame(),
+		(&ConnectionError{Code: 0x100, Application: true, Reason: "closed", internal: qIETFGQUICErrorMissing}).quicFrame(),
+		handshakeDoneFrame{}.quicFrame(),
+		immediateAckFrame{}.quicFrame(),
+		datagramFrame{data: []byte("abc"), datagramLength: uint16(len([]byte("abc")))}.quicFrame(),
+		ackFrequencyFrame{sequenceNumber: 5, ackElicitingThreshold: 2, reorderingThreshold: 3, requestedMaxAckDelay: 25 * time.Millisecond}.quicFrame(),
 	}
 }
 
 func encodeTestFrame(t *testing.T, q *quicFramer, frame quicFrame, last bool) []byte {
 	t.Helper()
-	length := q.getSerializedFrameLength(frame, maxOutgoingPacketSize, true, last)
+	length := q.getSerializedFrameLength(&frame, maxOutgoingPacketSize, true, last)
 	frames := []quicFrame{frame}
 	capacity := length
 	if !last {
-		frames = append(frames, quicFrame{typ: framePing})
+		frames = append(frames, pingFrame{}.quicFrame())
 		capacity++
 	}
 	w := newWriter(make([]byte, capacity))
@@ -70,7 +70,8 @@ func TestFramerRoundTrip(t *testing.T) {
 			count := 0
 			err := q.collectIETFFrameData(&r, application, func(back quicFrame) error {
 				count++
-				if back.typ != f.typ || back.unidirectional != f.unidirectional {
+				if back.typ != f.typ || f.typ == frameMaxStreams && back.maxStreamsFrame.unidirectional != f.maxStreamsFrame.unidirectional ||
+					f.typ == frameStreamsBlocked && back.streamsBlockedFrame.unidirectional != f.streamsBlockedFrame.unidirectional {
 					t.Fatalf("frame tag or direction changed for %x", data)
 				}
 				encoded := encodeTestFrame(t, q, back, last)
@@ -97,10 +98,29 @@ func TestFramerRoundTrip(t *testing.T) {
 	}
 }
 
+func (f *quicFrame) testPayload() []byte {
+	switch f.typ {
+	case frameStream:
+		return f.streamFrame.dataBuffer
+	case frameCrypto:
+		return f.cryptoFrame.dataBuffer
+	case frameNewToken:
+		return f.newTokenFrame.token
+	case frameDatagram:
+		return f.datagramFrame.data
+	case framePathChallenge:
+		return f.pathChallengeFrame.dataBuffer[:]
+	case framePathResponse:
+		return f.pathResponseFrame.dataBuffer[:]
+	default:
+		return nil
+	}
+}
+
 func TestReceivedFramePayloadStorage(t *testing.T) {
 	q := newQuicFramer()
 	for _, f := range sampleFrames() {
-		if len(f.data) == 0 {
+		if len(f.testPayload()) == 0 {
 			continue
 		}
 		for _, last := range []bool{true, false} {
@@ -111,21 +131,21 @@ func TestReceivedFramePayloadStorage(t *testing.T) {
 				parsed = frame
 				return nil
 			})
-			if err != nil || !bytes.Equal(parsed.data, f.data) {
-				t.Fatalf("frame %#x data %x, error %v", f.typ, parsed.data, err)
+			if err != nil || !bytes.Equal(parsed.testPayload(), f.testPayload()) {
+				t.Fatalf("frame %#x data %x, error %v", f.typ, parsed.testPayload(), err)
 			}
 			for i := range data {
 				data[i] ^= 0xa5
 			}
-			want := bytes.Clone(f.data)
+			want := bytes.Clone(f.testPayload())
 			switch f.typ {
 			case frameStream, frameCrypto, frameDatagram:
 				for i := range want {
 					want[i] ^= 0xa5
 				}
 			}
-			if !bytes.Equal(parsed.data, want) {
-				t.Fatalf("frame %#x after packet reuse got %x, want %x", parsed.typ, parsed.data, want)
+			if !bytes.Equal(parsed.testPayload(), want) {
+				t.Fatalf("frame %#x after packet reuse got %x, want %x", parsed.typ, parsed.testPayload(), want)
 			}
 		}
 	}
@@ -144,10 +164,10 @@ func TestDatagramFramePacketLength(t *testing.T) {
 			if !w.WriteBytes(make([]byte, n)) {
 				t.Fatal("data")
 			}
-			var f quicFrame
+			var f datagramFrame
 			r := newReader(w.Data())
 			if !q.processDatagramFrame(&r, noLength, &f) || !r.IsDoneReading() ||
-				f.dataLength != uint16(n) || len(f.data) != int(uint16(n)) {
+				f.datagramLength != uint16(n) || len(f.data) != int(uint16(n)) {
 				t.Fatalf("length %d, no length %t, data %d, remaining %d", n, noLength, len(f.data), r.BytesRemaining())
 			}
 		}
@@ -247,10 +267,10 @@ func TestConnectionErrorDetails(t *testing.T) {
 func TestAckTruncation(t *testing.T) {
 	q := newQuicFramer()
 	a := &ackFrame{largestAcked: 100, packets: packetNumberQueue{{1, 3}, {5, 7}, {64, 70}, {99, 101}}, ackDelayTime: time.Second, ecnCounters: &ecnCounts{1, 2, 3}}
-	f := quicFrame{typ: frameAck, ack: a}
+	f := a.quicFrame()
 	lo, hi := q.getMinAckFrameSize(a), q.getIETFAckFrameSize(a)
 	for n := 0; n <= hi+1; n++ {
-		size := q.getSerializedFrameLength(f, n, true, true)
+		size := q.getSerializedFrameLength(&f, n, true, true)
 		if n < lo {
 			if size != 0 {
 				t.Fatal(n, size)
@@ -263,7 +283,7 @@ func TestAckTruncation(t *testing.T) {
 		}
 		r := newReader(w.Data())
 		if err := q.collectIETFFrameData(&r, application, func(f quicFrame) error {
-			if largestAcked(f.ack) != largestAcked(a) || *f.ack.ecnCounters != *a.ecnCounters {
+			if largestAcked(f.ackFrame) != largestAcked(a) || *f.ackFrame.ecnCounters != *a.ecnCounters {
 				t.Fatal("truncated ack", n)
 			}
 			return nil
@@ -310,33 +330,90 @@ func TestIntervalSet(t *testing.T) {
 // A recording visitor for codec tests. Live sessions consume ranges in
 // wire order and never allocate a list of the peer's ACK blocks.
 type collectingFrameVisitor struct {
+	*quicConnection
 	visit func(quicFrame) bool
 	ack   *ackFrame
 }
 
-func (v *collectingFrameVisitor) onStreamFrame(frame quicFrame) bool          { return v.visit(frame) }
-func (v *collectingFrameVisitor) onPaddingFrame(frame quicFrame) bool         { return v.visit(frame) }
-func (v *collectingFrameVisitor) onRSTStreamFrame(frame quicFrame) bool       { return v.visit(frame) }
-func (v *collectingFrameVisitor) onConnectionCloseFrame(frame quicFrame) bool { return v.visit(frame) }
-func (v *collectingFrameVisitor) onWindowUpdateFrame(frame quicFrame) bool    { return v.visit(frame) }
-func (v *collectingFrameVisitor) onMaxStreamsFrame(frame quicFrame) bool      { return v.visit(frame) }
-func (v *collectingFrameVisitor) onPingFrame(frame quicFrame) bool            { return v.visit(frame) }
-func (v *collectingFrameVisitor) onBlockedFrame(frame quicFrame) bool         { return v.visit(frame) }
-func (v *collectingFrameVisitor) onStreamsBlockedFrame(frame quicFrame) bool  { return v.visit(frame) }
-func (v *collectingFrameVisitor) onNewConnectionIDFrame(frame quicFrame) bool { return v.visit(frame) }
-func (v *collectingFrameVisitor) onRetireConnectionIDFrame(frame quicFrame) bool {
-	return v.visit(frame)
+func (v *collectingFrameVisitor) onStreamFrame(frame streamFrame) bool {
+	return v.visit(frame.quicFrame())
 }
 
-func (v *collectingFrameVisitor) onNewTokenFrame(frame quicFrame) bool      { return v.visit(frame) }
-func (v *collectingFrameVisitor) onStopSendingFrame(frame quicFrame) bool   { return v.visit(frame) }
-func (v *collectingFrameVisitor) onPathChallengeFrame(frame quicFrame) bool { return v.visit(frame) }
-func (v *collectingFrameVisitor) onPathResponseFrame(frame quicFrame) bool  { return v.visit(frame) }
-func (v *collectingFrameVisitor) onDatagramFrame(frame quicFrame) bool      { return v.visit(frame) }
-func (v *collectingFrameVisitor) onCryptoFrame(frame quicFrame) bool        { return v.visit(frame) }
-func (v *collectingFrameVisitor) onHandshakeDoneFrame(frame quicFrame) bool { return v.visit(frame) }
-func (v *collectingFrameVisitor) onAckFrequencyFrame(frame quicFrame) bool  { return v.visit(frame) }
-func (v *collectingFrameVisitor) onImmediateAckFrame(frame quicFrame) bool  { return v.visit(frame) }
+func (v *collectingFrameVisitor) onPaddingFrame(frame paddingFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onRSTStreamFrame(frame rstStreamFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onConnectionCloseFrame(frame ConnectionError) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onWindowUpdateFrame(frame windowUpdateFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onMaxStreamsFrame(frame maxStreamsFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onPingFrame(frame pingFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onBlockedFrame(frame blockedFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onStreamsBlockedFrame(frame streamsBlockedFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onNewConnectionIDFrame(frame newConnectionIDFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onRetireConnectionIDFrame(frame retireConnectionIDFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onNewTokenFrame(frame newTokenFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onStopSendingFrame(frame stopSendingFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onPathChallengeFrame(frame pathChallengeFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onPathResponseFrame(frame pathResponseFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onDatagramFrame(frame datagramFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onCryptoFrame(frame cryptoFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onHandshakeDoneFrame(frame handshakeDoneFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onAckFrequencyFrame(frame ackFrequencyFrame) bool {
+	return v.visit(frame.quicFrame())
+}
+
+func (v *collectingFrameVisitor) onImmediateAckFrame(frame immediateAckFrame) bool {
+	return v.visit(immediateAckFrame{}.quicFrame())
+}
 
 func (v *collectingFrameVisitor) onAckFrameStart(largestAcked uint64, delay time.Duration) bool {
 	v.ack = &ackFrame{largestAcked: largestAcked, ackDelayTime: delay}
@@ -354,25 +431,26 @@ func (v *collectingFrameVisitor) onAckFrameEnd(_ uint64, counts *ecnCounts) bool
 		a.packets[i], a.packets[j] = a.packets[j], a.packets[i]
 	}
 	a.ecnCounters = counts
-	return v.visit(quicFrame{typ: frameAck, ack: a})
+	return v.visit(a.quicFrame())
 }
 
 func (q *quicFramer) collectIETFFrameData(r *dataReader, level encryptionLevel, visit func(quicFrame) error) error {
 	framer := *q
 	framer.currentFrameType, framer.previousFrameType = 0, 0
-	framer.visitor = &quicConnection{framer: &framer, lastReceivedPacketInfo: receivedPacketInfo{decrypted: true}}
+	conn := &quicConnection{framer: &framer, lastReceivedPacketInfo: receivedPacketInfo{decrypted: true}}
 	h := (&packetCreator{framer: &framer}).fillPacketHeader(level, 2)
-	visitor := collectingFrameVisitor{visit: func(f quicFrame) bool {
-		framer.visitor.closeWithError(visit(f), sendConnectionClosePacket)
-		return framer.visitor.err == nil
+	framer.visitor = &collectingFrameVisitor{quicConnection: conn, visit: func(f quicFrame) bool {
+		conn.closeWithError(visit(f), sendConnectionClosePacket)
+		return conn.err == nil
 	}}
-	framer.processIETFFrameData(r, &h, level, &visitor)
-	return framer.visitor.err
+	framer.processIETFFrameData(r, &h, level)
+	return conn.err
 }
 
 // Inject a complete ACK into the same visitor used by processPacket.
 func (s *Session) onAckFrame(level encryptionLevel, packetNumber uint64, frame *ackFrame, receipt, now time.Time) error {
-	s.lastReceivedPacketInfo = receivedPacketInfo{decryptedLevel: level, packetNumber: packetNumber, receiptTime: receipt, now: now}
+	s.setTestTime(now)
+	s.lastReceivedPacketInfo = receivedPacketInfo{decryptedLevel: level, packetNumber: packetNumber, receiptTime: receipt}
 	s.idleNetworkDetector.onPacketReceived(receipt)
 	m := &s.uberReceivedPacketManager.receivedPacketManagers[getPacketNumberSpace(level)]
 	if m.isAwaitingPacket(packetNumber) {
@@ -394,10 +472,10 @@ func (s *Session) onAckFrame(level encryptionLevel, packetNumber uint64, frame *
 
 func TestAckVisitorValidationBeforeBlockCount(t *testing.T) {
 	s := activeTestSession(t)
-	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.stats.start, now: s.stats.start}
+	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.stats.start}
 	// The sender has not sent packet 8. No ACK blocks follow the delay.
 	r := newReader([]byte{byte(fAckECN), 8, 0})
-	s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application, &s.quicConnection)
+	s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application)
 	err := s.err
 	ce, ok := err.(*ConnectionError)
 	if !ok || ce.internal != qInvalidAckData || ce.FrameType != fAckECN || ce.Reason != "Largest observed too high." {
@@ -409,13 +487,13 @@ func TestAckVisitorDoesNotCommitTruncatedRanges(t *testing.T) {
 	s := activeTestSession(t)
 	at := s.stats.start
 	for n := uint64(1); n <= 3; n++ {
-		s.sentPacketManager.sendTestPacket(n, application, at, 1200, []quicFrame{{typ: framePing}}, false)
+		s.sentPacketManager.sendTestPacket(n, application, at, 1200, []quicFrame{pingFrame{}.quicFrame()}, false)
 	}
 	s.idleNetworkDetector.onPacketReceived(at.Add(20 * time.Millisecond))
-	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.idleNetworkDetector.timeOfLastReceivedPacket, now: s.idleNetworkDetector.timeOfLastReceivedPacket}
+	s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.idleNetworkDetector.timeOfLastReceivedPacket}
 	// The first block [3,4) is followed by the gap and a missing second block.
 	r := newReader([]byte{byte(fAck), 3, 0, 1, 0, 0})
-	s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application, &s.quicConnection)
+	s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application)
 	err := s.err
 	ce, ok := err.(*ConnectionError)
 	if !ok || ce.internal != qInvalidAckData || ce.Reason != "Unable to read ack block value." {
@@ -462,8 +540,8 @@ func TestAckTruncationAtBlockCountBoundary(t *testing.T) {
 		}
 		r := newReader(w.Data())
 		err := q.collectIETFFrameData(&r, application, func(f quicFrame) error {
-			if len(f.ack.packets) != blocks || f.ack.packets.min() != 3 || *f.ack.ecnCounters != *a.ecnCounters {
-				t.Fatalf("blocks %d decoded %+v", blocks, f.ack)
+			if len(f.ackFrame.packets) != blocks || f.ackFrame.packets.min() != 3 || *f.ackFrame.ecnCounters != *a.ecnCounters {
+				t.Fatalf("blocks %d decoded %+v", blocks, f.ackFrame)
 			}
 			return nil
 		})
@@ -479,11 +557,11 @@ func TestFrameWriteFailureAtFieldBoundary(t *testing.T) {
 		room   int
 		detail string
 	}{
-		{quicFrame{typ: frameStopSending, id: 1, value: 64}, 2, "Can not write application error code"},
-		{quicFrame{typ: frameWindowUpdate, id: 5, offset: 4096}, 2, "Can not write MAX_STREAM_DATA byte-offset"},
-		{quicFrame{typ: frameNewConnectionID, newID: &newConnectionIDFrame{sequenceNumber: 3, retirePriorTo: 1, connectionID: "abcd"}}, 8, "Can not write New Connection ID Reset Token"},
-		{quicFrame{typ: frameStream, id: 1, offset: 65, dataLength: 1, data: []byte{1}}, 3, "Writing data offset failed."},
-		{quicFrame{typ: frameAck, ack: &ackFrame{}}, 20, "Malformed ack frame"},
+		{stopSendingFrame{streamID: 1, ietfErrorCode: 64}.quicFrame(), 2, "Can not write application error code"},
+		{windowUpdateFrame{streamID: 5, maxData: 4096}.quicFrame(), 2, "Can not write MAX_STREAM_DATA byte-offset"},
+		{newConnectionIDFrame{sequenceNumber: 3, retirePriorTo: 1, connectionID: "abcd"}.quicFrame(), 8, "Can not write New Connection ID Reset Token"},
+		{streamFrame{streamID: 1, offset: 65, dataLength: 1, dataBuffer: []byte{1}}.quicFrame(), 3, "Writing data offset failed."},
+		{(&ackFrame{}).quicFrame(), 20, "Malformed ack frame"},
 	} {
 		q := newQuicFramer()
 		w := newWriter(make([]byte, tt.room))
@@ -496,22 +574,22 @@ func TestFrameWriteFailureAtFieldBoundary(t *testing.T) {
 // Session tests inject stream frames without constructing a datagram or
 // modifying the received packet manager.
 func (s *Session) processFrame(_ encryptionLevel, frame quicFrame, now time.Time) error {
-	if frame.typ == frameRSTStream || frame.typ == frameStopSending {
-		frame.resetCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(frame.value)
-	}
+	s.setTestTime(now)
 	switch frame.typ {
 	case frameStream:
 		s.framer.currentFrameType = fStream
-		s.onStreamFrame(frame, now)
+		s.onStreamFrame(frame.streamFrame)
 	case frameRSTStream:
 		s.framer.currentFrameType = fRSTStream
-		s.onRSTStream(frame, now)
+		frame.rstStreamFrame.errorCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(frame.rstStreamFrame.ietfErrorCode)
+		s.onRSTStream(*frame.rstStreamFrame)
 	case frameStopSending:
 		s.framer.currentFrameType = fStopSending
-		s.onStopSendingFrame(frame)
+		frame.stopSendingFrame.errorCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(frame.stopSendingFrame.ietfErrorCode)
+		s.onStopSendingFrame(frame.stopSendingFrame)
 	case frameWindowUpdate:
 		s.framer.currentFrameType = fMaxStreamData
-		s.onWindowUpdateFrame(frame)
+		s.onWindowUpdateFrame(frame.windowUpdateFrame)
 	default:
 		panic("unexpected test frame")
 	}
@@ -526,7 +604,7 @@ func (q *quicFramer) discard(level encryptionLevel) {
 
 func TestMalformedOutgoingACK(t *testing.T) {
 	q := newQuicFramer()
-	if n := q.getSerializedFrameLength(quicFrame{typ: frameAck}, 512, true, true); n != 0 || q.errorCode != qInternalError {
+	if n := q.getSerializedFrameLength(&quicFrame{typ: frameAck}, 512, true, true); n != 0 || q.errorCode != qInternalError {
 		t.Fatalf("null ACK length=%d error=%v", n, q.errorCode)
 	}
 	for _, packets := range []packetNumberQueue{nil, {{5, 10}}, {{5, 12}}} {
@@ -542,22 +620,52 @@ func TestMalformedOutgoingACK(t *testing.T) {
 }
 
 func TestFramePayloadLengthAndProducer(t *testing.T) {
-	for _, typ := range []quicFrameType{frameStream, frameCrypto} {
+	for _, f := range []quicFrame{
+		streamFrame{dataBuffer: []byte("abextra"), dataLength: 2}.quicFrame(),
+		cryptoFrame{dataBuffer: []byte("abextra"), dataLength: 2}.quicFrame(),
+	} {
 		q := newQuicFramer()
-		f := quicFrame{typ: typ, data: []byte("abextra"), dataLength: 2}
-		if wire := encodeTestFrame(t, q, f, true); !bytes.HasSuffix(wire, []byte("ab")) {
-			t.Fatalf("frame %#x encoded %x", typ, wire)
+		length := &f.streamFrame.dataLength
+		if f.typ == frameCrypto {
+			length = &f.cryptoFrame.dataLength
 		}
-		f.dataLength = 8
+		if wire := encodeTestFrame(t, q, f, true); !bytes.HasSuffix(wire, []byte("ab")) {
+			t.Fatalf("frame %#x encoded %x", f.typ, wire)
+		}
+		*length = 8
 		w := newWriter(make([]byte, 32))
 		if q.appendIETFFrames([]quicFrame{f}, &w) != 0 || q.detailedError != "Writing frame data failed." {
-			t.Fatalf("frame %#x accepted short buffer", typ)
+			t.Fatalf("frame %#x accepted short buffer", f.typ)
 		}
 		q.dataProducer = &Session{}
-		f.dataLength = 2
+		*length = 2
 		w = newWriter(make([]byte, 32))
 		if q.appendIETFFrames([]quicFrame{f}, &w) != 0 || q.detailedError != "Writing frame data from producer failed." {
-			t.Fatalf("frame %#x bypassed producer", typ)
+			t.Fatalf("frame %#x bypassed producer", f.typ)
+		}
+	}
+}
+
+func TestControlFrameCopiesKeepTheirID(t *testing.T) {
+	for _, frame := range sampleFrames() {
+		switch frame.typ {
+		case frameRSTStream, frameWindowUpdate, frameBlocked, frameStreamsBlocked, frameMaxStreams,
+			framePing, frameStopSending, frameNewConnectionID, frameRetireConnectionID,
+			frameHandshakeDone, frameAckFrequency, frameNewToken:
+		default:
+			continue
+		}
+		setControlFrameID(7, &frame)
+		sent := copyRetransmittableControlFrame(frame)
+		retransmitted := copyQuicFrame(sent)
+		// Acking the manager's entry must not retire the packet copies.
+		setControlFrameID(0, &frame)
+		if getControlFrameID(&frame) != 0 || getControlFrameID(&sent) != 7 || getControlFrameID(&retransmitted) != 7 {
+			t.Fatalf("lost control ID for frame %d", frame.typ)
+		}
+		setControlFrameID(0, &sent)
+		if getControlFrameID(&retransmitted) != 7 {
+			t.Fatalf("retransmission shares frame %d", frame.typ)
 		}
 	}
 }
@@ -568,14 +676,14 @@ func TestControlFrameWireTypes(t *testing.T) {
 		frame quicFrame
 		want  []byte
 	}{
-		{quicFrame{typ: frameWindowUpdate, id: invalidStreamID, offset: 10}, []byte{byte(fMaxData), 10}},
-		{quicFrame{typ: frameWindowUpdate, id: 0, offset: 10}, []byte{byte(fMaxStreamData), 0, 10}},
-		{quicFrame{typ: frameBlocked, id: invalidStreamID, offset: 10}, []byte{byte(fDataBlocked), 10}},
-		{quicFrame{typ: frameBlocked, id: 4, offset: 10}, []byte{byte(fStreamDataBlocked), 4, 10}},
-		{quicFrame{typ: frameMaxStreams, streamCount: 7}, []byte{byte(fMaxStreamsBidirectional), 7}},
-		{quicFrame{typ: frameMaxStreams, streamCount: 7, unidirectional: true}, []byte{byte(fMaxStreamsUnidirectional), 7}},
-		{quicFrame{typ: frameStreamsBlocked, streamCount: 1}, []byte{byte(fStreamsBlockedBidirectional), 1}},
-		{quicFrame{typ: frameStreamsBlocked, streamCount: 1, unidirectional: true}, []byte{byte(fStreamsBlockedUnidirectional), 1}},
+		{windowUpdateFrame{streamID: getInvalidStreamID(), maxData: 10}.quicFrame(), []byte{byte(fMaxData), 10}},
+		{windowUpdateFrame{streamID: 0, maxData: 10}.quicFrame(), []byte{byte(fMaxStreamData), 0, 10}},
+		{blockedFrame{streamID: getInvalidStreamID(), offset: 10}.quicFrame(), []byte{byte(fDataBlocked), 10}},
+		{blockedFrame{streamID: 4, offset: 10}.quicFrame(), []byte{byte(fStreamDataBlocked), 4, 10}},
+		{maxStreamsFrame{streamCount: 7}.quicFrame(), []byte{byte(fMaxStreamsBidirectional), 7}},
+		{maxStreamsFrame{streamCount: 7, unidirectional: true}.quicFrame(), []byte{byte(fMaxStreamsUnidirectional), 7}},
+		{streamsBlockedFrame{streamCount: 1}.quicFrame(), []byte{byte(fStreamsBlockedBidirectional), 1}},
+		{streamsBlockedFrame{streamCount: 1, unidirectional: true}.quicFrame(), []byte{byte(fStreamsBlockedUnidirectional), 1}},
 	} {
 		if got := encodeTestFrame(t, q, tt.frame, true); !bytes.Equal(got, tt.want) {
 			t.Fatalf("encoded %x want %x", got, tt.want)
@@ -588,7 +696,7 @@ func TestTransportCloseRetainsStreamFlags(t *testing.T) {
 		s := activeTestSession(t)
 		st := s.createStream(0)
 		st.sequencer.closeOffset = 0
-		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.stats.start, now: s.stats.start}
+		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: application, packetNumber: 1, receiptTime: s.stats.start}
 		data := []byte{typ, 0}
 		if typ&4 != 0 {
 			data = append(data, 0)
@@ -598,7 +706,7 @@ func TestTransportCloseRetainsStreamFlags(t *testing.T) {
 		}
 		data = append(data, 1)
 		r := newReader(data)
-		s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application, &s.quicConnection)
+		s.framer.processIETFFrameData(&r, &packetHeader{form: ietfShortHeaderPacket}, application)
 		err := s.err
 		ce, ok := err.(*ConnectionError)
 		if !ok || ce.internal != qStreamDataBeyondCloseOffset || ce.FrameType != uint64(typ) {

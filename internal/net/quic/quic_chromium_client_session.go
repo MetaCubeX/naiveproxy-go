@@ -6,17 +6,29 @@
 package quic
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"net"
+	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
+	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 	"github.com/metacubex/naiveproxy-go/internal/url"
 )
 
-const quicMaxHeaderListSize = 256 * 1024
+const (
+	quicMaxHeaderListSize     = 256 * 1024
+	additionalOverheadForIPv6 = 20
+)
+
+func getEchModeForHost(sslConfigService ssl.ConfigService, host string) base.EchMode {
+	chromium.Check(sslConfigService != nil, "missing QUIC SSL configuration service")
+	return sslConfigService.GetEchMode(host)
+}
 
 type taskRunner interface {
 	PostTask(func()) bool
@@ -25,17 +37,18 @@ type taskRunner interface {
 // Session owns the HTTP/3 streams and QPACK state on the network sequence.
 type Session struct {
 	*core.SpdySession
-	done chan struct{}
-	err  error
-
-	sessionPool        *SessionPool
-	sessionAliasKey    core.SessionAliasKey
-	cryptoConfigHandle cryptoClientConfigHandle
-
-	acceptCHEntriesReceivedViaALPS map[url.SchemeHostPort]string
+	sessionAliasKey                SessionAliasKey
+	cryptoConfigHandle             cryptoClientConfigHandle
+	sessionPool                    *SessionPool
 	enableOriginFrame              bool
-	receivedOrigins                chromium.OrderedSet[url.SchemeHostPort]
+	handles                        map[*SessionHandle]struct{}
+	streamRequests                 list.List // StreamRequestQueue
+	numTotalStreams                uint
 	runner                         taskRunner
+	acceptCHEntriesReceivedViaALPS map[url.SchemeHostPort]string
+	receivedOrigins                chromium.OrderedSet[url.SchemeHostPort]
+
+	err error
 }
 
 // SessionHandle belongs to one tunnel request. Each handle can have one
@@ -81,7 +94,7 @@ func (h *SessionHandle) RequestStream(ctx context.Context, callback func(error))
 		return err
 	}
 	chromium.Check(h.streamRequest == nil, "QUIC stream request already pending")
-	if !h.IsConnected() || h.session.GoingAway() {
+	if !h.IsConnected() || h.session.GoingAway {
 		return base.ERR_CONNECTION_CLOSED
 	}
 
@@ -100,7 +113,7 @@ func (h *SessionHandle) ReleaseStream() *streamHandle {
 
 func (h *SessionHandle) cancelRequest(request *streamRequest) {
 	if h.session != nil {
-		h.session.SpdySession.CancelRequest(request)
+		h.session.cancelRequest(request)
 	}
 }
 
@@ -108,25 +121,43 @@ func (h *SessionHandle) tryCreateStream(request *streamRequest) error {
 	if !h.IsConnected() {
 		return base.ERR_CONNECTION_CLOSED
 	}
-	return h.session.TryCreateStream(request)
+	return h.session.tryCreateStream(request)
 }
 
-func newClientSession(connection *core.Session, socket net.Conn, pool *SessionPool, key core.SessionAliasKey, config *core.QuicConfig, requireConfirmation bool, certVerifyFlags uint32, handle cryptoClientConfigHandle, echConfigList []byte) (*Session, error) {
+func newClientSession(connection *core.Session, socket net.Conn, pool *SessionPool, key SessionAliasKey, config *core.QuicConfig, requireConfirmation bool, certVerifyFlags uint32, handle cryptoClientConfigHandle, echConfigList []byte) (*Session, error) {
 	s := &Session{
-		SpdySession:        core.NewSpdySession(connection),
-		done:               make(chan struct{}),
+		SpdySession:        core.NewSpdySession(connection, config),
 		sessionAliasKey:    key,
 		cryptoConfigHandle: handle,
 		sessionPool:        pool,
 		enableOriginFrame:  pool.params.EnableOriginFrame,
 		runner:             pool.Runner,
 	}
-	sslConfig := pool.sslClientContext.GetQUICSSLConfig(key.SessionKey.ServerID.Host, echConfigList)
-	if err := connection.ConstructClientSession(pool.QuicSessionPool, key.SessionKey, socket, config, requireConfirmation, certVerifyFlags, handle.getConfig(), sslConfig); err != nil {
+	connection.RequireConfirmation = requireConfirmation
+	s.ControlStreamVisitor = s
+	echMode := getEchModeForHost(pool.sslConfigService, key.SessionKey.ServerID.Host)
+	connection.AddPacketReader(socket)
+	verifyContext := &qcrypto.ProofVerifyContext{CertVerifyFlags: certVerifyFlags, Runner: pool.Runner}
+	sslConfig := ssl.GetQUICSSLConfig(pool.sslConfigService, echMode, echConfigList)
+	if err := connection.CreateQuicCryptoClientStream(key.SessionKey.ServerID, verifyContext, handle.getConfig(), sslConfig); err != nil {
 		return nil, err
 	}
-	s.ControlStreamVisitor = s
+	if core.SocketAddress(connection.LocalAddr()).Addr().Is6() {
+		connection.SetMaxPacketLength(uint64(connection.MaxPacketLength() - additionalOverheadForIPv6))
+	}
 	return s, nil
+}
+
+// Erasing the owning pool entry destroys the Chromium session. Any
+// posted weak notification now sees a detached pool. Host socket cleanup
+// belongs to the connection and may still be in progress.
+func (s *Session) destroy() {
+	if s.streamRequests.Len() != 0 {
+		s.cancelAllRequests(base.ERR_UNEXPECTED)
+	}
+	s.sessionPool = nil
+	s.cryptoConfigHandle.release()
+	s.SpdySession.Close()
 }
 
 func (s *Session) initialize() error {
@@ -136,15 +167,10 @@ func (s *Session) initialize() error {
 
 func (s *Session) OnHttp3GoAway(id uint64) {
 	s.SpdySession.OnHttp3GoAway(id)
-	// Closing the connection destroys its active streams synchronously in
-	// QUICHE. Do not turn an invalid GOAWAY into a retry during Go teardown.
-	if !s.IsConnected() {
-		return
-	}
-	s.NotifyFactoryOfSessionGoingAway()
+	s.notifyFactoryOfSessionGoingAway()
 
 	s.PerformActionOnActiveStreams(func(stream *core.Stream) bool {
-		if stream.ID() >= id {
+		if uint64(stream.ID()) >= id {
 			if client := stream.ClientStream(); client != nil {
 				client.OnError(base.ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED)
 			}
@@ -193,12 +219,89 @@ func (s *Session) OnOriginFrame(frame core.OriginFrame) {
 	}
 }
 
+func (s *Session) AddHandle(handle *SessionHandle) {
+	if s.GoingAway {
+		handle.OnSessionClosed()
+		return
+	}
+	if s.handles == nil {
+		s.handles = make(map[*SessionHandle]struct{})
+	}
+	s.handles[handle] = struct{}{}
+}
+
+func (s *Session) RemoveHandle(handle *SessionHandle) {
+	delete(s.handles, handle)
+}
+
+func (s *Session) tryCreateStream(request *streamRequest) error {
+	if s.GoAwayReceived() {
+		return base.ERR_CONNECTION_CLOSED
+	}
+	if !s.IsConnected() {
+		return base.ERR_CONNECTION_CLOSED
+	}
+	if s.GoingAway {
+		return base.ERR_CONNECTION_CLOSED
+	}
+
+	canOpenNext := s.CanOpenNextOutgoingBidirectionalStream()
+	if canOpenNext {
+		request.stream = s.createOutgoingReliableStreamImpl(0).createHandle()
+		return nil
+	}
+
+	// CanOpenNextOutgoingBidirectionalStream may close the connection.
+	if !s.IsConnected() {
+		return base.ERR_CONNECTION_CLOSED
+	}
+	request.pendingStartTime = chromium.TimeTicksNow()
+	s.streamRequests.PushBack(request)
+	return base.ERR_IO_PENDING
+}
+
+func (s *Session) cancelRequest(request *streamRequest) {
+	for it := s.streamRequests.Front(); it != nil; it = it.Next() {
+		if it.Value == request {
+			s.streamRequests.Remove(it)
+			return
+		}
+	}
+}
+
+func (s *Session) createOutgoingReliableStreamImpl(maxStreamLimitPendingDelay time.Duration) *Stream {
+	stream := newStream(s.GetNextOutgoingBidirectionalStreamID(), s, maxStreamLimitPendingDelay)
+	s.ActivateStream(stream.Stream)
+	s.numTotalStreams++
+	return stream
+}
+
 func (s *Session) GetAcceptCHViaALPS(schemeHostPort url.SchemeHostPort) string {
 	value, found := s.acceptCHEntriesReceivedViaALPS[schemeHostPort]
 	if !found {
 		return ""
 	}
 	return value
+}
+
+func (s *Session) CreateIncomingReliableStreamImpl(id uint32) *core.Stream {
+	stream := newStream(id, s, noStreamLimitPendingDelay)
+	s.ActivateStream(stream.Stream)
+	s.numTotalStreams++
+	return stream.Stream
+}
+
+// QuicChromiumClientSession rechecks the bidirectional queue on either
+// MAX_STREAMS update. Static HTTP/3 streams never enter this queue.
+func (s *Session) OnCanCreateNewOutgoingStream(unidirectional bool) {
+	for s.CanOpenNextOutgoingBidirectionalStream() && s.streamRequests.Len() != 0 &&
+		s.IsEncryptionEstablished() && !s.GoAwayReceived() && !s.GoingAway && s.IsConnected() {
+		front := s.streamRequests.Front()
+		request := front.Value.(*streamRequest)
+		pendingWaitTime := chromium.TimeTicksNow().Sub(request.pendingStartTime)
+		s.streamRequests.Remove(front)
+		request.onRequestCompleteSuccess(s.createOutgoingReliableStreamImpl(pendingWaitTime).createHandle())
+	}
 }
 
 func protocolError(err error) error {
@@ -208,16 +311,25 @@ func protocolError(err error) error {
 	return fmt.Errorf("%w: %w", base.ERR_QUIC_PROTOCOL_ERROR, err)
 }
 
-func (s *Session) onConnectionClosed() {
+// OnConnectionClosed observes the live stream count before QuicSession
+// tears down the streams. The pool releases HTTP/3 state on removal.
+func (s *Session) OnConnectionClosed(frame *core.ConnectionError) {
+	if frame != nil && s.OneRTTKeysAvailable() {
+		code := frame.InternalCode()
+		if s.sessionPool != nil && (code == core.QUICTooManyRTOs || (code == core.QUICNetworkIdleTimeout && s.GetNumActiveStreams() > 0)) {
+			s.sessionPool.onBlackholeAfterHandshakeConfirmed()
+		}
+	}
+	s.notifyFactoryOfSessionGoingAway()
+	s.SpdySession.OnConnectionClosed(frame)
 	if s.err == nil {
 		s.err = protocolError(s.SpdySession.Err())
 	}
 	if s.err == nil {
 		s.err = base.ERR_CONNECTION_CLOSED
 	}
-	// QuicSession::OnConnectionClosed has already called OnClose on every
-	// non-static stream, including streams with a detached handle.
-	s.SpdySession.Close()
+	s.CloseAllHandles()
+	s.cancelAllRequests(base.ERR_CONNECTION_CLOSED)
 	s.notifyFactoryOfSessionClosedLater()
 }
 
@@ -241,22 +353,47 @@ func (s *Session) notifyAllStreamsOfError(netError error) {
 	})
 }
 
-// OnConnectionClosed posts this after the stream callbacks. An explicit
-// CloseSessionOnError can have already removed the session from its pool.
-func (s *Session) notifyFactoryOfSessionClosedLater() {
-	s.runner.PostTask(func() {
-		s.notifyFactoryOfSessionClosed()
-		close(s.done)
-	})
+func (s *Session) CloseAllHandles() {
+	for handle := range s.handles {
+		delete(s.handles, handle)
+		handle.OnSessionClosed()
+	}
 }
 
-func (s *Session) notifyFactoryOfSessionClosed() {
-	if pool := s.sessionPool; pool != nil {
-		s.sessionPool = nil
-		pool.onSessionClosed(s)
+func (s *Session) cancelAllRequests(err error) {
+	for s.streamRequests.Len() != 0 {
+		request := s.streamRequests.Remove(s.streamRequests.Front()).(*streamRequest)
+		request.onRequestCompleteFailure(err)
 	}
 }
 
 func (s *Session) createHandle() *SessionHandle {
 	return newSessionHandle(s)
+}
+
+func (s *Session) notifyFactoryOfSessionGoingAway() {
+	s.GoingAway = true
+	if s.sessionPool != nil {
+		s.sessionPool.onSessionGoingAway(s)
+	}
+}
+
+// Post after stream callbacks, as in NotifyFactoryOfSessionClosedLater.
+// CloseSessionOnError can remove the owning entry before this task runs.
+func (s *Session) notifyFactoryOfSessionClosedLater() {
+	s.GoingAway = true
+	s.runner.PostTask(s.notifyFactoryOfSessionClosed)
+}
+
+func (s *Session) notifyFactoryOfSessionClosed() {
+	s.GoingAway = true
+	if s.sessionPool != nil {
+		s.sessionPool.onSessionClosed(s)
+	}
+}
+
+func (s *Session) OnCryptoHandshakeComplete() {
+	if s.sessionPool != nil {
+		s.sessionPool.setHasQuicEverWorkedOnCurrentNetwork(true)
+	}
 }

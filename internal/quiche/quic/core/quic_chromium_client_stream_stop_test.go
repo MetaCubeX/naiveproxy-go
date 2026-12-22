@@ -37,8 +37,9 @@ func TestProxyStopSendingAfterDrain(t *testing.T) {
 }
 
 func TestProxyWriteDuringStopSending(t *testing.T) {
-	s, _, raw := decoderWriteSession(t)
-	st := NewSpdyStream(NewSpdySession(s), raw, nil)
+	s := activeTestSession(t)
+	s.writer = &chromiumPacketWriter{pending: make(chan []byte, 1)}
+	st := s.createTestSpdyStream(0)
 	st.setTestClientStream(nil, nil)
 	st.WriteOrBufferData([]byte("sent"), false)
 	if err := st.session.err; err != nil {
@@ -50,13 +51,14 @@ func TestProxyWriteDuringStopSending(t *testing.T) {
 	s.application = &bundleApplication{write: func() {
 		st.WriteOrBufferBody([]byte("late"), false)
 	}}
-	stop := quicFrame{typ: frameStopSending, id: st.id, value: 0x10c}
+	stop := stopSendingFrame{streamID: st.id, ietfErrorCode: 0x10c}.quicFrame()
 	if err := s.receiveTestFrames(t, 1, stop); err != nil || len(s.writer.pending) != 1 {
 		t.Fatal("missing response to STOP_SENDING", err)
 	}
 	_, frames := readApplicationFrames(t, s, <-s.writer.pending)
 	reset := frames[len(frames)-1]
-	if reset.typ != frameRSTStream || reset.id != st.id || reset.offset != 4 || st.sendBuffer.streamBytesWritten != reset.offset {
+	if reset.typ != frameRSTStream || reset.rstStreamFrame.streamID != st.id || reset.rstStreamFrame.byteOffset != 4 ||
+		st.sendBuffer.streamBytesWritten != reset.rstStreamFrame.byteOffset {
 		t.Fatalf("sent %d bytes, reset %+v", st.sendBuffer.streamBytesWritten, reset)
 	}
 	if st.HasBufferedData() || st.readSideClosed {
@@ -86,7 +88,7 @@ func TestProxyStopSendingDuringWrite(t *testing.T) {
 			}
 			switch end {
 			case "reset":
-				st.onStreamReset(quicFrame{typ: frameRSTStream, id: st.id, value: 0x10c, resetCode: rStreamCancelled})
+				st.onStreamReset(rstStreamFrame{streamID: st.id, ietfErrorCode: 0x10c, errorCode: rStreamCancelled})
 				if s.err != nil {
 					t.Fatal(s.err)
 				}

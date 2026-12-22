@@ -17,6 +17,7 @@ import (
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic/crypto"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
@@ -89,12 +90,12 @@ func TestCertificateEntryBeforeVerify(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("certificate must pass ordinary signature, name and trust checks: %v", err)
 	}
-	client := NewClientContext(NewNaiveConfigService(), v)
+	client := NewClientContext(NewNaiveConfigService(), v, NewClientSessionCache())
 	client.Runner = runner
 	client.certificateTime = func() time.Time { return now }
 	socket := client.tlsConfig(nil, host, 443, false)
 	tcp := socket.verifyCert
-	quic := client.NewProofVerifierChromium(map[string]struct{}{host: {}})
+	quic := crypto.NewProofVerifierChromium(client.certVerifier, map[string]struct{}{host: {}}, client.certificateTime)
 	for _, chain := range [][][]byte{nil, {{1}}, {bad}} {
 		if err := tcp(ctx, chain); !errors.Is(err, base.ERR_SSL_SERVER_CERT_BAD_FORMAT) {
 			t.Fatalf("TCP result: %v", err)
@@ -141,10 +142,10 @@ func TestDisconnectDuringSharedVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	const host = "proxy.example"
-	client := NewClientContext(NewNaiveConfigService(), verifier)
+	client := NewClientContext(NewNaiveConfigService(), verifier, NewClientSessionCache())
 	client.Runner = runner
 	client.certificateTime = func() time.Time { return time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC) }
-	cfg := client.NewProofVerifierChromium(map[string]struct{}{host: {}})
+	cfg := crypto.NewProofVerifierChromium(client.certVerifier, map[string]struct{}{host: {}}, client.certificateTime)
 	ctx := context.Background()
 	done := make(chan error, 1)
 	runner.Call(func() {
@@ -187,8 +188,7 @@ func TestQUICProofVerifierForcedOrigin(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	const host = "proxy.example"
-	client := NewClientContext(NewNaiveConfigService(), v)
-	client.certificateTime = func() time.Time { return now }
+	certificateTime := func() time.Time { return now }
 	for _, tc := range []struct {
 		forced []string
 		name   string
@@ -206,7 +206,7 @@ func TestQUICProofVerifierForcedOrigin(t *testing.T) {
 		for _, hostname := range tc.forced {
 			allowedHosts[hostname] = struct{}{}
 		}
-		cfg := client.NewProofVerifierChromium(allowedHosts)
+		cfg := crypto.NewProofVerifierChromium(v, allowedHosts, certificateTime)
 		err := waitForProof(runner, cfg, tc.name, ctx, [][]byte{root}, nil, nil)
 		if tc.want == base.OK {
 			if err != nil {
@@ -234,10 +234,9 @@ func TestQUICProofVerifierCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
-	client := NewClientContext(NewNaiveConfigService(), v)
-	client.certificateTime = func() time.Time { return now }
+	certificateTime := func() time.Time { return now }
 	for _, host := range []string{"proxy.example", "other.example"} {
-		cfg := client.NewProofVerifierChromium(map[string]struct{}{host: {}})
+		cfg := crypto.NewProofVerifierChromium(v, map[string]struct{}{host: {}}, certificateTime)
 		done := make(chan error, 2)
 		callback := func(err error) { done <- err }
 		der := bytes.Clone(root)

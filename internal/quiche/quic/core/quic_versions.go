@@ -5,8 +5,6 @@
 package core
 
 import (
-	"encoding/binary"
-	"io"
 	"math/bits"
 	"strings"
 )
@@ -24,48 +22,55 @@ const (
 	versionReservedForNegotiation parsedQuicVersion = 999
 )
 
+// net/quic/quic_context.h fixes SupportedQuicVersionForProxying to RFC v1.
+const supportedQuicVersionForProxying = versionRFCv1
+
 func supportedVersions() [4]parsedQuicVersion {
 	return [4]parsedQuicVersion{versionRFCv2, versionRFCv1, versionDraft29, versionQ046}
 }
 
-func createRandomVersionLabelForNegotiation(random io.Reader) (uint32, error) {
+func createRandomVersionLabelForNegotiation(random *QuicheRandom) (uint32, error) {
 	// quic_disable_version_negotiation_grease_randomness defaults to false.
-	var raw [4]byte
-	if _, err := io.ReadFull(random, raw[:]); err != nil {
+	if random == nil {
+		random = NewQuicheRandom(nil)
+	}
+	result, err := random.randUint32()
+	if err != nil {
 		return 0, err
 	}
-	result := binary.LittleEndian.Uint32(raw[:])
 	result &= 0xf0f0f0f0
 	result |= 0x0a0a0a0a
 	return result, nil
 }
 
-func (v parsedQuicVersion) isKnown() bool           { return v != versionUnsupported }
-func (v parsedQuicVersion) isIETFQuic() bool        { return v > versionQ046 }
-func (v parsedQuicVersion) usesV2PacketTypes() bool { return v == versionRFCv2 }
+func (v parsedQuicVersion) isKnown() bool                { return v != versionUnsupported }
+func (v parsedQuicVersion) isIETFQuic() bool             { return v > versionQ046 }
+func (v parsedQuicVersion) usesLegacyTLSExtension() bool { return v == versionDraft29 }
+func (v parsedQuicVersion) usesV2PacketTypes() bool      { return v == versionRFCv2 }
 
 func makeVersionLabel(a, b, c, d uint8) uint32 {
 	return MakeQuicTag(d, c, b, a)
 }
 
-// The reserved label uses createRandomVersionLabelForNegotiation directly
-// so failures from the host random reader can propagate to the handshake.
-func createQuicVersionLabel(parsedVersion parsedQuicVersion) uint32 {
+// Only ReservedForNegotiation reads from the random source.
+func createQuicVersionLabel(parsedVersion parsedQuicVersion, random *QuicheRandom) (uint32, error) {
 	if parsedVersion == versionRFCv2 {
-		return makeVersionLabel(0x6b, 0x33, 0x43, 0xcf)
+		return makeVersionLabel(0x6b, 0x33, 0x43, 0xcf), nil
 	} else if parsedVersion == versionRFCv1 {
-		return makeVersionLabel(0x00, 0x00, 0x00, 0x01)
+		return makeVersionLabel(0x00, 0x00, 0x00, 0x01), nil
 	} else if parsedVersion == versionDraft29 {
-		return makeVersionLabel(0xff, 0x00, 0x00, 29)
+		return makeVersionLabel(0xff, 0x00, 0x00, 29), nil
 	} else if parsedVersion == versionQ046 {
-		return makeVersionLabel('Q', '0', '4', '6')
+		return makeVersionLabel('Q', '0', '4', '6'), nil
+	} else if parsedVersion == versionReservedForNegotiation {
+		return createRandomVersionLabelForNegotiation(random)
 	}
-	return 0
+	return 0, nil
 }
 
 func parseQuicVersionLabel(versionLabel uint32) parsedQuicVersion {
 	for _, version := range supportedVersions() {
-		if versionLabel == createQuicVersionLabel(version) {
+		if label, _ := createQuicVersionLabel(version, nil); versionLabel == label {
 			return version
 		}
 	}
@@ -112,7 +117,8 @@ func parsedQuicVersionToString(version parsedQuicVersion) string {
 	} else if version == versionDraft29 {
 		return "draft29"
 	}
-	return quicVersionLabelToString(createQuicVersionLabel(version))
+	label, _ := createQuicVersionLabel(version, nil)
+	return quicVersionLabelToString(label)
 }
 
 func parsedQuicVersionVectorToString(versions []parsedQuicVersion, separator string, skipAfterNthVersion int) string {

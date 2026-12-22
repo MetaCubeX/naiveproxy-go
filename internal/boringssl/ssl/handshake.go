@@ -6,6 +6,7 @@
 package ssl
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -59,20 +60,8 @@ func (c *Conn) maxHandshakeMessageLen() int {
 	return maxMessageLen
 }
 
-type sslExtension struct {
-	typ     uint16
-	allowed bool
-	present bool
-	data    bs.CBS
-	offset  int // Start of data relative to the extension block.
-}
-
-func newSSLExtension(typ uint16, allowed bool) sslExtension {
-	return sslExtension{typ: typ, allowed: allowed}
-}
-
-func unexpectedExtension(typ uint16) error {
-	return fail(SSL_AD_UNSUPPORTED_EXTENSION, fmt.Errorf("%w: extension %d", SSL_R_UNEXPECTED_EXTENSION, typ))
+func (h *handshake) hashMessage(msg message) bool {
+	return h.transcript.update(msg.raw)
 }
 
 func parseExtensions(in bs.CBS, outAlert *byte, extensions []*sslExtension, ignoreUnknown bool) error {
@@ -114,8 +103,85 @@ func parseExtensions(in bs.CBS, outAlert *byte, extensions []*sslExtension, igno
 	return nil
 }
 
-func (h *handshake) hashMessage(msg message) bool {
-	return h.transcript.update(msg.raw)
+func unexpectedExtension(typ uint16) error {
+	return fail(SSL_AD_UNSUPPORTED_EXTENSION, fmt.Errorf("%w: extension %d", SSL_R_UNEXPECTED_EXTENSION, typ))
+}
+
+func peerCertificatesEqual(a, b *Session) bool {
+	if a.hasPeerCred() != b.hasPeerCred() {
+		return false
+	}
+	if len(a.certs) != len(b.certs) {
+		return false
+	}
+	for i, cert := range a.certs {
+		if !bytes.Equal(cert, b.certs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *handshake) verifyPeerCert() error {
+	ssl := h.ssl
+	prevSession := ssl.establishedSession
+	if prevSession != nil {
+		if !peerCertificatesEqual(h.newSession, prevSession) {
+			return ssl.sendFatal(SSL_AD_ILLEGAL_PARAMETER, SSL_R_SERVER_CERT_CHANGED)
+		}
+		h.newSession.ocspResponse = prevSession.ocspResponse
+		h.newSession.signedCertTimestampList = prevSession.signedCertTimestampList
+		h.newSession.verifyResult = prevSession.verifyResult
+		return nil
+	}
+
+	alert := SSL_AD_CERTIFICATE_UNKNOWN
+	var ret error
+	if h.config.CustomVerifyCallback != nil {
+		ret = h.config.CustomVerifyCallback(h.ctx, ssl, &alert)
+	} else {
+		ret = errors.New("TLS: missing certificate verifier")
+	}
+	switch ret {
+	case nil:
+		h.newSession.verifyResult = x509VOK
+	case ErrWantCertificateVerify:
+		// ssl_verify_retry leaves the session's verification result unset.
+	default:
+		h.newSession.verifyResult = x509VErrApplicationVerification
+		return ssl.sendFatal(alert, errors.Join(ret, SSL_R_CERTIFICATE_VERIFY_FAILED))
+	}
+	return ret
+}
+
+func (h *handshake) reverifyPeerCert(sendAlert bool) error {
+	alert := SSL_AD_CERTIFICATE_UNKNOWN
+	var err error
+	if h.config.CustomVerifyCallback != nil {
+		err = h.config.CustomVerifyCallback(h.ctx, h.ssl, &alert)
+	} else {
+		err = errors.New("TLS: missing certificate verifier")
+	}
+	if err != nil && err != ErrWantCertificateVerify {
+		err = errors.Join(err, SSL_R_CERTIFICATE_VERIFY_FAILED)
+		if sendAlert {
+			return h.ssl.sendFatal(alert, err)
+		}
+	}
+	return err
+}
+
+func (h *handshake) greaseIndexToValue(index int) uint16 {
+	v := uint16(h.greaseSeed[index]&0xf0 | 0x0a)
+	return v | v<<8
+}
+
+func (h *handshake) greaseValue(index int) uint16 {
+	v := h.greaseIndexToValue(index)
+	if index == greaseExtension2 && v == h.greaseIndexToValue(greaseExtension1) {
+		v ^= 0x1010
+	}
+	return v
 }
 
 func (h *handshake) getFinished() (hsWait, error) {

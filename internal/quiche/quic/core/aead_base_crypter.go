@@ -47,18 +47,6 @@ func (c *quicCrypter) setIV(iv []byte) bool {
 	return true
 }
 
-// Shared by AeadBaseEncrypter::EncryptPacket and AeadBaseDecrypter::DecryptPacket.
-// The proxy always takes the IETF nonce construction branch.
-func (c *quicCrypter) nonce(packetNumber uint64) [12]byte {
-	nonce := c.iv
-	const packetNumberSize = 8
-	prefixLen := len(nonce) - packetNumberSize
-	for i := 0; i < packetNumberSize; i++ {
-		nonce[prefixLen+i] ^= byte(packetNumber >> ((packetNumberSize - i - 1) * 8))
-	}
-	return nonce
-}
-
 // Encrypt also serves the Retry pseudo-packet, which has an explicit
 // nonce and authenticated data but no plaintext.
 func (c *quicCrypter) encrypt(nonce, associatedData, plaintext, output []byte) bool {
@@ -74,8 +62,14 @@ func (c *quicCrypter) encryptPacket(packetNumber uint64, associatedData, plainte
 	if len(output) < ciphertextSize {
 		return nil, false
 	}
-	nonce := c.nonce(packetNumber)
-	if !c.encrypt(nonce[:], associatedData, plaintext, output) {
+	// IETF nonce construction.
+	nonceBuffer := c.iv
+	const packetNumberSize = 8
+	prefixLen := len(nonceBuffer) - packetNumberSize
+	for i := 0; i < packetNumberSize; i++ {
+		nonceBuffer[prefixLen+i] ^= byte(packetNumber >> ((packetNumberSize - i - 1) * 8))
+	}
+	if !c.encrypt(nonceBuffer[:], associatedData, plaintext, output) {
 		return nil, false
 	}
 	return output[:ciphertextSize], true
@@ -85,9 +79,14 @@ func (c *quicCrypter) decryptPacket(packetNumber uint64, associatedData, ciphert
 	if len(ciphertext) < authTagSize {
 		return nil, false
 	}
-	// IETF QUIC installs final keys only. Bound the AEAD output just as
-	// EVP_AEAD_CTX_open does, since cipher.AEAD may allocate on short buffers.
-	nonce := c.nonce(packetNumber)
+	// IETF QUIC installs final keys only.
+	nonce := c.iv
+	const packetNumberSize = 8
+	prefixLen := len(nonce) - packetNumberSize
+	for i := 0; i < packetNumberSize; i++ {
+		nonce[prefixLen+i] ^= byte(packetNumber >> ((packetNumberSize - i - 1) * 8))
+	}
+	// EVP_AEAD_CTX_open rejects a short output buffer.
 	if c.aead == nil || len(output) < len(ciphertext)-authTagSize {
 		return nil, false
 	}

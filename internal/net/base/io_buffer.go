@@ -14,12 +14,6 @@ type DrainableIOBuffer struct {
 	used int
 }
 
-// Data is the current IOBuffer::data() and size() view. Limit its
-// capacity to the input span so callers cannot append past that prefix.
-func (b *DrainableIOBuffer) Data() []byte {
-	return b.base[b.used:]
-}
-
 func NewDrainableIOBuffer(data []byte) DrainableIOBuffer {
 	return DrainableIOBuffer{base: data[:len(data):len(data)]}
 }
@@ -38,6 +32,12 @@ func (b *DrainableIOBuffer) SetOffset(bytes int) {
 	chromium.Check(bytes <= length, "DrainableIOBuffer offset exceeds length")
 	b.used = bytes
 	// Data forms the new subspan from base and used on access.
+}
+
+// Data is the current IOBuffer::data() and size() view. Limit its
+// capacity to the input span so callers cannot append past that prefix.
+func (b *DrainableIOBuffer) Data() []byte {
+	return b.base[b.used:]
 }
 
 // GrowableIOBuffer keeps the logical capacity (the vector's size) separate

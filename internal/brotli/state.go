@@ -111,6 +111,11 @@ type codeLengthState struct {
 	space         uint64
 }
 
+// The C decoder points symbol_lists into symbols_lists_array. Go keeps
+// the full array and adds this offset when indexing the list heads
+// (negative indices in C) and links (non-negative indices).
+const symbolListsOffset = huffmanMaxCodeLength + 1
+
 type metablockHeaderArena struct {
 	substateTreeGroup  runningTreeGroupState
 	substateContextMap runningContextMapState
@@ -119,7 +124,7 @@ type metablockHeaderArena struct {
 	subLoopCounter int
 	codeLengthState
 	table                 [32]huffmanCode
-	symbolLists           [huffmanMaxCodeLength + 1 + numCommandSymbols]uint16
+	symbolLists           [symbolListsOffset + numCommandSymbols]uint16
 	nextSymbol            [32]int
 	codeLengthCodeLengths [codeLengthCodes]byte
 	codeLengthHisto       [16]uint16

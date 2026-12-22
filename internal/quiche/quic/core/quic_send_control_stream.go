@@ -4,11 +4,7 @@
 
 package core
 
-import (
-	"io"
-
-	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
-)
+import "github.com/metacubex/naiveproxy-go/internal/quiche/common"
 
 // The static send streams use QuicStream for virtual frame dispatch,
 // writes and the scoped packet flusher.
@@ -25,10 +21,10 @@ type SendControlStream struct {
 	staticStreamWriter
 	settingsSent bool
 	settings     SettingsFrame
-	random       io.Reader
+	random       *QuicheRandom
 }
 
-func newSendControlStream(writer staticStreamWriter, settings SettingsFrame, random io.Reader) *SendControlStream {
+func newSendControlStream(writer staticStreamWriter, settings SettingsFrame, random *QuicheRandom) *SendControlStream {
 	return &SendControlStream{staticStreamWriter: writer, settings: settings.clone(), random: random}
 }
 
@@ -53,12 +49,12 @@ func (s *SendControlStream) MaybeSendSettingsFrame() error {
 	if s.random == nil {
 		settings[0x40] = 20
 	} else {
-		result, err := randomUint32(s.random)
+		result, err := s.random.randUint32()
 		if err != nil {
 			return err
 		}
 		settingID := 0x1f*uint64(result) + 0x21
-		result, err = randomUint32(s.random)
+		result, err = s.random.randUint32()
 		if err != nil {
 			return err
 		}

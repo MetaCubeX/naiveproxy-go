@@ -27,7 +27,8 @@ func TestClientAckDelayByPacketNumberSpace(t *testing.T) {
 	check(handshakeData, time.Millisecond)
 	check(applicationData, 25*time.Millisecond)
 	for _, level := range []encryptionLevel{initial, handshake} {
-		s.discardOldEncryptionKey(level, now)
+		s.setTestTime(now)
+		s.discardOldEncryptionKey(level)
 		s.discardOldDecryptionKey(level)
 		check(getPacketNumberSpace(level), time.Millisecond)
 	}
@@ -61,15 +62,15 @@ func TestReceiveReorderingAndAckRangeLimit(t *testing.T) {
 	if stats.packetsReordered != 3 || stats.maxSequenceReordering != 6 || stats.maxTimeReorderingUS != 3000 {
 		t.Fatalf("reordering %+v", stats)
 	}
-	if n := m.getUpdatedAckFrame(initialData, at).ack.packets.numIntervals(); n != 4 {
+	if n := m.getUpdatedAckFrame(initialData, at).ackFrame.packets.numIntervals(); n != 4 {
 		t.Fatalf("limit disabled: %d intervals", n)
 	}
 	m.setMaxAckRanges(2)
-	if a := m.getUpdatedAckFrame(applicationData, at.Add(8*time.Millisecond)).ack; a.packets.numIntervals() != 2 || a.packets.min() != 7 || a.ackDelayTime != 8*time.Millisecond {
+	if a := m.getUpdatedAckFrame(applicationData, at.Add(8*time.Millisecond)).ackFrame; a.packets.numIntervals() != 2 || a.packets.min() != 7 || a.ackDelayTime != 8*time.Millisecond {
 		t.Fatalf("trimmed frame %+v", a)
 	}
 	m.recordPacketReceived(application, &packetHeader{packetNumber: 11}, at.Add(12*time.Millisecond))
-	if a := m.getUpdatedAckFrame(applicationData, at).ack; a.packets.numIntervals() != 2 || a.packets.min() != 9 || a.ackDelayTime != 0 {
+	if a := m.getUpdatedAckFrame(applicationData, at).ackFrame; a.packets.numIntervals() != 2 || a.packets.min() != 9 || a.ackDelayTime != 0 {
 		t.Fatalf("new frame %+v", a)
 	}
 	m.dontWaitForPacketsBefore(earlyData, 12)
@@ -93,12 +94,12 @@ func TestEarliestAckAcrossNumberSpaces(t *testing.T) {
 		m.recordPacketReceived(level, &packetHeader{packetNumber: 1}, now)
 		m.maybeUpdateAckTimeout(true, level, 1, now, now, &r)
 	}
-	if m.getEarliestAckTimeout() != now.Add(alarmGranularity) || m.getAckTimeout(applicationData) != now.Add(defaultDelayedAckTime) {
+	if m.getEarliestAckTimeout() != now.Add(alarmGranularity) || m.getAckTimeout(applicationData) != now.Add(25*time.Millisecond) {
 		t.Fatal("wrong ACK deadline")
 	}
 	m.resetAckStates(initial)
 	m.resetAckStates(handshake)
-	if m.getEarliestAckTimeout() != now.Add(defaultDelayedAckTime) {
+	if m.getEarliestAckTimeout() != now.Add(25*time.Millisecond) {
 		t.Fatal("application ACK lost")
 	}
 	m.resetAckStates(application)

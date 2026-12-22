@@ -50,16 +50,20 @@ func finishMessage(cbb *bs.CBB, outMsg *[]byte) bool {
 	return cbb.FinishArray(outMsg)
 }
 
+// Go 1.20 equivalent of std::min for record fragments.
+func min[T int | uint32](a, b T) T {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 func (c *Conn) addMessage(msg []byte) error {
 	rest := msg
-	if !c.isQUIC() && c.writeAEAD.isNull() {
+	if !c.isQUIC() && c.aeadWriteCtx.isNull() {
 		for len(rest) > 0 {
-			n := len(rest)
-			if n > maxPlainLength {
-				n = maxPlainLength
-			}
-			chunk := rest[:n]
-			rest = rest[n:]
+			chunk := rest[:min(maxPlainLength, len(rest))]
+			rest = rest[len(chunk):]
 			if err := c.addRecordToFlight(recordHandshake, chunk); err != nil {
 				return err
 			}
@@ -71,12 +75,9 @@ func (c *Conn) addMessage(msg []byte) error {
 					return err
 				}
 			}
-			n := maxPlainLength - len(c.pendingHSData)
-			if n > len(rest) {
-				n = len(rest)
-			}
-			chunk := rest[:n]
-			rest = rest[n:]
+			pendingLen := len(c.pendingHSData)
+			chunk := rest[:min(maxPlainLength-pendingLen, len(rest))]
+			rest = rest[len(chunk):]
 			if !buf.Append(&c.pendingHSData, chunk) {
 				return errors.New("TLS: could not append TLS handshake data")
 			}
@@ -95,7 +96,7 @@ func (c *Conn) flushPendingHSData() error {
 	data := c.pendingHSData
 	c.pendingHSData = nil
 	if c.isQUIC() {
-		if !c.quicMethod.AddHandshakeData(c, c.writeLevel, data) {
+		if !c.quicMethod.AddHandshakeData(c, c.quicWriteLevel, data) {
 			return SSL_R_QUIC_INTERNAL_ERROR
 		}
 		return nil
@@ -231,7 +232,7 @@ func (c *Conn) openHandshake(outAlert *byte, in []byte) (int, openRecordResult, 
 func (c *Conn) nextMessage() {
 	msg, ok := c.getMessage()
 	if !ok {
-		panic("TLS: nextMessage without a complete message")
+		return
 	}
 	n := copy(c.hsBuf, c.hsBuf[len(msg.raw):])
 	c.hsBuf = c.hsBuf[:n]

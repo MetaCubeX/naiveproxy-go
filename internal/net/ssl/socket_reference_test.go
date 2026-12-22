@@ -136,7 +136,7 @@ func traceAlert(t *testing.T, s *testServer, keys serverCertificate, alert byte,
 		}
 		return int(n)
 	}
-	deferred := code(c.pendingReadErr)
+	deferred := code(c.pendingReadError)
 	_, next := c.Read(data[:])
 	c.context.Runner.Call(c.postHandshakePeek)
 	_, repeated := c.Read(data[:])
@@ -161,7 +161,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 		t.Fatal(err)
 	}
 	defer c.closeForTest()
-	if c.falseStart != (version == 12) || c.tls.InFalseStart() != c.falseStart || c.referenceState().complete == c.falseStart {
+	if c.falseStart != (version == 12) || c.ssl.InFalseStart() != c.falseStart || c.referenceState().complete == c.falseStart {
 		t.Fatal("incorrect early return", version)
 	}
 	write := func() {
@@ -222,7 +222,7 @@ func traceProgress(t *testing.T, s *testServer, keys serverCertificate, version 
 	if version == 12 {
 		suite = 0xc02b
 	}
-	if c.tls.InFalseStart() || c.falseStart != (version == 12) {
+	if c.ssl.InFalseStart() || c.falseStart != (version == 12) {
 		t.Fatal("False Start status after handshake", version)
 	}
 	checkMetadata(t, result[:10], c.referenceState().version, suite, bssl.GroupX25519, false, false, false, false)
@@ -276,11 +276,11 @@ func traceEOF(t *testing.T, s *testServer, keys serverCertificate, limit, cut in
 		if i == 0 {
 			c.context.Runner.Call(c.postHandshakePeek)
 		}
-		if c.pendingReadErr != nil && c.pendingReadErr != io.EOF {
-			t.Fatal(c.pendingReadErr)
+		if c.pendingReadError != nil && c.pendingReadError != io.EOF {
+			t.Fatal(c.pendingReadError)
 		}
 		fmt.Fprintf(trace, "EOF %d %d %d %d %d %d %d %d %d\n", limit, cut, i, n,
-			bit(c.pendingReadErr == nil), bit(c.bio.hasPendingReadData()), bit(c.peekComplete),
+			bit(c.pendingReadError == nil), bit(c.transportAdapter.hasPendingReadData()), bit(c.peekComplete),
 			bit(c.IsConnected()), bit(c.IsConnectedAndIdle()))
 	}
 	checkMetadata(t, data[:10], bssl.TLS13, 0x1301, bssl.GroupX25519, false, false, false, false)
@@ -336,7 +336,7 @@ func traceRead(t *testing.T, s *testServer, keys serverCertificate, pending bool
 		default:
 		}
 	}
-	left := c.bio.hasPendingReadData() || len(raw.data) > 0
+	left := c.transportAdapter.hasPendingReadData() || len(raw.data) > 0
 	peekDone := c.peekComplete
 	connected, idle := c.IsConnected(), c.IsConnectedAndIdle()
 	last := 0
@@ -417,7 +417,7 @@ func traceWrite(t *testing.T, s *testServer, keys serverCertificate, n int, trac
 		}
 
 		p := raw.pending
-		fmt.Fprintf(trace, "%d %d %d %d %d %d %d\n", n, i, report, c.bio.writeUsed, len(p.data),
+		fmt.Fprintf(trace, "%d %d %d %d %d %d %d\n", n, i, report, c.transportAdapter.writeBufferUsed, len(p.data),
 			bit(c.IsConnected()), bit(c.IsConnectedAndIdle()))
 		if p.data == nil {
 			break

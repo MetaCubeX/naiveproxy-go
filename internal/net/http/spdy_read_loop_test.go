@@ -10,7 +10,6 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
@@ -23,15 +22,13 @@ type continuousReadyReader struct {
 	reads int
 }
 
-func (r *continuousReadyReader) ReadIfReady(buf []byte, _ func(error)) (int, error) {
+func (r *continuousReadyReader) ReadIfReady(buf []byte, _ func(int, error)) (int, error) {
 	r.reads++
 	if r.reads > 5 {
 		return 0, base.ERR_IO_PENDING
 	}
 	return copy(buf, r.frame), nil
 }
-
-func (*continuousReadyReader) CancelReadIfReady() error { return nil }
 
 func TestDoReadLoopYieldLimits(t *testing.T) {
 	// Each successful ReadIfReady feeds the framer one complete 8 KiB
@@ -45,8 +42,8 @@ func TestDoReadLoopYieldLimits(t *testing.T) {
 	}{{"bytes", false, 5, 10}, {"time", true, 2, 5}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := writeTestSession(t, &shortFrameConn{}, 100)
-			r := &continuousReadyReader{frame: frame, SSLClientSocket: testutil.SSLClientSocket{Conn: s.conn.(*synchronousFrameSocket).Conn}}
-			s.conn = r
+			r := &continuousReadyReader{frame: frame, SSLClientSocket: testutil.SSLClientSocket{Conn: s.socket.(*synchronousFrameSocket).Conn}}
+			s.socket = r
 			start := time.Unix(0, 0)
 			clockCalls := 0
 			s.timeFunc = func() time.Time {
@@ -152,12 +149,15 @@ type readyPipe struct {
 	syncResult []byte
 	fallback   bool
 	pending    chan func(error)
-	cancel     chan struct{}
+	readErr    error
 }
 
-func (r *readyPipe) ReadIfReady(b []byte, cb func(error)) (int, error) {
+func (r *readyPipe) ReadIfReady(b []byte, cb func(int, error)) (int, error) {
 	if len(b) != 8*1024 {
 		return 0, base.ERR_INVALID_ARGUMENT
+	}
+	if r.readErr != nil {
+		return 0, r.readErr
 	}
 	if !r.first {
 		r.first = true
@@ -169,11 +169,14 @@ func (r *readyPipe) ReadIfReady(b []byte, cb func(error)) (int, error) {
 		r.fallback = false
 		return 0, base.ERR_READ_IF_READY_NOT_IMPLEMENTED
 	}
-	r.pending <- cb
+	// SSLClientSocketImpl reports readiness first. The next ReadIfReady
+	// returns the buffered error or EOF, just like buffered payload.
+	r.pending <- func(err error) {
+		r.readErr = err
+		cb(0, nil)
+	}
 	return 0, base.ERR_IO_PENDING
 }
-
-func (r *readyPipe) CancelReadIfReady() error { close(r.cancel); return nil }
 
 func (r *readyPipe) wait(t *testing.T, s *spdySession) func(error) {
 	t.Helper()
@@ -190,13 +193,13 @@ func (r *readyPipe) wait(t *testing.T, s *spdySession) func(error) {
 
 type eofReadySocket struct{ testutil.SSLClientSocket }
 
-func (s *eofReadySocket) ReadIfReady([]byte, func(error)) (int, error) {
+func (s *eofReadySocket) ReadIfReady([]byte, func(int, error)) (int, error) {
 	return 0, nil
 }
 
 func TestSynchronousReadIfReadyEOF(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{}, 100)
-	s.conn = &eofReadySocket{testutil.SSLClientSocket{Conn: s.conn.(*synchronousFrameSocket).Conn}}
+	s.socket = &eofReadySocket{testutil.SSLClientSocket{Conn: s.socket.(*synchronousFrameSocket).Conn}}
 	s.doReadLoop(readStateDoRead, 0, nil)
 	if s.Err() != base.ERR_CONNECTION_CLOSED || s.readBuffer != nil {
 		t.Fatalf("a zero result must drain the session without waiting for a callback, got %v", s.Err())
@@ -208,7 +211,7 @@ func TestDoReadLoopIfReady(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var f wire.Framer
 			client, server := net.Pipe()
-			r := &readyPipe{SSLClientSocket: testutil.SSLClientSocket{Conn: client}, pending: make(chan func(error), 1), cancel: make(chan struct{})}
+			r := &readyPipe{SSLClientSocket: testutil.SSLClientSocket{Conn: client}, pending: make(chan func(error), 1)}
 			if mode == "sync-and-fallback" {
 				r.syncResult = f.SerializePing(wire.NewPingIR(10))
 				r.fallback = true
@@ -242,16 +245,15 @@ func TestDoReadLoopIfReady(t *testing.T) {
 				want = base.ERR_CONNECTION_CLOSED
 			case "cancel":
 				s.Close()
-				select {
-				case <-r.cancel:
-				case <-time.After(2 * time.Second):
-					t.Fatal("pending readiness not cancelled")
-				}
+				cb(nil) // A posted readiness notification may outlive the socket.
 				want = net.ErrClosed
 			}
 			// The readiness callback was posted before this sequence barrier.
 			if !errors.Is(s.Err(), want) {
 				t.Fatalf("ended with %v, want %v", s.Err(), want)
+			}
+			if len(r.pending) != 0 {
+				t.Fatal("started another read after the session drained")
 			}
 		})
 	}
@@ -260,11 +262,27 @@ func TestDoReadLoopIfReady(t *testing.T) {
 func TestDoReadCompleteWithFinalFrames(t *testing.T) {
 	var f wire.Framer
 	for _, err := range []error{io.EOF, base.ERR_CONNECTION_RESET} {
-		s := writeTestSession(t, &shortFrameConn{}, 100)
+		runner := testutil.NewTaskRunner()
+		t.Cleanup(runner.Close)
+		raw := &finalReadSocket{
+			Conn:     &shortFrameConn{},
+			data:     string(f.SerializePing(wire.NewPingIR(42))),
+			finalErr: err,
+		}
+		s := writeTestSession(t, raw, 100)
+		s.socket = &testutil.SSLClientSocket{Conn: raw, Runner: runner}
+		s.timeFunc = func() time.Time { return time.Unix(0, 0) }
 		s.readBuffer = new([readBufferSize]byte)
-		n := copy(s.readBuffer[:], f.SerializePing(wire.NewPingIR(42)))
 		s.readState = readStateDoReadComplete
-		s.pumpReadLoop(readStateDoReadComplete, n, err)
+		// Enter the read loop with a real socket completion. The next
+		// read must return the saved error without touching the wire.
+		n, rv := testutil.Await(runner, func(done func(int, error)) (int, error) {
+			return s.socket.ReadAsync(s.readBuffer[:], done)
+		})
+		s.pumpReadLoop(readStateDoReadComplete, n, rv)
+		if raw.reads != 1 {
+			t.Fatalf("read past the terminal frame: %d reads", raw.reads)
+		}
 		want := err
 		if err == io.EOF {
 			want = base.ERR_CONNECTION_CLOSED
@@ -349,14 +367,14 @@ func TestPostedAdmissionRechecksConcurrentLimit(t *testing.T) {
 	}
 	s.readTestFrames(allow)
 	s.runPostedTasks()
-	stream := request.ReleaseStream().(*spdyStream)
+	stream := request.ReleaseStream()
 	if _, created := s.createdStreams[stream]; !created || s.getNextPendingStreamRequest() != nil {
 		t.Fatal("stream did not resume")
 	}
 	// SpdyStreamRequest has the slot. The socket queues its headers next.
-	sendStatus := spdy.MoreDataToSend
+	sendStatus := moreDataToSend
 	if connectRequest.EndStream {
-		sendStatus = spdy.NoMoreDataToSend
+		sendStatus = noMoreDataToSend
 	}
 	stream.SendRequestHeaders(headerblock.New(connectRequest.Headers), sendStatus)
 	if !bytes.Equal(conn.sent.Bytes(), bytes.Repeat(f.SerializeSettings(&wire.SettingsIR{IsAck: true}), 3)) {
@@ -389,6 +407,26 @@ func TestCancelPostedStreamRequest(t *testing.T) {
 	}
 	if !bytes.Equal(conn.sent.Bytes(), f.SerializeSettings(&wire.SettingsIR{IsAck: true})) || !s.writeQueue.isEmpty() {
 		t.Fatal("unexpected HEADERS after cancellation")
+	}
+}
+
+func TestCancelAndReusePostedStreamRequest(t *testing.T) {
+	s := writeTestSession(t, &shortFrameConn{}, 100)
+	var r spdyStreamRequest
+	if err := r.startRequest(s, base.Low); err != base.ERR_IO_PENDING {
+		t.Fatal(err)
+	}
+	s.handleSetting(decoder.MaxConcurrentStreams, 1)
+	r.CancelRequest()
+	s.handleSetting(decoder.MaxConcurrentStreams, 0)
+	if err := r.startRequest(s, base.Highest); err != base.ERR_IO_PENDING {
+		t.Fatal(err)
+	}
+
+	// The first request's completion must not queue the new request again.
+	s.runPostedTasks()
+	if s.getNextPendingStreamRequest() != &r || s.getNextPendingStreamRequest() != nil {
+		t.Fatal("stale completion changed the pending queue")
 	}
 }
 
@@ -463,7 +501,7 @@ func TestSessionInitialSettingsAndHandshakeState(t *testing.T) {
 	settings := addDefaultHTTP2Settings(wire.SettingsMap{decoder.InitialWindowSize: 12345, decoder.HeaderTableSize: 777, decoder.EnablePush: 1})
 	s := newSpdySession(SpdySessionKey{}, serverproperties.NewServerProperties(), sessionMaxRecvWindowSize, settings)
 	s.runner = newManualRunner()
-	s.initializeWithSocket(&testutil.SSLClientSocket{Conn: &shortFrameConn{}}, &spdySessionPool{})
+	s.initializeWithSocket(&testutil.SSLClientSocket{Conn: &shortFrameConn{}}, poolForTestSession(s))
 	if len(s.manual().tasks) != 2 || s.writeState != writeStateDoWrite {
 		t.Fatal("initialization must post the preface write and the first read")
 	}
@@ -474,7 +512,7 @@ func TestSessionInitialSettingsAndHandshakeState(t *testing.T) {
 	if err := r.startRequest(s, base.DefaultPriority); err != nil {
 		t.Fatal(err)
 	}
-	st := r.ReleaseStream().(*spdyStream)
+	st := r.ReleaseStream()
 	if st.maxRecvWindowSize != 12345 || st.recvWindowSize != 12345 {
 		t.Fatal(st.maxRecvWindowSize, st.recvWindowSize)
 	}

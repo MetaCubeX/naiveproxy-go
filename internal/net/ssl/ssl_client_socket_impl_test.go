@@ -22,6 +22,7 @@ func (c *Conn) startTestRunner() {
 	ctx := *c.context
 	executor := chromium.NewSingleThreadTaskExecutor()
 	ctx.Runner = executor.TaskRunner()
+	c.streamSocket.Runner = ctx.Runner
 	c.context = &ctx
 	go executor.Run()
 }
@@ -93,8 +94,9 @@ func (c *ClientContext) testSocketConfig(requireHTTP11 bool) SocketConfig {
 		cfg.ALPNProtos = []string{"http/1.1"}
 	}
 	if c.ShouldAdvertiseTrustAnchorIDs() {
-		cfg.TrustAnchorIDs = c.SelectAllTrustAnchorIDs()
+		cfg.TrustAnchorIDs = bytes.Clone(c.SelectAllTrustAnchorIDs())
 	}
+	cfg.ServerPaddingToRequest = c.RequestServerPadding()
 	return cfg
 }
 
@@ -103,7 +105,7 @@ func (c *ClientContext) Connect(ctx context.Context, conn net.Conn, serverName s
 }
 
 func (c *ClientContext) ConnectWithHTTP11(ctx context.Context, conn net.Conn, serverName string, port int, requireHTTP11 bool) (*Conn, error) {
-	s := c.CreateSSLClientSocket(conn, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
+	s := c.CreateSSLClientSocket(&base.HostStream{Conn: conn}, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
 	if err := s.connectForTest(ctx); err != nil {
 		s.closeForTest()
 		return nil, err
@@ -111,19 +113,30 @@ func (c *ClientContext) ConnectWithHTTP11(ctx context.Context, conn net.Conn, se
 	return s, nil
 }
 
+type closeCountingTransport struct {
+	net.Conn
+	closes int
+}
+
+func (c *closeCountingTransport) Close() error {
+	c.closes++
+	return c.Conn.Close()
+}
+
 func TestSSLClientSocketTransportBeforeBIO(t *testing.T) {
-	ctx := NewClientContext(NewNaiveConfigService(), nil)
-	transport, peer := net.Pipe()
-	defer transport.Close()
+	ctx := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
+	raw, peer := net.Pipe()
+	transport := &closeCountingTransport{Conn: raw}
+	defer raw.Close()
 	defer peer.Close()
-	s := newSSLClientSocket(ctx, transport, base.HostPortPair{Host: "bad\x00.test", Port: 443}, ctx.testSocketConfig(false))
-	if s.bio != nil || s.LocalAddr() != transport.LocalAddr() || s.RemoteAddr() != transport.RemoteAddr() {
+	s := newSSLClientSocket(ctx, &base.HostStream{Conn: transport}, base.HostPortPair{Host: "bad\x00.test", Port: 443}, ctx.testSocketConfig(false))
+	if s.transportAdapter != nil || s.LocalAddr() != transport.LocalAddr() || s.RemoteAddr() != transport.RemoteAddr() {
 		t.Fatal("transport must be accessible before binding the BIO")
 	}
-	if _, err := s.init(context.Background(), clientSSLContext); err != base.ERR_UNEXPECTED || s.bio != nil {
-		t.Fatalf("Init with invalid SNI: err=%v bio=%v", err, s.bio)
+	if _, err := s.init(context.Background(), clientSSLContext); err != base.ERR_UNEXPECTED || s.transportAdapter != nil {
+		t.Fatalf("Init with invalid SNI: err=%v bio=%v", err, s.transportAdapter)
 	}
-	if s.detach() != transport || s.detach() != nil {
+	if s.Close() != nil || s.Close() != nil || transport.closes != 1 {
 		t.Fatal("failed Init must release the original transport exactly once")
 	}
 }
@@ -136,29 +149,29 @@ type lookupTransport struct {
 func (s lookupTransport) RemoteAddr() net.Addr { return s.peerAddress() }
 
 func TestSSLClientSocketBindsBIOAfterSessionLookup(t *testing.T) {
-	ctx := NewClientContext(NewNaiveConfigService(), nil)
+	ctx := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	var s *Conn
 	raw := &lookupTransport{peerAddress: func() net.Addr {
-		if s.bio != nil || ctx.cache.lookupsSinceFlush != 1 {
+		if s.transportAdapter != nil || ctx.sslClientSessionCache.lookupsSinceFlush != 1 {
 			t.Fatal("peer IP must be obtained between cache lookups and before BIO setup")
 		}
 		return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
 	}}
-	s = newSSLClientSocket(ctx, raw, base.HostPortPair{Host: "proxy.test", Port: 443}, ctx.testSocketConfig(false))
+	s = newSSLClientSocket(ctx, &base.HostStream{Conn: raw}, base.HostPortPair{Host: "proxy.test", Port: 443}, ctx.testSocketConfig(false))
 	if _, err := s.init(context.Background(), clientSSLContext); err != nil {
 		t.Fatal(err)
 	}
-	if ctx.cache.lookupsSinceFlush != 2 || s.bio == nil || s.bio.socket != raw || s.bio.owner != s {
+	if ctx.sslClientSessionCache.lookupsSinceFlush != 2 || s.transportAdapter == nil || s.transportAdapter.socket != s.streamSocket || s.transportAdapter.socket.Conn != raw || s.transportAdapter.delegate != s {
 		t.Fatal("BIO must borrow the original transport after both cache lookups")
 	}
 }
 
 func TestSSLClientSocketInit(t *testing.T) {
-	ctx := NewClientContext(NewNaiveConfigService(), nil)
+	ctx := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	for _, name := range []string{"", "proxy\x00.test", strings.Repeat("a", 256)} {
 		s := newSSLClientSocket(ctx, nil, base.HostPortPair{Host: name, Port: 443}, ctx.testSocketConfig(false))
-		if _, err := s.init(context.Background(), clientSSLContext); err != base.ERR_UNEXPECTED || ctx.cache.lookupsSinceFlush != 0 {
-			t.Fatalf("bad SNI %q: err=%v lookups=%d", name, err, ctx.cache.lookupsSinceFlush)
+		if _, err := s.init(context.Background(), clientSSLContext); err != base.ERR_UNEXPECTED || ctx.sslClientSessionCache.lookupsSinceFlush != 0 {
+			t.Fatalf("bad SNI %q: err=%v lookups=%d", name, err, ctx.sslClientSessionCache.lookupsSinceFlush)
 		}
 	}
 	for _, tc := range []struct{ host, sni string }{
@@ -170,8 +183,8 @@ func TestSSLClientSocketInit(t *testing.T) {
 		{"2001:db8::1", ""},
 	} {
 		cfg := ctx.tlsConfig(nil, tc.host, 443, false)
-		if cfg.tls.ServerName() != tc.sni {
-			t.Fatalf("SNI for %q = %q, want %q", tc.host, cfg.tls.ServerName(), tc.sni)
+		if cfg.ssl.ServerName() != tc.sni {
+			t.Fatalf("SNI for %q = %q, want %q", tc.host, cfg.ssl.ServerName(), tc.sni)
 		}
 	}
 	if got := serializeNextProtos(ctx.testSocketConfig(true).ALPNProtos); string(got) != "\x08http/1.1" {
@@ -180,10 +193,10 @@ func TestSSLClientSocketInit(t *testing.T) {
 	if got := serializeNextProtos(ctx.testSocketConfig(false).ALPNProtos); string(got) != "\x02h2\x08http/1.1" {
 		t.Fatalf("normal ALPN = %x", got)
 	}
-	ctx = NewClientContext(nil, nil)
+	ctx = NewClientContext(nil, nil, NewClientSessionCache())
 	ctx.trustAnchorIDs = []byte{}
 	if ctx.tlsConfig(nil, "proxy.test", 443, false).RequestedTrustAnchors != nil ||
-		ctx.GetQUICSSLConfig("proxy.test", nil).TrustAnchorIDs != nil {
+		GetQUICSSLConfig(&testSSLConfigService{config: ctx.ContextConfig}, base.EchOpportunistic, nil).TrustAnchorIDs != nil {
 		t.Fatal("empty trust anchor set was advertised")
 	}
 	ctx.trustAnchorIDs = []byte{2, 9}
@@ -214,7 +227,11 @@ func (c *ClientContext) observeTestTickets(conn net.Conn, observe func(*bssl.Ses
 }
 
 func (c *ClientContext) tlsConfigWithContext(conn net.Conn, serverName string, port int, requireHTTP11 bool, defaults *bssl.Context) *tlsFixture {
-	s := newSSLClientSocket(c, conn, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
+	var socket *base.HostStream
+	if conn != nil {
+		socket = &base.HostStream{Conn: conn}
+	}
+	s := newSSLClientSocket(c, socket, base.HostPortPair{Host: serverName, Port: uint16(port)}, c.testSocketConfig(requireHTTP11))
 	cfg, err := s.init(context.Background(), defaults)
 	if err != nil {
 		panic(err)
@@ -223,8 +240,8 @@ func (c *ClientContext) tlsConfigWithContext(conn net.Conn, serverName string, p
 }
 
 func newSocket(t *testing.T, conn net.Conn) *Conn {
-	c := newSSLClientSocket(new(ClientContext), conn, base.HostPortPair{}, SocketConfig{})
-	c.bio = newSocketBIOAdapter(conn, c)
+	c := newSSLClientSocket(new(ClientContext), &base.HostStream{Conn: conn}, base.HostPortPair{}, SocketConfig{})
+	c.transportAdapter = newSocketBIOAdapter(c.streamSocket, c)
 	c.startTestRunner()
 	t.Cleanup(c.context.Runner.Close)
 	return c
@@ -300,11 +317,11 @@ func TestSSLClientSocketConnectionState(t *testing.T) {
 	raw.set(true, []byte{1, 2})
 	check("readable transport", true, false)
 	var buf [1]byte
-	if n, err := c.bio.Read(buf[:]); n != 1 || err != nil {
+	if n, err := c.transportAdapter.Read(buf[:]); n != 1 || err != nil {
 		t.Fatal(n, err)
 	}
 	check("unread ciphertext", true, false)
-	if n, err := c.bio.Read(buf[:]); n != 1 || err != nil {
+	if n, err := c.transportAdapter.Read(buf[:]); n != 1 || err != nil {
 		t.Fatal(n, err)
 	}
 	check("drained ciphertext", true, true)
@@ -324,12 +341,12 @@ func TestSSLClientSocketObservedTransportState(t *testing.T) {
 	c := newSocket(t, raw)
 	defer c.Close()
 	c.completedConnect = true
-	c.bio.readErr, c.bio.writeErr = os.ErrDeadlineExceeded, os.ErrDeadlineExceeded
+	c.transportAdapter.readError, c.transportAdapter.writeError = os.ErrDeadlineExceeded, os.ErrDeadlineExceeded
 	if c.IsConnected() || c.IsConnectedAndIdle() {
 		t.Fatal("transport error treated as idle")
 	}
-	c.bio.readErr, c.bio.writeErr = nil, nil
-	if n, err := c.bio.Write([]byte{1}); n != 1 || err != nil {
+	c.transportAdapter.readError, c.transportAdapter.writeError = nil, nil
+	if n, err := c.transportAdapter.Write([]byte{1}); n != 1 || err != nil {
 		t.Fatal(n, err)
 	}
 	write := waitSocketEvent(t, raw.writes)
@@ -341,7 +358,7 @@ func TestSSLClientSocketObservedTransportState(t *testing.T) {
 	if c.IsConnected() || c.IsConnectedAndIdle() {
 		t.Fatal("transport write error ignored")
 	}
-	c.bio.writeErr, c.bio.readErr = nil, io.EOF
+	c.transportAdapter.writeError, c.transportAdapter.readError = nil, io.EOF
 	if c.IsConnected() || c.IsConnectedAndIdle() {
 		t.Fatal("transport EOF ignored")
 	}
@@ -349,11 +366,13 @@ func TestSSLClientSocketObservedTransportState(t *testing.T) {
 
 type heldWriteTransport struct {
 	*readyTransport
-	writes   chan pendingSocketWrite
-	writeErr error
+	writes    chan pendingSocketWrite
+	writeErr  error
+	writeSize int
 }
 
 func (r *heldWriteTransport) WriteAsync(p []byte, done func(int, error)) (int, error) {
+	r.writeSize = len(p)
 	if r.writeErr != nil {
 		return 0, r.writeErr
 	}
@@ -364,9 +383,9 @@ func (r *heldWriteTransport) WriteAsync(p []byte, done func(int, error)) (int, e
 	return 0, nil
 }
 
-// A failed SSL_write has a negative result in both Write and DoWriteCallback.
-// net.Conn may also return a plaintext prefix. Only the SSL result counts for
-// WasEverUsed. A single record can fit in the BIO before a failure surfaces.
+// SSLClientSocketImpl::DoPayloadWrite returns the mapped error alone on
+// failure. A single record can fit in the BIO before a failure surfaces.
+// Neither Write nor DoWriteCallback marks the socket used on error.
 func TestFirstWriteUsageReference(t *testing.T) {
 	referenceDir(t)
 	keys := generateCertificate(t, false)
@@ -405,8 +424,8 @@ func TestFirstWriteUsageReference(t *testing.T) {
 				if n != size || err != nil || !used {
 					t.Fatalf("queued write, pending=%v: %d, %v, used=%v", pending, n, err, used)
 				}
-			} else if n != 16384 || err != base.ERR_CONNECTION_RESET || used {
-				t.Fatalf("failed write, pending=%v: %d, %v, used=%v", pending, n, err, used)
+			} else if raw.writeSize != 16384+22 || n != 0 || err != base.ERR_CONNECTION_RESET || used {
+				t.Fatalf("failed write, pending=%v: record=%d, result=%d, %v, used=%v", pending, raw.writeSize, n, err, used)
 			}
 		}
 	}
@@ -435,12 +454,12 @@ func TestReadIfReadyOnWriteReference(t *testing.T) {
 		raw.set(true, nil)
 		raw.writes = make(chan pendingSocketWrite, 1)
 		var order string
-		ready := func(err error) {
+		ready := func(n int, err error) {
 			order += "r"
-			if err != nil || c.userReadCallback != nil || c.userWriteCallback == nil {
+			if n != 0 || err != nil || c.userReadCallback != nil || c.userWriteCallback == nil {
 				t.Errorf("callback lifetime during ReadIfReady: %v", err)
 			}
-			if n, err := c.ReadIfReady(payload[:], func(error) { t.Error("canceled callback ran") }); n != 0 || err != base.ERR_IO_PENDING {
+			if n, err := c.ReadIfReady(payload[:], func(int, error) { t.Error("canceled callback ran") }); n != 0 || err != base.ERR_IO_PENDING {
 				t.Errorf("rearm = %d, %v", n, err)
 			}
 			if disconnect {
@@ -502,8 +521,8 @@ func TestDisconnectPendingTLSReference(t *testing.T) {
 		raw.writes = make(chan pendingSocketWrite, 1)
 		readFailed := false
 		onRead := func(n int, err error) {
-			if c.closed || !timeout || n != 0 || err != os.ErrDeadlineExceeded {
-				t.Errorf("unexpected read completion %d, %v, closed=%v", n, err, c.closed)
+			if c.disconnected || !timeout || n != 0 || err != os.ErrDeadlineExceeded {
+				t.Errorf("unexpected read completion %d, %v, closed=%v", n, err, c.disconnected)
 			}
 			readFailed = true
 		}
@@ -512,12 +531,12 @@ func TestDisconnectPendingTLSReference(t *testing.T) {
 		}
 		wake := waitSocketEvent(t, raw.waiting)
 		input := bytes.Repeat([]byte{0x36}, 4*16384+1)
-		var written int
+		written := -1
 		onWrite := func(n int, err error) {
-			written = n
-			if !timeout || err != os.ErrDeadlineExceeded {
+			if written != -1 || !timeout || err != os.ErrDeadlineExceeded {
 				t.Errorf("unexpected write completion %d, %v", n, err)
 			}
+			written = n
 		}
 		if _, err := c.WriteAsync(input, onWrite); err != base.ERR_IO_PENDING {
 			t.Fatal(err)
@@ -527,8 +546,8 @@ func TestDisconnectPendingTLSReference(t *testing.T) {
 		if timeout {
 			first.complete(1, os.ErrDeadlineExceeded)
 			c.syncEvents()
-			if !readFailed || written != 16384 {
-				t.Fatalf("read failed=%v, accepted prefix %d", readFailed, written)
+			if !readFailed || written != 0 || len(snapshot) != 16384+22 {
+				t.Fatalf("read failed=%v, write result %d, record size %d", readFailed, written, len(snapshot))
 			}
 		}
 		c.context.Runner.Call(func() { _ = c.Close() })
@@ -544,7 +563,7 @@ func TestDisconnectPendingTLSReference(t *testing.T) {
 		}
 		wake(io.EOF)
 		c.closeForTest()
-		if len(raw.writes) != 0 || c.bio.writeBuffer != nil || c.bio.readBuffer != nil {
+		if len(raw.writes) != 0 || c.transportAdapter.writeBuffer != nil || c.transportAdapter.readBuffer != nil {
 			t.Fatal("disconnected socket retained or resubmitted ciphertext")
 		}
 	}
@@ -587,10 +606,11 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			// peer records below TLS. Write synchronously so a queued
 			// ClientHello completion cannot hold back the client's Finished.
 			raw := &heldWriteTransport{readyTransport: &readyTransport{Conn: server.dial(t), waiting: make(chan func(error), 1)}}
-			conn := client.CreateSSLClientSocket(raw, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
+			conn := client.CreateSSLClientSocket(&base.HostStream{Conn: raw}, base.HostPortPair{Host: "proxy.example", Port: 443}, client.testSocketConfig(false))
 			executor := chromium.NewSingleThreadTaskExecutor()
 			go executor.Run()
 			client.Runner = executor.TaskRunner()
+			conn.streamSocket.Runner = client.Runner
 			defer conn.closeForTest()
 			// Hold the actual handshake callback until the first application
 			// operation would return control to the network sequence.
@@ -613,21 +633,21 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			if err := waitSocketEvent(t, connected); err != nil {
 				t.Fatal(err)
 			}
-			if conn.peekComplete || conn.bio.readResult == int(base.ERR_IO_PENDING) {
+			if conn.peekComplete || conn.transportAdapter.readResult == int(base.ERR_IO_PENDING) {
 				t.Fatal("TLS peek ran before the nested proxy callback")
 			}
 			first, second := readTLSRecord(t, raw), readTLSRecord(t, raw)
 			raw.set(true, nil)
 			var buf [64]byte
 			ready := make(chan error, 1)
-			callback := func(err error) { ready <- err }
+			callback := func(_ int, err error) { ready <- err }
 			syncRead := mode == "buffered_first" || mode == "ready_first"
 			if mode == "wrapped_eof" {
 				// The first SSL_read succeeds. The second has a partial header
 				// and waits, so only the plaintext prefix may be returned now.
 				raw.set(true, bytes.Join([][]byte{first, second[:3]}, nil))
-				if n, err := conn.ReadIfReady(buf[:], callback); n != 10 || err != nil || conn.pendingReadErr != nil {
-					t.Fatalf("received %d, %v, deferred %v", n, err, conn.pendingReadErr)
+				if n, err := conn.ReadIfReady(buf[:], callback); n != 10 || err != nil || conn.pendingReadError != nil {
+					t.Fatalf("received %d, %v, deferred %v", n, err, conn.pendingReadError)
 				}
 				notify := waitSocketEvent(t, raw.waiting)
 				yield()
@@ -652,10 +672,10 @@ func TestPostedPeekOrderReference(t *testing.T) {
 				waitSocketEvent(t, raw.waiting)(nil)
 				yield()
 				n, err := conn.Read(buf[:])
-				if n != 14 || err != nil || string(buf[10:14]) != "next" || conn.pendingReadErr != io.EOF {
-					t.Fatalf("received %d, %v, deferred %v", n, err, conn.pendingReadErr)
+				if n != 14 || err != nil || string(buf[10:14]) != "next" || conn.pendingReadError != io.EOF {
+					t.Fatalf("received %d, %v, deferred %v", n, err, conn.pendingReadError)
 				}
-				if n, err := conn.Read(buf[:]); n != 0 || err != io.EOF || conn.pendingReadErr != nil {
+				if n, err := conn.Read(buf[:]); n != 0 || err != io.EOF || conn.pendingReadError != nil {
 					t.Fatalf("deferred EOF: %d %v", n, err)
 				}
 				return
@@ -665,8 +685,8 @@ func TestPostedPeekOrderReference(t *testing.T) {
 			switch mode {
 			case "buffered_first":
 				buf := new(socketBuffer)
-				conn.bio.readBuffer = buf
-				conn.bio.handleSocketReadResult(copy(buf[:], first), nil)
+				conn.transportAdapter.readBuffer = buf[:]
+				conn.transportAdapter.handleSocketReadResult(copy(buf[:], first), nil)
 			case "ready_first":
 				raw.set(true, first)
 			case "posted_first":
@@ -689,7 +709,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 				canceled := make(chan error, 1)
 				firstCallback := callback
 				if mode == "cancel_ready" {
-					firstCallback = func(err error) { canceled <- err }
+					firstCallback = func(_ int, err error) { canceled <- err }
 				}
 				scratch := bytes.Repeat([]byte{0xfa}, 64)
 				if got, err := conn.ReadIfReady(scratch, firstCallback); got != 0 || err != base.ERR_IO_PENDING {
@@ -753,7 +773,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 				raw.set(true, second)
 				notify(nil)
 				yield()
-				if !conn.peekComplete || conn.bio.hasPendingReadData() {
+				if !conn.peekComplete || conn.transportAdapter.hasPendingReadData() {
 					t.Fatal("post-handshake peek did not consume the second ciphertext")
 				}
 				if !conn.IsConnectedAndIdle() {
@@ -765,7 +785,7 @@ func TestPostedPeekOrderReference(t *testing.T) {
 					t.Fatal("socket ignored readable transport")
 				}
 				conn.ObserveIdleTransport()
-				if conn.bio.hasPendingReadData() || !bytes.Equal(raw.data, second) {
+				if conn.transportAdapter.hasPendingReadData() || !bytes.Equal(raw.data, second) {
 					t.Fatal("idle probe read from a transport with its own state check")
 				}
 			}
@@ -802,7 +822,7 @@ func TestObserveIdleTransportReference(t *testing.T) {
 			// Expose transport readiness without synchronous idle checks.
 			conn := client.tlsConfig(struct {
 				net.Conn
-				readIfReadySocket
+				base.ReadIfReadySocket
 			}{raw, raw}, "proxy.example", 443, false).Conn
 			if err := conn.connectWithoutAutomaticPeek(); err != nil {
 				t.Fatal(err)
@@ -837,7 +857,7 @@ func TestObserveIdleTransportReference(t *testing.T) {
 			switch mode {
 			case "before_peek", "after_peek":
 				deliver()
-				if conn.IsConnectedAndIdle() || conn.bio.readResult != 1 || conn.WasEverUsed() {
+				if conn.IsConnectedAndIdle() || conn.transportAdapter.readResult != 1 || conn.WasEverUsed() {
 					t.Fatal("expected one byte of unconsumed ciphertext")
 				}
 				if _, err := io.ReadFull(conn, payload[:]); err != nil {
@@ -858,7 +878,7 @@ func TestObserveIdleTransportReference(t *testing.T) {
 					t.Fatal(err)
 				}
 				ready := make(chan error, 1)
-				if n, err := conn.ReadIfReady(payload[10:], func(err error) { ready <- err }); n != 0 || err != base.ERR_IO_PENDING {
+				if n, err := conn.ReadIfReady(payload[10:], func(_ int, err error) { ready <- err }); n != 0 || err != base.ERR_IO_PENDING {
 					t.Fatalf("ReadIfReady %d, %v", n, err)
 				}
 				deliver()
@@ -892,9 +912,9 @@ func (c *Conn) connectAndWait(ctx context.Context) error {
 	c.startTestRunner()
 	done := make(chan error, 1)
 	c.context.Runner.Call(func() {
-		c.connectCallback = func(err error) { done <- err }
+		c.userConnectCallback = func(err error) { done <- err }
 		c.stopWatching = c.context.Runner.WatchCancellation(ctx, c.doConnectCallback)
-		c.tls.SetConnectState()
+		c.ssl.SetConnectState()
 		c.nextHandshakeState = stateHandshake
 		c.onHandshakeIOComplete(nil)
 	})
@@ -906,9 +926,9 @@ func (c *Conn) connectAndWait(ctx context.Context) error {
 // These socket tests drive the posted task and each transport callback in
 // a controlled order, just as the Chromium test fixture does.
 func (c *Conn) connectWithoutAutomaticPeek() error {
-	c.disablePostHandshakePeekForTesting = true
+	c.sslConfig.disablePostHandshakePeekForTesting = true
 	err := c.connectAndWait(context.Background())
-	c.context.Runner.Call(func() { c.disablePostHandshakePeekForTesting = false })
+	c.context.Runner.Call(func() { c.sslConfig.disablePostHandshakePeekForTesting = false })
 	return err
 }
 
@@ -941,7 +961,7 @@ func TestSocketUsageAndNextProto(t *testing.T) {
 }
 
 func TestConnectJobSuppliesSSLConfig(t *testing.T) {
-	c := NewClientContext(NewNaiveConfigService(), nil)
+	c := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	cfg := c.testSocketConfig(false)
 	if !c.ShouldAdvertiseTrustAnchorIDs() || len(cfg.TrustAnchorIDs) == 0 {
 		t.Fatal("missing trust anchor IDs")
@@ -975,39 +995,39 @@ func TestConnectJobSuppliesSSLConfig(t *testing.T) {
 }
 
 func TestTCPSharedSSLContext(t *testing.T) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	first := client.tlsConfig(nil, "one.example", 443, false)
 	first.Groups[0] = 0
 	first.KeyShares[0] = 0
 	first.VerifySigAlgs[0] = 0
-	first.tls.ClearMode(bssl.SSL_MODE_ENABLE_FALSE_START)
+	first.ssl.ClearMode(bssl.SSL_MODE_ENABLE_FALSE_START)
 	first.RequestedTrustAnchors[0] = 0
 	next := client.tlsConfig(nil, "two.example", 443, false)
-	if next.tls.ServerName() != "two.example" || first.tls.ServerName() != "one.example" || next.Groups[0] != bssl.GroupX25519MLKEM768 ||
+	if next.ssl.ServerName() != "two.example" || first.ssl.ServerName() != "one.example" || next.Groups[0] != bssl.GroupX25519MLKEM768 ||
 		next.KeyShares[0] != bssl.GroupX25519MLKEM768 || next.VerifySigAlgs[0] != bssl.SignMLDSA44 ||
-		next.tls.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START == 0 || clientSSLContext.CertCompression[0].ID != bssl.CertCompressionBrotli || next.RequestedTrustAnchors[0] == 0 {
+		next.ssl.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START == 0 || clientSSLContext.CertCompression[0].ID != bssl.CertCompressionBrotli || next.RequestedTrustAnchors[0] == 0 {
 		t.Fatal("a socket mutated the shared SSL context")
 	}
 	if clientSSLContext.CustomVerifyCallback == nil || clientSSLContext.NewSessionCallback == nil ||
-		getClientSocketFromSSL(first.tls) != first.Conn || getClientSocketFromSSL(next.tls) != next.Conn ||
+		getClientSocketFromSSL(first.ssl) != first.Conn || getClientSocketFromSSL(next.ssl) != next.Conn ||
 		clientSSLContext.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START != 0 || len(clientSSLContext.VerifySigAlgs) != 0 {
 		t.Fatal("socket callbacks or settings leaked into the shared context")
 	}
 }
 
 func TestCanceledConnectSkipsSessionCache(t *testing.T) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	raw := new(helloSocket)
 	_, err := client.Connect(ctx, peerWithAddr{Conn: raw}, "proxy.example", 443)
-	if err != context.Canceled || client.cache.lookupsSinceFlush != 0 || raw.output.Len() != 0 {
-		t.Fatalf("cancelled connect: err=%v lookups=%d bytes=%d", err, client.cache.lookupsSinceFlush, raw.output.Len())
+	if err != context.Canceled || client.sslClientSessionCache.lookupsSinceFlush != 0 || raw.output.Len() != 0 {
+		t.Fatalf("cancelled connect: err=%v lookups=%d bytes=%d", err, client.sslClientSessionCache.lookupsSinceFlush, raw.output.Len())
 	}
 }
 
 func BenchmarkSSLClientSocketInit(b *testing.B) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	cfg := client.testSocketConfig(false)
 	server := base.HostPortPair{Host: "proxy.example", Port: 443}
 	ctx := context.Background()
@@ -1022,13 +1042,13 @@ func BenchmarkSSLClientSocketInit(b *testing.B) {
 }
 
 type testSSLConfigService struct {
-	config   sslContextConfig
+	config   ContextConfig
 	lastHost string
 }
 
-func (s *testSSLConfigService) getSSLContextConfig() sslContextConfig { return s.config.clone() }
+func (s *testSSLConfigService) GetSSLContextConfig() ContextConfig { return s.config.clone() }
 
-func (s *testSSLConfigService) getEchMode(hostname string) base.EchMode {
+func (s *testSSLConfigService) GetEchMode(hostname string) base.EchMode {
 	s.lastHost = hostname
 	return base.EchDisabled
 }
@@ -1036,13 +1056,13 @@ func (s *testSSLConfigService) getEchMode(hostname string) base.EchMode {
 func TestTCPAndQUICConfigService(t *testing.T) {
 	svc := &testSSLConfigService{config: newSSLContextConfig()}
 	svc.config.trustAnchorIDs = []byte{1, 5}
-	ctx := NewClientContext(svc, nil)
+	ctx := NewClientContext(svc, nil, NewClientSessionCache())
 	svc.config.trustAnchorIDs = []byte{1, 6}
 	tcp := ctx.tlsConfig(nil, "tcp.example", 443, false)
 	if svc.lastHost != "tcp.example" || tcp.EnableECHGrease || !bytes.Equal(tcp.RequestedTrustAnchors, []byte{1, 5}) {
 		t.Fatalf("TCP host %q ECH GREASE %v IDs %x", svc.lastHost, tcp.EnableECHGrease, tcp.RequestedTrustAnchors)
 	}
-	quic := ctx.GetQUICSSLConfig("quic.example", nil)
+	quic := GetQUICSSLConfig(ctx.sslConfigService, ctx.getEchMode("quic.example"), nil)
 	if svc.lastHost != "quic.example" || quic.ECHGreaseEnabled || !bytes.Equal(quic.TrustAnchorIDs, []byte{1, 6}) {
 		t.Fatalf("QUIC host %q config %+v", svc.lastHost, quic)
 	}
@@ -1055,31 +1075,30 @@ func TestTCPAndQUICConfigService(t *testing.T) {
 
 func TestNaiveConfigServiceReturnsCopy(t *testing.T) {
 	svc := NewNaiveConfigService()
-	cfg := svc.getSSLContextConfig()
+	cfg := svc.GetSSLContextConfig()
 	cfg.supportedNamedGroups[0].groupID = 0
 	cfg.trustAnchorIDs[0] ^= 1
-	other := svc.getSSLContextConfig()
+	other := svc.GetSSLContextConfig()
 	if other.supportedNamedGroups[0].groupID == 0 || bytes.Equal(other.trustAnchorIDs, cfg.trustAnchorIDs) {
 		t.Fatal("connection mutated the service config")
 	}
 }
 
 func TestProxyEarlyDataOverridesContext(t *testing.T) {
-	client := NewClientContext(NewNaiveConfigService(), nil)
+	client := NewClientContext(NewNaiveConfigService(), nil, NewClientSessionCache())
 	socket := newSSLClientSocket(client, nil, base.HostPortPair{Host: "proxy.test", Port: 443}, client.testSocketConfig(false))
 	defaults := newSSLContext(false)
 	defaults.EnableEarlyData = true
 	if _, err := socket.init(context.Background(), defaults); err != nil {
 		t.Fatal(err)
 	}
-	if socket.tls.EnableEarlyData || socket.tls.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START == 0 || !defaults.EnableEarlyData {
+	if socket.ssl.EnableEarlyData || socket.ssl.GetMode()&bssl.SSL_MODE_ENABLE_FALSE_START == 0 || !defaults.EnableEarlyData {
 		t.Fatal("proxy SSLConfig must disable TCP early data per socket and preserve False Start")
 	}
 }
 
 func TestDisabledSessionCache(t *testing.T) {
-	ctx := NewClientContext(NewNaiveConfigService(), nil)
-	ctx.cache = nil
+	ctx := NewClientContext(NewNaiveConfigService(), nil, nil)
 	s := newSSLClientSocket(ctx, nil, base.HostPortPair{Host: "proxy.test", Port: 443}, ctx.testSocketConfig(false))
 	cfg, err := s.init(context.Background(), clientSSLContext)
 	if err != nil || !cfg.EnableECHGrease || len(cfg.RequestedTrustAnchors) == 0 {

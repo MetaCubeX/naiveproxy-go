@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors. All rights reserved.
 // Use of this source code is governed by the BSD-style license in licenses/quiche.txt.
-// Go translation of quiche/quic/core/http/{quic_spdy_session,quic_spdy_client_session_base}.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of quiche/quic/core/http/quic_spdy_session.cc in NaiveProxy v154.0.8037.49-5.
 
 package core
 
@@ -89,7 +89,8 @@ func (d *alpsFrameDecoder) OnAcceptCHFrame(frame AcceptCHFrame) bool {
 
 // ORIGIN is peer input. Keep the visitor's continuation result without
 // promoting QUICHE_NOTREACHED in the ALPS visitor to a process failure.
-func (d *alpsFrameDecoder) OnOriginFrameStart(uint64) bool               { return true }
+func (d *alpsFrameDecoder) OnOriginFrameStart(uint64) bool { return true }
+
 func (d *alpsFrameDecoder) OnOriginFrame(OriginFrame) bool               { return true }
 func (d *alpsFrameDecoder) OnWebTransportStreamFrameType(uint64, uint64) {}
 
@@ -98,19 +99,19 @@ func (d *alpsFrameDecoder) OnMetadataFrameStart(uint64, uint64) bool {
 	return false
 }
 
-func (d *alpsFrameDecoder) OnMetadataFramePayload([]byte) bool                 { return false }
-func (d *alpsFrameDecoder) OnMetadataFrameEnd() bool                           { return false }
+func (d *alpsFrameDecoder) OnMetadataFramePayload([]byte) bool { return false }
+func (d *alpsFrameDecoder) OnMetadataFrameEnd() bool           { return false }
+
 func (d *alpsFrameDecoder) OnUnknownFrameStart(FrameType, uint64, uint64) bool { return true }
 func (d *alpsFrameDecoder) OnUnknownFramePayload([]byte) bool                  { return true }
-func (d *alpsFrameDecoder) OnUnknownFrameEnd() bool                            { return true }
 
-func (d *alpsFrameDecoder) getErrorDetail() string { return d.errorDetail }
+func (d *alpsFrameDecoder) OnUnknownFrameEnd() bool { return true }
+func (d *alpsFrameDecoder) getErrorDetail() string  { return d.errorDetail }
 
 // SpdySession is the IETF client part of QuicSpdySession. The Go caller
 // runs all stream callbacks and QPACK operations on the network sequence.
 type SpdySession struct {
 	*Session
-	cryptoStream interface{ SetServerApplicationStateForResumption([]byte) }
 
 	Decoder                          *qpack.QpackDecoder
 	SettingsReceived                 bool
@@ -127,14 +128,15 @@ type SpdySession struct {
 	QpackEncoderSendStream           *qpackSendStream
 	MaxOutboundHeaderListSize        uint64
 	QpackDecoderSendStream           *qpackSendStream
+	lastReceivedHTTP3GoAwayID        *uint64
 	settings                         SettingsFrame
 
 	ControlStreamVisitor ControlStreamVisitor
 }
 
-func NewSpdySession(session *Session) *SpdySession {
+func NewSpdySession(session *Session, config *QuicConfig) *SpdySession {
+	session.constructSession(config, expectedUnidirectionalStaticStreams)
 	s := &SpdySession{
-		cryptoStream:                     &session.cryptoStream,
 		Session:                          session,
 		qpackMaximumDynamicTableCapacity: DefaultQpackMaxDynamicTableCapacity,
 		qpackMaximumBlockedStreams:       DefaultMaximumBlockedStreams,
@@ -145,6 +147,9 @@ func NewSpdySession(session *Session) *SpdySession {
 	s.ControlStreamVisitor = s
 	return s
 }
+
+func (s *SpdySession) OnOriginFrame(OriginFrame)     {}
+func (s *SpdySession) OnAcceptCHFrame(AcceptCHFrame) {}
 
 // SetMaxInboundHeaderListSize is called before Initialize fills SETTINGS.
 func (s *SpdySession) SetMaxInboundHeaderListSize(maxInboundHeaderListSize uint64) {
@@ -197,21 +202,14 @@ func (s *SpdySession) OnPriorityUpdateForRequestStream(streamID uint32, priority
 	return true
 }
 
-func (s *SpdySession) OnOriginFrame(OriginFrame)     {}
-func (s *SpdySession) OnAcceptCHFrame(AcceptCHFrame) {}
-
 func (s *SpdySession) WriteHttp3PriorityUpdate(streamID uint32, priority HttpStreamPriority) {
 	if err := s.SendControlStream.WritePriorityUpdate(streamID, priority); err != nil {
 		s.closeWithError(err, silentClose)
 	}
 }
 
-// GoAwayReceived follows the HTTP/3 branch of QuicSpdySession. ID zero
-// is valid and rejects every client-initiated request stream.
-func (s *Session) GoAwayReceived() bool { return s.lastReceivedHTTP3GoAwayID != nil }
-
 func (s *SpdySession) OnHttp3GoAway(id uint64) {
-	if s.GoAwayReceived() && id > *s.lastReceivedHTTP3GoAwayID {
+	if s.lastReceivedHTTP3GoAwayID != nil && id > *s.lastReceivedHTTP3GoAwayID {
 		s.CloseConnectionWithDetails(qHTTPGoawayIDLargerThanPrevious,
 			fmt.Sprintf("GOAWAY received with ID %d greater than previously received ID %d", id, *s.lastReceivedHTTP3GoAwayID))
 		return
@@ -234,6 +232,22 @@ func (s *SpdySession) SendInitialData() {
 		// Only a failure of the host random source reaches this path.
 		s.closeWithError(err, silentClose)
 	}
+}
+
+func (s *Session) onSpdyNewEncryptionKeyAvailable(level encryptionLevel, encrypter *quicCrypter) {
+	s.onSessionNewEncryptionKeyAvailable(level, encrypter)
+	if s.IsEncryptionEstablished() && s.application != nil {
+		s.application.SendInitialData()
+	}
+}
+
+func (s *Session) spdyShouldKeepConnectionAlive() bool {
+	return s.GetNumActiveStreams()+s.pendingStreamMap.Size() > 0
+}
+
+func (s *Session) usesPendingStreamForFrame(typ quicFrameType, streamID uint32) bool {
+	return s.application != nil && (typ == frameStream || typ == frameRSTStream) &&
+		getStreamType(streamID, s.isIncomingStream(streamID)) == readUnidirectional
 }
 
 func (s *SpdySession) ResumeApplicationState(cachedState []byte) bool {
@@ -306,11 +320,7 @@ func (s *SpdySession) onSetting(id, value uint64) bool {
 			}
 			return false
 		}
-		capacity := value
-		if capacity > s.qpackMaximumDynamicTableCapacity {
-			capacity = s.qpackMaximumDynamicTableCapacity
-		}
-		s.Encoder.SetDynamicTableCapacity(capacity)
+		s.Encoder.SetDynamicTableCapacity(min(value, s.qpackMaximumDynamicTableCapacity))
 	case SettingsMaxFieldSectionSize:
 		if s.MaxOutboundHeaderListSize != ^uint64(0) && s.MaxOutboundHeaderListSize > value {
 			details := fmt.Sprintf("Server sent an SETTINGS_MAX_FIELD_SECTION_SIZE: %d which reduces current value: %d", value, s.MaxOutboundHeaderListSize)
@@ -376,10 +386,10 @@ func (s *SpdySession) CloseConnectionWithDetails(code QuicErrorCode, details str
 	s.closeConnection(code, details, sendConnectionClosePacket)
 }
 
-func (s *SpdySession) IsConnected() bool { return s.err == nil }
+func (s *SpdySession) IsConnected() bool { return s.connected() }
 
 func (s *Session) hasActiveRequestStreams() bool {
-	return s.getNumActiveStreams()+s.numDrainingStreams > 0
+	return s.GetNumActiveStreams()+s.numDrainingStreams > 0
 }
 
 func (s *SpdySession) processReadUnidirectionalPendingStream(pending *pendingStream) *Stream {
@@ -404,8 +414,8 @@ func (s *SpdySession) processReadUnidirectionalPendingStream(pending *pendingStr
 			s.closeConnectionOnDuplicateHttp3UnidirectionalStreams("Control")
 			return nil
 		}
-		s.receiveControlStream = newReceiveControlStream(pending, s)
-		s.activateStream(s.receiveControlStream.Stream)
+		s.receiveControlStream = newReceiveControlStream(pending, s.ControlStreamVisitor)
+		s.ActivateStream(s.receiveControlStream.Stream)
 		return s.receiveControlStream.Stream
 	case ServerPushStream:
 		s.CloseConnectionWithDetails(qHTTPReceiveServerPush, "Received server push stream")
@@ -416,7 +426,7 @@ func (s *SpdySession) processReadUnidirectionalPendingStream(pending *pendingStr
 			return nil
 		}
 		s.qpackEncoderReceiveStream = newQpackReceiveStream(pending, s.Decoder.EncoderStreamReceiver())
-		s.activateStream(s.qpackEncoderReceiveStream.Stream)
+		s.ActivateStream(s.qpackEncoderReceiveStream.Stream)
 		return s.qpackEncoderReceiveStream.Stream
 	case QpackDecoderStream:
 		if s.qpackDecoderReceiveStream != nil {
@@ -424,7 +434,7 @@ func (s *SpdySession) processReadUnidirectionalPendingStream(pending *pendingStr
 			return nil
 		}
 		s.qpackDecoderReceiveStream = newQpackReceiveStream(pending, s.Encoder.DecoderStreamReceiver())
-		s.activateStream(s.qpackDecoderReceiveStream.Stream)
+		s.ActivateStream(s.qpackDecoderReceiveStream.Stream)
 		return s.qpackDecoderReceiveStream.Stream
 	}
 	// WebTransport is not negotiated by the proxy.
@@ -436,9 +446,9 @@ func (s *SpdySession) processReadUnidirectionalPendingStream(pending *pendingStr
 func (s *SpdySession) MaybeInitializeHttp3UnidirectionalStreams() {
 	if s.SendControlStream == nil && s.canOpenNextOutgoingUnidirectionalStream() {
 		sendControl := newStream(s.getNextOutgoingUnidirectionalStreamID(), s.Session, true)
-		s.SendControlStream = newSendControlStream(sendControl, s.settings, s.packetCreator.random.secure)
+		s.SendControlStream = newSendControlStream(sendControl, s.settings, s.packetCreator.random)
 		sendControl.sequencer.stream = s.SendControlStream
-		s.activateStream(sendControl)
+		s.ActivateStream(sendControl)
 	}
 	if s.qpackMaximumDynamicTableCapacity == 0 {
 		return
@@ -447,14 +457,14 @@ func (s *SpdySession) MaybeInitializeHttp3UnidirectionalStreams() {
 		decoderSend := newStream(s.getNextOutgoingUnidirectionalStreamID(), s.Session, true)
 		s.QpackDecoderSendStream = newQpackSendStream(decoderSend, QpackDecoderStream)
 		decoderSend.sequencer.stream = s.QpackDecoderSendStream
-		s.activateStream(decoderSend)
+		s.ActivateStream(decoderSend)
 		s.Decoder.SetQpackStreamSenderDelegate(s.QpackDecoderSendStream)
 	}
 	if s.QpackEncoderSendStream == nil && s.canOpenNextOutgoingUnidirectionalStream() {
 		encoderSend := newStream(s.getNextOutgoingUnidirectionalStreamID(), s.Session, true)
 		s.QpackEncoderSendStream = newQpackSendStream(encoderSend, QpackEncoderStream)
 		encoderSend.sequencer.stream = s.QpackEncoderSendStream
-		s.activateStream(encoderSend)
+		s.ActivateStream(encoderSend)
 		s.Encoder.SetQpackStreamSenderDelegate(s.QpackEncoderSendStream)
 	}
 }
@@ -465,11 +475,13 @@ func (s *SpdySession) MaybeBundleOpportunistically() {
 	}
 }
 
+// GoAwayReceived follows the HTTP/3 branch of QuicSpdySession. ID zero
+// is valid and rejects every client-initiated request stream.
+func (s *SpdySession) GoAwayReceived() bool { return s.lastReceivedHTTP3GoAwayID != nil }
+
 func (s *SpdySession) closeConnectionOnDuplicateHttp3UnidirectionalStreams(streamType string) {
 	s.CloseConnectionWithDetails(qHTTPDuplicateUnidirectionalStream, streamType+" stream is received twice.")
 }
-
-func (s *SpdySession) localHTTPDatagramSupport() HTTPDatagramSupport { return DatagramRFC }
 
 func (s *SpdySession) OnDatagramReceived(datagram []byte) {
 	if !s.SupportsH3Datagram() {
@@ -496,14 +508,17 @@ func (s *SpdySession) OnDatagramReceived(datagram []byte) {
 	}
 }
 
-func (s *SpdySession) SupportsH3Datagram() bool { return s.HTTPDatagramSupport != DatagramNone }
+func (s *SpdySession) SupportsH3Datagram() bool                      { return s.HTTPDatagramSupport != DatagramNone }
+func (s *SpdySession) localHTTPDatagramSupport() HTTPDatagramSupport { return DatagramRFC }
 
-// QuicConnection::TearDownLocalConnectionState closes streams synchronously.
-// The Go packet loop closes them after the decoder returns. Detach the
-// control visitor and blocked QPACK observers before it reads another frame
-// or instruction from the same input.
+// A decoder can close the connection while consuming a frame. Detach the
+// control visitor and blocked QPACK observers before the next instruction.
+// The streams have already been notified, but the decoder is still in use.
 func (s *SpdySession) cancelStreamCallbacks() {
 	s.ControlStreamVisitor = s
+	if s.receiveControlStream != nil {
+		s.receiveControlStream.spdySession = s
+	}
 	if s.Decoder != nil {
 		s.Decoder.Close()
 	}
@@ -516,20 +531,4 @@ func (s *SpdySession) Close() {
 	s.receiveControlStream, s.SendControlStream = nil, nil
 	s.qpackDecoderReceiveStream, s.qpackEncoderReceiveStream = nil, nil
 	s.QpackDecoderSendStream, s.QpackEncoderSendStream = nil, nil
-}
-
-func (s *Session) shouldKeepConnectionAlive() bool {
-	return s.getNumActiveStreams()+s.pendingStreamMap.Size() > 0 || s.numOutgoingDrainingStreams > 0
-}
-
-func (s *Session) usesPendingStreamForFrame(typ quicFrameType, streamID uint32) bool {
-	return s.application != nil && (typ == frameStream || typ == frameRSTStream) &&
-		getStreamType(streamID, s.isIncomingStream(streamID)) == readUnidirectional
-}
-
-func (s *Session) onSpdyNewEncryptionKeyAvailable(level encryptionLevel, encrypter *quicCrypter) {
-	s.onSessionNewEncryptionKeyAvailable(level, encrypter)
-	if s.cryptoStream.encryptionEstablished && s.application != nil {
-		s.application.SendInitialData()
-	}
 }

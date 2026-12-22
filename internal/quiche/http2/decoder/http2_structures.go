@@ -64,10 +64,10 @@ type WindowUpdateFields struct{ WindowSizeIncrement uint32 }
 
 func (*WindowUpdateFields) encodedSize() int { return 4 }
 
-type PriorityUpdateFields struct{ PrioritizedStreamID uint32 }
-
-func (*PriorityUpdateFields) encodedSize() int { return 4 }
-
 type AltSvcFields struct{ OriginLength uint16 }
 
 func (*AltSvcFields) encodedSize() int { return 2 }
+
+type PriorityUpdateFields struct{ PrioritizedStreamID uint32 }
+
+func (*PriorityUpdateFields) encodedSize() int { return 4 }

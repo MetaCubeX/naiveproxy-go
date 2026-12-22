@@ -7,22 +7,12 @@ package quic
 import (
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic/crypto"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
 const maxRecentCryptoConfigs = 100
-
-// SessionUsage is always kProxy. Unlike a session key this key does
-// not contain a server ID. The ticket cache is indexed by that ID.
-type quicCryptoClientConfigKey struct {
-	networkAnonymizationKey base.NetworkAnonymizationKey
-	proxyChain              base.ProxyChain
-}
-
-func newQuicCryptoClientConfigKey(key core.SessionKey) quicCryptoClientConfigKey {
-	return quicCryptoClientConfigKey{key.NetworkAnonymizationKey, key.ProxyChain}
-}
 
 type quicCryptoClientConfigOwner struct {
 	key     quicCryptoClientConfigKey
@@ -37,8 +27,8 @@ func newQuicCryptoClientConfigOwner(key quicCryptoClientConfigKey, proofVerifier
 		config: core.NewCryptoClientConfig(proofVerifier, sessionCache),
 		pool:   pool,
 	}
-	owner.config.PreferredGroups = pool.sslClientContext.GetSupportedGroups(false)
-	if shares := pool.sslClientContext.GetSupportedGroups(true); len(shares) != 0 {
+	owner.config.PreferredGroups = pool.sslConfigService.GetSSLContextConfig().GetSupportedGroups(false)
+	if shares := pool.sslConfigService.GetSSLContextConfig().GetSupportedGroups(true); len(shares) != 0 {
 		owner.config.ClientKeyShares = shares
 	}
 	return owner
@@ -49,6 +39,17 @@ func (o *quicCryptoClientConfigOwner) addRef() { o.numRefs++ }
 func (o *quicCryptoClientConfigOwner) releaseRef() {
 	chromium.Check(o.numRefs > 0, "QUIC crypto configuration has no outstanding references")
 	o.numRefs--
+}
+
+// SessionUsage is always kProxy. Unlike a session key this key does
+// not contain a server ID. The ticket cache is indexed by that ID.
+type quicCryptoClientConfigKey struct {
+	networkAnonymizationKey base.NetworkAnonymizationKey
+	proxyChain              base.ProxyChain
+}
+
+func newQuicCryptoClientConfigKey(key SessionKey) quicCryptoClientConfigKey {
+	return quicCryptoClientConfigKey{key.NetworkAnonymizationKey, key.ProxyChain}
 }
 
 // Both a pool job and the session it creates retain a handle. All
@@ -62,11 +63,12 @@ func newCryptoClientConfigHandle(owner *quicCryptoClientConfigOwner) cryptoClien
 	return cryptoClientConfigHandle{owner}
 }
 
-func (h cryptoClientConfigHandle) release() {
+func (h *cryptoClientConfigHandle) release() {
 	h.owner.releaseRef()
 	if h.owner.numRefs == 0 {
 		h.owner.pool.onAllCryptoClientRefReleased(h.owner)
 	}
+	h.owner = nil
 }
 
 func (h cryptoClientConfigHandle) getConfig() *core.CryptoClientConfig {
@@ -88,7 +90,7 @@ func (s *SessionPool) createCryptoConfigHandle(key quicCryptoClientConfigKey) cr
 
 	hostnamesToAllowUnknownRoots := hostsFromSchemeHostPorts(s.params.OriginsToForceQUICOn)
 	owner := newQuicCryptoClientConfigOwner(key,
-		s.sslClientContext.NewProofVerifierChromium(hostnamesToAllowUnknownRoots),
+		crypto.NewProofVerifierChromium(s.certVerifier, hostnamesToAllowUnknownRoots, nil),
 		new(qcrypto.ClientSessionCache), s)
 	// Canonical suffixes only apply to the legacy QUIC crypto cache.
 	owner.config.ALPSUseNewCodepoint = s.params.UseNewALPSCodepoint

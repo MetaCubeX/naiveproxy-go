@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/spdy/spdy_proxy_client_socket.cc in NaiveProxy v154.0.8037.49-5.
+// Go socket ownership and half-close support for SpdyProxyClientSocket.
 
 package http
 
@@ -13,6 +13,15 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
+func (s *spdyProxyClientSocket) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.disconnect()
+	return nil
+}
+
 func (s *spdyProxyClientSocket) CloseWriteAsync(done func(int, error)) error {
 	if s.nextState == spdyDisconnected {
 		return disconnectedError(s.err)
@@ -24,8 +33,18 @@ func (s *spdyProxyClientSocket) CloseWriteAsync(done func(int, error)) error {
 	if st == nil {
 		return s.writeError()
 	}
-	s.finCallback = done
+	// The relay drains DATA before requesting FIN. Reuse the same write
+	// completion slot, including when a peer END_STREAM already queued FIN.
+	if s.writeCallback != nil {
+		return base.ERR_UNEXPECTED
+	}
 	s.maybeSendEndStream()
+	s.writeCallback = func(_ int, err error) {
+		if err != nil {
+			err = s.writeError()
+		}
+		done(0, err)
+	}
 	return base.ERR_IO_PENDING
 }
 

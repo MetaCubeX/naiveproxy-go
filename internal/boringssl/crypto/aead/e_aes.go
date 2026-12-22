@@ -28,6 +28,14 @@ func initAESGCM(key []byte) (cipher.AEAD, error) {
 // SealInto and SealScatter provide adjacent output vectors and tag.
 type aesGCMContext struct{ cipher.AEAD }
 
+func initAESGCMContext(key []byte) (Context, error) {
+	c, err := initAESGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	return aesGCMContext{c}, nil
+}
+
 func (p aesGCMContext) sealV(v, extra ioVec, outTag, nonce, ad []byte) (int, error) {
 	if len(outTag) < p.Overhead() {
 		return 0, errors.New("AEAD: output too small")
@@ -47,14 +55,6 @@ func (p aesGCMContext) openVDetached(v ioVec, nonce, inTag, ad []byte) bool {
 	}
 	_, err := p.Open(v.out[:0], nonce, v.in[:len(v.in)+len(inTag)], ad)
 	return err == nil
-}
-
-func initAESGCMContext(key []byte) (Context, error) {
-	c, err := initAESGCM(key)
-	if err != nil {
-		return nil, err
-	}
-	return aesGCMContext{c}, nil
 }
 
 var aes128GCM = Algorithm{keyLen: 16, nonceLen: gcmNonceLength, overhead: 16, init: initAESGCMContext}
@@ -92,6 +92,9 @@ func (ctx *aesGCMTLS12) sealV(v, extra ioVec, outTag, nonce, ad []byte) (int, er
 
 var aes128GCMTLS12 = Algorithm{keyLen: 16, nonceLen: gcmNonceLength, overhead: 16, init: initAESGCMTLS12}
 var aes256GCMTLS12 = Algorithm{keyLen: 32, nonceLen: gcmNonceLength, overhead: 16, init: initAESGCMTLS12}
+
+func AES128GCMTLS12() *Algorithm { return &aes128GCMTLS12 }
+func AES256GCMTLS12() *Algorithm { return &aes256GCMTLS12 }
 
 type aesGCMTLS13 struct {
 	aesGCMContext
@@ -131,8 +134,6 @@ func (ctx *aesGCMTLS13) sealV(v, extra ioVec, outTag, nonce, ad []byte) (int, er
 var aes128GCMTLS13 = Algorithm{keyLen: 16, nonceLen: gcmNonceLength, overhead: 16, init: initAESGCMTLS13}
 var aes256GCMTLS13 = Algorithm{keyLen: 32, nonceLen: gcmNonceLength, overhead: 16, init: initAESGCMTLS13}
 
-func AES128GCMTLS12() *Algorithm { return &aes128GCMTLS12 }
-func AES256GCMTLS12() *Algorithm { return &aes256GCMTLS12 }
 func AES128GCMTLS13() *Algorithm { return &aes128GCMTLS13 }
 func AES256GCMTLS13() *Algorithm { return &aes256GCMTLS13 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ var proxyEndpoint = netip.MustParseAddrPort("127.0.0.1:443")
 func testSessionAttempt(t *testing.T, endpoint netip.AddrPort, dial socket.DialEndpoint) *sessionAttempt {
 	t.Helper()
 	pool := testSessionPool(t)
-	pool.Dial = dial
+	pool.clientSocketFactory = socket.Network{Dial: dial}
 	key := testSessionAliasKey(endpoint.Port())
 	var attempt *sessionAttempt
 	pool.Runner.Call(func() {
@@ -51,19 +52,20 @@ func TestSessionAttemptCreationFailure(t *testing.T) {
 	defer cancel()
 	refused := errors.New("datagram dial refused")
 	calls := 0
-	a := testSessionAttempt(t, proxyEndpoint, func(c context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
+	dial := func(c context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
 		calls++
 		if c != ctx || network != "udp" || endpoint != proxyEndpoint {
 			t.Fatalf("got %v %q", c, network)
 		}
 		return nil, refused
-	})
+	}
+	a := testSessionAttempt(t, proxyEndpoint, dial)
 	if err := a.run(ctx); err != refused || calls != 1 {
 		t.Fatal(err, calls)
 	}
 	checkAttemptClosed(t, a, nil)
 	cancel()
-	a = testSessionAttempt(t, proxyEndpoint, a.delegate.pool.Dial)
+	a = testSessionAttempt(t, proxyEndpoint, dial)
 	if err := a.run(ctx); err != context.Canceled || calls != 1 {
 		t.Fatal(err, calls)
 	}
@@ -85,8 +87,7 @@ func TestSessionAttemptStrictECHBeforeCryptoConnect(t *testing.T) {
 	udp, remote := net.Pipe()
 	defer remote.Close()
 	a := testSessionAttempt(t, proxyEndpoint, func(context.Context, string, netip.AddrPort) (net.Conn, error) { return udp, nil })
-	client := ssl.NewClientContext(ssl.NewNaiveConfigServiceWithECHMode(base.EchStrict), nil)
-	a.delegate.pool.sslClientContext = client
+	a.delegate.pool.sslConfigService = ssl.NewNaiveConfigServiceWithECHMode(base.EchStrict)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := a.run(ctx); err != base.ERR_STRICT_ECH_REQUIRED {
@@ -153,7 +154,7 @@ func TestSessionAttemptCancelDuringCryptoConnect(t *testing.T) {
 	pool := a.delegate.pool
 	var registered bool
 	pool.Runner.Call(func() {
-		registered = len(pool.allSessions) == 1 && len(pool.ActiveSessions) == 0 && a.delegate.cryptoConfigHandle.owner.numRefs == 2
+		registered = len(pool.allSessions) == 1 && len(pool.activeSessions) == 0 && a.delegate.cryptoConfigHandle.owner.numRefs == 2
 	})
 	if !registered {
 		t.Fatal("handshake started before registering the session and its configuration")
@@ -169,7 +170,7 @@ func TestSessionAttemptCancelDuringCryptoConnect(t *testing.T) {
 	}
 	checkAttemptClosed(t, a, remote)
 	pool.Runner.Call(func() {
-		if pool.WasQuicRecentlyBroken(a.delegate.key.SessionKey) {
+		if pool.wasQuicRecentlyBroken(a.delegate.key.SessionKey) {
 			t.Error("marked unactivated attempt broken")
 		}
 	})
@@ -201,7 +202,7 @@ func TestSessionAttemptCloseBeforeCryptoConnect(t *testing.T) {
 				}
 			}
 			a.session.call(func() { a.session.RequestClose(core.QUICProofInvalid, "invalid proof") })
-			<-a.session.SpdySession.Done()
+			<-a.session.Done()
 			a.delegate.pool.Runner.Call(func() { err = a.doLoop(nil) })
 			if err != test.want {
 				t.Fatal(err)
@@ -225,7 +226,7 @@ func TestSessionAttemptActiveSessionBeforeConfirmation(t *testing.T) {
 		t.Fatalf("confirmation result %v, reused %v, state %d", rv, a.session == existing, a.nextState)
 	}
 	select {
-	case <-candidate.done:
+	case <-candidate.Done():
 	case <-time.After(time.Second):
 		t.Fatal("duplicate session still registered")
 	}
@@ -259,6 +260,7 @@ func TestSessionAttemptCancelBeforeActivation(t *testing.T) {
 	if err != nil || a.nextState != attemptCryptoConnect {
 		t.Fatal(err, a.nextState)
 	}
+	session.StartReading()
 	if err := session.cryptoConnectAndWait(ctx); err != nil {
 		t.Fatal(err, a.nextState)
 	}
@@ -311,4 +313,189 @@ func (s *Session) cryptoConnectAndWait(ctx context.Context) error {
 		}
 	})
 	return <-done
+}
+
+// A gated socket holds all server packets. Only cached state can make
+// an attempt active until the test releases the server's handshake.
+type gatedHandshake struct {
+	net.Conn
+	release, stop chan struct{}
+	once          sync.Once
+}
+
+func (g *gatedHandshake) Read(buf []byte) (int, error) {
+	select {
+	case <-g.stop:
+		return 0, net.ErrClosed
+	case <-g.release:
+		return g.Conn.Read(buf)
+	}
+}
+
+func (g *gatedHandshake) Close() error {
+	g.once.Do(func() { close(g.stop) })
+	return g.Conn.Close()
+}
+
+func (p *peer) startGatedAttempt(t *testing.T, ctx context.Context, pool *SessionPool, key SessionAliasKey) (*Session, *gatedHandshake, <-chan error) {
+	t.Helper()
+	gate := &gatedHandshake{release: make(chan struct{}), stop: make(chan struct{})}
+	var a *sessionAttempt
+	pool.Runner.Call(func() {
+		pool.clientSocketFactory = socket.Network{
+			Dial: func(ctx context.Context, _ string, _ netip.AddrPort) (net.Conn, error) {
+				return p.openSocket(ctx, func(c net.Conn) net.Conn { gate.Conn = c; return gate })
+			},
+		}
+		handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
+		a = newSessionAttempt(newDirectJob(pool, key, handle, cert.VerifyDisableNetworkFetches), socket.ServiceEndpoint{AddrPort: netip.AddrPortFrom(proxyEndpoint.Addr(), uint16(p.port))}, cert.VerifyDisableNetworkFetches)
+	})
+	t.Cleanup(func() { pool.Runner.Call(a.delegate.cryptoConfigHandle.release) })
+	if err := a.createSession(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s := a.session
+	t.Cleanup(func() { _ = s.Close() })
+	result := make(chan error, 1)
+	s.call(func() {
+		a.callback = func(rv error) { result <- rv }
+		if rv := a.doLoop(nil); rv != base.ERR_IO_PENDING {
+			result <- rv
+		}
+		// The peer advertises extended CONNECT, even when its QPACK
+		// capacity is zero. The gate still holds this connection's SETTINGS.
+		if !s.GetCryptoStream().ResumptionAttempted() || !s.AllowExtendedConnect || s.SettingsReceived {
+			t.Error("0-RTT did not restore the peer's extended CONNECT setting")
+		}
+	})
+	return s, gate, result
+}
+
+func TestQUICInteropConfirmAfterInterruptedEarlyData(t *testing.T) {
+	for _, mode := range []string{"complete", "cancel", "disconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			p := startPeer(t, "two-tickets")
+			ctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
+			defer cancel()
+			first := p.dial(t)
+			pool, key := first.sessionPool, first.sessionAliasKey
+			roundTrip := func(s *Session) {
+				t.Helper()
+				st, err := p.connect(s, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := echo(st, []byte("ticket")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			roundTrip(first)
+			first.call(func() {
+				if !first.RequireConfirmation || !first.OneRTTKeysAvailable() || !pool.hasActiveSession(key.SessionKey) {
+					t.Error("cold connection activated before confirmation")
+				}
+				first.notifyFactoryOfSessionGoingAway()
+				if pool.hasActiveSession(key.SessionKey) || !pool.hasQuicEverWorkedOnCurrentNetwork() || pool.getServerNetworkStatsSmoothedRTT(key.SessionKey) <= 0 {
+					t.Error("GOAWAY retained the alias or lost the network state")
+				}
+			})
+			_ = first.Close()
+			broken := func() (result bool) {
+				pool.Runner.Call(func() { result = pool.wasQuicRecentlyBroken(key.SessionKey) })
+				return
+			}
+			// Lose the warm connection before receiving any 1-RTT packets.
+			old, cut, ready := p.startGatedAttempt(t, ctx, pool, key)
+			select {
+			case err := <-ready:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			old.call(func() {
+				if old.RequireConfirmation || old.OneRTTKeysAvailable() || pool.findExistingSession(key.SessionKey) != old {
+					t.Error("first ticket did not activate the warm connection")
+				}
+				if initial, cached := old.GetStats().SRTTUS, pool.getServerNetworkStatsSmoothedRTT(key.SessionKey); cached <= 0 || initial <= 0 {
+					t.Errorf("missing cached RTT: %d us, %s", initial, cached)
+				}
+			})
+			_ = cut.Close()
+			select {
+			case <-old.Done():
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if !broken() {
+				t.Fatal("active disconnect was not recorded")
+			}
+
+			// With the second ticket the client can still send SETTINGS in
+			// 0-RTT, but the session cannot be handed out until 1-RTT.
+			s, gate, result := p.startGatedAttempt(t, ctx, pool, key)
+			s.call(func() {
+				if !s.RequireConfirmation || pool.hasActiveSession(key.SessionKey) || pool.getServerNetworkStatsSmoothedRTT(key.SessionKey) != 0 {
+					t.Error("retry ignored the failed handshake")
+				}
+			})
+			select {
+			case err := <-result:
+				t.Fatalf("confirmation returned before 1-RTT: %v", err)
+			default:
+			}
+			var want error
+			switch mode {
+			case "complete":
+				close(gate.release)
+			case "cancel":
+				cancel()
+				want = context.Canceled
+			case "disconnect":
+				_ = gate.Close()
+				want = net.ErrClosed
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, want) {
+					t.Fatalf("confirmation: %v, want %v", err, want)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("confirmation did not complete")
+			}
+			if !broken() {
+				t.Fatal("attempt cleared the earlier failure before the session drained")
+			}
+			if mode != "complete" {
+				pool.Runner.Call(func() {
+					if pool.hasActiveSession(key.SessionKey) {
+						t.Error("failed attempt retained an active alias")
+					}
+				})
+				return
+			}
+			s.call(func() {
+				if !s.OneRTTKeysAvailable() || !s.GetCryptoStream().EarlyDataAccepted() || pool.findExistingSession(key.SessionKey) != s {
+					t.Error("recovered connection not active with accepted early data")
+				}
+			})
+			roundTrip(s)
+			s.call(s.notifyFactoryOfSessionGoingAway)
+			if broken() {
+				t.Fatal("GOAWAY did not confirm recovery")
+			}
+			next, last, lastResult := p.startGatedAttempt(t, ctx, pool, key)
+			select {
+			case err := <-lastResult:
+				if err != nil || next.RequireConfirmation {
+					t.Fatal("recovered service required confirmation", err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			close(last.release)
+			roundTrip(next)
+		})
+	}
 }

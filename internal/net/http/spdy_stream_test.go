@@ -9,11 +9,9 @@ import (
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
-	"github.com/metacubex/naiveproxy-go/internal/testutil"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
 )
 
@@ -30,7 +28,7 @@ func TestStreamStates(t *testing.T) {
 			t.Errorf("SpdyStream state %d has value %d or wrong open/close flags", n, state)
 		}
 	}
-	if spdy.MoreDataToSend != 0 || spdy.NoMoreDataToSend != 1 {
+	if moreDataToSend != 0 || noMoreDataToSend != 1 {
 		t.Fatal("SpdySendStatus values changed")
 	}
 }
@@ -202,21 +200,37 @@ func TestEndStreamWaitsForPendingData(t *testing.T) {
 }
 
 func TestCloseBeforePostedWriteCallback(t *testing.T) {
-	// The Go socket reports the last payload byte and a terminal error
-	// together. OnDataSent posts RunWriteCallback, then OnClose consumes
-	// the still-pending callback before the write loop can dispatch it.
+	// Let OnDataSent post RunWriteCallback, then deliver the socket
+	// error on the same sequence before the posted task gets its turn.
 	payload := []byte("data")
-	conn := &shortFrameConn{failAt: wire.DataFrameMinimumSize + len(payload)}
+	conn := &shortFrameConn{failAt: -1}
 	s := writeTestSession(t, conn, 100)
 	st := bindTestStream(newSpdyStream(s, base.DefaultPriority, 100, streamMaxRecvWindowSize))
 	st.streamID, st.ioState = 1, stateOpen
 	s.activeStreams[1] = st.spdyStream
-	runner := testutil.NewTaskRunner()
-	defer runner.Close()
-	s.runner = runner
-	expectWrite(t, startWrite(st, payload), len(payload), base.ERR_CONNECTION_CLOSED)
-	if s.Err() != io.ErrUnexpectedEOF {
-		t.Fatal("lost underlying socket error", s.Err())
+	calls := 0
+	if _, rv := st.WriteAsync(payload, func(n int, err error) {
+		calls++
+		if n != 0 || err != base.ERR_CONNECTION_CLOSED {
+			t.Errorf("OnClose completed pending write with %d, %v", n, err)
+		}
+	}); rv != base.ERR_IO_PENDING {
+		t.Fatal(rv)
+	}
+	s.runNextTask()
+	if calls != 0 || st.writeCallback == nil || st.writeBufferLen != 0 || len(s.manual().tasks) != 1 {
+		t.Fatal("OnDataSent must reset the length before posting RunWriteCallback")
+	}
+	if conn.sent.Len() != wire.DataFrameMinimumSize+len(payload) || s.sessionSendWindowSize != 100-len(payload) {
+		t.Fatalf("sent=%d, send window=%d", conn.sent.Len(), s.sessionSendWindowSize)
+	}
+	s.abort(io.ErrUnexpectedEOF)
+	if calls != 1 || st.writeCallback != nil || s.Err() != io.ErrUnexpectedEOF {
+		t.Fatal("OnClose did not finish the pending write", calls, s.Err())
+	}
+	s.runPostedTasks()
+	if calls != 1 {
+		t.Fatal("posted task repeated the failed write callback")
 	}
 }
 
@@ -241,7 +255,7 @@ func TestWriteCallbackPostsEndStreamAfterCompletion(t *testing.T) {
 	// A task posted by OnDataReceived can reach MaybeSendEndStream
 	// after the stream released its payload but before RunWriteCallback.
 	st.maybeSendEndStream()
-	if len(s.manual().tasks) != 1 || st.writeCallback == nil || !s.writeQueue.isEmpty() {
+	if len(s.manual().tasks) != 1 || st.writeCallback == nil || st.writeBufferLen != 0 || !s.writeQueue.isEmpty() {
 		t.Fatal("write callback ran inside OnFrameWriteComplete")
 	}
 	s.runPostedTasks()

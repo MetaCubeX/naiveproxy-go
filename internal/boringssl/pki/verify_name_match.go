@@ -5,8 +5,6 @@
 package pki
 
 import (
-	"bytes"
-
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
@@ -90,14 +88,17 @@ func isNormalizableDirectoryString(tag bs.Tag) bool {
 
 func verifyValueMatch(a, b X509NameAttribute) bool {
 	if isNormalizableDirectoryString(a.ValueTag) && isNormalizableDirectoryString(b.ValueTag) {
-		var na, nb string
-		var unused CertErrors
-		if !normalizeValue(a, &na, &unused) || !normalizeValue(b, &nb, &unused) {
+		var aNormalized, bNormalized string
+		var unusedErrors CertErrors
+		if !normalizeValue(a, &aNormalized, &unusedErrors) || !normalizeValue(b, &bNormalized, &unusedErrors) {
 			return false
 		}
-		return na == nb
+		return aNormalized == bNormalized
 	}
-	return a.ValueTag == b.ValueTag && bytes.Equal(a.Value, b.Value)
+	if a.ValueTag != b.ValueTag {
+		return false
+	}
+	return a.Value.Equal(b.Value)
 }
 
 func verifyRdnMatch(aParser, bParser *der.Parser) bool {
@@ -225,25 +226,25 @@ func VerifyNameInSubtree(name, parent der.Input) bool {
 	return verifyNameMatchInternal(name, parent, subtreeMatch)
 }
 
-func FindEmailAddressesInName(name der.Input, out *[]string) bool {
-	*out = (*out)[:0]
-	p := der.NewParser(name)
-	for p.HasMore() {
-		var set der.Parser
-		if !p.ReadConstructed(bs.Set, &set) {
+func FindEmailAddressesInName(nameRDNSequence der.Input, containedEmailAddresses *[]string) bool {
+	*containedEmailAddresses = (*containedEmailAddresses)[:0]
+	rdnSequenceParser := der.NewParser(nameRDNSequence)
+	for rdnSequenceParser.HasMore() {
+		var rdnParser der.Parser
+		if !rdnSequenceParser.ReadConstructed(bs.Set, &rdnParser) {
 			return false
 		}
-		var attrs RelativeDistinguishedName
-		if !ReadRdn(&set, &attrs) {
+		var typeAndValues RelativeDistinguishedName
+		if !ReadRdn(&rdnParser, &typeAndValues) {
 			return false
 		}
-		for _, a := range attrs {
-			if string(a.Type) == kTypeEmailAddressOid {
-				var email string
-				if !a.ValueAsString(&email) {
+		for _, typeAndValue := range typeAndValues {
+			if string(typeAndValue.Type) == kTypeEmailAddressOid {
+				var emailAddress string
+				if !typeAndValue.ValueAsString(&emailAddress) {
 					return false
 				}
-				*out = append(*out, email)
+				*containedEmailAddresses = append(*containedEmailAddresses, emailAddress)
 			}
 		}
 	}

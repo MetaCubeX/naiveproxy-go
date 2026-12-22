@@ -91,16 +91,3 @@ func pointToOct(key *PublicKey, form byte, buf []byte) int {
 	}
 	return pointToBytes(key, form, buf)
 }
-
-// EC_KEY_oct2key in fipsmodule/ec/ec_key.cc.inc uses a fresh point.
-func OctToKey(key *PublicKey, in []byte) bool {
-	if key.Group == nil {
-		return false
-	}
-	x, y := simpleOctToPoint(key.Group, in)
-	if x == nil || y == nil {
-		return false
-	}
-	key.X, key.Y = x, y
-	return true
-}

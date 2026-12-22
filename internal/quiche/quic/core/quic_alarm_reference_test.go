@@ -55,7 +55,7 @@ func TestConnectionIDManager(t *testing.T) {
 			limit = uint64(2 + r.Intn(8))
 			start = limit
 			*m = peerIssuedConnectionIDManager{}
-			m.initialize("0", uint(limit), testAlarmFactory(), s.onRetireConnectionIDAlarm)
+			m.initialize("0", uint(limit), s.clock, testAlarmFactory(), s.onPeerIssuedConnectionIDRetired)
 			s.defaultPath.serverConnectionID = "0"
 			s.packetCreator.serverConnectionID = "0"
 			next = 1
@@ -93,7 +93,7 @@ func TestConnectionIDManager(t *testing.T) {
 			s.controlFrameManager = newControlFrameManager(&s)
 			s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 			for _, f := range s.controlFrameManager.testFrames() {
-				retired = retired*257 + f.value + 1
+				retired = retired*257 + f.retireConnectionIDFrame.sequenceNumber + 1
 			}
 		}
 		active := ^uint64(0)

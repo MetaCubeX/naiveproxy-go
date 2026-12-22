@@ -154,7 +154,11 @@ func validateRetryIntegrityTag(original connectionID, retryWithoutTag, tag []byt
 }
 
 func validateChosenVersion(versionInformationChosenVersion uint32, sessionVersion parsedQuicVersion) error {
-	if versionInformationChosenVersion != createQuicVersionLabel(sessionVersion) {
+	label, err := createQuicVersionLabel(sessionVersion, nil)
+	if err != nil {
+		return err
+	}
+	if versionInformationChosenVersion != label {
 		return fmt.Errorf("Detected version mismatch: version_information contained %s instead of %s",
 			quicVersionLabelToString(versionInformationChosenVersion), parsedQuicVersionToString(sessionVersion))
 	}

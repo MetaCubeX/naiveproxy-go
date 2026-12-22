@@ -55,7 +55,7 @@ func (c *testSSLStream) Close() error {
 
 func testSSLConnect(t *testing.T, ctx context.Context, c *Client) (*testSSLStream, error) {
 	t.Helper()
-	client := ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier)
+	client := ssl.NewClientContext(ssl.NewNaiveConfigService(), c.verifier, ssl.NewClientSessionCache())
 	client.Runner = testutil.NewTaskRunner()
 	t.Cleanup(client.Runner.Close)
 	factory := c.networkSessionContext().ClientSocketFactory

@@ -24,16 +24,16 @@ func (p *pingManager) setAlarm(now time.Time, shouldKeepAlive bool) {
 	p.alarm.update(p.keepAliveDeadline, time.Second)
 }
 
-func (p *pingManager) onAlarm(now time.Time) {
+func (p *pingManager) onAlarm() {
 	if p.keepAliveDeadline.IsZero() {
 		return
 	}
 	p.keepAliveDeadline = time.Time{}
-	p.delegate.onKeepAliveTimeout(now)
+	p.delegate.onKeepAliveTimeout()
 }
 
 func (p *pingManager) stop() {
-	p.alarm.cancel()
+	p.alarm.permanentCancel()
 	p.keepAliveDeadline = time.Time{}
 }
 

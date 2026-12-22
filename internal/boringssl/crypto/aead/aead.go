@@ -6,10 +6,15 @@
 
 package aead
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
+)
 
 const MaxKeyLength = 80
 const MaxNonceLength = 24
+const maxOpenOverhead = 320
 
 type Direction byte
 
@@ -76,6 +81,15 @@ func (a *Algorithm) InitWithDirection(key []byte, direction Direction) (Context,
 	return ctx, nil
 }
 
+func checkAlias(in, out []byte) bool {
+	if !mem.BuffersAlias(in, out) {
+		return true
+	}
+	return len(in) != 0 && len(out) != 0 && &in[0] == &out[0]
+}
+
+var errOutputAliasesInput = errors.New("AEAD: output aliases input")
+
 // EVP_AEAD_CTX_seal. The input and tag occupy adjacent output spans.
 func SealInto(ctx Context, out, nonce, in, ad []byte) (written int, err error) {
 	defer func() {
@@ -89,7 +103,7 @@ func SealInto(ctx Context, out, nonce, in, ad []byte) (written int, err error) {
 		return 0, errors.New("AEAD: output too small")
 	}
 	v := ioVec{in: in, out: out[:len(in)]}
-	n, err := ctx.sealV(v, ioVec{}, out[len(in):], nonce, ad)
+	n, err := sealV(ctx, v, ioVec{}, out[len(in):], nonce, ad)
 	if err != nil {
 		return 0, err
 	}
@@ -116,11 +130,41 @@ func SealScatter(ctx Context, out, nonce, in, extra, ad []byte) (suffixLen int, 
 	extraOut, tagOnlyOut := outTag[:len(extra)], outTag[len(extra):]
 	v := ioVec{in: in, out: out[:len(in)]}
 	extraVec := ioVec{in: extra, out: extraOut}
-	n, err := ctx.sealV(v, extraVec, tagOnlyOut, nonce, ad)
+	n, err := sealV(ctx, v, extraVec, tagOnlyOut, nonce, ad)
 	if err != nil {
 		return 0, err
 	}
 	return len(extra) + n, nil
+}
+
+// Release builds of check_iovec_alias check each vector in place.
+// Input and output may be identical but may not overlap partially.
+func checkIOVecInternalAlias(iovecs []ioVec) bool {
+	for _, v := range iovecs {
+		if !checkAlias(v.in, v.out) {
+			return false
+		}
+	}
+	return true
+}
+
+var errTooLarge = errors.New("AEAD: input too large")
+
+// The private vector entry points serve only SealInto, SealScatter and OpenInto.
+// Their callers clear the full output on failure, including the tag and any
+// unused space. The one associated-data span always fits in a Go slice.
+func sealV(ctx Context, v, extra ioVec, outTag, nonce, ad []byte) (int, error) {
+	iovecs := []ioVec{v, extra}
+	if len(extra.in) == 0 {
+		iovecs = iovecs[:1]
+	}
+	if !isValid(iovecs) {
+		return 0, errTooLarge
+	}
+	if !checkIOVecInternalAlias(iovecs) {
+		return 0, errOutputAliasesInput
+	}
+	return ctx.sealV(v, extra, outTag, nonce, ad)
 }
 
 var errBadDecrypt = errors.New("AEAD: bad decrypt")
@@ -145,8 +189,8 @@ func OpenInto(ctx Context, out, nonce, in, ad []byte) (plaintext []byte, err err
 			return nil, errors.New("AEAD: output too small")
 		}
 		v := ioVec{in: in[:plaintextLen], out: out[:plaintextLen]}
-		if !fixed.openVDetached(v, nonce, in[plaintextLen:], ad) {
-			return nil, errBadDecrypt
+		if err := openVDetached(fixed, v, nonce, in[plaintextLen:], ad); err != nil {
+			return nil, err
 		}
 		return out[:plaintextLen], nil
 	}
@@ -155,15 +199,48 @@ func OpenInto(ctx Context, out, nonce, in, ad []byte) (plaintext []byte, err err
 	}
 	// Only TLS CBC uses a variable-length suffix.
 	v := ioVec{in: in, out: out[:len(in)]}
+	n, err := openV(ctx, v, nonce, ad)
+	if err != nil {
+		return nil, err
+	}
+	return out[:n], nil
+}
+
+func openV(ctx Context, v ioVec, nonce, ad []byte) (int, error) {
+	iovecs := []ioVec{v}
+	if !isValid(iovecs) {
+		return 0, errTooLarge
+	}
+	if !checkIOVecInternalAlias(iovecs) {
+		return 0, errOutputAliasesInput
+	}
+	// OpenInto already dispatched fixed tags to openVDetached.
 	dynamic, ok := ctx.(variableTagContext)
 	if !ok {
-		return nil, errBadDecrypt
+		return 0, errBadDecrypt
 	}
 	n, ok := dynamic.openV(v, nonce, ad)
 	if !ok {
-		return nil, errBadDecrypt
+		return 0, errBadDecrypt
 	}
-	return out[:n], nil
+	return n, nil
+}
+
+func openVDetached(ctx fixedTagContext, v ioVec, nonce, inTag, ad []byte) error {
+	iovecs := []ioVec{v}
+	if !isValid(iovecs) {
+		return errTooLarge
+	}
+	if len(inTag) > maxOpenOverhead {
+		return errors.New("AEAD: unsupported tag size")
+	}
+	if !checkIOVecInternalAlias(iovecs) {
+		return errOutputAliasesInput
+	}
+	if !ctx.openVDetached(v, nonce, inTag, ad) {
+		return errBadDecrypt
+	}
+	return nil
 }
 
 // CBC has a variable-length tag. The extra input occupies the start of

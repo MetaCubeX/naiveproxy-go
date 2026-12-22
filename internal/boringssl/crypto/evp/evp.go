@@ -4,6 +4,8 @@
 
 package evp
 
+import "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/digest"
+
 func (key *PKey) Size() int {
 	if key != nil && key.ameth != nil && key.ameth.pkeySize != nil {
 		return key.ameth.pkeySize(key)
@@ -28,4 +30,8 @@ func (key *PKey) ID() KeyID {
 func (key *PKey) set0(method *pkeyASN1Method, data pkeyData) {
 	key.ameth = method
 	key.pkeyData = data
+}
+
+func (p *PKeyContext) setSignatureMD(md *digest.MD) bool {
+	return p.ctrl(-1, opTypeSig, ctrlMD, 0, md)
 }

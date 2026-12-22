@@ -44,15 +44,15 @@ func TestResetStreamErrorRepresentations(t *testing.T) {
 		t.Fatal("internal code lost on reset", st.streamError)
 	}
 	frames := s.controlFrameManager.testFrames()
-	if len(frames) != 2 || frames[0].resetStreamError() != code || frames[1].resetStreamError() != code {
+	if len(frames) != 2 || frames[0].stopSendingFrame.error() != code || frames[1].rstStreamFrame.error() != code {
 		t.Fatal("control frames lost reset reason", frames)
 	}
 
 	s = activeTestSession(t)
 	st = s.createStream(0)
 	const unknown = uint64(1)<<57 | 7
-	peer := peerPacket(t, s, 1, quicFrame{typ: frameStopSending, id: st.id, value: unknown})
-	s.processUDPPacket(s.reader, peer, s.stats.start, s.stats.start)
+	peer := peerPacket(t, s, 1, stopSendingFrame{streamID: st.id, ietfErrorCode: unknown}.quicFrame())
+	s.processUDPPacket(s.reader, peer, s.stats.start)
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
@@ -60,7 +60,7 @@ func TestResetStreamErrorRepresentations(t *testing.T) {
 		t.Fatal("peer code lost", st.streamError)
 	}
 	rst := s.controlFrameManager.controlFrames.Front()
-	if rst.typ != frameRSTStream || rst.resetStreamError() != st.streamError {
+	if rst.typ != frameRSTStream || rst.rstStreamFrame.error() != st.streamError {
 		t.Fatal("unknown peer error did not round trip", rst)
 	}
 }
@@ -73,7 +73,7 @@ func TestResetFlushesPendingStreamPacket(t *testing.T) {
 		if err := st.session.err; err != nil {
 			t.Fatal(err)
 		}
-		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+		f := s.captureFlusher(s.stats.start)
 		s.onCanWrite()
 		if !s.packetCreator.hasPendingStreamFramesOfStream(st.id) {
 			t.Fatal("missing pending stream packet")
@@ -83,7 +83,7 @@ func TestResetFlushesPendingStreamPacket(t *testing.T) {
 		if s.packetCreator.hasPendingStreamFramesOfStream(st.id) != noError || st.isWaitingForAcks() != noError {
 			t.Fatal("reset flush policy", code, s.err, st.isWaitingForAcks())
 		}
-		wire := f.flush()
+		wire := f.capture()
 		if s.err != nil || len(wire) == 0 {
 			t.Fatal("empty packet", code, s.err)
 		}
@@ -96,7 +96,12 @@ func TestResetFlushesPendingStreamPacket(t *testing.T) {
 			frames = append(frames, frame)
 			return nil
 		})
-		if err != nil || len(tail) != 0 || len(frames) != 2 || frames[0].typ != frameStream || string(frames[0].data) != "pending" || frames[1].typ != frameRSTStream || frames[1].offset != 7 || frames[1].value != code {
+		if err != nil || len(tail) != 0 ||
+			len(frames) != 2 ||
+			frames[0].typ != frameStream ||
+			string(frames[0].streamFrame.dataBuffer) != "pending" ||
+			frames[1].typ != frameRSTStream || frames[1].rstStreamFrame.byteOffset != 7 ||
+			frames[1].rstStreamFrame.ietfErrorCode != code {
 			t.Fatal("pending stream data and reset ordering", code, err, frames)
 		}
 		frame := frames[0]
@@ -133,7 +138,7 @@ func TestClosedStreamCleanupAfterFinalAck(t *testing.T) {
 		t.Fatal("unacknowledged FIN on the closed stream list")
 	}
 	s.streamsWithPendingRetransmission.Insert(0, true)
-	if !s.onFrameAcked(quicFrame{typ: frameStream, id: 0, fin: true}, 0, s.stats.start, false) {
+	if !s.onFrameAcked(streamFrame{streamID: 0, fin: true}.quicFrame(), 0, s.stats.start, false) {
 		t.Fatal("missing FIN acknowledgement")
 	}
 	if s.streamMap[0] != nil || !s.streamsWithPendingRetransmission.Empty() || len(s.closedStreams) != 1 || s.numZombieStreams != 0 ||
@@ -141,7 +146,7 @@ func TestClosedStreamCleanupAfterFinalAck(t *testing.T) {
 		t.Fatal("stream lifetime ended at the wrong point in the ACK callback")
 	}
 	s.closedStreamsCleanUpAlarm.fire()
-	if len(s.closedStreams) != 0 || s.writeBlockedStreams.priorityWriteScheduler.streamInfos[0] != nil || st.ClientStream() != nil || st.SequencerClosed() {
+	if len(s.closedStreams) != 0 || s.writeBlockedStreams.priorityWriteScheduler.streamInfos[0] != nil || st.ClientStream() != nil || st.sequencer.isClosed() {
 		t.Fatal("closed stream kept callbacks or acquired a synthetic EOF")
 	}
 }
@@ -151,8 +156,8 @@ func TestSessionCloseVisitsNonStaticAndZombieStreams(t *testing.T) {
 	st := s.createStream(0)
 	zombie := s.createStream(4)
 	static := newStream(2, s, true)
-	s.activateStream(static)
-	zombie.OnStreamFrame(quicFrame{typ: frameStream, id: 4, fin: true})
+	s.ActivateStream(static)
+	zombie.OnStreamFrame(streamFrame{streamID: 4, fin: true})
 	if err := zombie.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +174,7 @@ func TestSessionCloseVisitsNonStaticAndZombieStreams(t *testing.T) {
 		t.Fatal("early completion", visited)
 	}
 	s.closeConnection(qInternalError, "closed", sendConnectionClosePacket)
-	s.tearDownLocalConnectionState()
+	s.releaseTransportState()
 	if s.closedStreamsCleanUpAlarm.isSet() || !s.closedStreamsCleanUpAlarm.isPermanentlyCancelled() {
 		t.Fatal("cleanup alarm survived session teardown")
 	}
@@ -185,7 +190,7 @@ func TestPendingStreamPromotionPreservesReceiveState(t *testing.T) {
 	s := activeTestSession(t)
 	pending := newPendingStream(3, s)
 	pending.creationTime = s.stats.start.Add(-time.Millisecond)
-	pending.onStreamFrame(quicFrame{typ: frameStream, id: 3, dataLength: 3, data: []byte("abc"), fin: true})
+	pending.onStreamFrame(streamFrame{streamID: 3, dataLength: 3, dataBuffer: []byte("abc"), fin: true})
 	if err := pending.session.err; err != nil {
 		t.Fatal(err)
 	}
@@ -221,8 +226,8 @@ func TestStreamResetDispatch(t *testing.T) {
 	}}
 	callbacks.Stream = st
 	st.SetClientStream(callbacks)
-	rst := quicFrame{typ: frameRSTStream, id: st.id, value: 0x10c}
-	stop := quicFrame{typ: frameStopSending, id: st.id, value: 0x10c}
+	rst := rstStreamFrame{streamID: st.id, ietfErrorCode: 0x10c}.quicFrame()
+	stop := stopSendingFrame{streamID: st.id, ietfErrorCode: 0x10c}.quicFrame()
 	if err := s.receiveTestFrames(t, 1, rst, rst, stop); err != nil || resets != 2 || closed != 1 {
 		t.Fatalf("resets %d, closes %d, err %v", resets, closed, err)
 	}
@@ -231,9 +236,9 @@ func TestStreamResetDispatch(t *testing.T) {
 	callbacks.Stream = st
 	st.SetClientStream(callbacks)
 	resets = 0
-	rst.id, rst.offset = st.id, st.flowController.receiveWindowOffset+1
-	s.onRSTStream(rst, s.stats.start)
-	if e, ok := s.err.(*ConnectionError); !ok || e.internal != qFlowControlReceivedTooMuchData || resets != 1 || st.readSideClosed {
-		t.Fatalf("invalid final offset: resets %d, err %v", resets, s.err)
+	s.onRSTStream(rstStreamFrame{streamID: st.id, ietfErrorCode: 0x10c, byteOffset: st.flowController.receiveWindowOffset + 1})
+	if e, ok := s.err.(*ConnectionError); !ok || e.internal != qFlowControlReceivedTooMuchData ||
+		resets != 1 || closed != 2 || !st.readSideClosed || !st.writeSideClosed || st.connectionError != qFlowControlReceivedTooMuchData {
+		t.Fatalf("invalid final offset: resets %d, closes %d, stream error %v, err %v", resets, closed, st.connectionError, s.err)
 	}
 }

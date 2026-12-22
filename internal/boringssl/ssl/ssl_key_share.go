@@ -16,16 +16,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/fipsmodule/mlkem"
 )
 
-const (
-	GroupP256           uint16 = 23
-	GroupP384           uint16 = 24
-	GroupP521           uint16 = 25
-	GroupX25519         uint16 = 29
-	GroupX25519MLKEM768 uint16 = 0x11ec
-	// Recognized by the group filter, not offered by this client.
-	groupMLKEM1024 uint16 = 0x0202
-)
-
 type keyShare interface {
 	groupID() uint16
 	generate(out *bs.CBB) error
@@ -59,6 +49,14 @@ func (k *ecKeyShare) generate(out *bs.CBB) error {
 	return nil
 }
 
+func (k *ecKeyShare) encap(out *bs.CBB, outAlert *byte, peer []byte) ([]byte, error) {
+	*outAlert = SSL_AD_INTERNAL_ERROR
+	if err := k.generate(out); err != nil {
+		return nil, err
+	}
+	return k.decap(outAlert, peer)
+}
+
 func (k *ecKeyShare) decap(outAlert *byte, ciphertext []byte) ([]byte, error) {
 	*outAlert = SSL_AD_INTERNAL_ERROR
 	if len(ciphertext) == 0 || ciphertext[0] != 4 {
@@ -75,14 +73,6 @@ func (k *ecKeyShare) decap(outAlert *byte, ciphertext []byte) ([]byte, error) {
 		return nil, errors.New("EC scalar multiplication failed")
 	}
 	return secret, nil
-}
-
-func (k *ecKeyShare) encap(out *bs.CBB, outAlert *byte, peer []byte) ([]byte, error) {
-	*outAlert = SSL_AD_INTERNAL_ERROR
-	if err := k.generate(out); err != nil {
-		return nil, err
-	}
-	return k.decap(outAlert, peer)
 }
 
 type x25519KeyShare struct {

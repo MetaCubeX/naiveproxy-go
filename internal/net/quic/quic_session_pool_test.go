@@ -24,24 +24,24 @@ func testSessionPool(t *testing.T) *SessionPool {
 	t.Helper()
 	params := NewParams()
 	params.AdditionalProxyPacketLength = 0
-	p := NewSessionPool(testutil.NewTaskRunner(), socket.Network{}, ssl.NewClientContext(ssl.NewNaiveConfigService(), nil), serverproperties.NewServerProperties(), params)
+	p := NewSessionPool(testutil.NewTaskRunner(), ssl.NewNaiveConfigService(), nil, nil, serverproperties.NewServerProperties(), params)
 	t.Cleanup(p.Runner.Close)
 	t.Cleanup(p.Close)
 	return p
 }
 
-func testSessionAliasKey(port uint16) core.SessionAliasKey {
+func testSessionAliasKey(port uint16) SessionAliasKey {
 	server := base.HostPortPair{Host: "proxy.example", Port: port}
 	chain := base.ProxyChainForIPProtection([]base.ProxyServer{base.NewProxyServer(base.SchemeQUIC, server)})
-	return core.SessionAliasKey{
-		SessionKey:  core.NewSessionKey(server, chain.Prefix(0), base.CreateTransient(), true),
+	return SessionAliasKey{
+		SessionKey:  NewSessionKey(server, chain.Prefix(0), base.CreateTransient(), true),
 		Destination: url.NewSchemeHostPort("https", server.Host, server.Port),
 	}
 }
 
 // A connected datagram socket is enough to test registration, aliasing
 // and shutdown independently of TLS. Peer tests run the full handshake.
-func registerSession(t *testing.T, p *SessionPool, key core.SessionAliasKey) *Session {
+func registerSession(t *testing.T, p *SessionPool, key SessionAliasKey) *Session {
 	t.Helper()
 	client, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close() })
@@ -58,7 +58,7 @@ func registerSession(t *testing.T, p *SessionPool, key core.SessionAliasKey) *Se
 	return s
 }
 
-func activateTestSession(t *testing.T, p *SessionPool, key core.SessionAliasKey) *Session {
+func activateTestSession(t *testing.T, p *SessionPool, key SessionAliasKey) *Session {
 	t.Helper()
 	s := registerSession(t, p, key)
 	var err error
@@ -69,7 +69,7 @@ func activateTestSession(t *testing.T, p *SessionPool, key core.SessionAliasKey)
 	return s
 }
 
-func acquire(ctx context.Context, p *SessionPool, key core.SessionAliasKey, onQueued func()) (*Session, error) {
+func acquire(ctx context.Context, p *SessionPool, key SessionAliasKey, onQueued func()) (*Session, error) {
 	request := NewSessionRequest(p)
 	k := key.SessionKey
 	err := request.requestAndWait(ctx, key.Destination, k.ProxyChain, k.NetworkAnonymizationKey, url.NewGURL(key.Destination.Serialize()), onQueued)
@@ -117,10 +117,10 @@ func TestQUICSessionKeyIncludesProxyAndChain(t *testing.T) {
 		if pool.findExistingSession(k) != session {
 			t.Error("missing QUIC session")
 		}
-		if pool.hasActiveSession(core.NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: 8443}, base.DirectProxyChain(), k.NetworkAnonymizationKey, true)) {
+		if pool.hasActiveSession(NewSessionKey(base.HostPortPair{Host: "proxy.example", Port: 8443}, base.DirectProxyChain(), k.NetworkAnonymizationKey, true)) {
 			t.Error("QUIC session reused across proxy chains")
 		}
-		if pool.hasActiveSession(core.NewSessionKey(base.HostPortPair{Host: "other.test", Port: 8443}, k.ProxyChain, k.NetworkAnonymizationKey, true)) {
+		if pool.hasActiveSession(NewSessionKey(base.HostPortPair{Host: "other.test", Port: 8443}, k.ProxyChain, k.NetworkAnonymizationKey, true)) {
 			t.Error("QUIC session reused across hosts")
 		}
 	})
@@ -134,7 +134,7 @@ func TestSessionConstructionFailure(t *testing.T) {
 		if _, err := pool.createSessionHelper(key, cert.VerifyDisableNetworkFetches, false, socket.ServiceEndpoint{}, nil); err == nil {
 			t.Error("accepted a missing datagram socket")
 		}
-		if len(pool.allSessions) != 0 || len(pool.ActiveSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
+		if len(pool.allSessions) != 0 || len(pool.activeSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
 			t.Error("failed constructor retained a session or configuration handle")
 		}
 	})
@@ -167,7 +167,7 @@ func TestQUICClosedBeforeActivation(t *testing.T) {
 		}
 	})
 	_ = session.Close()
-	if len(pool.ActiveSessions) != 0 || len(pool.allSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
+	if len(pool.activeSessions) != 0 || len(pool.allSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
 		t.Fatal("failed handoff retained a session or configuration")
 	}
 }
@@ -183,7 +183,7 @@ func TestCloseAllSessionsKeepsPool(t *testing.T) {
 	if active.err != base.ERR_CONNECTION_CLOSED || retired.err != base.ERR_CONNECTION_CLOSED {
 		t.Fatalf("active %v, retired %v", active.err, retired.err)
 	}
-	if len(pool.allSessions) != 0 || len(pool.ActiveSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
+	if len(pool.allSessions) != 0 || len(pool.activeSessions) != 0 || len(pool.activeCryptoConfigMap) != 0 {
 		t.Fatal("retained a session or an active configuration")
 	}
 	if next := activateTestSession(t, pool, key); next.cryptoConfigHandle.owner != owner {
@@ -210,35 +210,51 @@ func TestSessionPoolCancellation(t *testing.T) {
 	}
 }
 
+// Hold posted close tasks while the real transport and network sequence
+// keep running. The session releases its HTTP/3 state on a later turn.
+func deferCloseNotification(p *SessionPool, s *Session) func() {
+	queue := new(manualRunner)
+	p.Runner.Call(func() {
+		s.runner = queue
+		s.RequestClose(core.QUICConnectionCancelled, "close transport")
+	})
+	<-s.Done()
+	return func() {
+		p.Runner.Call(func() {
+			s.runner = p.Runner
+			for _, task := range queue.tasks {
+				task()
+			}
+			queue.tasks = nil
+		})
+	}
+}
+
 // A late OnConnectionClosed must not unmap a replacement session.
-// Delay the notification itself without blocking the shared sequence.
 func TestQUICSessionClosedBeforePoolNotification(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
 	old := activateTestSession(t, pool, key)
-	pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-		return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+	pool.clientSocketFactory = socket.Network{
+		Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+			return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+		},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	posted := make(chan struct{})
-	old.call(func() {
-		old.SetOnClosed(func() { close(posted) })
-		old.RequestClose(core.QUICConnectionCancelled, "close transport")
-	})
-	<-old.SpdySession.Done()
+	resume := deferCloseNotification(pool, old)
+	defer resume()
 	if _, err := acquire(ctx, pool, key, nil); err != base.ERR_NAME_NOT_RESOLVED {
 		t.Fatalf("request did not start a new job after transport close: %v", err)
 	}
 	current := activateTestSession(t, pool, key)
-	<-posted
-	pool.Runner.PostTask(old.onConnectionClosed)
-	select {
-	case <-old.done:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
+	resume()
+	pool.Runner.Call(func() {
+		if old.sessionPool != nil || len(pool.allSessions) != 1 {
+			t.Error("delayed notification left the old session registered")
+		}
+	})
 	if s, err := acquire(ctx, pool, key, nil); err != nil || s != current {
 		t.Fatalf("late close removed the replacement: %v", err)
 	}
@@ -251,7 +267,7 @@ func onStreamClose(t *testing.T, s *Session, want error, done func()) {
 	var err error
 	s.call(func() {
 		st := newTestClientStream(s)
-		_, err = st.ReadInitialHeaders(func(_ *common.HttpHeaderBlock, err error) {
+		_, err = st.ReadInitialHeaders(new(common.HttpHeaderBlock), func(_ int, err error) {
 			if !errors.Is(err, want) {
 				t.Errorf("read headers on close: %v, want %v", err, want)
 			}
@@ -270,19 +286,20 @@ func TestQUICSessionUnmapsBeforeCloseCallbacks(t *testing.T) {
 	called := false
 	onStreamClose(t, s, base.ERR_QUIC_PROTOCOL_ERROR, func() {
 		called = true
-		if pool.ActiveSessions[key.SessionKey] == s.Session {
+		if pool.activeSessions[key.SessionKey] == s {
 			t.Error("alias still active in close callback")
 		}
-		if _, ok := pool.allSessions[s.Session]; !ok {
+		if _, ok := pool.allSessions[s]; !ok {
 			t.Error("session destroyed before close callback")
 		}
 	})
 	s.call(func() { s.RequestClose(core.QUICConnectionCancelled, "close transport") })
-	<-s.done
-	<-s.SpdySession.Done()
-	if !called {
-		t.Fatal("missing close callback")
-	}
+	<-s.Done()
+	s.call(func() {
+		if !called || s.sessionPool != nil {
+			t.Error("missing stream close callback or pool notification")
+		}
+	})
 }
 
 func TestSessionUnmapAfterReplacement(t *testing.T) {
@@ -313,7 +330,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 			}
 		}
 		pool.Close()
-		if old.IsConnected() || current.IsConnected() || len(pool.allSessions) != 0 || len(pool.ActiveSessions) != 0 {
+		if old.IsConnected() || current.IsConnected() || len(pool.allSessions) != 0 || len(pool.activeSessions) != 0 {
 			t.Fatal("session survived shutdown")
 		}
 	}
@@ -334,8 +351,10 @@ func TestNetworkSessionKeysAndClockSkew(t *testing.T) {
 		pending.session = oldA.createHandle()
 		other = oldB.createHandle()
 		pool.clockSkewDetector.lastWallTime = pool.clockSkewDetector.lastWallTime.Add(-2 * time.Second)
-		pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-			return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+		pool.clientSocketFactory = socket.Network{
+			Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+				return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+			},
 		}
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -345,7 +364,7 @@ func TestNetworkSessionKeysAndClockSkew(t *testing.T) {
 	}
 	pool.Runner.Call(func() {
 		attached := pending.ReleaseSessionHandle()
-		if attached == nil || attached.session != oldA || !other.IsConnected() || len(pool.ActiveSessions) != 0 || len(pool.allSessions) != 2 {
+		if attached == nil || attached.session != oldA || !other.IsConnected() || len(pool.activeSessions) != 0 || len(pool.allSessions) != 2 {
 			t.Error("clock skew detached a live handle or left an active alias")
 		}
 	})
@@ -402,8 +421,9 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	})
 	firstResult, removedResult := results[0], results[2]
 	session := registerSession(t, pool, key)
+	owner := session.cryptoConfigHandle.owner
 	pool.Runner.Call(func() {
-		if job.cryptoConfigHandle.owner.numRefs != 2 || pool.hasActiveSession(key.SessionKey) {
+		if job.cryptoConfigHandle.owner != owner || owner.numRefs != 2 || pool.hasActiveSession(key.SessionKey) {
 			t.Error("job and unconfirmed session must own independent handles")
 		}
 		if err := pool.activateSession(key, session); err != nil {
@@ -417,7 +437,7 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 	if err := <-firstResult; err != nil {
 		t.Fatal(err)
 	}
-	if job.cryptoConfigHandle.owner.numRefs != 1 {
+	if job.cryptoConfigHandle.owner != nil || owner.numRefs != 1 {
 		t.Fatal("job did not release its handle")
 	}
 	if !removed.wasRemovedFromJob || removed.session != nil || removed.callback != nil || len(removedResult) != 0 {
@@ -454,7 +474,7 @@ func TestQUICRequestHandleBeforeNotification(t *testing.T) {
 		}
 	})
 	_ = session.Close()
-	if len(pool.allSessions) != 0 || job.cryptoConfigHandle.owner.numRefs != 0 || pool.recentCryptoConfigMap.Size() != 1 {
+	if len(pool.allSessions) != 0 || session.cryptoConfigHandle.owner != nil || owner.numRefs != 0 || pool.recentCryptoConfigMap.Size() != 1 {
 		t.Fatal("closed session retained its configuration")
 	}
 }
@@ -477,15 +497,19 @@ func TestSessionHandlesClosedBeforePostedCallbacks(t *testing.T) {
 	})
 	session.call(func() {
 		session.closeSessionOnError(net.ErrClosed, core.QUICConnectionCancelled)
-		if handle.IsConnected() || pending.session.IsConnected() || len(pool.allSessions) != 0 || len(pool.ActiveSessions) != 0 {
+		if session.Decoder != nil || session.Encoder != nil || session.sessionPool != nil {
+			t.Error("pool removed the session without destroying it")
+		}
+		if handle.IsConnected() || pending.session.IsConnected() || len(pool.allSessions) != 0 || len(pool.activeSessions) != 0 {
 			t.Error("CloseSessionOnError returned with a registered session or handle")
 		}
 	})
-	<-session.done
-	<-session.SpdySession.Done()
-	if !called {
-		t.Fatal("close task did not run")
-	}
+	<-session.Done()
+	session.call(func() {
+		if !called {
+			t.Error("close task did not run")
+		}
+	})
 }
 
 func TestQUICDetachedHandle(t *testing.T) {
@@ -508,8 +532,10 @@ func TestQUICDetachedHandle(t *testing.T) {
 func TestQUICSessionCompletionBeforeCancellation(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
-	pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-		return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+	pool.clientSocketFactory = socket.Network{
+		Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+			return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+		},
 	}
 	for i := 0; i < 16; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -537,8 +563,10 @@ func TestQUICSessionCompletionBeforeCancellation(t *testing.T) {
 func TestQUICRequestRetryCancelsSibling(t *testing.T) {
 	pool := testSessionPool(t)
 	key := testSessionAliasKey(443)
-	pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-		return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+	pool.clientSocketFactory = socket.Network{
+		Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+			return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+		},
 	}
 	start := func(r *SessionRequest, done func(error)) {
 		k := key.SessionKey
@@ -582,9 +610,11 @@ func TestDirectJobStartResult(t *testing.T) {
 	u := url.NewGURL(key.Destination.Serialize())
 	k := key.SessionKey
 	var resolved atomic.Int32
-	pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-		resolved.Add(1)
-		return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+	pool.clientSocketFactory = socket.Network{
+		Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+			resolved.Add(1)
+			return socket.ServiceEndpoint{}, base.ERR_NAME_NOT_RESOLVED
+		},
 	}
 	for _, pending := range []bool{false, true} {
 		destination := url.SchemeHostPort{}
@@ -610,14 +640,16 @@ func TestDirectJobStartResult(t *testing.T) {
 func TestDirectJobRequiresFinalHostResult(t *testing.T) {
 	for _, resolve := range []bool{true, false} {
 		pool := testSessionPool(t)
-		pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-			if resolve {
-				return socket.ServiceEndpoint{}, base.ERR_IO_PENDING
-			}
-			return socket.ServiceEndpoint{AddrPort: proxyEndpoint}, nil
-		}
-		pool.Dial = func(context.Context, string, netip.AddrPort) (net.Conn, error) {
-			return nil, base.ERR_IO_PENDING
+		pool.clientSocketFactory = socket.Network{
+			Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+				if resolve {
+					return socket.ServiceEndpoint{}, base.ERR_IO_PENDING
+				}
+				return socket.ServiceEndpoint{AddrPort: proxyEndpoint}, nil
+			},
+			Dial: func(context.Context, string, netip.AddrPort) (net.Conn, error) {
+				return nil, base.ERR_IO_PENDING
+			},
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, err := acquire(ctx, pool, testSessionAliasKey(443), nil)
@@ -640,23 +672,25 @@ func TestQUICJobCompletion(t *testing.T) {
 			var calls atomic.Int32
 			pool := testSessionPool(t)
 			key := testSessionAliasKey(8443)
-			pool.hostResolver = func(jobCtx context.Context) (socket.ServiceEndpoint, error) {
-				if calls.Add(1) != 1 {
-					return socket.ServiceEndpoint{}, errors.New("duplicate DNS request")
-				}
-				if _, ok := jobCtx.Deadline(); ok || jobCtx.Value(traceKey{}) != 1 {
-					t.Error("lost values or inherited the caller deadline")
-				}
-				close(started)
-				select {
-				case <-jobCtx.Done():
-					return socket.ServiceEndpoint{}, jobCtx.Err()
-				case <-release:
-				}
-				if mode == "failure" {
-					return socket.ServiceEndpoint{}, base.ERR_QUIC_PROTOCOL_ERROR
-				}
-				return socket.ServiceEndpoint{AddrPort: proxyEndpoint}, nil
+			pool.clientSocketFactory = socket.Network{
+				Resolve: func(jobCtx context.Context) (socket.ServiceEndpoint, error) {
+					if calls.Add(1) != 1 {
+						return socket.ServiceEndpoint{}, errors.New("duplicate DNS request")
+					}
+					if _, ok := jobCtx.Deadline(); ok || jobCtx.Value(traceKey{}) != 1 {
+						t.Error("lost values or inherited the caller deadline")
+					}
+					close(started)
+					select {
+					case <-jobCtx.Done():
+						return socket.ServiceEndpoint{}, jobCtx.Err()
+					case <-release:
+					}
+					if mode == "failure" {
+						return socket.ServiceEndpoint{}, base.ERR_QUIC_PROTOCOL_ERROR
+					}
+					return socket.ServiceEndpoint{AddrPort: proxyEndpoint}, nil
+				},
 			}
 			type result struct {
 				s   *Session
@@ -685,7 +719,7 @@ func TestQUICJobCompletion(t *testing.T) {
 				}
 				var alive bool
 				pool.Runner.Call(func() {
-					alive = pool.activeJobs[key.SessionKey] == job && len(job.requests) == 0 && len(pool.ActiveSessions) == 0
+					alive = pool.activeJobs[key.SessionKey] == job && len(job.requests) == 0 && len(pool.activeSessions) == 0
 				})
 				if !alive {
 					t.Fatal("CancelRequest stopped the shared connection attempt")
@@ -695,7 +729,7 @@ func TestQUICJobCompletion(t *testing.T) {
 				pool.Close()
 				select {
 				case <-job.done:
-					if len(pool.activeJobs) != 0 || len(pool.ActiveSessions) != 0 {
+					if len(pool.activeJobs) != 0 || len(pool.activeSessions) != 0 {
 						t.Fatal("job or session survived shutdown")
 					}
 				default:
@@ -802,4 +836,49 @@ func (r *SessionRequest) requestAndWait(ctx context.Context, destination url.Sch
 		rv = <-done
 	}
 	return rv
+}
+
+func TestSessionHandleLifetime(t *testing.T) {
+	p := testSessionPool(t)
+	s := registerSession(t, p, testSessionAliasKey(443))
+	p.Runner.Call(func() {
+		active, released := s.createHandle(), s.createHandle()
+		s.RemoveHandle(released)
+		if len(s.handles) != 1 {
+			t.Error("session retained a released handle")
+		}
+		s.notifyFactoryOfSessionGoingAway()
+		late := s.createHandle()
+		if late.IsConnected() || !active.IsConnected() {
+			t.Error("going away must reject only new handles")
+		}
+		s.CloseAllHandles()
+		s.CloseAllHandles()
+		if active.IsConnected() || !released.IsConnected() || late.IsConnected() || len(s.handles) != 0 {
+			t.Error("only registered handles should be disconnected")
+		}
+		released.Close()
+	})
+}
+
+func TestPathValidationDialerReturnsCurrentSocket(t *testing.T) {
+	p := testSessionPool(t)
+	current, peer := net.Pipe()
+	defer current.Close()
+	defer peer.Close()
+	target := netip.MustParseAddrPort("127.0.0.1:3128")
+	p.clientSocketFactory = socket.Network{
+		Dial: func(_ context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
+			if network != "udp" || endpoint != target {
+				t.Fatalf("unexpected probe destination %s %s", network, endpoint)
+			}
+			return current, nil
+		},
+	}
+	if conn, rv := p.configureSocket(context.Background(), target, current); conn != nil || rv != base.ERR_UNEXPECTED {
+		t.Fatal("probe reused the current socket", conn, rv)
+	}
+	if err := current.SetDeadline(time.Time{}); err != nil {
+		t.Fatal("rejected probe closed the current socket", err)
+	}
 }

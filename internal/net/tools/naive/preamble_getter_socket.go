@@ -6,76 +6,48 @@
 package naive
 
 import (
-	"context"
 	"io"
 
 	netbase "github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
-// The socket is a Go Reader. When it supplies a prefix and an error
-// together, deliver the error on the next SourceStream read.
+// PreambleGetter::PreambleGetterSourceStream reads directly from the socket.
+// FilterSourceStream represents EOF by a successful zero-byte read.
 type preambleGetterSourceStream struct {
-	socket           netbase.AsyncStream
-	pendingReadError error
-	dest             []byte
-	callback         func(int, error)
+	socket netbase.AsyncStream
 }
 
 func (s *preambleGetterSourceStream) ReadData(dest []byte, callback func(int, error)) (int, error) {
-	if len(dest) == 0 {
-		return 0, nil
-	}
-	if err := s.pendingReadError; err != nil {
-		s.pendingReadError = nil
-		return s.readResult(0, err)
-	}
-	for {
-		n, err := s.socket.ReadAsync(dest, s.onReadComplete)
-		if err == netbase.ERR_IO_PENDING {
-			s.dest, s.callback = dest, callback
-			return 0, err
-		}
-		if n != 0 || err != nil {
-			return s.readResult(n, err)
-		}
-	}
+	n, err := s.socket.ReadAsync(dest, func(n int, err error) {
+		callback(n, sourceStreamResult(err))
+	})
+	return n, sourceStreamResult(err)
 }
 
-func (s *preambleGetterSourceStream) onReadComplete(n int, err error) {
-	dest, callback := s.dest, s.callback
-	s.dest, s.callback = nil, nil
-	// A Go Reader may report no progress before the first bytes.
-	if n == 0 && err == nil {
-		n, err = s.ReadData(dest, callback)
-		if err != netbase.ERR_IO_PENDING {
-			callback(n, err)
-		}
-		return
-	}
-	callback(s.readResult(n, err))
-}
-
-func (s *preambleGetterSourceStream) readResult(n int, err error) (int, error) {
-	if n > 0 {
-		s.pendingReadError = err
-		return n, nil
-	}
+func sourceStreamResult(err error) error {
 	if err == io.EOF {
-		return 0, nil
+		return nil
 	}
-	return 0, err
+	return err
 }
 
-// The callback, read buffer and handle belong to one invocation of Start.
-// A replacement invalidates outstanding host completions through its context.
+// One binding per Start, as with BindOnce and a weak getter. Clearing
+// getter invalidates both pending completions before the slot is reused.
 type preambleJob struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	onIOComplete func(int, error)
+	getter *preambleGetter
+	index  int
 }
 
-// Bind one request index for the connect and all reads in this Start.
-// A queued completion must not address a replacement or a retired slot.
+func (job *preambleJob) onConnectComplete(result error) {
+	job.onIOComplete(0, result)
+}
+
+func (job *preambleJob) onIOComplete(n int, err error) {
+	if g := job.getter; g != nil && g.ctx.Err() == nil {
+		g.onIOComplete(job.index, n, err)
+	}
+}
+
 func (g *preambleGetter) beginJob(preambleIndex int) (*preambleRequest, error) {
 	if err := g.ctx.Err(); err != nil {
 		return nil, err
@@ -84,33 +56,25 @@ func (g *preambleGetter) beginJob(preambleIndex int) (*preambleRequest, error) {
 	if req.pending != nil {
 		g.cancelJob(req, false)
 	}
-	ctx, cancel := context.WithCancel(g.ctx)
-	job := &preambleJob{ctx: ctx, cancel: cancel}
-	job.onIOComplete = func(n int, err error) {
-		if req.pending == job && job.ctx.Err() == nil {
-			g.onIOComplete(preambleIndex, n, err)
-		}
-	}
-	req.pending = job
+	req.pending = &preambleJob{getter: g, index: preambleIndex}
 	return req, nil
 }
 
 func (g *preambleGetter) finishJob(req *preambleRequest) {
 	req.upstream = nil
-	job := req.pending
+	req.pending.getter = nil
 	req.pending = nil
-	if req.serverSocketHandle.Socket != nil && job.ctx.Err() == nil {
+	if req.serverSocketHandle.Socket != nil && g.ctx.Err() == nil {
 		// The request holds its pool slot even after the stream ends.
 		if idle, ok := req.serverSocketHandle.Socket.(interface{ ObserveIdleTransport() }); ok {
 			idle.ObserveIdleTransport()
 		}
 		req.releaseClosedStream()
 	}
-	job.cancel()
 }
 
 func (g *preambleGetter) cancelJob(req *preambleRequest, cancelConnectJob bool) {
-	req.pending.cancel()
+	req.pending.getter = nil
 	req.pending = nil
 	req.upstream, req.readBuffer, req.callback = nil, nil, nil
 	h := &req.serverSocketHandle

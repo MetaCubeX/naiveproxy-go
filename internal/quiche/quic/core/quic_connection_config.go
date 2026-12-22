@@ -69,7 +69,7 @@ func (conn *quicConnection) setFromConfig(config *QuicConfig) {
 		// ShouldFixTimeouts requires FTOE. The proxy sends ORIG and has no
 		// independent client options or server-side timeout policy.
 		conn.setNetworkTimeouts(infiniteDuration, config.idleNetworkTimeout())
-		conn.silentIdleTimeout = true
+		conn.idleTimeoutConnectionCloseBehavior = silentClose
 		if !conn.validateConfigConnectionIDs(config) {
 			return
 		}

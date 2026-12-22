@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
 	"github.com/metacubex/naiveproxy-go/internal/testutil/headerblock"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 type sender struct {
@@ -140,7 +140,7 @@ func (c *peerPair) encode(id uint32, buffered uint64, headers common.Headers) []
 		in.StringField(h.Value)
 	}
 	var sent uint64
-	block := c.e.EncodeHeaderList(uint64(id), headerblock.New(headers), &sent)
+	block := c.e.EncodeHeaderList(id, headerblock.New(headers), &sent)
 	out.U8('E')
 	out.Data(block)
 	out.U64(sent)
@@ -175,7 +175,7 @@ func (c *peerPair) cancel(id uint32) {
 		h.acc.Close()
 		delete(c.streams, id)
 	}
-	c.d.OnStreamReset(uint64(id))
+	c.d.OnStreamReset(id)
 }
 func (c *peerPair) decode(id uint32, limit uint64, chunk int, data []byte) *recordHeaders {
 	c.Op('D')
@@ -188,7 +188,7 @@ func (c *peerPair) decode(id uint32, limit uint64, chunk int, data []byte) *reco
 		old.acc.Close()
 	}
 	h := &recordHeaders{id: id, out: &c.Output}
-	h.acc = NewDecodedHeadersAccumulator(uint64(id), c.d, h, limit)
+	h.acc = NewDecodedHeadersAccumulator(id, c.d, h, limit)
 	c.streams[id] = h
 	for len(data) > 0 && !h.done {
 		n := chunk
@@ -377,7 +377,7 @@ func TestDecoderDuplicateEvictsSource(t *testing.T) {
 
 func TestBlockingManagerHeaderAcknowledgement(t *testing.T) {
 	b := NewQpackBlockingManager()
-	send := func(streamID, index uint64) {
+	send := func(streamID uint32, index uint64) {
 		indices := NewIndexSet()
 		indices.Insert(index)
 		b.OnHeaderBlockSent(streamID, indices, indices.RequiredInsertCount())

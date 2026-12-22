@@ -4,6 +4,10 @@
 
 package core
 
+func (s *Session) shouldKeepConnectionAlive() bool {
+	return s.spdyShouldKeepConnectionAlive() || s.numOutgoingDrainingStreams > 0
+}
+
 // OnSettingsFrame checks settings remembered from the previous connection
 // before applying peer values. Store the serialized bytes for a new ticket
 // only if all checks and the underlying OnSettingsFrame succeeded.
@@ -29,6 +33,6 @@ func (s *SpdySession) OnSettingsFrame(frame SettingsFrame) bool {
 		return false
 	}
 	settingsFrame := SerializeSettingsFrame(frame)
-	s.cryptoStream.SetServerApplicationStateForResumption(settingsFrame)
+	s.GetMutableCryptoStream().SetServerApplicationStateForResumption(settingsFrame)
 	return true
 }

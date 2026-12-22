@@ -47,7 +47,6 @@ type InstructionDecoder struct {
 	stringLength     int
 	varintDecoder    hpack.HpackVarintDecoder
 	huffmanDecoder   hpack.HpackHuffmanDecoder
-	errorDetected    bool
 	state            instructionDecoderState
 	instruction      *Instruction
 	field            int
@@ -57,13 +56,9 @@ func NewInstructionDecoder(language Language, delegate InstructionDelegate) Inst
 	return InstructionDecoder{language: language, delegate: delegate, state: startInstruction}
 }
 
+// Decode consumes a non-empty fragment. The caller stops after a false
+// result, including when the delegate destroys the decoder.
 func (d *InstructionDecoder) Decode(data []byte) bool {
-	if d.errorDetected {
-		return false
-	}
-	if len(data) == 0 {
-		return true
-	}
 	for {
 		success := true
 		bytesConsumed := 0
@@ -261,6 +256,5 @@ func (d *InstructionDecoder) lookupOpcode(b byte) *Instruction {
 }
 
 func (d *InstructionDecoder) onError(errorCode InstructionErrorCode, errorMessage string) {
-	d.errorDetected = true
 	d.delegate.OnInstructionDecodingError(errorCode, errorMessage)
 }

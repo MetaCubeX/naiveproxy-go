@@ -73,9 +73,9 @@ func TestChromiumSpdySendFlow(t *testing.T) {
 	run := func(window, initial int, priorities []base.RequestPriority, steps []flowStep) {
 		t.Helper()
 		var f wire.Framer
-		s := &spdySession{conn: &synchronousFrameSocket{}, sessionSendWindowSize: window, streamInitialSendWindowSize: initial,
+		s := &spdySession{socket: &synchronousFrameSocket{}, sessionSendWindowSize: window, streamInitialSendWindowSize: initial,
 			activeStreams: make(map[uint32]*spdyStream), pingInFlight: true, timeFunc: time.Now}
-		s.pool = &spdySessionPool{}
+		s.pool = poolForTestSession(s)
 		s.runner = newManualRunner()
 		s.bufferedSpdyFramer = spdy.NewBufferedFramer(1<<18, time.Now)
 		s.bufferedSpdyFramer.SetVisitor(s)
@@ -103,9 +103,9 @@ func TestChromiumSpdySendFlow(t *testing.T) {
 				in.flag(step.fin)
 				in.data(buf)
 				st := s.activeStreams[step.id]
-				status := spdy.MoreDataToSend
+				status := moreDataToSend
 				if step.fin {
-					status = spdy.NoMoreDataToSend
+					status = noMoreDataToSend
 				}
 				st.SendData(buf, status)
 			case 'I':

@@ -47,11 +47,10 @@ func (c ProxyChain) Prefix(length int) ProxyChain {
 func (c ProxyChain) Last() ProxyServer { return c.GetProxyServer(c.length - 1) }
 func (c ProxyChain) Length() int       { return c.length }
 
-func (c ProxyChain) IsDirect() bool { return c.valid && c.length == 0 }
-func (c ProxyChain) isSingleProxy() bool {
-	return c.valid && c.length == 1
-}
-func (c ProxyChain) IsValid() bool { return c.valid }
+func (c ProxyChain) isSingleProxy() bool { return c.valid && c.length == 1 }
+func (c ProxyChain) IsDirect() bool      { return c.valid && c.length == 0 }
+func (c ProxyChain) IsValid() bool       { return c.valid }
+
 func (c ProxyChain) isForIPProtection() bool {
 	return c.valid && c.ipProtectionChainID != notIPProtectionChainID
 }

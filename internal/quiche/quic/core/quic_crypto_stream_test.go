@@ -28,7 +28,7 @@ func TestCryptoStreamEncryptionLevels(t *testing.T) {
 	}
 	s := h.session
 	s.framer.currentFrameType = fCrypto
-	if n := s.sendCryptoData(handshake, 1, 0, notRetransmission); n != 0 {
+	if n, _ := s.sendCryptoData(handshake, 1, 0, notRetransmission); n != 0 {
 		t.Fatal(n)
 	}
 	if e, ok := s.err.(*ConnectionError); !ok || e.internal != qMissingWriteKeys || e.Reason != "Try to send crypto data with missing keys of encryption level: ENCRYPTION_HANDSHAKE" || e.FrameType != fCrypto {
@@ -40,7 +40,7 @@ func TestUnexpectedHandshakeDone(t *testing.T) {
 	h := initialTestHandshaker(t)
 	s := h.session
 	s.framer.currentFrameType = fHandshakeDone
-	h.onHandshakeDoneReceived(s.stats.start)
+	h.onHandshakeDoneReceived()
 	if e, ok := s.err.(*ConnectionError); !ok || e.internal != qHandshakeFailed || e.FrameType != fHandshakeDone {
 		t.Fatal("HANDSHAKE_DONE before handshake completion", s.err)
 	}
@@ -49,7 +49,7 @@ func TestUnexpectedHandshakeDone(t *testing.T) {
 func TestCryptoStreamWriteInPacketScope(t *testing.T) {
 	h := initialTestHandshaker(t)
 	s := h.session
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.scopedPacketFlusher()
 	if !testQUICMethod.AddHandshakeData(h.SSL, boringEncryptionLevel(initial), []byte("initial")) {
 		t.Fatal("AddHandshakeData failed")
 	}
@@ -80,7 +80,7 @@ func TestCryptoStreamWriteInPacketScope(t *testing.T) {
 	}
 	h.state = handshakeComplete
 	for i := 0; i < 2; i++ {
-		h.onHandshakeDoneReceived(s.stats.start)
+		h.onHandshakeDoneReceived()
 		if s.err != nil {
 			t.Fatal(s.err)
 		}
@@ -93,7 +93,7 @@ func TestCryptoStreamWriteInPacketScope(t *testing.T) {
 func TestCryptoStreamDefersWhileProcessingWithInitialKeys(t *testing.T) {
 	h := initialTestHandshaker(t)
 	s := h.session
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.captureFlusher(s.stats.start)
 	if !testQUICMethod.SetWriteSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) {
 		t.Fatal("SetWriteSecret failed")
 	}
@@ -110,7 +110,7 @@ func TestCryptoStreamDefersWhileProcessingWithInitialKeys(t *testing.T) {
 	if b.streamBytesWritten != 8 || b.streamBytesOutstanding != 8 || s.cryptoStream.hasBufferedCryptoFrames() || !f.conn.coalescedPacket.containsPacketOfEncryptionLevel(handshake) {
 		t.Fatal("missing handshake data after the callback")
 	}
-	if wire := f.flush(); s.err != nil || len(wire) == 0 {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 {
 		t.Fatal("handshake flush", s.err)
 	}
 }
@@ -118,7 +118,7 @@ func TestCryptoStreamDefersWhileProcessingWithInitialKeys(t *testing.T) {
 func TestCryptoStreamFlushesAckWhenPaced(t *testing.T) {
 	h := initialTestHandshaker(t)
 	s := h.session
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.captureFlusher(s.stats.start)
 	if !testQUICMethod.SetWriteSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) {
 		t.Fatal("SetWriteSecret failed")
 	}
@@ -134,7 +134,7 @@ func TestCryptoStreamFlushesAckWhenPaced(t *testing.T) {
 	if !s.cryptoStream.hasBufferedCryptoFrames() || s.packetCreator.hasPendingFrames() || !f.conn.coalescedPacket.containsPacketOfEncryptionLevel(handshake) {
 		t.Fatal("expected a serialized ACK and buffered CRYPTO data")
 	}
-	if wire := f.flush(); s.err != nil || len(wire) == 0 {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 {
 		t.Fatal("ACK flush", s.err)
 	}
 }
@@ -174,14 +174,14 @@ func TestCryptoStreamInitialFlight(t *testing.T) {
 		// after the first and last parts of the ClientHello were sent.
 		for _, used := range []int{0, maxPacketsPerBatch - 2} {
 			s := newFlight()
-			w := &chromiumPacketWriter{}
+			w := &chromiumPacketWriter{pending: make(chan []byte, 1)}
 			s.writer = w
 			for i := 0; i < used; i++ {
-				w.appendPacket([]byte{0})
+				w.writePacket([]byte{0})
 			}
 			sub := &s.cryptoStream.substreams[initialData]
 			for sent := 0; sent < len(want); {
-				last := s.quicConnection.captureOnCanWrite(s.stats.start)
+				s.quicConnection.onCanWrite()
 				if s.err != nil {
 					t.Fatal(s.err)
 				}
@@ -189,28 +189,26 @@ func TestCryptoStreamInitialFlight(t *testing.T) {
 				if n > maxPacketsPerBatch-used {
 					n = maxPacketsPerBatch - used
 				}
-				if w.batch == nil || w.batch.count != used+n-1 {
+				if len(w.pending) != 1 || w.batch == nil || w.batch.count != used+n {
 					t.Fatalf("expected %d datagrams after %d for CRYPTO length %d", n, sent, length)
 				}
 				for i := 0; i < n; i++ {
-					got := last
-					if i+1 < n {
-						got = w.batch.packet(used + i)
-					}
+					got := w.batch.packet(used + i)
 					if !bytes.Equal(got, want[sent+i]) {
 						t.Fatalf("datagram %d changed for CRYPTO length %d", sent+i, length)
 					}
 				}
 				sent += n
-				w.releaseBatch()
+				<-w.pending
+				w.onWriteComplete(datagramWrite{})
 				used = 0
-				if sent < len(want) && (s.packetCreator.pendingInitialCrypto.empty() || !s.hasPendingHandshake()) {
+				if sent < len(want) && (s.cryptoStream.pendingInitialCrypto.empty() || !s.hasPendingHandshake()) {
 					t.Fatal("lost the remaining middle of the ClientHello")
 				}
 			}
 			b := &sub.sendBuffer
-			if !s.packetCreator.pendingInitialCrypto.empty() || b.streamBytesWritten != uint64(length) || b.streamBytesOutstanding != uint64(length) {
-				t.Fatal("incomplete flight", s.packetCreator.pendingInitialCrypto, b.streamBytesWritten, b.streamBytesOutstanding)
+			if !s.cryptoStream.pendingInitialCrypto.empty() || b.streamBytesWritten != uint64(length) || b.streamBytesOutstanding != uint64(length) {
+				t.Fatal("incomplete flight", s.cryptoStream.pendingInitialCrypto, b.streamBytesWritten, b.streamBytesOutstanding)
 			}
 		}
 	}
@@ -219,7 +217,7 @@ func TestCryptoStreamInitialFlight(t *testing.T) {
 func TestCryptoStreamPartialInitialAccounting(t *testing.T) {
 	s := initialTestHandshaker(t).session
 	s.SetMaxPacketLength(1250)
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.captureFlusher(s.stats.start)
 	const length = 2048
 	s.cryptoStream.writeCryptoData(initial, make([]byte, length))
 	if s.err != nil {
@@ -231,26 +229,26 @@ func TestCryptoStreamPartialInitialAccounting(t *testing.T) {
 	}
 	sub := &s.cryptoStream.substreams[initialData]
 	b := &sub.sendBuffer
-	middle := s.packetCreator.pendingInitialCrypto
-	written := uint64(first.retransmittableFrames[0].dataLength) + uint64(first.retransmittableFrames[1].dataLength)
+	middle := s.cryptoStream.pendingInitialCrypto
+	written := uint64(first.retransmittableFrames[0].cryptoFrame.dataLength) + uint64(first.retransmittableFrames[1].cryptoFrame.dataLength)
 	if written == 0 || written >= length || b.streamBytesWritten != written || b.streamBytesOutstanding != written || written+middle.length() != length {
 		t.Fatal("first datagram consumption", written, b.streamBytesWritten, b.streamBytesOutstanding, middle)
 	}
-	if wire := f.flush(); s.err != nil || len(wire) == 0 {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 {
 		t.Fatal("first datagram", s.err)
 	}
 	for _, frame := range first.retransmittableFrames {
-		if !s.cryptoStream.onCryptoFrameAcked(frame, 0) {
+		if !s.cryptoStream.onCryptoFrameAcked(*frame.cryptoFrame, 0) {
 			t.Fatal("first datagram ACK", frame)
 		}
 	}
 	if b.streamBytesOutstanding != 0 || !s.cryptoStream.hasBufferedCryptoFrames() {
 		t.Fatal("unsent middle counted as outstanding")
 	}
-	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f = s.captureFlusher(s.stats.start)
 	s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 	s.cryptoStream.writeBufferedCryptoFrames()
-	if b.streamBytesWritten != written || s.packetCreator.pendingInitialCrypto != middle {
+	if b.streamBytesWritten != written || s.cryptoStream.pendingInitialCrypto != middle {
 		t.Fatal("blocked middle was consumed")
 	}
 	s.alarms.deadlines[sendSlot] = time.Time{}
@@ -258,10 +256,10 @@ func TestCryptoStreamPartialInitialAccounting(t *testing.T) {
 	if b.streamBytesWritten != length || b.streamBytesOutstanding != middle.length() || s.cryptoStream.hasBufferedCryptoFrames() {
 		t.Fatal("resumed middle consumption")
 	}
-	if wire := f.flush(); s.err != nil || len(wire) == 0 {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 {
 		t.Fatal("second datagram", s.err)
 	}
-	if !s.cryptoStream.onCryptoFrameAcked(quicFrame{typ: frameCrypto, level: initial, offset: middle.lo, dataLength: uint16(middle.length())}, 0) ||
+	if !s.cryptoStream.onCryptoFrameAcked(cryptoFrame{level: initial, offset: middle.lo, dataLength: uint16(middle.length())}, 0) ||
 		b.streamBytesOutstanding != 0 || b.size() != 0 {
 		t.Fatal("middle ACK did not release all data")
 	}
@@ -275,9 +273,9 @@ func TestCryptoStreamRetryAfterSplitInitial(t *testing.T) {
 	buf := &s.cryptoStream.substreams[initialData].sendBuffer
 	buf.saveStreamData(make([]byte, length))
 	for i := 0; i < 2; i++ {
-		f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+		f := s.captureFlusher(s.stats.start)
 		s.cryptoStream.writeBufferedCryptoFrames()
-		if wire := f.flush(); s.err != nil || len(wire) == 0 {
+		if wire := f.capture(); s.err != nil || len(wire) == 0 {
 			t.Fatal("original Initial", i, s.err)
 		}
 	}
@@ -298,31 +296,31 @@ func TestCryptoStreamRetryAfterSplitInitial(t *testing.T) {
 	if pending := buf.nextPendingRetransmission(); pending.offset != 0 || pending.length != length {
 		t.Fatal("Retry did not combine all ranges", pending)
 	}
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.captureFlusher(s.stats.start)
 	s.cryptoStream.writePendingCryptoRetransmission()
 	p := f.conn.coalescedPacket.initialPacket
 	if p == nil || len(p.retransmittableFrames) != 2 {
 		t.Fatal("Retry did not split into first and last CRYPTO frames")
 	}
-	head, tail := p.retransmittableFrames[0], p.retransmittableFrames[1]
+	head, tail := p.retransmittableFrames[0].cryptoFrame, p.retransmittableFrames[1].cryptoFrame
 	middle := interval{uint64(head.dataLength), tail.offset}
 	if head.offset != 0 || uint64(head.dataLength) < 55 || uint64(head.dataLength) > 86 || tail.offset+uint64(tail.dataLength) != length ||
 		len(buf.pendingRetransmissions) != 1 || buf.pendingRetransmissions[0] != middle {
 		t.Fatal("incorrect retransmission ranges", head, tail, buf.pendingRetransmissions)
 	}
-	if wire := f.flush(); s.err != nil || len(wire) == 0 {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 {
 		t.Fatal("first Retry datagram", s.err)
 	}
 	// The first packet's ACK can arrive before the writer gets another turn.
-	for _, frame := range []quicFrame{tail, head} {
-		if !s.cryptoStream.onCryptoFrameAcked(frame, 0) {
+	for _, frame := range []*cryptoFrame{tail, head} {
+		if !s.cryptoStream.onCryptoFrameAcked(*frame, 0) {
 			t.Fatal("Retry ACK", frame)
 		}
 	}
 	if buf.streamBytesOutstanding != middle.length() || buf.streamBytesWritten != length {
 		t.Fatal("Retry counted new bytes", buf.streamBytesOutstanding, buf.streamBytesWritten)
 	}
-	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f = s.captureFlusher(s.stats.start)
 	s.alarms.deadlines[sendSlot] = s.stats.start.Add(time.Second)
 	s.cryptoStream.writePendingCryptoRetransmission()
 	if len(buf.pendingRetransmissions) != 1 || buf.pendingRetransmissions[0] != middle {
@@ -330,10 +328,10 @@ func TestCryptoStreamRetryAfterSplitInitial(t *testing.T) {
 	}
 	s.alarms.deadlines[sendSlot] = time.Time{}
 	s.cryptoStream.writePendingCryptoRetransmission()
-	if wire := f.flush(); s.err != nil || len(wire) == 0 || buf.hasPendingRetransmission() {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 || buf.hasPendingRetransmission() {
 		t.Fatal("middle Retry datagram", s.err, buf.pendingRetransmissions)
 	}
-	if !s.cryptoStream.onCryptoFrameAcked(quicFrame{typ: frameCrypto, level: initial, offset: middle.lo, dataLength: uint16(middle.length())}, 0) ||
+	if !s.cryptoStream.onCryptoFrameAcked(cryptoFrame{level: initial, offset: middle.lo, dataLength: uint16(middle.length())}, 0) ||
 		buf.streamBytesOutstanding != 0 || buf.size() != 0 {
 		t.Fatal("Retry middle ACK did not release the send buffer")
 	}
@@ -347,12 +345,12 @@ func TestCryptoStreamRetransmitAcrossAckedHole(t *testing.T) {
 	buf := &stream.substreams[initialData].sendBuffer
 	buf.saveStreamData(make([]byte, length))
 	buf.onStreamDataConsumed(length)
-	lost := quicFrame{typ: frameCrypto, level: initial, dataLength: length}
+	lost := cryptoFrame{level: initial, dataLength: length}
 	stream.onCryptoFrameLost(lost)
-	if !stream.onCryptoFrameAcked(quicFrame{typ: frameCrypto, level: initial, offset: 2048, dataLength: 128}, 0) {
+	if !stream.onCryptoFrameAcked(cryptoFrame{level: initial, offset: 2048, dataLength: 128}, 0) {
 		t.Fatal("overlapping ACK")
 	}
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.captureFlusher(s.stats.start)
 	if stream.retransmitData(lost, ptoRetransmission) {
 		t.Fatal("PTO consumed the whole range in a single packet")
 	}
@@ -360,20 +358,20 @@ func TestCryptoStreamRetransmitAcrossAckedHole(t *testing.T) {
 	if p == nil || len(p.retransmittableFrames) != 2 {
 		t.Fatal("missing split before ACKed hole")
 	}
-	first, last := p.retransmittableFrames[0], p.retransmittableFrames[1]
+	first, last := p.retransmittableFrames[0].cryptoFrame, p.retransmittableFrames[1].cryptoFrame
 	if first.offset != 0 || last.offset+uint64(last.dataLength) != 2048 ||
 		len(buf.pendingRetransmissions) != 2 ||
 		buf.pendingRetransmissions[0] != (interval{uint64(first.dataLength), last.offset}) ||
 		buf.pendingRetransmissions[1] != (interval{2176, length}) {
 		t.Fatal("PTO erased unsent CRYPTO data", first, last, buf.pendingRetransmissions)
 	}
-	if wire := f.flush(); s.err != nil || len(wire) == 0 {
+	if wire := f.capture(); s.err != nil || len(wire) == 0 {
 		t.Fatal("PTO datagram", s.err)
 	}
 	for i := 0; i < 4 && buf.hasPendingRetransmission(); i++ {
-		f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+		f = s.captureFlusher(s.stats.start)
 		stream.writePendingCryptoRetransmission()
-		if wire := f.flush(); s.err != nil || len(wire) == 0 {
+		if wire := f.capture(); s.err != nil || len(wire) == 0 {
 			t.Fatal("resumed retransmission", i, s.err)
 		}
 	}
@@ -392,16 +390,16 @@ func TestPendingCryptoRetransmissionAcrossAckedHole(t *testing.T) {
 	const data = "abc123456789"
 	buf.saveStreamData([]byte(data))
 	buf.onStreamDataConsumed(uint64(len(data)))
-	stream.onCryptoFrameLost(quicFrame{typ: frameCrypto, level: initial, dataLength: uint16(len(data))})
-	if !stream.onCryptoFrameAcked(quicFrame{typ: frameCrypto, level: initial, offset: 3, dataLength: 4}, 0) {
+	stream.onCryptoFrameLost(cryptoFrame{level: initial, dataLength: uint16(len(data))})
+	if !stream.onCryptoFrameAcked(cryptoFrame{level: initial, offset: 3, dataLength: 4}, 0) {
 		t.Fatal("partial ACK")
 	}
 
 	// WritePendingCryptoRetransmission continues with the next pending
 	// interval when the first one fits, even in the same Initial packet.
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f := s.captureFlusher(s.stats.start)
 	stream.writePendingCryptoRetransmission()
-	wire := f.flush()
+	wire := f.capture()
 	if s.err != nil || len(wire) == 0 {
 		t.Fatal("no Initial", s.err)
 	}
@@ -415,8 +413,8 @@ func TestPendingCryptoRetransmissionAcrossAckedHole(t *testing.T) {
 	r := newReader(plain)
 	err := peer.collectIETFFrameData(&r, initial, func(frame quicFrame) error {
 		if frame.typ == frameCrypto {
-			if frame.offset > uint64(len(received)) || copy(received[frame.offset:], frame.data) != len(frame.data) {
-				t.Fatal("unexpected CRYPTO range", frame.offset, len(frame.data))
+			if frame.cryptoFrame.offset > uint64(len(received)) || copy(received[frame.cryptoFrame.offset:], frame.cryptoFrame.dataBuffer) != len(frame.cryptoFrame.dataBuffer) {
+				t.Fatal("unexpected CRYPTO range", frame.cryptoFrame.offset, len(frame.cryptoFrame.dataBuffer))
 			}
 		}
 		return nil
@@ -435,10 +433,10 @@ func TestCryptoStreamNeutersOnlyOutstandingRanges(t *testing.T) {
 	b := &s.cryptoStream.substreams[initialData].sendBuffer
 	b.saveStreamData([]byte("abc123456789"))
 	b.onStreamDataConsumed(12)
-	if !s.cryptoStream.onCryptoFrameAcked(quicFrame{typ: frameCrypto, level: initial, offset: 3, dataLength: 4}, time.Millisecond) {
+	if !s.cryptoStream.onCryptoFrameAcked(cryptoFrame{level: initial, offset: 3, dataLength: 4}, time.Millisecond) {
 		t.Fatal("partial ACK")
 	}
-	s.cryptoStream.onCryptoFrameLost(quicFrame{typ: frameCrypto, level: initial, dataLength: 12})
+	s.cryptoStream.onCryptoFrameLost(cryptoFrame{level: initial, dataLength: 12})
 	if len(b.pendingRetransmissions) != 2 {
 		t.Fatal(b.pendingRetransmissions)
 	}
@@ -447,7 +445,7 @@ func TestCryptoStreamNeutersOnlyOutstandingRanges(t *testing.T) {
 		t.Fatal("pending CRYPTO range survived key discard", b)
 	}
 	seq := &s.cryptoStream.substreams[initialData].sequencer
-	seq.onCryptoFrame(quicFrame{offset: 6, data: []byte("tail"), dataLength: 4})
+	seq.onCryptoFrame(cryptoFrame{offset: 6, dataBuffer: []byte("tail"), dataLength: 4})
 	if s.err != nil {
 		t.Fatal(s.err)
 	}

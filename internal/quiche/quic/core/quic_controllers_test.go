@@ -55,7 +55,7 @@ func TestFlowController(t *testing.T) {
 	ctrl := &s.controlFrameManager
 	s.sentPacketManager.rttStats.smoothedRTT = 40 * time.Millisecond
 	rc.check("T 40000 0", 1, 40000, 40000, 40000, 0, 20000)
-	session := newFlowController(s, invalidStreamID, true, 32768, 15<<20, sessionReceiveWindowLimit, true, nil)
+	session := newFlowController(s, getInvalidStreamID(), true, 32768, 15<<20, sessionReceiveWindowLimit, true, nil)
 	f := newFlowController(s, 12, false, 8192, 6<<20, streamReceiveWindowLimit, session.autoTuneReceiveWindow, &session)
 
 	updates, blocks := 0, 0
@@ -71,8 +71,9 @@ func TestFlowController(t *testing.T) {
 		switch action {
 		case 0:
 			n = min(n*3, min(f.receiveWindowOffset-f.bytesConsumed, session.receiveWindowOffset-session.bytesConsumed))
-			f.addBytesConsumed(n, time.UnixMicro(now))
-			session.addBytesConsumed(n, time.UnixMicro(now))
+			s.setTestTime(time.UnixMicro(now))
+			f.addBytesConsumed(n)
+			session.addBytesConsumed(n)
 		case 1:
 			n = f.receiveWindowOffset - n + 150000
 			ok = f.updateHighestReceivedOffset(n)
@@ -163,7 +164,7 @@ func TestControlFrameManager(t *testing.T) {
 			if !ok {
 				t.Fatal("missing frame")
 			}
-			id = f.controlID
+			id = getControlFrameID(&f)
 			sent[id] = f
 			m.onControlFrameSent(f)
 		case 5:
@@ -193,7 +194,7 @@ func TestControlFrameManagerBufferLimit(t *testing.T) {
 	if !ok || ce.internal != qTooManyBufferedControlFrames || ce.Reason != "More than 1000buffered control frames, least_unacked: 1, least_unsent_: 1" {
 		t.Fatal(s.err)
 	}
-	s.tearDownLocalConnectionState()
+	s.releaseTransportState()
 	m.writeOrBufferBlocked(0, 1001)
 	if !m.controlFrames.Empty() {
 		t.Fatal("late frame retained after session teardown")
@@ -206,7 +207,8 @@ func TestControlFrameManagerSendAndRetransmit(t *testing.T) {
 	m.writeOrBufferWindowUpdate(4, 500)
 	m.writeOrBufferMaxStreams(5, false)
 	m.writeOrBufferBlocked(0, 100)
-	f := s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	s.writer.forceWriteBlocked = false
+	f := s.scopedPacketFlusher()
 	p := &s.packetCreator
 	if p.packet.encryptionLevel != application {
 		t.Fatal("packet")
@@ -229,26 +231,28 @@ func TestControlFrameManagerSendAndRetransmit(t *testing.T) {
 	m.onControlFrameLost(previous)
 	m.onControlFrameLost(third)
 	m.onControlFrameLost(maxStreams)
-	if m.pendingRetransmissions.Size() != 3 || m.nextPendingRetransmission().controlID != 3 {
+	if next := m.nextPendingRetransmission(); m.pendingRetransmissions.Size() != 3 || getControlFrameID(&next) != 3 {
 		t.Fatal("lost frame ordering")
 	}
 
 	// A newer update for the same stream retires the older frame, even
 	// when it was already in the pending retransmission list.
-	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	f = s.scopedPacketFlusher()
 	if s.packetCreator.packet.encryptionLevel != application {
 		t.Fatal("missing control packet")
 	}
 	m.writeOrBufferWindowUpdate(4, 1000)
-	if len(f.conn.packetCreator.packet.retransmittableFrames) != 1 || f.conn.packetCreator.packet.retransmittableFrames[0].controlID != 4 {
+	if len(f.conn.packetCreator.packet.retransmittableFrames) != 1 || getControlFrameID(&f.conn.packetCreator.packet.retransmittableFrames[0]) != 4 {
 		t.Fatal("update queued despite active packet")
 	}
 	f.clear()
 	if m.pendingRetransmissions.Size() != 2 || m.leastUnacked != 2 || m.onControlFrameAcked(previous) || m.windowUpdateFrames[4] != 4 {
 		t.Fatal("window update replacement", s.err)
 	}
+	s.writer.forceWriteBlocked = true
 	m.writeOrBufferBlocked(4, 500)
-	f = s.scopedPacketFlusher(make([]byte, maxOutgoingPacketSize), s.stats.start)
+	s.writer.forceWriteBlocked = false
+	f = s.scopedPacketFlusher()
 	defer f.clear()
 	p = &s.packetCreator
 	if p.packet.encryptionLevel != application {
@@ -256,7 +260,7 @@ func TestControlFrameManagerSendAndRetransmit(t *testing.T) {
 	}
 	m.onCanWrite()
 	if m.hasPendingRetransmission() || !m.hasBufferedFrames() || m.leastUnsent != 5 ||
-		len(p.packet.retransmittableFrames) != 2 || p.packet.retransmittableFrames[0].controlID != 3 || p.packet.retransmittableFrames[1].controlID != 2 {
+		len(p.packet.retransmittableFrames) != 2 || getControlFrameID(&p.packet.retransmittableFrames[0]) != 3 || getControlFrameID(&p.packet.retransmittableFrames[1]) != 2 {
 		t.Fatal("retransmissions must be sent in loss order before new frames", s.err, p.packet.retransmittableFrames)
 	}
 	if !m.onControlFrameAcked(maxStreams) || m.onControlFrameAcked(maxStreams) || m.numBufferedMaxStreams() != 0 {

@@ -30,14 +30,12 @@ func deliverControl(stream *Stream, region []byte) {
 
 type controlObserver struct {
 	*SpdySession
-	state     []byte
 	goaways   []uint64
 	origins   []OriginFrame
 	hints     []AcceptCHFrame
 	alpsHints []AcceptCHFrame
 }
 
-func (o *controlObserver) SetServerApplicationStateForResumption(b []byte) { o.state = b }
 func (o *controlObserver) OnHttp3GoAway(id uint64) {
 	o.SpdySession.OnHttp3GoAway(id)
 	if o.IsConnected() {
@@ -82,9 +80,7 @@ func TestH3ControlStream(t *testing.T) {
 	for _, fragment := range []int{1, 9, len(wire)} {
 		s := newTestSpdySession(1 << 18)
 		o := controlObserver{SpdySession: s}
-		s.ControlStreamVisitor = &o
-		s.cryptoStream = &o
-		stream := newReceiveControlStream(newPendingStream(3, s.Session), s)
+		stream := newReceiveControlStream(newPendingStream(3, s.Session), &o)
 		for in := wire; len(in) != 0; {
 			n := fragment
 			if n > len(in) {
@@ -98,7 +94,7 @@ func TestH3ControlStream(t *testing.T) {
 			s.Encoder.MaximumBlockedStreams() != 16 || s.Encoder.MaximumDynamicTableCapacity() != 4096 {
 			t.Fatalf("fragment %d state %+v", fragment, s)
 		}
-		if !bytes.Equal(o.state, settings) || !reflect.DeepEqual(o.goaways, []uint64{12, 12, 4}) ||
+		if !bytes.Equal(s.cryptoStream.receivedApplicationState, settings) || !reflect.DeepEqual(o.goaways, []uint64{12, 12, 4}) ||
 			!reflect.DeepEqual(o.origins, []OriginFrame{origin, origin}) || !reflect.DeepEqual(o.hints, []AcceptCHFrame{accept}) {
 			t.Fatalf("fragment %d callbacks %#v", fragment, o)
 		}
@@ -197,7 +193,7 @@ func TestH3UnidirectionalStreamType(t *testing.T) {
 		}
 		pending := newPendingStream(id, s.Session)
 		id += 4
-		pending.onStreamFrame(quicFrame{typ: frameStream, id: pending.id, data: w.Data(), dataLength: uint16(len(w.Data()))})
+		pending.onStreamFrame(streamFrame{streamID: pending.id, dataBuffer: w.Data(), dataLength: uint16(len(w.Data()))})
 		if err := pending.session.err; err != nil {
 			t.Fatal(err)
 		}
@@ -276,9 +272,6 @@ func TestH3ResumedSettingsIncrease(t *testing.T) {
 		for _, remembered := range []uint64{0, 32} {
 			for _, id := range []uint64{SettingsQpackMaxTableCapacity, SettingsQpackBlockedStreams, SettingsMaxFieldSectionSize} {
 				s := newTestSpdySession(1 << 18)
-				observer := controlObserver{SpdySession: s}
-				s.ControlStreamVisitor = &observer
-				s.cryptoStream = &observer
 				if !s.ResumeApplicationState(SerializeSettingsFrame(SettingsFrame{id: remembered})) || s.Err() != nil {
 					t.Fatal("could not restore SETTINGS")
 				}
@@ -286,7 +279,7 @@ func TestH3ResumedSettingsIncrease(t *testing.T) {
 				settings := SettingsFrame{id: 33}
 				ok := s.OnSettingsFrame(settings)
 				if id == SettingsQpackMaxTableCapacity && remembered != 0 {
-					if ok || s.SettingsReceived || observer.state != nil || s.Encoder.MaximumDynamicTableCapacity() != remembered {
+					if ok || s.SettingsReceived || s.cryptoStream.receivedApplicationState != nil || s.Encoder.MaximumDynamicTableCapacity() != remembered {
 						t.Fatal("accepted a changed QPACK maximum")
 					}
 					detail := "Server sent an SETTINGS_QPACK_MAX_TABLE_CAPACITY: 33 while current value is: 32"
@@ -297,7 +290,7 @@ func TestH3ResumedSettingsIncrease(t *testing.T) {
 					}
 					continue
 				}
-				if !ok || s.Err() != nil || !s.SettingsReceived || !bytes.Equal(observer.state, SerializeSettingsFrame(settings)) {
+				if !ok || s.Err() != nil || !s.SettingsReceived || !bytes.Equal(s.cryptoStream.receivedApplicationState, SerializeSettingsFrame(settings)) {
 					t.Fatalf("setting %#x from %d to 33: %v", id, remembered, s.Err())
 				}
 			}
@@ -327,10 +320,9 @@ func TestH3ALPS(t *testing.T) {
 	s := newTestSpdySession(1 << 18)
 	frame := AcceptCHFrame{[]AcceptCHPair{{"https://a.example", "sec-ch-ua"}, {"https://b.example", "sec-ch-ua-platform"}}}
 	settings := SettingsFrame{SettingsQpackMaxTableCapacity: 4096, SettingsMaxFieldSectionSize: 512}
-	o := controlObserver{}
+	o := controlObserver{SpdySession: s}
 	wire := bytes.Join([][]byte{httpHex("2102aabb"), SerializeSettingsFrame(settings), SerializeAcceptCHFrame(frame)}, nil)
 	s.ControlStreamVisitor = &o
-	s.cryptoStream = &o
 	if err := s.OnAlpsData(wire); err != "" || s.SettingsReceived || s.MaxOutboundHeaderListSize != 512 ||
 		len(o.hints) != 0 || !reflect.DeepEqual(o.alpsHints, []AcceptCHFrame{frame}) {
 		t.Fatalf("ALPS %q %+v %#v", err, s, o.alpsHints)
@@ -376,9 +368,7 @@ func TestH3DatagramSettingsAcrossHandshake(t *testing.T) {
 func TestHTTP3ControlStreamConsumption(t *testing.T) {
 	s := newTestSpdySession(1 << 18)
 	observer := controlObserver{SpdySession: s}
-	s.ControlStreamVisitor = &observer
-	s.cryptoStream = &observer
-	stream := newReceiveControlStream(newPendingStream(3, s.Session), s)
+	stream := newReceiveControlStream(newPendingStream(3, s.Session), &observer)
 	settings := SerializeSettingsFrame(SettingsFrame{})
 	origin := SerializeOriginFrame(OriginFrame{Origins: []string{"https://proxy.example"}})
 	valid := append(settings, origin...)

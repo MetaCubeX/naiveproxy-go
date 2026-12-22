@@ -9,18 +9,24 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
 
-func ParseEKUExtension(value der.Input, oids *[]der.Input) bool {
-	p := der.NewParser(value)
-	var seq der.Parser
-	if !p.ReadSequence(&seq) || !seq.HasMore() {
+func ParseEKUExtension(extensionValue der.Input, ekuOIDs *[]der.Input) bool {
+	extensionParser := der.NewParser(extensionValue)
+	var sequenceParser der.Parser
+	if !extensionParser.ReadSequence(&sequenceParser) {
 		return false
 	}
-	for seq.HasMore() {
-		var oid der.Input
-		if !seq.ReadTag(bs.Object, &oid) {
+	if !sequenceParser.HasMore() {
+		return false
+	}
+	for sequenceParser.HasMore() {
+		var ekuOID der.Input
+		if !sequenceParser.ReadTag(bs.Object, &ekuOID) {
 			return false
 		}
-		*oids = append(*oids, oid)
+		*ekuOIDs = append(*ekuOIDs, ekuOID)
 	}
-	return !p.HasMore()
+	if extensionParser.HasMore() {
+		return false
+	}
+	return true
 }

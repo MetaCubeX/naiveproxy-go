@@ -21,7 +21,6 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
-	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/common"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
@@ -76,7 +75,7 @@ func startPeer(t *testing.T, mode string) *peer {
 		t.Fatal(err)
 	}
 	pool := testSessionPool(t)
-	pool.sslClientContext = ssl.NewClientContext(ssl.NewNaiveConfigService(), v)
+	pool.certVerifier = v
 	key := testSessionAliasKey(uint16(p.port))
 	pool.params.OriginsToForceQUICOn.Insert(key.Destination)
 	handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
@@ -95,14 +94,16 @@ func (p *peer) dialWith(t *testing.T, wrap func(net.Conn) net.Conn) *Session {
 	defer cancel()
 	proxy := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(p.port))
 	pool := testSessionPool(t)
-	pool.hostResolver = func(context.Context) (socket.ServiceEndpoint, error) {
-		return socket.ServiceEndpoint{AddrPort: proxy}, nil
-	}
-	pool.Dial = func(ctx context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
-		if network != "udp" || endpoint != proxy {
-			return nil, fmt.Errorf("unexpected QUIC dial %q %v", network, endpoint)
-		}
-		return p.openSocket(ctx, wrap)
+	pool.clientSocketFactory = socket.Network{
+		Resolve: func(context.Context) (socket.ServiceEndpoint, error) {
+			return socket.ServiceEndpoint{AddrPort: proxy}, nil
+		},
+		Dial: func(ctx context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
+			if network != "udp" || endpoint != proxy {
+				return nil, fmt.Errorf("unexpected QUIC dial %q %v", network, endpoint)
+			}
+			return p.openSocket(ctx, wrap)
+		},
 	}
 	key := testSessionAliasKey(uint16(p.port))
 	handle := pool.createCryptoConfigHandle(newQuicCryptoClientConfigKey(key.SessionKey))
@@ -242,11 +243,12 @@ func TestHTTP3Connect(t *testing.T) {
 				t.Fatalf("connection error: %v", s.Err())
 			}
 			var encoding, decoding bool
-			var maximum uint64
+			var maximum, fieldSectionSize uint64
 			var active int
 			s.call(func() {
 				encoding, decoding = s.Encoder.DynamicTableEntryReferenced(), s.Decoder.DynamicTableEntryReferenced()
 				maximum = s.Encoder.MaximumDynamicTableCapacity()
+				fieldSectionSize = s.MaxOutboundHeaderListSize
 				active = s.activeStreamCount()
 			})
 			if maximum > 0 && !encoding {
@@ -260,12 +262,12 @@ func TestHTTP3Connect(t *testing.T) {
 			}
 			_ = s.Close()
 			next := p.dial(t)
-			settings := core.SettingsFrame{}
-			var state []byte
-			next.call(func() { state = next.EarlyApplicationState() })
-			if !core.DecodeSettings(state, settings) || settings[core.SettingsQpackMaxTableCapacity] != maximum {
-				t.Fatalf("session ticket did not restore settings: %v", settings)
-			}
+			next.call(func() {
+				if !next.GetCryptoStream().ResumptionAttempted() || next.Encoder.MaximumDynamicTableCapacity() != maximum ||
+					next.MaxOutboundHeaderListSize != fieldSectionSize {
+					t.Errorf("session ticket did not restore QPACK capacity %d and field section limit %d", maximum, fieldSectionSize)
+				}
+			})
 			st, err := p.connect(next, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -274,7 +276,7 @@ func TestHTTP3Connect(t *testing.T) {
 				t.Fatal(err)
 			}
 			var accepted bool
-			next.call(func() { accepted = next.EarlyDataAccepted() })
+			next.call(func() { accepted = next.GetCryptoStream().EarlyDataAccepted() })
 			if accepted != (mode != "reject") {
 				t.Fatalf("unexpected 0-RTT result: %v", accepted)
 			}
@@ -325,10 +327,10 @@ func TestHTTP3ContinuousPreambleRead(t *testing.T) {
 			// The sequencer must continue decoding through trailers even when
 			// no application Read has consumed the first DATA frame yet.
 			waitForStream(t, st, func(*core.SpdyStream) bool {
-				if st.trailers == nil {
+				if !st.TrailersDecompressed() {
 					return false
 				}
-				it := st.trailers.Find("x-continuous")
+				it := st.ReceivedTrailers.Find("x-continuous")
 				return it != nil && it.Value() == "done"
 			})
 			checkProxyState(t, st, true, false)
@@ -356,7 +358,7 @@ func TestHTTP3ContinuousPreambleRead(t *testing.T) {
 
 			// QuicProxyClientSocket never requests trailing headers. Even
 			// after the sequencer drains, ReadBody cannot signal EOF yet.
-			waitForStream(t, st, func(*core.SpdyStream) bool { return st.SequencerClosed() })
+			waitForStream(t, st, func(*core.SpdyStream) bool { return st.IsSequencerClosed() })
 			result := make(chan error, 1)
 			go func() {
 				_, err := st.Read(buf)
@@ -628,9 +630,11 @@ func TestHTTP3PostedHeadersAndGoAway(t *testing.T) {
 			if tc.closed {
 				select {
 				case <-s.Done():
-					if st.readHeadersCallback != nil {
-						t.Fatal("close did not drain posted header callback")
-					}
+					s.call(func() {
+						if st.readHeadersCallback != nil || s.sessionPool != nil {
+							t.Error("close did not drain posted header and pool callbacks")
+						}
+					})
 				case <-ctx.Done():
 					t.Fatal("connection remained open after duplicate SETTINGS")
 				}
@@ -664,7 +668,7 @@ func TestHTTP3GoAwayBeforeReleaseStream(t *testing.T) {
 		}
 		// GOAWAY can reach a stream while its session handle still owns it.
 		// Both streams already have their decoders and handles attached.
-		s.OnHttp3GoAway(last.streamRequest.stream.ID())
+		s.OnHttp3GoAway(uint64(last.streamRequest.stream.ID()))
 		accepted, rejected := first.ReleaseStream(), last.ReleaseStream()
 		if !accepted.IsOpen() || accepted.HasBytesToRead() || rejected.IsOpen() {
 			t.Error("GOAWAY did not detach the rejected stream")
@@ -782,21 +786,25 @@ func TestHTTP3HandleCloseWithAndWithoutFin(t *testing.T) {
 				t.Fatal("unexpected CONNECT response")
 			}
 			s.call(func() { s.RequestClose(uint32(tc.code), "end of test") })
-			<-s.SpdySession.Done()
 			<-s.Done()
+			s.call(func() {
+				if s.sessionPool != nil {
+					t.Error("session still registered after close notification")
+				}
+			})
 			if pending.(*testStream).sessionHandle.IsConnected() {
 				t.Fatal("session handle still attached after connection close")
 			}
 			if completed.IsOpen() || pending.(*testStream).IsOpen() {
 				t.Fatal("session closure did not detach both handles")
 			}
-			if rv := completed.handleIOComplete(nil); (tc.code == core.NoError && rv != nil) || (tc.code != core.NoError && !errors.Is(rv, tc.want)) {
+			if _, rv := completed.handleIOComplete(0, nil); (tc.code == core.NoError && rv != nil) || (tc.code != core.NoError && !errors.Is(rv, tc.want)) {
 				t.Fatalf("completion after FIN: %v", rv)
 			}
-			if rv := pending.(*testStream).handleIOComplete(nil); !errors.Is(rv, base.ERR_QUIC_PROTOCOL_ERROR) {
+			if _, rv := pending.(*testStream).handleIOComplete(0, nil); !errors.Is(rv, base.ERR_QUIC_PROTOCOL_ERROR) {
 				t.Fatalf("completion before FIN: %v", rv)
 			}
-			if rv := completed.handleIOComplete(io.ErrShortWrite); rv != io.ErrShortWrite {
+			if _, rv := completed.handleIOComplete(0, io.ErrShortWrite); rv != io.ErrShortWrite {
 				t.Fatalf("lost synchronous write error: %v", rv)
 			}
 			if !errors.Is(completed.err, tc.want) {
@@ -1172,7 +1180,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 			} else {
 				for i, ch := range []<-chan result{first, last} {
 					r := <-ch
-					if r.err != nil || r.st.(*testStream).ID() != uint64(4*i) {
+					if r.err != nil || r.st.(*testStream).ID() != uint32(4*i) {
 						t.Fatalf("request %d %+v", i, r)
 					}
 					response, err := testutil.ReadResponse(ctx, r.st)
@@ -1185,7 +1193,7 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 				}
 			}
 			var pending, active int
-			s.call(func() { pending, active = s.NumPendingStreamRequests(), s.activeStreamCount() })
+			s.call(func() { pending, active = s.streamRequests.Len(), s.activeStreamCount() })
 			if pending != 0 || active != 0 || s.CanOpenStream() == goaway {
 				t.Fatalf("pending %d active %d error %v", pending, active, s.Err())
 			}
@@ -1195,13 +1203,73 @@ func TestHTTP3BlockedStreamRequests(t *testing.T) {
 
 // One MAX_STREAMS frame grants two IDs. OnRequestCompleteSuccess for
 // the first must run before the next request is taken from the queue.
+func TestStreamRequestFIFO(t *testing.T) {
+	p := startPeer(t, "limited")
+	s := p.dial(t)
+	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+	defer cancel()
+	type grant struct {
+		index int
+		id    uint32
+	}
+	grants := make(chan grant, 17)
+	var pending []int
+	s.call(func() {
+		for i := 0; i < cap(grants); i++ {
+			index, h := i, s.createHandle()
+			if rv := h.RequestStream(ctx, func(rv error) {
+				if rv != nil {
+					t.Errorf("request %d: %v", index, rv)
+					return
+				}
+				st := h.ReleaseStream()
+				grants <- grant{index, st.ID()}
+				st.Close()
+				h.Close()
+			}); rv != base.ERR_IO_PENDING {
+				t.Errorf("request %d did not queue: %v", i, rv)
+			}
+			if i%3 == 1 {
+				h.Close()
+			} else {
+				pending = append(pending, i)
+			}
+		}
+		s.sessionPool.markAllActiveSessionsGoingAway()
+	})
+	if n := s.pendingStreamRequests(); n != len(pending) {
+		t.Fatalf("pending requests after rotation = %d, want %d", n, len(pending))
+	}
+	if _, err := io.WriteString(p.commands, "F"); err != nil {
+		t.Fatal(err)
+	}
+	for i, index := range pending {
+		select {
+		case got := <-grants:
+			if want := (grant{index, uint32(i * 4)}); got != want {
+				t.Fatalf("grant %d = %v, want %v", i, got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if n := s.pendingStreamRequests(); n != 0 {
+		t.Fatalf("retained %d stream requests", n)
+	}
+	cancel()
+	called := 0
+	if st, err := s.RequestStream(ctx, func() { called++ }); err != context.Canceled || st != nil || called != 0 {
+		t.Fatalf("canceled before queue, stream %v, error %v, notifications %d", st, err, called)
+	}
+}
+
 func TestHTTP3CancelNextRequestOnGrant(t *testing.T) {
 	p := startPeer(t, "limited")
 	s := p.dial(t)
 	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
 	defer cancel()
 	var requests [3]*SessionHandle
-	granted := make(chan uint64, len(requests))
+	granted := make(chan uint32, len(requests))
 	s.call(func() {
 		for i := range requests {
 			h := s.createHandle()
@@ -1227,7 +1295,7 @@ func TestHTTP3CancelNextRequestOnGrant(t *testing.T) {
 	if _, err := io.WriteString(p.commands, "+"); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []uint64{0, 4} {
+	for _, want := range []uint32{0, 4} {
 		select {
 		case id := <-granted:
 			if id != want {
@@ -1296,6 +1364,9 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 				st.Reset(core.StreamCancelled)
 				st.Close()
 			})
+			if request.pendingStartTime.IsZero() || st.maxStreamLimitPendingDelay <= 0 {
+				t.Fatal("missing stream credit wait time")
+			}
 			if st.ID() != 0 || request.callback != nil || h.streamRequest != nil {
 				t.Fatal("queued stream not transferred")
 			}
@@ -1311,6 +1382,9 @@ func TestHTTP3StreamRequestCompletion(t *testing.T) {
 				next.Reset(core.StreamCancelled)
 				next.Close()
 			})
+			if next.maxStreamLimitPendingDelay != 0 {
+				t.Fatal("immediate stream inherited the previous request's wait time")
+			}
 			if next.ID() != 4 || h.streamRequest != nil {
 				t.Fatal("immediate stream not transferred")
 			}
@@ -1367,8 +1441,6 @@ func TestHTTP3UnrecognizedStream(t *testing.T) {
 	}
 }
 
-func (s *Session) Done() <-chan struct{} { return s.done }
-
 func (s *Session) Err() (err error) {
 	s.call(func() { err = s.unavailableError() })
 	return
@@ -1380,7 +1452,7 @@ func (p *SessionPool) closeTestTransport(conn *core.Session) {
 }
 
 func (s *Session) pendingStreamRequests() (n int) {
-	s.call(func() { n = s.NumPendingStreamRequests() })
+	s.call(func() { n = s.streamRequests.Len() })
 	return
 }
 
@@ -1458,8 +1530,7 @@ func (h *SessionHandle) requestStreamAndWait(ctx context.Context, onQueued func(
 
 // Close is also used to abandon a session that was never activated.
 func (s *Session) Close() error {
-	s.runner.PostTask(func() { s.closeSessionOnError(net.ErrClosed, core.QUICConnectionCancelled) })
-	<-s.done
-	<-s.SpdySession.Done()
+	s.call(func() { s.closeSessionOnError(net.ErrClosed, core.QUICConnectionCancelled) })
+	<-s.Done()
 	return nil
 }

@@ -191,6 +191,7 @@ func (it *headersIterator) getNext() bool {
 			continue
 		}
 		it.nameBegin, it.nameEnd = httputil.TrimLWSOffsets(it.headers, it.nameBegin, it.nameEnd)
+		base.Check(it.nameBegin < it.nameEnd, "empty HTTP header name after trimming")
 		if !httputil.IsToken(it.headers[it.nameBegin:it.nameEnd]) {
 			continue
 		}

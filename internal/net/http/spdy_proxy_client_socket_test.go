@@ -196,8 +196,6 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 			read := make(chan writeResult, 1)
 			go func() {
 				n, err := st.Read(make([]byte, 1))
-				// NaiveConnection::OnPullError disconnects both endpoints.
-				_ = st.Close()
 				read <- writeResult{n, err}
 			}()
 			waitForPendingRead(t, st)
@@ -213,12 +211,13 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 			// finishes processing the previous one and starts its next read.
 			next := f.SerializeUnknown(wire.NewUnknownIR(0, 0xff, 0, nil))
 			sendFrames(t, server, f.SerializeData(&wire.DataIR{StreamID: 1, Fin: true}), next)
-			var pending bool
-			s.call(func() {
-				pending = st.isRemoteClosed() && st.userBuffer != nil && st.readCallback != nil
-			})
-			if !pending {
-				t.Fatal("delivered EOF before the FIN write completed")
+			// The delegate delivers EOF without waiting for the writer. The
+			// relay owns the wait for CloseWrite (TestRelayEOFBeforeFINCompletion).
+			expectWrite(t, read, 0, io.EOF)
+			select {
+			case got := <-fin:
+				t.Fatalf("completed FIN before the last byte: %+v", got)
+			default:
 			}
 			switch tc.want {
 			case base.ERR_HTTP2_PROTOCOL_ERROR:
@@ -229,7 +228,6 @@ func TestCloseWriteBeforePeerEndStream(t *testing.T) {
 			if _, err := io.ReadFull(server, header[8:]); err != nil || header != [9]byte{4: 1, 8: 1} {
 				t.Fatalf("FIN %x: %v", header, err)
 			}
-			expectWrite(t, read, 0, io.EOF)
 			expectWrite(t, fin, 0, tc.want)
 
 			if tc.want != io.ErrUnexpectedEOF {

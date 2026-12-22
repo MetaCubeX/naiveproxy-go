@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/http/http_stream_parser.cc (CONNECT request and response headers) in NaiveProxy v154.0.8037.49-5.
+// Go translation of net/http/http_stream_parser.{h,cc} (CONNECT request and response headers) in NaiveProxy v154.0.8037.49-5.
 
 package http
 
@@ -49,11 +49,10 @@ type streamParser struct {
 	responseBodyLength        int64
 	responseIsKeepAlive       bool
 	hasSeenStatusLine         bool
-	streamSocket              base.AsyncStream
-	ioCallback                func(int, error)
 	callback                  func(error)
+	streamSocket              base.AsyncStream
 	connectionIsReused        bool
-	pendingReadErr            error
+	ioCallback                func(int, error)
 }
 
 func newStreamParser(streamSocket base.AsyncStream, connectionIsReused bool, requestURL url.GURL, method string, readBuffer *base.GrowableIOBuffer) *streamParser {
@@ -176,29 +175,10 @@ func (p *streamParser) doReadHeaders() (int, error) {
 	if p.readBuf.RemainingCapacity() == 0 {
 		p.readBuf.SetCapacity(p.readBuf.Capacity() + headerBufInitialSize)
 	}
-	return p.readFromSocket(p.readBuf.Data())
-}
-
-// Chromium delivers either a byte count or a socket error. A Go read
-// with no progress is not EOF. A simultaneous error follows the bytes.
-func (p *streamParser) readFromSocket(buf []byte) (int, error) {
-	if p.pendingReadErr != nil {
-		err := p.pendingReadErr
-		p.pendingReadErr = nil
-		return 0, err
-	}
-	return p.streamSocket.ReadAsync(buf, p.ioCallback)
+	return p.streamSocket.ReadAsync(p.readBuf.Data(), p.ioCallback)
 }
 
 func (p *streamParser) doReadHeadersComplete(result int, readErr error) error {
-	if result < 0 || result > p.readBuf.RemainingCapacity() {
-		result, readErr = 0, io.ErrUnexpectedEOF
-	} else if result > 0 && readErr != nil {
-		p.pendingReadErr, readErr = readErr, nil
-	} else if result == 0 && readErr == nil {
-		p.ioState = parserReadHeaders
-		return nil
-	}
 	rv := p.handleReadHeaderResult(result, readErr)
 	if p.ioState == parserReadHeaders {
 		return rv

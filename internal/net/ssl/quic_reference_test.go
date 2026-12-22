@@ -13,6 +13,7 @@ import (
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/cert"
+	"github.com/metacubex/naiveproxy-go/internal/net/quic/crypto"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core"
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
@@ -23,28 +24,24 @@ type trafficKey struct {
 }
 
 type quicRecording struct {
+	core.SSLQUICMethod
+	session     *core.Session
 	flight      [4][]byte
 	read, write [4]trafficKey
 }
 
-func (q *quicRecording) SetReadSecret(_ *bssl.Conn, level bssl.EncryptionLevel, cipher *bssl.Cipher, secret []byte) bool {
+func (q *quicRecording) SetReadSecret(conn *bssl.Conn, level bssl.EncryptionLevel, cipher *bssl.Cipher, secret []byte) bool {
 	q.read[level] = trafficKey{cipher.ProtocolID(), bytes.Clone(secret)}
-	return true
+	return q.SSLQUICMethod.SetReadSecret(conn, level, cipher, secret)
 }
 
-func (q *quicRecording) SetWriteSecret(_ *bssl.Conn, level bssl.EncryptionLevel, cipher *bssl.Cipher, secret []byte) bool {
+func (q *quicRecording) SetWriteSecret(conn *bssl.Conn, level bssl.EncryptionLevel, cipher *bssl.Cipher, secret []byte) bool {
 	q.write[level] = trafficKey{cipher.ProtocolID(), bytes.Clone(secret)}
-	return true
+	return q.SSLQUICMethod.SetWriteSecret(conn, level, cipher, secret)
 }
 
 func (q *quicRecording) AddHandshakeData(_ *bssl.Conn, level bssl.EncryptionLevel, data []byte) bool {
 	q.flight[level] = append(q.flight[level], data...)
-	return true
-}
-
-func (q *quicRecording) FlushFlight(*bssl.Conn) bool { return true }
-
-func (q *quicRecording) SendAlert(_ *bssl.Conn, level bssl.EncryptionLevel, alert uint8) bool {
 	return true
 }
 
@@ -67,31 +64,51 @@ func readQUICFrame(t *testing.T, s *testServer) (byte, bssl.EncryptionLevel, uin
 
 // Standalone handshake tests do not create an HTTP/3 session pool.
 func (c *ClientContext) testQUICConfig(allowedHosts map[string]struct{}) *core.CryptoClientConfig {
-	config := core.NewCryptoClientConfig(c.NewProofVerifierChromium(allowedHosts), new(qcrypto.ClientSessionCache))
-	config.PreferredGroups = c.GetSupportedGroups(false)
-	config.ClientKeyShares = c.GetSupportedGroups(true)
+	proof := crypto.NewProofVerifierChromium(c.certVerifier, allowedHosts, c.certificateTime)
+	config := core.NewCryptoClientConfig(proof, new(qcrypto.ClientSessionCache))
+	config.PreferredGroups = c.sslConfigService.GetSSLContextConfig().GetSupportedGroups(false)
+	config.ClientKeyShares = c.sslConfigService.GetSSLContextConfig().GetSupportedGroups(true)
 	config.ALPSUseNewCodepoint = true
 	ConfigureCertificateCompression(config.TLS)
 	return config
 }
 
-func initQUICHandshake(h *core.TLSClientHandshaker, cfg *core.CryptoClientConfig, host string, sslConfig qcrypto.SSLConfig, params []byte, callbacks *quicRecording) (*bssl.Config, *qcrypto.ResumptionState, error) {
-	if err := h.Initialize(qcrypto.NewServerID(host, 443), &qcrypto.ProofVerifyContext{CertVerifyFlags: cert.VerifyDisableNetworkFetches}, cfg, sslConfig); err != nil {
-		return nil, nil, err
+// Only CRYPTO frame delivery uses the pipe. The session installs keys and
+// processes both cached and negotiated transport parameters as usual.
+const quicPeerID = "\x01\x02\x03\x04\x05\x06\x07\x08"
+
+func initQUICHandshake(t testing.TB, cfg *core.CryptoClientConfig, host string, sslConfig qcrypto.SSLConfig, callbacks *quicRecording) (*core.TLSClientHandshaker, *bssl.Config, *qcrypto.ResumptionState) {
+	t.Helper()
+	random := core.NewQuicheRandom(nil)
+	runner := chromium.NewSingleThreadTaskExecutor().TaskRunner()
+	session, err := core.NewConnection(new(helloSocket), quicPeerID, random, runner)
+	if err != nil {
+		t.Fatal(err)
 	}
+	quicConfig := core.NewQuicConfig()
+	core.NewSpdySession(session, &quicConfig)
+	verifyContext := &qcrypto.ProofVerifyContext{CertVerifyFlags: cert.VerifyDisableNetworkFetches}
+	if err := session.CreateQuicCryptoClientStream(qcrypto.NewServerID(host, 443), verifyContext, cfg, sslConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Initialize(nil); err != nil {
+		t.Fatal(err)
+	}
+	h := &session.GetMutableCryptoStream().TLSClientHandshaker
+	callbacks.session = session
 	h.SSL.SetQUICMethod(callbacks)
 	var config *bssl.Config
 	var cached *qcrypto.ResumptionState
-	err := h.CryptoConnect(context.Background(), func(options *bssl.Config, state *qcrypto.ResumptionState) error {
+	err = h.CryptoConnect(context.Background(), func(options *bssl.Config, state *qcrypto.ResumptionState) error {
 		config, cached = options, state
-		if !config.SetQUICTransportParams(params) {
-			return bssl.ERR_R_INTERNAL_ERROR
-		}
 		// Pause before the first flight so the reference can override
 		// extension permutation and record client certificate callbacks.
 		return nil
 	})
-	return config, cached, err
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, config, cached
 }
 
 func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker, rec *quicRecording, early bool) []byte {
@@ -111,8 +128,11 @@ func exchangeQUIC(t *testing.T, s *testServer, client *core.TLSClientHandshaker,
 				if len(data) < n {
 					n = len(data)
 				}
-				if !client.ProcessInput(data[:n], core.QuicEncryptionLevel(level)) || client.Err() != nil {
-					t.Fatalf("handshake input level %d: %v", level, client.Err())
+				if !client.ProcessInput(data[:n], core.QuicEncryptionLevel(level)) {
+					t.Fatalf("TLS rejected CRYPTO input at level %d", level)
+				}
+				if err := rec.session.Err(); err != nil {
+					t.Fatalf("handshake input level %d: %v", level, err)
 				}
 				data = data[n:]
 			}
@@ -221,7 +241,10 @@ func TestQUICReference(t *testing.T) {
 			clientContext := testClientContext(t, credentials.roots)
 			config := clientContext.testQUICConfig(map[string]struct{}{"proxy.example": {}})
 			config.ProofVerifier = synchronousProofVerifier{config.ProofVerifier, runner}
-			params := []byte{4, 2, 0x60, 0}
+			params := []byte{4, 2, 0x60, 0, 9, 1, 3, 0, 8}
+			params = append(params, quicPeerID...)
+			params = append(params, 15, 8)
+			params = append(params, quicPeerID...)
 			peerParams, err := core.ParseTransportParameters(core.IsServer, params)
 			if err != nil {
 				t.Fatal(err)
@@ -230,12 +253,8 @@ func TestQUICReference(t *testing.T) {
 			token := []byte{1, 2, 3, 4, 5, 6}
 			for i := 0; i < tc.cfg.count; i++ {
 				rec := new(quicRecording)
-				sslConfig := clientContext.GetQUICSSLConfig("proxy.example", s.echConfigList)
-				client := new(core.TLSClientHandshaker)
-				tlsConfig, cached, err := initQUICHandshake(client, config, "proxy.example", sslConfig, []byte{4, 2, 0x40, 64}, rec)
-				if err != nil {
-					t.Fatal(err)
-				}
+				sslConfig := GetQUICSSLConfig(clientContext.sslConfigService, clientContext.getEchMode("proxy.example"), s.echConfigList)
+				client, tlsConfig, cached := initQUICHandshake(t, config, "proxy.example", sslConfig, rec)
 				request := tlsConfig.CertCallback
 				if request == nil {
 					t.Fatal("QUIC client certificate callback not installed")
@@ -263,7 +282,7 @@ func TestQUICReference(t *testing.T) {
 				offered := resumed && strings.Contains(features, "early") && !(i > 1 && strings.Contains(features, "reject"))
 				early := offered && tc.cfg.group != bssl.GroupP256 && !strings.Contains(features, "reject")
 				client.AdvanceHandshake()
-				if err := client.Err(); err != nil {
+				if err := rec.session.Err(); err != nil {
 					t.Fatal(err)
 				}
 				if offered != client.SSL.InEarlyData() || offered != (len(rec.write[bssl.EncryptionEarlyData].data) > 0) {

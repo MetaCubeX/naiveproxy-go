@@ -6,6 +6,7 @@ package ssl
 
 import (
 	"bytes"
+	"math"
 
 	bssl "github.com/metacubex/naiveproxy-go/internal/boringssl/ssl"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -23,27 +24,28 @@ var defaultSSLSupportedGroups = [...]sslNamedGroupInfo{
 	{bssl.GroupP384, false},
 }
 
-type sslContextConfig struct {
+// ContextConfig is the SSLContextConfig snapshot returned by ConfigService.
+type ContextConfig struct {
 	versionMin, versionMax uint16
 	supportedNamedGroups   []sslNamedGroupInfo
 	trustAnchorIDs         []byte
 }
 
-func newSSLContextConfig() sslContextConfig {
-	return sslContextConfig{
+func newSSLContextConfig() ContextConfig {
+	return ContextConfig{
 		versionMin:           bssl.TLS12,
 		versionMax:           bssl.TLS13,
 		supportedNamedGroups: append([]sslNamedGroupInfo(nil), defaultSSLSupportedGroups[:]...),
 	}
 }
 
-func (cfg sslContextConfig) clone() sslContextConfig {
+func (cfg ContextConfig) clone() ContextConfig {
 	cfg.supportedNamedGroups = append([]sslNamedGroupInfo(nil), cfg.supportedNamedGroups...)
 	cfg.trustAnchorIDs = bytes.Clone(cfg.trustAnchorIDs)
 	return cfg
 }
 
-func (cfg *sslContextConfig) GetSupportedGroups(keySharesOnly bool) []uint16 {
+func (cfg ContextConfig) GetSupportedGroups(keySharesOnly bool) []uint16 {
 	groupsOut := make([]uint16, 0, len(cfg.supportedNamedGroups))
 	for _, group := range cfg.supportedNamedGroups {
 		if !keySharesOnly || group.sendKeyShare {
@@ -53,21 +55,38 @@ func (cfg *sslContextConfig) GetSupportedGroups(keySharesOnly bool) []uint16 {
 	return groupsOut
 }
 
-// Naive's compiled kTLSTrustAnchorIDs feature is enabled.
-func (cfg *sslContextConfig) ShouldAdvertiseTrustAnchorIDs() bool {
+func (cfg *ContextConfig) RequestServerPadding() *uint16 {
+	if !base.AddTLSServerHandshakePadding {
+		return nil
+	}
+	n := base.AddTLSServerHandshakePaddingBytes
+	if n < 0 {
+		n = 0
+	} else if n > math.MaxUint16 {
+		n = math.MaxUint16
+	}
+	size := uint16(n)
+	return &size
+}
+
+func (cfg *ContextConfig) ShouldAdvertiseTrustAnchorIDs() bool {
+	if !base.TLSTrustAnchorIDs {
+		return false
+	}
 	return len(cfg.trustAnchorIDs) != 0
 }
 
 // SelectAllTrustAnchorIDs returns the configured vector by reference.
+// Callers retaining it beyond this snapshot must copy it.
 // The compiled root store has no time-bound override.
-func (cfg *sslContextConfig) selectAllTrustAnchorIDs() []byte {
+func (cfg *ContextConfig) SelectAllTrustAnchorIDs() []byte {
 	return cfg.trustAnchorIDs
 }
 
 // ConfigService supplies the connection defaults used by both TCP and QUIC.
-// getSSLContextConfig returns a private snapshot, as in the by-value
+// GetSSLContextConfig returns a private snapshot, as in the by-value
 // C++ interface. A Naive client has no configuration change observers.
 type ConfigService interface {
-	getSSLContextConfig() sslContextConfig
-	getEchMode(hostname string) base.EchMode
+	GetSSLContextConfig() ContextConfig
+	GetEchMode(hostname string) base.EchMode
 }

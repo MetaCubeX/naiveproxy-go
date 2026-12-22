@@ -18,7 +18,7 @@ import (
 
 const maxKeyUpdates = 32
 
-var helloRetryRequest = [32]byte{
+var helloRetryRequest = [ssl3RandomSize]byte{
 	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
 	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 }
@@ -144,7 +144,7 @@ func (h *handshake) processCertificate(msg message) error {
 			}
 
 			if len(certs) == 1 {
-				h.newSession.ocsp = bytes.Clone(ocspResponse.Data())
+				h.newSession.ocspResponse = bytes.Clone(ocspResponse.Data())
 			}
 		}
 
@@ -153,7 +153,7 @@ func (h *handshake) processCertificate(msg message) error {
 				return ssl.sendFatal(SSL_AD_DECODE_ERROR, SSL_R_ERROR_PARSING_EXTENSION)
 			}
 			if len(certs) == 1 {
-				h.newSession.scts = bytes.Clone(sct.data.Data())
+				h.newSession.signedCertTimestampList = bytes.Clone(sct.data.Data())
 			}
 		}
 

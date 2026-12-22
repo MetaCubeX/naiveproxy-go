@@ -17,6 +17,7 @@ const huffmanMaxCodeLength = 15
 const huffmanMaxSize26 = 396
 const huffmanMaxSize258 = 632
 const huffmanMaxSize272 = 646
+const huffmanMaxCodeLengthCodeLength = 5
 
 const reverseBitsLowest = 1 << 7
 
@@ -48,28 +49,30 @@ func nextTableBitSize(count *[16]uint16, length, rootBits int) int {
 
 func buildCodeLengthsHuffmanTable(table []huffmanCode, codeLengths *[codeLengthCodes]byte, count *[16]uint16) {
 	var sorted [codeLengthCodes]int
-	var offset [6]int
+	var offset [huffmanMaxCodeLengthCodeLength + 1]int
 	symbol := -1
-	for bits := 1; bits <= 5; bits++ {
+	for bits := 1; bits <= huffmanMaxCodeLengthCodeLength; bits++ {
 		symbol += int(count[bits])
 		offset[bits] = symbol
 	}
-	offset[0] = 17
-	for i := 17; i >= 0; i-- {
-		n := codeLengths[i]
-		sorted[offset[n]] = i
+	offset[0] = codeLengthCodes - 1
+	for symbol = codeLengthCodes; symbol != 0; {
+		symbol--
+		n := codeLengths[symbol]
+		sorted[offset[n]] = symbol
 		offset[n]--
 	}
-	tableSize := 1 << 5
+	tableSize := 1 << huffmanMaxCodeLengthCodeLength
 	if offset[0] == 0 {
-		for i := 0; i < tableSize; i++ {
-			table[i] = huffmanCode{0, uint16(sorted[0])}
+		code := huffmanCode{0, uint16(sorted[0])}
+		for key := 0; key < tableSize; key++ {
+			table[key] = code
 		}
 		return
 	}
 	key, keyStep, step := 0, reverseBitsLowest, 2
 	symbol = 0
-	for bits := 1; bits <= 5; bits++ {
+	for bits := 1; bits <= huffmanMaxCodeLengthCodeLength; bits++ {
 		for n := count[bits]; n > 0; n-- {
 			code := huffmanCode{uint8(bits), uint16(sorted[symbol])}
 			symbol++
@@ -81,9 +84,7 @@ func buildCodeLengthsHuffmanTable(table []huffmanCode, codeLengths *[codeLengthC
 	}
 }
 
-// Lists store the heads in slots 0..15 and the next symbol in slot 16+s.
-// This corresponds to symbol_lists[-16..-1] and symbol_lists[s] in C.
-func buildHuffmanTable(root []huffmanCode, rootBits int, symbolLists []uint16, count *[16]uint16) int {
+func buildHuffmanTable(rootTable []huffmanCode, rootBits int, symbolLists []uint16, count *[16]uint16) int {
 	maxLength := huffmanMaxCodeLength
 	for symbolLists[maxLength] == 0xffff {
 		maxLength--
@@ -96,25 +97,25 @@ func buildHuffmanTable(root []huffmanCode, rootBits int, symbolLists []uint16, c
 		tableSize = 1 << tableBits
 	}
 	key, keyStep, step := 0, reverseBitsLowest, 2
-	for b := 1; b <= tableBits; b++ {
-		symbol := b - 16
-		for n := count[b]; n > 0; n-- {
-			symbol = int(symbolLists[symbol+16])
-			replicateValue(root[reverseBits(key):], step, tableSize, huffmanCode{uint8(b), uint16(symbol)})
+	for bits := 1; bits <= tableBits; bits++ {
+		symbol := bits - symbolListsOffset
+		for n := count[bits]; n > 0; n-- {
+			symbol = int(symbolLists[symbol+symbolListsOffset])
+			replicateValue(rootTable[reverseBits(key):], step, tableSize, huffmanCode{uint8(bits), uint16(symbol)})
 			key += keyStep
 		}
 		step <<= 1
 		keyStep >>= 1
 	}
 	for tableSize != totalSize {
-		copy(root[tableSize:], root[:tableSize])
+		copy(rootTable[tableSize:], rootTable[:tableSize])
 		tableSize <<= 1
 	}
 	keyStep = reverseBitsLowest >> (rootBits - 1)
 	subKey, subKeyStep, tablePos := reverseBitsLowest<<1, reverseBitsLowest, 0
 	step = 2
 	for length := rootBits + 1; length <= maxLength; length++ {
-		symbol := length - 16
+		symbol := length - symbolListsOffset
 		for ; count[length] > 0; count[length]-- {
 			if subKey == reverseBitsLowest<<1 {
 				tablePos += tableSize
@@ -123,11 +124,11 @@ func buildHuffmanTable(root []huffmanCode, rootBits int, symbolLists []uint16, c
 				totalSize += tableSize
 				subKey = reverseBits(key)
 				key += keyStep
-				root[subKey] = huffmanCode{uint8(tableBits + rootBits), uint16(tablePos - subKey)}
+				rootTable[subKey] = huffmanCode{uint8(tableBits + rootBits), uint16(tablePos - subKey)}
 				subKey = 0
 			}
-			symbol = int(symbolLists[symbol+16])
-			replicateValue(root[tablePos+reverseBits(subKey):], step, tableSize, huffmanCode{uint8(length - rootBits), uint16(symbol)})
+			symbol = int(symbolLists[symbol+symbolListsOffset])
+			replicateValue(rootTable[tablePos+reverseBits(subKey):], step, tableSize, huffmanCode{uint8(length - rootBits), uint16(symbol)})
 			subKey += subKeyStep
 		}
 		step <<= 1

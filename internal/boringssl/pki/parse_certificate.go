@@ -48,25 +48,25 @@ type ParsedDistributionPoint struct {
 type ParsedAuthorityKeyIdentifier struct{ KeyIdentifier, AuthorityCertIssuer, AuthorityCertSerialNumber *der.Input }
 
 func isSequenceTLV(in der.Input) bool {
-	p := der.NewParser(in)
-	var unused der.Parser
-	if !p.ReadSequence(&unused) {
+	parser := der.NewParser(in)
+	var unusedSequenceParser der.Parser
+	if !parser.ReadSequence(&unusedSequenceParser) {
 		return false
 	}
-	return !p.HasMore()
+	return !parser.HasMore()
 }
 
-func readSequenceTLV(p *der.Parser, out *der.Input) bool {
-	return p.ReadRawTLV(out) && isSequenceTLV(*out)
+func readSequenceTLV(parser *der.Parser, out *der.Input) bool {
+	return parser.ReadRawTLV(out) && isSequenceTLV(*out)
 }
 
 func parseVersion(in der.Input, version *CertificateVersion) bool {
-	p := der.NewParser(in)
-	var v uint64
-	if !p.ReadUint64(&v) {
+	parser := der.NewParser(in)
+	var version64 uint64
+	if !parser.ReadUint64(&version64) {
 		return false
 	}
-	switch v {
+	switch version64 {
 	case 0:
 		*version = V1
 	case 1:
@@ -76,7 +76,7 @@ func parseVersion(in der.Input, version *CertificateVersion) bool {
 	default:
 		return false
 	}
-	return !p.HasMore()
+	return !parser.HasMore()
 }
 
 func bitStringIsAllZeros(bits der.BitString) bool {
@@ -88,55 +88,55 @@ func bitStringIsAllZeros(bits der.BitString) bool {
 	return true
 }
 
-func parseDistributionPointName(name der.Input, dp *ParsedDistributionPoint) bool {
-	p := der.NewParser(name)
-	var full *der.Input
-	if !p.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|0, &full) {
+func parseDistributionPointName(dpName der.Input, distributionPoint *ParsedDistributionPoint) bool {
+	parser := der.NewParser(dpName)
+	var derFullName *der.Input
+	if !parser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|0, &derFullName) {
 		return false
 	}
-	if full != nil {
+	if derFullName != nil {
 		var errors CertErrors
-		dp.DistributionPointFullname = CreateGeneralNamesFromValue(*full, &errors)
-		if dp.DistributionPointFullname == nil {
+		distributionPoint.DistributionPointFullname = CreateGeneralNamesFromValue(*derFullName, &errors)
+		if distributionPoint.DistributionPointFullname == nil {
 			return false
 		}
-		return !p.HasMore()
+		return !parser.HasMore()
 	}
-	if !p.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|1, &dp.DistributionPointNameRelativeToCRLIssuer) {
+	if !parser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|1, &distributionPoint.DistributionPointNameRelativeToCRLIssuer) {
 		return false
 	}
-	if dp.DistributionPointNameRelativeToCRLIssuer != nil {
-		return !p.HasMore()
+	if distributionPoint.DistributionPointNameRelativeToCRLIssuer != nil {
+		return !parser.HasMore()
 	}
 	return false
 }
 
-func parseAndAddDistributionPoint(p *der.Parser, out *[]ParsedDistributionPoint) bool {
-	var dp ParsedDistributionPoint
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
+func parseAndAddDistributionPoint(parser *der.Parser, distributionPoints *[]ParsedDistributionPoint) bool {
+	var distributionPoint ParsedDistributionPoint
+	var distribPointParser der.Parser
+	if !parser.ReadSequence(&distribPointParser) {
 		return false
 	}
-	var name *der.Input
-	if !seq.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|0, &name) {
+	var distributionPointName *der.Input
+	if !distribPointParser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|0, &distributionPointName) {
 		return false
 	}
-	if name != nil && !parseDistributionPointName(*name, &dp) {
+	if distributionPointName != nil && !parseDistributionPointName(*distributionPointName, &distributionPoint) {
 		return false
 	}
-	if !seq.ReadOptionalTagValue(bs.ContextSpecific|1, &dp.Reasons) {
+	if !distribPointParser.ReadOptionalTagValue(bs.ContextSpecific|1, &distributionPoint.Reasons) {
 		return false
 	}
-	if !seq.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|2, &dp.CRLIssuer) {
+	if !distribPointParser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|2, &distributionPoint.CRLIssuer) {
 		return false
 	}
-	if name == nil && dp.CRLIssuer == nil {
+	if distributionPointName == nil && distributionPoint.CRLIssuer == nil {
 		return false
 	}
-	if seq.HasMore() {
+	if distribPointParser.HasMore() {
 		return false
 	}
-	*out = append(*out, dp)
+	*distributionPoints = append(*distributionPoints, distributionPoint)
 	return true
 }
 
@@ -162,10 +162,10 @@ func VerifySerialNumber(value der.Input, warningsOnly bool, errors *CertErrors) 
 	return true
 }
 
-func ReadUTCOrGeneralizedTime(p *der.Parser, out *der.GeneralizedTime) bool {
+func ReadUTCOrGeneralizedTime(parser *der.Parser, out *der.GeneralizedTime) bool {
 	var value der.Input
 	var tag bs.Tag
-	if !p.ReadTagAndValue(&tag, &value) {
+	if !parser.ReadTagAndValue(&tag, &value) {
 		return false
 	}
 	if tag == bs.UTCTime {
@@ -177,74 +177,75 @@ func ReadUTCOrGeneralizedTime(p *der.Parser, out *der.GeneralizedTime) bool {
 	return false
 }
 
-func ParseValidity(tlv der.Input, before, after *der.GeneralizedTime) bool {
-	p := der.NewParser(tlv)
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
+func ParseValidity(validityTLV der.Input, notBefore, notAfter *der.GeneralizedTime) bool {
+	parser := der.NewParser(validityTLV)
+	var validityParser der.Parser
+	if !parser.ReadSequence(&validityParser) {
 		return false
 	}
-	if !ReadUTCOrGeneralizedTime(&seq, before) {
+	if !ReadUTCOrGeneralizedTime(&validityParser, notBefore) {
 		return false
 	}
-	if !ReadUTCOrGeneralizedTime(&seq, after) {
+	if !ReadUTCOrGeneralizedTime(&validityParser, notAfter) {
 		return false
 	}
-	if p.HasMore() {
+	if parser.HasMore() {
 		return false
 	}
-	if seq.HasMore() {
+	if validityParser.HasMore() {
 		return false
 	}
 	return true
 }
 
-func ParseCertificate(tlv der.Input, tbs, algorithm *der.Input, signature *der.BitString, errors *CertErrors) bool {
-	if errors == nil {
-		errors = new(CertErrors)
+func ParseCertificate(certificateTLV der.Input, outTbsCertificateTLV, outSignatureAlgorithmTLV *der.Input,
+	outSignatureValue *der.BitString, outErrors *CertErrors) bool {
+	if outErrors == nil {
+		outErrors = new(CertErrors)
 	}
-	p := der.NewParser(tlv)
-	var cert der.Parser
-	if !p.ReadSequence(&cert) {
-		errors.AddError(kCertificateNotSequence)
+	parser := der.NewParser(certificateTLV)
+	var certificateParser der.Parser
+	if !parser.ReadSequence(&certificateParser) {
+		outErrors.AddError(kCertificateNotSequence)
 		return false
 	}
-	if !readSequenceTLV(&cert, tbs) {
-		errors.AddError(kTbsCertificateNotSequence)
+	if !readSequenceTLV(&certificateParser, outTbsCertificateTLV) {
+		outErrors.AddError(kTbsCertificateNotSequence)
 		return false
 	}
-	if !readSequenceTLV(&cert, algorithm) {
-		errors.AddError(kSignatureAlgorithmNotSequence)
+	if !readSequenceTLV(&certificateParser, outSignatureAlgorithmTLV) {
+		outErrors.AddError(kSignatureAlgorithmNotSequence)
 		return false
 	}
-	value, ok := cert.ReadBitString()
+	signatureValue, ok := certificateParser.ReadBitString()
 	if !ok {
-		errors.AddError(kSignatureValueNotBitString)
+		outErrors.AddError(kSignatureValueNotBitString)
 		return false
 	}
-	*signature = value
-	if cert.HasMore() {
-		errors.AddError(kUnconsumedDataInsideCertificateSequence)
+	*outSignatureValue = signatureValue
+	if certificateParser.HasMore() {
+		outErrors.AddError(kUnconsumedDataInsideCertificateSequence)
 		return false
 	}
-	if p.HasMore() {
-		errors.AddError(kUnconsumedDataAfterCertificateSequence)
+	if parser.HasMore() {
+		outErrors.AddError(kUnconsumedDataAfterCertificateSequence)
 		return false
 	}
 	return true
 }
 
-func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *ParsedTbsCertificate, errors *CertErrors) bool {
+func ParseTbsCertificate(tbsTLV der.Input, options ParseCertificateOptions, out *ParsedTbsCertificate, errors *CertErrors) bool {
 	if errors == nil {
 		errors = new(CertErrors)
 	}
-	p := der.NewParser(tlv)
-	var tbs der.Parser
-	if !p.ReadSequence(&tbs) {
+	parser := der.NewParser(tbsTLV)
+	var tbsParser der.Parser
+	if !parser.ReadSequence(&tbsParser) {
 		errors.AddError(kTbsNotSequence)
 		return false
 	}
 	var version *der.Input
-	if !tbs.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|0, &version) {
+	if !tbsParser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|0, &version) {
 		errors.AddError(kFailedReadingVersion)
 		return false
 	}
@@ -260,7 +261,7 @@ func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *Pa
 	} else {
 		out.Version = V1
 	}
-	if !tbs.ReadTag(bs.Integer, &out.SerialNumber) {
+	if !tbsParser.ReadTag(bs.Integer, &out.SerialNumber) {
 		errors.AddError(kFailedReadingSerialNumber)
 		return false
 	}
@@ -269,15 +270,15 @@ func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *Pa
 			return false
 		}
 	}
-	if !readSequenceTLV(&tbs, &out.SignatureAlgorithmTLV) {
+	if !readSequenceTLV(&tbsParser, &out.SignatureAlgorithmTLV) {
 		errors.AddError(kFailedReadingSignatureValue)
 		return false
 	}
-	if !readSequenceTLV(&tbs, &out.IssuerTLV) {
+	if !readSequenceTLV(&tbsParser, &out.IssuerTLV) {
 		errors.AddError(kFailedReadingIssuer)
 		return false
 	}
-	if !tbs.ReadRawTLV(&out.ValidityTLV) {
+	if !tbsParser.ReadRawTLV(&out.ValidityTLV) {
 		errors.AddError(kFailedReadingValidity)
 		return false
 	}
@@ -285,22 +286,22 @@ func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *Pa
 		errors.AddError(kFailedParsingValidity)
 		return false
 	}
-	if !readSequenceTLV(&tbs, &out.SubjectTLV) {
+	if !readSequenceTLV(&tbsParser, &out.SubjectTLV) {
 		errors.AddError(kFailedReadingSubject)
 		return false
 	}
-	if !readSequenceTLV(&tbs, &out.SPKITLV) {
+	if !readSequenceTLV(&tbsParser, &out.SPKITLV) {
 		errors.AddError(kFailedReadingSpki)
 		return false
 	}
-	out.BytesAfterSPKI = tbs.RemainingBytes()
-	var issuerID *der.Input
-	if !tbs.ReadOptionalTagValue(bs.ContextSpecific|1, &issuerID) {
+	out.BytesAfterSPKI = tbsParser.RemainingBytes()
+	var issuerUniqueID *der.Input
+	if !tbsParser.ReadOptionalTagValue(bs.ContextSpecific|1, &issuerUniqueID) {
 		errors.AddError(kFailedReadingIssuerUniqueId)
 		return false
 	}
-	if issuerID != nil {
-		bits, ok := der.ParseBitString(*issuerID)
+	if issuerUniqueID != nil {
+		bits, ok := der.ParseBitString(*issuerUniqueID)
 		if !ok {
 			out.IssuerUniqueID = nil
 			errors.AddError(kFailedParsingIssuerUniqueId)
@@ -312,13 +313,13 @@ func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *Pa
 			return false
 		}
 	}
-	var subjectID *der.Input
-	if !tbs.ReadOptionalTagValue(bs.ContextSpecific|2, &subjectID) {
+	var subjectUniqueID *der.Input
+	if !tbsParser.ReadOptionalTagValue(bs.ContextSpecific|2, &subjectUniqueID) {
 		errors.AddError(kFailedReadingSubjectUniqueId)
 		return false
 	}
-	if subjectID != nil {
-		bits, ok := der.ParseBitString(*subjectID)
+	if subjectUniqueID != nil {
+		bits, ok := der.ParseBitString(*subjectUniqueID)
 		if !ok {
 			out.SubjectUniqueID = nil
 			errors.AddError(kFailedParsingSubjectUniqueId)
@@ -330,7 +331,7 @@ func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *Pa
 			return false
 		}
 	}
-	if !tbs.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|3, &out.ExtensionsTLV) {
+	if !tbsParser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|3, &out.ExtensionsTLV) {
 		errors.AddError(kFailedReadingExtensions)
 		return false
 	}
@@ -344,32 +345,32 @@ func ParseTbsCertificate(tlv der.Input, options ParseCertificateOptions, out *Pa
 			return false
 		}
 	}
-	if tbs.HasMore() {
+	if tbsParser.HasMore() {
 		errors.AddError(kUnconsumedDataInsideTbsCertificateSequence)
 		return false
 	}
-	if p.HasMore() {
+	if parser.HasMore() {
 		return false
 	}
 	return true
 }
 
-func ParseExtension(tlv der.Input, out *ParsedExtension) bool {
-	p := der.NewParser(tlv)
-	var ext der.Parser
-	if !p.ReadSequence(&ext) {
+func ParseExtension(extensionTLV der.Input, out *ParsedExtension) bool {
+	parser := der.NewParser(extensionTLV)
+	var extensionParser der.Parser
+	if !parser.ReadSequence(&extensionParser) {
 		return false
 	}
-	if !ext.ReadTag(bs.Object, &out.OID) {
+	if !extensionParser.ReadTag(bs.Object, &out.OID) {
 		return false
 	}
 	out.Critical = false
-	var present bool
+	var hasCritical bool
 	var critical der.Input
-	if !ext.ReadOptionalTag(bs.Boolean, &critical, &present) {
+	if !extensionParser.ReadOptionalTag(bs.Boolean, &critical, &hasCritical) {
 		return false
 	}
-	if present {
+	if hasCritical {
 		if !der.ParseBool(critical, &out.Critical) {
 			return false
 		}
@@ -377,56 +378,56 @@ func ParseExtension(tlv der.Input, out *ParsedExtension) bool {
 			return false
 		}
 	}
-	if !ext.ReadTag(bs.OctetString, &out.Value) {
+	if !extensionParser.ReadTag(bs.OctetString, &out.Value) {
 		return false
 	}
-	if ext.HasMore() {
+	if extensionParser.HasMore() {
 		return false
 	}
-	if p.HasMore() {
-		return false
-	}
-	return true
-}
-
-func ParseExtensions(tlv der.Input, out *Extensions) bool {
-	p := der.NewParser(tlv)
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
-		return false
-	}
-	if !seq.HasMore() {
-		return false
-	}
-	*out = make(Extensions)
-	for seq.HasMore() {
-		var ext ParsedExtension
-		var raw der.Input
-		if !seq.ReadRawTLV(&raw) {
-			return false
-		}
-		if !ParseExtension(raw, &ext) {
-			return false
-		}
-		k := string(ext.OID)
-		if _, exists := (*out)[k]; exists {
-			return false
-		}
-		(*out)[k] = ext
-	}
-	if p.HasMore() {
+	if parser.HasMore() {
 		return false
 	}
 	return true
 }
 
-func ConsumeExtension(oid der.Input, unconsumed Extensions, out *ParsedExtension) bool {
-	ext, ok := unconsumed[string(oid)]
+func ParseExtensions(extensionsTLV der.Input, extensions *Extensions) bool {
+	parser := der.NewParser(extensionsTLV)
+	var extensionsParser der.Parser
+	if !parser.ReadSequence(&extensionsParser) {
+		return false
+	}
+	if !extensionsParser.HasMore() {
+		return false
+	}
+	*extensions = make(Extensions)
+	for extensionsParser.HasMore() {
+		var extension ParsedExtension
+		var extensionTLV der.Input
+		if !extensionsParser.ReadRawTLV(&extensionTLV) {
+			return false
+		}
+		if !ParseExtension(extensionTLV, &extension) {
+			return false
+		}
+		k := string(extension.OID)
+		if _, exists := (*extensions)[k]; exists {
+			return false
+		}
+		(*extensions)[k] = extension
+	}
+	if parser.HasMore() {
+		return false
+	}
+	return true
+}
+
+func ConsumeExtension(oid der.Input, unconsumedExtensions Extensions, extension *ParsedExtension) bool {
+	ext, ok := unconsumedExtensions[string(oid)]
 	if !ok {
 		return false
 	}
-	*out = ext
-	delete(unconsumed, string(oid))
+	*extension = ext
+	delete(unconsumedExtensions, string(oid))
 	return true
 }
 
@@ -436,170 +437,170 @@ const (
 	CRLDistributionPointsOID = kCrlDistributionPointsOid
 )
 
-func ParseBasicConstraints(tlv der.Input, out *ParsedBasicConstraints) bool {
-	p := der.NewParser(tlv)
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
+func ParseBasicConstraints(basicConstraintsTLV der.Input, out *ParsedBasicConstraints) bool {
+	parser := der.NewParser(basicConstraintsTLV)
+	var sequenceParser der.Parser
+	if !parser.ReadSequence(&sequenceParser) {
 		return false
 	}
 	out.IsCA = false
-	var present bool
+	var hasCA bool
 	var ca der.Input
-	if !seq.ReadOptionalTag(bs.Boolean, &ca, &present) {
+	if !sequenceParser.ReadOptionalTag(bs.Boolean, &ca, &hasCA) {
 		return false
 	}
-	if present {
+	if hasCA {
 		if !der.ParseBool(ca, &out.IsCA) {
 			return false
 		}
 	}
-	var pathLen der.Input
-	if !seq.ReadOptionalTag(bs.Integer, &pathLen, &out.HasPathLen) {
+	var encodedPathLen der.Input
+	if !sequenceParser.ReadOptionalTag(bs.Integer, &encodedPathLen, &out.HasPathLen) {
 		return false
 	}
 	if out.HasPathLen {
-		if !der.ParseUint8(pathLen, &out.PathLen) {
+		if !der.ParseUint8(encodedPathLen, &out.PathLen) {
 			return false
 		}
 	} else {
 		out.PathLen = 0
 	}
-	if seq.HasMore() {
+	if sequenceParser.HasMore() {
 		return false
 	}
-	if p.HasMore() {
+	if parser.HasMore() {
 		return false
 	}
 	return true
 }
 
-func ParseKeyUsage(tlv der.Input, out *der.BitString) bool {
-	p := der.NewParser(tlv)
-	bits, ok := p.ReadBitString()
+func ParseKeyUsage(keyUsageTLV der.Input, keyUsage *der.BitString) bool {
+	parser := der.NewParser(keyUsageTLV)
+	keyUsageInternal, ok := parser.ReadBitString()
 	if !ok {
 		return false
 	}
-	if p.HasMore() {
+	if parser.HasMore() {
 		return false
 	}
-	if bitStringIsAllZeros(bits) {
+	if bitStringIsAllZeros(keyUsageInternal) {
 		return false
 	}
-	*out = bits
+	*keyUsage = keyUsageInternal
 	return true
 }
 
-func ParseAuthorityInfoAccess(tlv der.Input, out *[]AuthorityInfoAccessDescription) bool {
-	p := der.NewParser(tlv)
-	*out = nil
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
+func ParseAuthorityInfoAccess(authorityInfoAccessTLV der.Input, outAccessDescriptions *[]AuthorityInfoAccessDescription) bool {
+	parser := der.NewParser(authorityInfoAccessTLV)
+	*outAccessDescriptions = nil
+	var sequenceParser der.Parser
+	if !parser.ReadSequence(&sequenceParser) {
 		return false
 	}
-	if !seq.HasMore() {
+	if !sequenceParser.HasMore() {
 		return false
 	}
-	for seq.HasMore() {
-		var desc AuthorityInfoAccessDescription
-		var item der.Parser
-		if !seq.ReadSequence(&item) {
+	for sequenceParser.HasMore() {
+		var accessDescription AuthorityInfoAccessDescription
+		var accessDescriptionSequenceParser der.Parser
+		if !sequenceParser.ReadSequence(&accessDescriptionSequenceParser) {
 			return false
 		}
-		if !item.ReadTag(bs.Object, &desc.AccessMethodOID) {
+		if !accessDescriptionSequenceParser.ReadTag(bs.Object, &accessDescription.AccessMethodOID) {
 			return false
 		}
-		if !item.ReadRawTLV(&desc.AccessLocation) {
+		if !accessDescriptionSequenceParser.ReadRawTLV(&accessDescription.AccessLocation) {
 			return false
 		}
-		if item.HasMore() {
+		if accessDescriptionSequenceParser.HasMore() {
 			return false
 		}
-		*out = append(*out, desc)
+		*outAccessDescriptions = append(*outAccessDescriptions, accessDescription)
 	}
 	return true
 }
 
-func ParseAuthorityInfoAccessURIs(tlv der.Input, issuers, ocsp *[]string) bool {
-	var descriptions []AuthorityInfoAccessDescription
-	if !ParseAuthorityInfoAccess(tlv, &descriptions) {
+func ParseAuthorityInfoAccessURIs(authorityInfoAccessTLV der.Input, outCAIssuersURIs, outOCSPURIs *[]string) bool {
+	var accessDescriptions []AuthorityInfoAccessDescription
+	if !ParseAuthorityInfoAccess(authorityInfoAccessTLV, &accessDescriptions) {
 		return false
 	}
-	for _, desc := range descriptions {
-		p := der.NewParser(desc.AccessLocation)
-		var tag bs.Tag
-		var value der.Input
-		if !p.ReadTagAndValue(&tag, &value) {
+	for _, accessDescription := range accessDescriptions {
+		accessLocationParser := der.NewParser(accessDescription.AccessLocation)
+		var accessLocationTag bs.Tag
+		var accessLocationValue der.Input
+		if !accessLocationParser.ReadTagAndValue(&accessLocationTag, &accessLocationValue) {
 			return false
 		}
-		if tag == bs.ContextSpecific|6 {
-			uri := string(value)
+		if accessLocationTag == bs.ContextSpecific|6 {
+			uri := string(accessLocationValue)
 			if !IsASCII(uri) {
 				return false
 			}
-			if string(desc.AccessMethodOID) == kAdCaIssuersOid {
-				*issuers = append(*issuers, uri)
-			} else if string(desc.AccessMethodOID) == kAdOcspOid {
-				*ocsp = append(*ocsp, uri)
+			if string(accessDescription.AccessMethodOID) == kAdCaIssuersOid {
+				*outCAIssuersURIs = append(*outCAIssuersURIs, uri)
+			} else if string(accessDescription.AccessMethodOID) == kAdOcspOid {
+				*outOCSPURIs = append(*outOCSPURIs, uri)
 			}
 		}
 	}
 	return true
 }
 
-func ParseCrlDistributionPoints(value der.Input, out *[]ParsedDistributionPoint) bool {
-	*out = nil
-	p := der.NewParser(value)
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
+func ParseCrlDistributionPoints(extensionValue der.Input, distributionPoints *[]ParsedDistributionPoint) bool {
+	*distributionPoints = nil
+	extensionValueParser := der.NewParser(extensionValue)
+	var distributionPointsParser der.Parser
+	if !extensionValueParser.ReadSequence(&distributionPointsParser) {
 		return false
 	}
-	if p.HasMore() {
+	if extensionValueParser.HasMore() {
 		return false
 	}
-	if !seq.HasMore() {
+	if !distributionPointsParser.HasMore() {
 		return false
 	}
-	for seq.HasMore() {
-		if !parseAndAddDistributionPoint(&seq, out) {
+	for distributionPointsParser.HasMore() {
+		if !parseAndAddDistributionPoint(&distributionPointsParser, distributionPoints) {
 			return false
 		}
 	}
 	return true
 }
 
-func ParseAuthorityKeyIdentifier(value der.Input, out *ParsedAuthorityKeyIdentifier) bool {
-	p := der.NewParser(value)
-	var seq der.Parser
-	if !p.ReadSequence(&seq) {
+func ParseAuthorityKeyIdentifier(extensionValue der.Input, authorityKeyIdentifier *ParsedAuthorityKeyIdentifier) bool {
+	extensionValueParser := der.NewParser(extensionValue)
+	var akiParser der.Parser
+	if !extensionValueParser.ReadSequence(&akiParser) {
 		return false
 	}
-	if p.HasMore() {
+	if extensionValueParser.HasMore() {
 		return false
 	}
-	if !seq.ReadOptionalTagValue(bs.ContextSpecific|0, &out.KeyIdentifier) {
+	if !akiParser.ReadOptionalTagValue(bs.ContextSpecific|0, &authorityKeyIdentifier.KeyIdentifier) {
 		return false
 	}
-	if !seq.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|1, &out.AuthorityCertIssuer) {
+	if !akiParser.ReadOptionalTagValue(bs.ContextSpecific|bs.Constructed|1, &authorityKeyIdentifier.AuthorityCertIssuer) {
 		return false
 	}
-	if !seq.ReadOptionalTagValue(bs.ContextSpecific|2, &out.AuthorityCertSerialNumber) {
+	if !akiParser.ReadOptionalTagValue(bs.ContextSpecific|2, &authorityKeyIdentifier.AuthorityCertSerialNumber) {
 		return false
 	}
-	if (out.AuthorityCertIssuer != nil) != (out.AuthorityCertSerialNumber != nil) {
+	if (authorityKeyIdentifier.AuthorityCertIssuer != nil) != (authorityKeyIdentifier.AuthorityCertSerialNumber != nil) {
 		return false
 	}
-	if seq.HasMore() {
+	if akiParser.HasMore() {
 		return false
 	}
 	return true
 }
 
-func ParseSubjectKeyIdentifier(value der.Input, out *der.Input) bool {
-	p := der.NewParser(value)
-	if !p.ReadTag(bs.OctetString, out) {
+func ParseSubjectKeyIdentifier(extensionValue der.Input, subjectKeyIdentifier *der.Input) bool {
+	extensionValueParser := der.NewParser(extensionValue)
+	if !extensionValueParser.ReadTag(bs.OctetString, subjectKeyIdentifier) {
 		return false
 	}
-	if p.HasMore() {
+	if extensionValueParser.HasMore() {
 		return false
 	}
 	return true

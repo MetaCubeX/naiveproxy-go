@@ -19,7 +19,7 @@ import (
 )
 
 type referenceHTTPTransport struct {
-	http.ClientSocketFactory
+	socket.Network
 	raw *captureSocket
 }
 

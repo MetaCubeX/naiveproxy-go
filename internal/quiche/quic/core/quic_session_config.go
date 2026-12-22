@@ -4,10 +4,7 @@
 
 package core
 
-import (
-	"fmt"
-	"time"
-)
+import "fmt"
 
 func (s *Session) onConfigNegotiated() {
 	if s.isConfigured && s.encryptionLevel != application {
@@ -153,19 +150,19 @@ func (s *Session) discardOldDecryptionKey(level encryptionLevel) {
 	s.removeDecrypter(level)
 }
 
-func (s *Session) discardOldEncryptionKey(level encryptionLevel, now time.Time) {
+func (s *Session) discardOldEncryptionKey(level encryptionLevel) {
 	s.removeEncrypter(level)
 	switch level {
 	case initial:
-		s.neuterUnencryptedData(now)
+		s.neuterUnencryptedData()
 	case handshake:
-		s.neuterHandshakeData(now)
+		s.neuterHandshakeData()
 	}
 }
 
-func (s *Session) neuterHandshakeData(now time.Time) {
-	s.cryptoStream.neuterStreamDataOfEncryptionLevel(handshake)
-	s.onHandshakeComplete(now)
+func (s *Session) neuterHandshakeData() {
+	s.GetMutableCryptoStream().neuterStreamDataOfEncryptionLevel(handshake)
+	s.onHandshakeComplete()
 	s.savedConfig.deleteConfig()
 }
 

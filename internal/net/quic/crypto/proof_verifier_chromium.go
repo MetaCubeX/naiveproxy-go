@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Go translation of net/quic/crypto/proof_verifier_chromium.cc in NaiveProxy v154.0.8037.49-5.
 
-package ssl
+// Package crypto connects the QUIC proof verifier to Chromium certificate verification.
+package crypto
 
 import (
 	"context"
@@ -17,7 +18,7 @@ import (
 )
 
 type proofVerifierChromium struct {
-	verifier                     *cert.Verifier
+	certVerifier                 *cert.Verifier
 	hostnamesToAllowUnknownRoots map[string]struct{}
 	certificateTime              func() time.Time
 }
@@ -36,41 +37,17 @@ const (
 )
 
 type proofVerifierJob struct {
-	runner                *chromium.SingleThreadTaskRunner
-	certVerifierRequest   *cert.Request
 	result                cert.CertVerifyResult
-	proof                 *proofVerifierChromium
-	certVerifyFlags       uint32
+	proofVerifier         *proofVerifierChromium
+	verifier              *cert.Verifier
+	certVerifierRequest   *cert.Request
 	hostname              string
 	ocspResponse, certSCT []byte
 	callback              func(error)
 	certificate           *cert.X509Certificate
+	certVerifyFlags       uint32
 	nextState             proofState
-}
-
-// NewProofVerifierChromium takes ownership of the partition's hostname set.
-func (c *ClientContext) NewProofVerifierChromium(allowedHosts map[string]struct{}) qcrypto.ProofVerifier {
-	return &proofVerifierChromium{
-		verifier:                     c.verifier,
-		hostnamesToAllowUnknownRoots: allowedHosts,
-		certificateTime:              c.certificateTime,
-	}
-}
-
-func (p *proofVerifierChromium) VerifyCertChain(ctx context.Context, hostname string, _ uint16, certs [][]byte, ocsp, sct []byte, verifyContext *qcrypto.ProofVerifyContext, _ *byte, callback func(error)) (func(), error) {
-	if verifyContext == nil {
-		return nil, errors.New("Missing context")
-	}
-	if callback == nil {
-		return nil, base.ERR_INVALID_ARGUMENT
-	}
-	job := proofVerifierJob{proof: p, runner: verifyContext.Runner, certVerifyFlags: verifyContext.CertVerifyFlags}
-	rv := job.verifyCertChain(ctx, hostname, certs, ocsp, sct, callback)
-	if rv == base.ERR_IO_PENDING {
-		// The pending request keeps the job alive until completion or cancellation.
-		return job.certVerifierRequest.Cancel, rv
-	}
-	return nil, rv
+	runner                *chromium.SingleThreadTaskRunner
 }
 
 func (j *proofVerifierJob) verifyCertChain(ctx context.Context, hostname string, certs [][]byte, ocsp, sct []byte, callback func(error)) error {
@@ -148,21 +125,21 @@ func (j *proofVerifierJob) onIOComplete(result error) {
 
 func (j *proofVerifierJob) doVerifyCert(_ error) error {
 	j.nextState = proofVerifyCertComplete
-	if j.proof.verifier == nil {
+	if j.verifier == nil {
 		return errors.New("naive: missing certificate verifier")
 	}
 	params := cert.NewRequestParams(j.certificate, j.hostname, j.certVerifyFlags, j.ocspResponse, j.certSCT)
 	j.ocspResponse, j.certSCT = nil, nil
 	var err error
-	j.certVerifierRequest, err = j.proof.verifier.Verify(j.runner, params, &j.result, j.onIOComplete, j.proof.certificateTime)
+	j.certVerifierRequest, err = j.verifier.Verify(j.runner, params, &j.result, j.onIOComplete, j.proofVerifier.certificateTime)
 	return err
 }
 
 func (j *proofVerifierJob) shouldAllowUnknownRootForHost(hostname string) bool {
-	if _, ok := j.proof.hostnamesToAllowUnknownRoots[""]; ok {
+	if _, ok := j.proofVerifier.hostnamesToAllowUnknownRoots[""]; ok {
 		return true
 	}
-	_, ok := j.proof.hostnamesToAllowUnknownRoots[hostname]
+	_, ok := j.proofVerifier.hostnamesToAllowUnknownRoots[hostname]
 	return ok
 }
 
@@ -176,4 +153,34 @@ func (j *proofVerifierJob) doVerifyCertComplete(result error) error {
 		return fmt.Errorf("Failed to verify certificate chain: %w", result)
 	}
 	return result
+}
+
+// NewProofVerifierChromium takes ownership of the partition's hostname set.
+func NewProofVerifierChromium(certVerifier *cert.Verifier, allowedHosts map[string]struct{}, certificateTime func() time.Time) qcrypto.ProofVerifier {
+	return &proofVerifierChromium{
+		certVerifier:                 certVerifier,
+		hostnamesToAllowUnknownRoots: allowedHosts,
+		certificateTime:              certificateTime,
+	}
+}
+
+func (p *proofVerifierChromium) VerifyCertChain(ctx context.Context, hostname string, _ uint16, certs [][]byte, ocsp, sct []byte, verifyContext *qcrypto.ProofVerifyContext, _ *byte, callback func(error)) (func(), error) {
+	if verifyContext == nil {
+		return nil, errors.New("Missing context")
+	}
+	if callback == nil {
+		return nil, base.ERR_INVALID_ARGUMENT
+	}
+	job := proofVerifierJob{
+		proofVerifier:   p,
+		verifier:        p.certVerifier,
+		certVerifyFlags: verifyContext.CertVerifyFlags,
+		runner:          verifyContext.Runner,
+	}
+	rv := job.verifyCertChain(ctx, hostname, certs, ocsp, sct, callback)
+	if rv == base.ERR_IO_PENDING {
+		// The pending request keeps the job alive until completion or cancellation.
+		return job.certVerifierRequest.Cancel, rv
+	}
+	return nil, rv
 }

@@ -29,7 +29,7 @@ func TestNegotiationResumesWritesOutsidePacket(t *testing.T) {
 			}
 			if !processing {
 				_, frames := readApplicationFrames(t, s, <-writer.pending)
-				if len(frames) != 1 || frames[0].typ != frameStream || frames[0].id != st.id || string(frames[0].data) != "pending" {
+				if len(frames) != 1 || frames[0].typ != frameStream || frames[0].streamFrame.streamID != st.id || string(frames[0].streamFrame.dataBuffer) != "pending" {
 					t.Fatal(frames)
 				}
 			}
@@ -99,7 +99,7 @@ func TestHTTP3InitialUnidirectionalLimits(t *testing.T) {
 				}
 
 				for index, st := range testStaticStreams(s) {
-					if st.ID() != uint64(2+index*4) || !st.isStatic || testSendStreamType(st) != [3]uint64{0, 3, 2}[index] {
+					if st.ID() != uint32(2+index*4) || !st.isStatic || testSendStreamType(st) != [3]uint64{0, 3, 2}[index] {
 						t.Fatalf("static stream %d: %+v", index, st)
 					}
 					if st.flowController.sendWindowOffset != 42 || st.HasBufferedData() {
@@ -132,25 +132,26 @@ func TestReadKeyRequiresACKEncrypter(t *testing.T) {
 	s := activeTestSession(t)
 	h := &s.cryptoStream.TLSClientHandshaker
 	if testQUICMethod.SetReadSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) ||
-		s.framer.decrypter[handshake] != nil || h.Err() != nil {
-		t.Fatal("read key installed without an ACK key or closed the session", h.Err())
+		s.framer.decrypter[handshake] != nil || s.err != nil {
+		t.Fatal("read key installed without an ACK key or closed the session", s.err)
 	}
 }
 
 func TestSettingsWriteFailureClosesQUIC(t *testing.T) {
 	s := activeTestSession(t)
-	spdy := NewSpdySession(s)
+	spdy := s.testClient().SpdySession
 	s.application = spdy
-	spdy.SendControlStream = newSendControlStream(&capturedStream{}, SettingsFrame{}, bytes.NewReader(nil))
+	s.writer = newChromiumPacketWriter(nil)
+	spdy.SendControlStream = newSendControlStream(&capturedStream{}, SettingsFrame{}, NewQuicheRandom(bytes.NewReader(nil)))
 	h := &s.cryptoStream.TLSClientHandshaker
 	if !testQUICMethod.SetWriteSecret(h.SSL, boringEncryptionLevel(earlyData), testAES128, make([]byte, 32)) {
 		t.Fatal("SetWriteSecret reported an HTTP/3 error to TLS")
 	}
-	if !errors.Is(s.err, io.EOF) || !s.silent || spdy.SendControlStream.settingsSent {
+	if !errors.Is(s.err, io.EOF) || s.writer.finalWrite || spdy.SendControlStream.settingsSent {
 		t.Fatal("missing control stream entropy failure", s.err)
 	}
-	if testQUICMethod.SetReadSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) || !errors.Is(h.Err(), io.EOF) {
-		t.Fatal("SetReadSecret accepted a key or changed the original error", h.Err())
+	if !h.isConnectionClosed || testQUICMethod.SetReadSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) || !errors.Is(s.err, io.EOF) {
+		t.Fatal("SetReadSecret accepted a key or changed the original error", s.err)
 	}
 }
 
@@ -174,7 +175,7 @@ func TestEarlyDataSessionNotifications(t *testing.T) {
 	}
 	h.encryptionEstablished = false
 	s.onZeroRTTRejected()
-	if !s.wasZeroRTTRejected || s.EarlyDataAccepted() || s.err != nil {
+	if !s.wasZeroRTTRejected || s.GetCryptoStream().EarlyDataAccepted() || s.err != nil {
 		t.Fatal("expected immediate rejection independent of ALPS", s.err)
 	}
 }
@@ -186,20 +187,21 @@ func TestIdleStreamWindowUpdateSchedulesOnCanWrite(t *testing.T) {
 	if st.HasBufferedData() || st.finBuffered {
 		t.Fatal("stream should start idle")
 	}
-	st.onWindowUpdateFrame(quicFrame{typ: frameWindowUpdate, id: st.id, offset: 1})
+	st.onWindowUpdateFrame(windowUpdateFrame{streamID: st.id, maxData: 1})
 	if err := st.session.err; err != nil {
 		t.Fatal(err)
 	}
 	if !s.writeBlockedStreams.hasWriteBlockedDataStreams() || !s.willingAndAbleToWrite() {
 		t.Fatal("newly unblocked stream did not enter the write scheduler")
 	}
-	f := s.scopedPacketFlusher(nil, s.stats.start)
+	s.writer.forceWriteBlocked = false
+	f := s.scopedPacketFlusher()
 	defer f.clear()
 	s.onCanWrite()
 	if s.writeBlockedStreams.hasWriteBlockedDataStreams() || s.willingAndAbleToWrite() || s.err != nil || len(f.conn.packetCreator.queuedFrames) != 0 {
 		t.Fatal("empty write should drain without writing a packet", s.err)
 	}
-	st.onWindowUpdateFrame(quicFrame{typ: frameWindowUpdate, id: st.id, offset: 2})
+	st.onWindowUpdateFrame(windowUpdateFrame{streamID: st.id, maxData: 2})
 	if err := st.session.err; err != nil || s.writeBlockedStreams.hasWriteBlockedDataStreams() {
 		t.Fatal("extending an already open window should not reschedule", err)
 	}
@@ -208,13 +210,13 @@ func TestIdleStreamWindowUpdateSchedulesOnCanWrite(t *testing.T) {
 func TestChromiumNegotiatedConfigSnapshot(t *testing.T) {
 	s := activeTestSession(t)
 	s.config().connectionMigrationDisabled.setReceivedValue(1)
-	s.config().receivedConnectionOptions = []uint32{41, 42}
+	s.config().connectionOptions.receiveValues = []uint32{41, 42}
 	s.config().maxUnidirectionalStreams.setReceivedValue(3)
 	s.onChromiumConfigNegotiated()
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
-	s.config().receivedConnectionOptions[0] = 0
+	s.config().connectionOptions.receiveValues[0] = 0
 	if !s.connectionMigrationDisabled || len(s.receivedConnectionOptions) != 2 || s.receivedConnectionOptions[0] != 41 {
 		t.Fatal("missing negotiated options snapshot")
 	}
@@ -224,7 +226,7 @@ func TestHTTP3StopSendingBeforeSettings(t *testing.T) {
 	for _, id := range []uint32{2, 6, 10} {
 		s := activeTestSession(t)
 		initializeTestStreams(s)
-		err := s.processFrame(application, quicFrame{typ: frameStopSending, id: id}, time.Now())
+		err := s.processFrame(application, stopSendingFrame{streamID: id}.quicFrame(), time.Now())
 		var ce *ConnectionError
 		if !errors.As(err, &ce) || ce.internal != qHTTPClosedCriticalStream || !ce.Application || ce.Code != 0x104 {
 			t.Fatalf("STOP_SENDING on stream %d: %v", id, err)
@@ -243,7 +245,7 @@ func TestSavedConfigAfterHandshakeConfirmation(t *testing.T) {
 	cfg.initialMaxStreamDataBytesIncomingBidirectional.setSendValue(41)
 	check := func() {
 		t.Helper()
-		for id, want := range [][2]uint64{{0, 23}, {37, 41}, {0, quicStreamMaxRecvWindowSize}, {0, quicStreamMaxRecvWindowSize}} {
+		for id, want := range [][2]uint64{{0, 23}, {37, 41}, {0, 6 << 20}, {0, 6 << 20}} {
 			send := getReceivedFlowControlWindow(s, uint32(id))
 			receive := getInitialStreamFlowControlWindowToSend(s, uint32(id))
 			if send != want[0] || receive != want[1] {
@@ -255,7 +257,7 @@ func TestSavedConfigAfterHandshakeConfirmation(t *testing.T) {
 		}
 	}
 	check()
-	s.cryptoStream.onHandshakeDoneReceived(s.stats.start)
+	s.cryptoStream.onHandshakeDoneReceived()
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
@@ -264,7 +266,7 @@ func TestSavedConfigAfterHandshakeConfirmation(t *testing.T) {
 	}
 	*cfg = QuicConfig{}
 	check()
-	s.cryptoStream.onHandshakeDoneReceived(s.stats.start)
+	s.cryptoStream.onHandshakeDoneReceived()
 	if s.err != nil {
 		t.Fatal(s.err)
 	}

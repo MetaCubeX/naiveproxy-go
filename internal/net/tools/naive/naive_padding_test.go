@@ -14,6 +14,7 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http"
+	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
 
 type captureSocket struct {
@@ -109,14 +110,29 @@ func TestPaddingWriteRead(t *testing.T) {
 }
 
 func TestPaddingPartialWrite(t *testing.T) {
-	wire := &captureSocket{limit: 7, err: os.ErrDeadlineExceeded}
-	c := inlinePaddingSocket(wire, paddingVariant1, serverSide)
-	n, err := push(c.writeInline, []byte("12345678"))
-	if n != 4 || !errors.Is(err, os.ErrDeadlineExceeded) || wire.closed {
-		t.Fatal(n, err, wire)
-	}
-	if n, err := push(c.writeInline, nil); n != 0 || err != nil {
-		t.Fatal(n, err)
+	for _, synchronous := range []bool{false, true} {
+		wire := &captureSocket{limit: 7, err: os.ErrDeadlineExceeded}
+		runner := testutil.NewTaskRunner()
+		t.Cleanup(runner.Close)
+		transport := &base.HostStream{Conn: wire, Runner: runner}
+		if synchronous {
+			transport.Conn = inlineStream{wire}
+		}
+		c := newPaddingSocket(transport, paddingVariant1, serverSide)
+		n, err := testutil.Await(runner, func(done func(int, error)) (int, error) {
+			return c.Write([]byte("12345678"), done)
+		})
+		if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || wire.closed {
+			t.Fatal(synchronous, n, err, wire)
+		}
+		// The host accepted the header and four bytes of payload. The
+		// failed frame must not be reported as a successful short write.
+		if wire.data.Len() != 7 || string(wire.data.Bytes()[frameHeaderSize:]) != "1234" || len(wire.writes) != 1 {
+			t.Fatalf("partial frame %x, writes %v", wire.data.Bytes(), wire.writes)
+		}
+		if c.writeUserPayloadLen != 0 || c.writeBuf.BytesRemaining() != 0 || c.writeCallback != nil {
+			t.Fatal("failed frame retained after the write returned")
+		}
 	}
 }
 

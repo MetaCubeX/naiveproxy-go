@@ -35,8 +35,9 @@ type alarmMultiplexer struct {
 	permanentlyCancelled           bool
 }
 
-func newAlarmMultiplexer(connection *quicConnection, factory quicChromiumAlarmFactory, fireAlarms func()) alarmMultiplexer {
-	return alarmMultiplexer{
+func (m *alarmMultiplexer) initialize(connection *quicConnection, factory quicChromiumAlarmFactory) {
+	fireAlarms := m.fireAlarms
+	*m = alarmMultiplexer{
 		nowAlarm:   factory.createAlarm(fireAlarms),
 		laterAlarm: factory.createAlarm(fireAlarms),
 		connection: connection,
@@ -59,7 +60,7 @@ func (m *alarmMultiplexer) update(slot alarmSlot, newDeadline time.Time, granula
 		m.cancel(slot)
 		return
 	}
-	if newDeadline.Sub(m.deadlines[slot]).Abs() < granularity {
+	if newDeadline.Sub(m.deadlines[slot]).Abs().Microseconds() < granularity.Microseconds() {
 		return
 	}
 	m.deadlines[slot] = newDeadline
@@ -77,24 +78,21 @@ func (m *alarmMultiplexer) deferUnderlyingAlarmScheduling() {
 
 func (m *alarmMultiplexer) resumeUnderlyingAlarmScheduling() {
 	m.deferUpdatesOfUnderlyingAlarms = false
-	m.maybeRescheduleUnderlyingAlarms()
+	m.rescheduleUnderlyingAlarms()
 }
 
 func (m *alarmMultiplexer) maybeRescheduleUnderlyingAlarms() {
 	if m.deferUpdatesOfUnderlyingAlarms || m.permanentlyCancelled {
 		return
 	}
-	// CryptoConnect starts the socket and arms the initial deadlines.
-	if m.connection == nil || m.connection.writer == nil {
-		return
-	}
-	m.rescheduleUnderlyingAlarms(time.Now())
+	m.rescheduleUnderlyingAlarms()
 }
 
-func (m *alarmMultiplexer) fireAlarms(now time.Time) {
-	if m.permanentlyCancelled || m.connection.err != nil {
+func (m *alarmMultiplexer) fireAlarms() {
+	if m.permanentlyCancelled {
 		return
 	}
+	now := m.connection.clock.approximateNow()
 	var slots [alarmSlotCount]alarmSlot
 	scheduled := slots[:0]
 	for slotNumber, deadline := range m.deadlines {
@@ -109,11 +107,7 @@ func (m *alarmMultiplexer) fireAlarms(now time.Time) {
 		}
 	}
 	for _, slot := range scheduled {
-		m.fire(slot, now)
-		// The host tears down the connection after the callback returns.
-		if m.connection.err != nil {
-			return
-		}
+		m.fire(slot)
 	}
 	m.maybeRescheduleUnderlyingAlarms()
 }
@@ -122,10 +116,11 @@ func (m *alarmMultiplexer) fireAlarms(now time.Time) {
 // separately from the granularity used to update an individual slot.
 const multiplexerAlarmGranularity = 1000 * time.Microsecond
 
-func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time) {
+func (m *alarmMultiplexer) rescheduleUnderlyingAlarms() {
 	if m.permanentlyCancelled {
 		return
 	}
+	now := m.connection.clock.approximateNow()
 	scheduleNow := false
 	var laterAlarmDeadline time.Time
 	for _, deadline := range m.deadlines {
@@ -151,8 +146,8 @@ func (m *alarmMultiplexer) rescheduleUnderlyingAlarms(now time.Time) {
 	}
 }
 
-func (m *alarmMultiplexer) fire(slot alarmSlot, now time.Time) {
-	// Another callback may have cancelled this slot.
+func (m *alarmMultiplexer) fire(slot alarmSlot) {
+	// An earlier callback can cancel this slot or close the connection.
 	if m.deadlines[slot].IsZero() {
 		return
 	}
@@ -160,21 +155,21 @@ func (m *alarmMultiplexer) fire(slot alarmSlot, now time.Time) {
 	conn := m.connection
 	switch slot {
 	case ackSlot:
-		conn.onAckAlarm(now)
+		conn.onAckAlarm()
 	case retransmissionSlot:
-		conn.onRetransmissionAlarm(now)
+		conn.onRetransmissionAlarm()
 	case sendSlot:
-		conn.onSendAlarm(now)
+		conn.onSendAlarm()
 	case processUndecryptablePacketsSlot:
-		conn.onProcessUndecryptablePacketsAlarm(now)
+		conn.onProcessUndecryptablePacketsAlarm()
 	case discardPreviousOneRTTKeysSlot:
 		conn.onDiscardPreviousOneRTTKeysAlarm()
 	case idleNetworkDetectorSlot:
-		conn.onIdleDetectorAlarm(now)
+		conn.onIdleDetectorAlarm()
 	case networkBlackholeDetectorSlot:
 		conn.onNetworkBlackholeDetectorAlarm()
 	case pingSlot:
-		conn.onPingAlarm(now)
+		conn.onPingAlarm()
 	}
 }
 
@@ -191,10 +186,15 @@ type alarmProxy struct {
 	slot        alarmSlot
 }
 
-func (a alarmProxy) isSet() bool            { return !a.deadline().IsZero() }
-func (a alarmProxy) deadline() time.Time    { return a.multiplexer.deadlines[a.slot] }
-func (a alarmProxy) set(deadline time.Time) { a.multiplexer.set(a.slot, deadline) }
+func (a alarmProxy) isSet() bool                  { return !a.deadline().IsZero() }
+func (a alarmProxy) deadline() time.Time          { return a.multiplexer.deadlines[a.slot] }
+func (a alarmProxy) isPermanentlyCancelled() bool { return a.multiplexer.permanentlyCancelled }
+func (a alarmProxy) set(deadline time.Time)       { a.multiplexer.set(a.slot, deadline) }
 func (a alarmProxy) update(deadline time.Time, granularity time.Duration) {
 	a.multiplexer.update(a.slot, deadline, granularity)
 }
 func (a alarmProxy) cancel() { a.multiplexer.cancel(a.slot) }
+
+// QuicAlarmProxy::PermanentCancel is empty. Only CancelAllAlarms can
+// permanently cancel slots in the shared multiplexer.
+func (a alarmProxy) permanentCancel() {}

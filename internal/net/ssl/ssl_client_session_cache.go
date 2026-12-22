@@ -27,55 +27,18 @@ type sessionEntry struct {
 	sessions [2]*bssl.Session
 }
 
-func (e *sessionEntry) push(s *bssl.Session) {
-	if e.sessions[0] != nil && e.sessions[0].ShouldBeSingleUse() {
-		e.sessions[1] = e.sessions[0]
-	}
-	e.sessions[0] = s
-}
-
-func (e *sessionEntry) pop() *bssl.Session {
-	if e.sessions[0] == nil {
-		return nil
-	}
-	s := e.sessions[0]
-	if s.ShouldBeSingleUse() {
-		e.sessions[0], e.sessions[1] = e.sessions[1], nil
-	}
-	return s
-}
-
-func isExpired(s *bssl.Session, now int64) bool {
-	if s == nil || now < 0 {
-		return true
-	}
-	nowU64 := uint64(now)
-	created := s.Time()
-	return nowU64 < created-1 || nowU64 >= created+uint64(s.Timeout())
-}
-
-func (e *sessionEntry) expireSessions(now int64) bool {
-	if e.sessions[0] == nil || isExpired(e.sessions[0], now) {
-		return true
-	}
-	if e.sessions[1] != nil && isExpired(e.sessions[1], now) {
-		e.sessions[1] = nil
-	}
-	return false
-}
-
-// All sockets sharing this cache run on the same network sequence.
-type clientSessionCache struct {
+// ClientSessionCache stores TLS sessions for the sockets on one network sequence.
+type ClientSessionCache struct {
 	generationNumber  uint64
 	cache             *base.LRUCache[sessionKey, sessionEntry]
 	lookupsSinceFlush int
 }
 
-func newClientSessionCache() *clientSessionCache {
-	return &clientSessionCache{cache: base.NewLRUCache[sessionKey, sessionEntry](maxEntries)}
+func NewClientSessionCache() *ClientSessionCache {
+	return &ClientSessionCache{cache: base.NewLRUCache[sessionKey, sessionEntry](maxEntries)}
 }
 
-func (c *clientSessionCache) lookup(key sessionKey) *bssl.Session {
+func (c *ClientSessionCache) lookup(key sessionKey) *bssl.Session {
 	c.lookupsSinceFlush++
 	if c.lookupsSinceFlush >= expirationCheckCount {
 		c.lookupsSinceFlush = 0
@@ -96,7 +59,7 @@ func (c *clientSessionCache) lookup(key sessionKey) *bssl.Session {
 	return s
 }
 
-func (c *clientSessionCache) insert(generationNumber uint64, key sessionKey, s *bssl.Session) {
+func (c *ClientSessionCache) insert(generationNumber uint64, key sessionKey, s *bssl.Session) {
 	if generationNumber != c.generationNumber {
 		return
 	}
@@ -110,12 +73,52 @@ func (c *clientSessionCache) insert(generationNumber uint64, key sessionKey, s *
 	iter.Value.push(s)
 }
 
-func (c *clientSessionCache) flush() {
+func (c *ClientSessionCache) flush() {
 	c.generationNumber++
 	c.cache.Clear()
 }
 
-func (c *clientSessionCache) flushExpiredSessions() {
+func isExpired(s *bssl.Session, now int64) bool {
+	if s == nil || now < 0 {
+		return true
+	}
+	nowU64 := uint64(now)
+	created := s.Time()
+	return nowU64 < created-1 || nowU64 >= created+uint64(s.Timeout())
+}
+
+func (e *sessionEntry) push(s *bssl.Session) {
+	if e.sessions[0] != nil && e.sessions[0].ShouldBeSingleUse() {
+		e.sessions[1] = e.sessions[0]
+	}
+	e.sessions[0] = s
+}
+
+func (e *sessionEntry) pop() *bssl.Session {
+	if e.sessions[0] == nil {
+		return nil
+	}
+	s := e.sessions[0]
+	if s.ShouldBeSingleUse() {
+		e.sessions[0], e.sessions[1] = e.sessions[1], nil
+	}
+	return s
+}
+
+func (e *sessionEntry) expireSessions(now int64) bool {
+	if e.sessions[0] == nil {
+		return true
+	}
+	if isExpired(e.sessions[0], now) {
+		return true
+	}
+	if e.sessions[1] != nil && isExpired(e.sessions[1], now) {
+		e.sessions[1] = nil
+	}
+	return false
+}
+
+func (c *ClientSessionCache) flushExpiredSessions() {
 	now := base.TimeNow().Unix()
 	for iter := c.cache.Begin(); iter != nil; {
 		if iter.Value.expireSessions(now) {

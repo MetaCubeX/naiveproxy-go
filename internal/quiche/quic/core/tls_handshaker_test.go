@@ -14,18 +14,18 @@ import (
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
-var testQUICMethod sslQUICMethod
+var testQUICMethod SSLQUICMethod
 
 func initialTestHandshaker(t *testing.T) *TLSClientHandshaker {
 	t.Helper()
-	return testHandshakerFor(t, testProxyKey(443), testClientConfig(), qcrypto.SSLConfig{})
+	return testHandshakerFor(t, testServerID(443), testClientConfig(), qcrypto.SSLConfig{})
 }
 
-func testHandshakerFor(t *testing.T, key SessionKey, cfg *CryptoClientConfig, sslConfig qcrypto.SSLConfig) *TLSClientHandshaker {
+func testHandshakerFor(t *testing.T, key qcrypto.ServerID, cfg *CryptoClientConfig, sslConfig qcrypto.SSLConfig) *TLSClientHandshaker {
 	t.Helper()
 	local, remote := net.Pipe()
 	t.Cleanup(func() { local.Close(); remote.Close() })
-	s, err := newRunningSessionPool(t).newTestClientSession(local, key, false, cfg, sslConfig)
+	s, err := newTestClientSession(local, nil, key, false, cfg, sslConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,19 +39,19 @@ func testHandshakerFor(t *testing.T, key SessionKey, cfg *CryptoClientConfig, ss
 
 func TestTLSClientConfigOrder(t *testing.T) {
 	cfg := testClientConfig()
-	key := testProxyKey(443)
+	key := testServerID(443)
 	var sslConfig qcrypto.SSLConfig
-	key.ServerID.Host = strings.Repeat("s", 256)
+	key.Host = strings.Repeat("s", 256)
 	sslConfig.TrustAnchorIDs = []byte{3, 1}
 	h := testHandshakerFor(t, key, cfg, sslConfig)
 	if err := h.CryptoConnect(context.Background(), nil); err != base.ERR_QUIC_HANDSHAKE_FAILED {
 		t.Fatalf("early SNI failure: %v", err)
 	}
-	if len(key.ServerID.Host) != 256 || h.sessionCache != cfg.SessionCache || h.SSL == nil || h.SSL.GetSession() != nil {
+	if len(key.Host) != 256 || h.sessionCache != cfg.SessionCache || h.SSL == nil || h.SSL.GetSession() != nil {
 		t.Fatal("SNI failure must follow SSL_new and leave the caller configuration intact")
 	}
 
-	key.ServerID.Host = "proxy.example"
+	key.Host = "proxy.example"
 	h = testHandshakerFor(t, key, cfg, sslConfig)
 	// Changing the caller's settings after construction cannot change this SSL.
 	sslConfig.TrustAnchorIDs[0] = 1
@@ -67,8 +67,8 @@ func TestTLSClientConfigOrder(t *testing.T) {
 
 func TestQUICMethodUsesCallingSSL(t *testing.T) {
 	cfg := testClientConfig()
-	first := testHandshakerFor(t, testProxyKey(443), cfg, qcrypto.SSLConfig{})
-	second := testHandshakerFor(t, testProxyKey(8443), cfg, qcrypto.SSLConfig{})
+	first := testHandshakerFor(t, testServerID(443), cfg, qcrypto.SSLConfig{})
+	second := testHandshakerFor(t, testServerID(8443), cfg, qcrypto.SSLConfig{})
 	for _, h := range []*TLSClientHandshaker{first, second} {
 		if err := h.CryptoConnect(context.Background(), nil); err != nil {
 			t.Fatal(err)
@@ -80,7 +80,7 @@ func TestQUICMethodUsesCallingSSL(t *testing.T) {
 	if !first.ProcessInput([]byte{20, 0, 0, 0}, initial) || first.lastTLSAlert == nil {
 		t.Fatal("missing alert on the connection that received an unexpected Finished")
 	}
-	if second.lastTLSAlert != nil || second.Err() != nil {
+	if second.lastTLSAlert != nil || second.isConnectionClosed || second.session.err != nil {
 		t.Fatal("a shared SSL_CTX delivered an alert to a different connection")
 	}
 }
@@ -99,36 +99,38 @@ func TestTLSProcessInput(t *testing.T) {
 		if h.ProcessInput([]byte{1}, handshake) {
 			t.Fatal("accepted data at wrong level")
 		}
-		err := h.Err()
-		e, ok := err.(*ConnectionError)
-		if !ok || e.internal != qInvalidCryptoMessageType || e.Reason != "TLS stack failed to receive data" || e.Unwrap() == nil || h.lastTLSAlert != nil {
-			t.Fatalf("wrong level: %v", err)
+		if h.isConnectionClosed || h.session.err != nil {
+			t.Fatal("a parser error closed the connection before the stream handled it")
 		}
-		if h.ProcessInput(nil, initial) || h.Err() != err {
-			t.Fatalf("parser error lost: %v", h.Err())
+		e := h.parserError
+		if e == nil || e.internal != qInvalidCryptoMessageType || e.Reason != "TLS stack failed to receive data" || e.Unwrap() == nil || h.lastTLSAlert != nil {
+			t.Fatalf("wrong level: %v", e)
+		}
+		if h.ProcessInput(nil, initial) || h.parserError != e {
+			t.Fatalf("parser error lost: %v", h.parserError)
 		}
 	})
 	t.Run("wrong_message", func(t *testing.T) {
 		h := start(t)
-		if !h.ProcessInput([]byte{20, 0}, initial) || h.Err() != nil {
-			t.Fatal(h.Err())
+		if !h.ProcessInput([]byte{20, 0}, initial) || h.session.err != nil {
+			t.Fatal(h.session.err)
 		}
 		if h.oneRTTKeysAvailable() || h.lastTLSAlert != nil || h.parserError != nil {
 			t.Fatal("partial message handled as complete")
 		}
-		if !h.ProcessInput([]byte{0, 0}, initial) || h.parserError != nil {
+		if !h.ProcessInput([]byte{0, 0}, initial) || !h.isConnectionClosed || h.parserError != nil {
 			t.Fatal("handshake failure reported as a parser error")
 		}
-		checkUnexpectedHandshakeMessage(t, h.Err())
+		checkUnexpectedHandshakeMessage(t, h.session.err)
 	})
 	t.Run("crypto_frame", func(t *testing.T) {
 		h := start(t)
 		s := h.session
-		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: initial, packetNumber: 1, receiptTime: s.stats.start, now: s.stats.start}
+		s.lastReceivedPacketInfo = receivedPacketInfo{decrypted: true, decryptedLevel: initial, packetNumber: 1, receiptTime: s.stats.start}
 		// PING followed by a CRYPTO frame carrying a premature Finished.
 		r := newReader([]byte{byte(fPing), byte(fCrypto), 0, 4, 20, 0, 0, 0})
 		header := packetHeader{form: ietfLongHeaderPacket, longPacketType: initialPacket}
-		s.framer.processIETFFrameData(&r, &header, initial, &s.quicConnection)
+		s.framer.processIETFFrameData(&r, &header, initial)
 		err := s.err
 		checkUnexpectedHandshakeMessage(t, err)
 		if seq := &s.cryptoStream.substreams[initialData].sequencer; seq.numBytesConsumed() != 4 || seq.numBytesBuffered() != 0 {
@@ -156,8 +158,7 @@ func TestQUICInteropTicketLookupOrder(t *testing.T) {
 	first.Close()
 
 	cfg := *p.c
-	key := p.key
-	serverID := key.ServerID
+	serverID := p.key
 	var sslConfig qcrypto.SSLConfig
 	now := uint64(time.Now().Unix())
 	state := cfg.SessionCache.Lookup(serverID, now)
@@ -176,7 +177,7 @@ func TestQUICInteropTicketLookupOrder(t *testing.T) {
 	client, peer := net.Pipe()
 	defer peer.Close()
 	counted := &countedDatagramConn{Conn: client}
-	if _, err := (*QuicSessionPool)(nil).newTestClientSession(counted, p.key, false, &missing, qcrypto.SSLConfig{}); err != base.ERR_QUIC_HANDSHAKE_FAILED {
+	if _, err := newTestClientSession(counted, nil, p.key, false, &missing, qcrypto.SSLConfig{}); err != base.ERR_QUIC_HANDSHAKE_FAILED {
 		t.Fatalf("missing verifier: %v", err)
 	}
 	if n := counted.closes.Load(); n != 1 {
@@ -188,8 +189,8 @@ func TestQUICInteropTicketLookupOrder(t *testing.T) {
 
 	// SNI is set before Lookup, so invalid SNI must leave the ticket usable.
 	cfg.SessionCache = new(qcrypto.ClientSessionCache)
-	key.ServerID = qcrypto.NewServerID(strings.Repeat("s", 256), uint16(p.port))
-	cfg.SessionCache.Insert(key.ServerID, state.TLSSession, state.TransportParams, state.ApplicationState)
+	key := qcrypto.NewServerID(strings.Repeat("s", 256), uint16(p.port))
+	cfg.SessionCache.Insert(key, state.TLSSession, state.TransportParams, state.ApplicationState)
 	h := testHandshakerFor(t, key, &cfg, sslConfig)
 	if err := h.CryptoConnect(context.Background(), nil); err != base.ERR_QUIC_HANDSHAKE_FAILED {
 		t.Fatalf("invalid SNI: %v", err)
@@ -197,13 +198,13 @@ func TestQUICInteropTicketLookupOrder(t *testing.T) {
 	if h.SSL == nil || h.SSL.GetSession() != nil {
 		t.Fatal("unexpected session on SNI failure")
 	}
-	if kept := cfg.SessionCache.Lookup(key.ServerID, now); kept == nil || kept.TLSSession != state.TLSSession {
+	if kept := cfg.SessionCache.Lookup(key, now); kept == nil || kept.TLSSession != state.TLSSession {
 		t.Fatal("SNI failure consumed the ticket")
 	}
 
 	// Trust anchor IDs are set after SSL_set_session, which consumes the ticket.
-	key.ServerID = serverID
-	cfg.SessionCache.Insert(key.ServerID, state.TLSSession, state.TransportParams, state.ApplicationState)
+	key = serverID
+	cfg.SessionCache.Insert(key, state.TLSSession, state.TransportParams, state.ApplicationState)
 	sslConfig.TrustAnchorIDs = []byte{3, 1}
 	h = testHandshakerFor(t, key, &cfg, sslConfig)
 	// Changing the caller's settings after construction cannot change this SSL.
@@ -239,22 +240,19 @@ func TestQUICInteropEarlyDataConsumesQueuedMessage(t *testing.T) {
 	first.Close()
 
 	h := testHandshakerFor(t, p.key, p.c, qcrypto.SSLConfig{})
-	err := h.CryptoConnect(context.Background(), func(_ *bssl.Config, cached *qcrypto.ResumptionState) error {
-		if cached == nil || h.SSL.GetSession() != cached.TLSSession {
-			t.Fatal("ticket was not installed")
-		}
-		// Queue a complete, unexpected Finished before the first SSL_do_handshake.
-		// An early return must not strand it until another datagram arrives.
-		if err := h.SSL.ProvideQUICData(bssl.EncryptionInitial, []byte{20, 0, 0, 0}); err != nil {
-			t.Fatal(err)
-		}
-		h.AdvanceHandshake()
-		return h.Err()
-	})
+	// SSL_provide_quic_data can queue an unexpected Finished before the
+	// first SSL_do_handshake. The early return must not strand it.
+	if err := h.SSL.ProvideQUICData(bssl.EncryptionInitial, []byte{20, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	err := h.CryptoConnect(context.Background(), nil)
+	if h.cachedState == nil || h.SSL.GetSession() != h.cachedState.TLSSession {
+		t.Fatal("ticket was not installed")
+	}
 	if h.cryptoNegotiatedParams.CipherSuite != params1.CipherSuite {
 		t.Fatal("did not restore the early cipher", h.cryptoNegotiatedParams)
 	}
-	if !h.session.attemptedZeroRTT || string(h.earlyState) != "encoded settings" {
+	if !h.session.attemptedZeroRTT || string(h.cachedState.ApplicationState) != "encoded settings" {
 		t.Fatalf("early state not restored: %v", err)
 	}
 	checkUnexpectedHandshakeMessage(t, err)
@@ -322,11 +320,12 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 				}
 				cfg.ProofVerifier = v
 			}
-			s, err := newSession(udp, newRunningSessionPool(t), p.key, false, &cfg)
+			s, err := newSession(udp, newTestRunner(t), p.key, false, &cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			initializeTestStreams(s)
+			s.StartReading()
 			result := s.startCryptoConnect(ctx)
 			defer s.Close()
 			if mode != "async" {
@@ -339,12 +338,12 @@ func TestQUICInteropAsyncVerify(t *testing.T) {
 					t.Fatal(ctx.Err())
 				}
 				var waiting bool
-				s.pool.Runner.Call(func() {
+				s.taskRunner.Call(func() {
 					h := &s.cryptoStream.TLSClientHandshaker
 					pending := h.proofVerifyCallback
 					// A second SSL_do_handshake must keep the outstanding request.
 					h.AdvanceHandshake()
-					err = h.Err()
+					err = h.session.err
 					waiting = pending != nil && h.proofVerifyCallback == pending && h.expectedSSLError == bssl.ErrWantCertificateVerify && !h.oneRTTKeysAvailable()
 				})
 				if err != nil || !waiting || len(started) != 0 {

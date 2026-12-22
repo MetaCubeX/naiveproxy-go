@@ -28,6 +28,13 @@ func (i interval) intersects(other interval) bool {
 	return !i.empty() && !other.empty() && i.lo < other.hi && i.hi > other.lo
 }
 
+func (i interval) separated(other interval) bool {
+	if i.empty() || other.empty() {
+		return true
+	}
+	return other.hi < i.lo || i.hi < other.lo
+}
+
 func (i interval) intersectsWithOutput(other interval, out *interval) bool {
 	if !i.intersects(other) {
 		return false
@@ -36,13 +43,6 @@ func (i interval) intersectsWithOutput(other interval, out *interval) bool {
 		*out = interval{max(i.lo, other.lo), min(i.hi, other.hi)}
 	}
 	return true
-}
-
-func (i interval) separated(other interval) bool {
-	if i.empty() || other.empty() {
-		return true
-	}
-	return other.hi < i.lo || i.hi < other.lo
 }
 
 func (i *interval) spanningUnion(other interval) bool {

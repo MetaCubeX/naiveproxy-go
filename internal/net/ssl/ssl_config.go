@@ -12,12 +12,14 @@ import (
 // SocketConfig contains the SSLConfig values selected by the proxy's
 // connect job. ALPS settings are looked up only for offered ALPN protocols.
 type SocketConfig struct {
+	DisableCertVerificationNetworkFetches bool
 	ALPNProtos                            []string
 	ApplicationSettings                   map[string][]byte
 	NetworkAnonymizationKey               base.NetworkAnonymizationKey
-	DisableCertVerificationNetworkFetches bool
 	ECHConfigList                         []byte
+	disablePostHandshakePeekForTesting    bool
 	TrustAnchorIDs                        []byte
+	ServerPaddingToRequest                *uint16
 }
 
 func (c *SocketConfig) GetCertVerifyFlags() uint32 {

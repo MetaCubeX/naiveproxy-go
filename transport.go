@@ -67,10 +67,10 @@ func (cfg *Config) dialEndpoint(ctx context.Context, network string, addr netip.
 
 func (c *Client) networkSessionContext() http.NetworkSessionContext {
 	ctx := http.NetworkSessionContext{
-		ClientSocketFactory: http.NewClientSocketFactory(socket.Network{
+		ClientSocketFactory: socket.Network{
 			Resolve: c.config.resolveProxy,
 			Dial:    c.config.dialEndpoint,
-		}),
+		},
 		CertVerifier: c.verifier,
 	}
 	if c.config.ResolveECH != nil {

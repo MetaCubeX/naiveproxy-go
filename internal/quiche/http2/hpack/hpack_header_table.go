@@ -95,11 +95,7 @@ func (t *HpackHeaderTable) evictionCountForEntry(name, value string) int {
 func (t *HpackHeaderTable) evictionCountToReclaim(reclaimSize uint64) int {
 	count := 0
 	for it := t.dynamicEntries.begin(); it != t.dynamicEntries.end() && reclaimSize != 0; it.incr() {
-		n := it.entry().Size()
-		if reclaimSize < n {
-			n = reclaimSize
-		}
-		reclaimSize -= n
+		reclaimSize -= min(reclaimSize, it.entry().Size())
 		count++
 	}
 	return count

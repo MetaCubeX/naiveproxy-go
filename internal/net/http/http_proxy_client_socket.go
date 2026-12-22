@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/http/http_proxy_client_socket.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of net/http/http_proxy_client_socket.{h,cc} in NaiveProxy v154.0.8037.49-5.
 
 package http
 
@@ -34,15 +34,13 @@ const (
 
 type httpProxyClientSocket struct {
 	nextState        httpProxySocketState
+	userCallback     func(error)
 	request          requestInfo
 	response         responseInfo
 	parserBuf        *base.GrowableIOBuffer
 	socket           socket.StreamSocket
-	socketClosed     bool // Issue at most one host Close, keeping the socket for address queries.
-	pendingReadErr   error
 	httpStreamParser *streamParser
 
-	userCallback         func(error)
 	endpoint             base.HostPortPair
 	auth                 *authController
 	requestLine          string
@@ -52,6 +50,9 @@ type httpProxyClientSocket struct {
 	proxyChain           base.ProxyChain
 	proxyChainIndex      int
 	proxyDelegate        ProxyDelegate
+
+	// Keep the socket for address queries after the first host Close.
+	socketClosed bool
 }
 
 func newHTTPProxyClientSocket(socket socket.StreamSocket, endpoint base.HostPortPair, proxyChain base.ProxyChain, proxyChainIndex int, auth *authController, proxyDelegate ProxyDelegate) *httpProxyClientSocket {
@@ -81,19 +82,6 @@ func (s *httpProxyClientSocket) connect(callback func(error)) error {
 	return rv
 }
 
-func (s *httpProxyClientSocket) onIOComplete(result error) {
-	rv := s.doLoop(result)
-	if rv != base.ERR_IO_PENDING {
-		s.doCallback(rv)
-	}
-}
-
-func (s *httpProxyClientSocket) doCallback(result error) {
-	callback := s.userCallback
-	s.userCallback = nil
-	callback(result)
-}
-
 func (s *httpProxyClientSocket) Close() error {
 	if !s.socketClosed {
 		s.socketClosed = true
@@ -115,11 +103,8 @@ func (s *httpProxyClientSocket) IsConnected() bool {
 }
 
 func (s *httpProxyClientSocket) IsConnectedAndIdle() bool {
-	return s.nextState == httpDone && s.pendingReadErr == nil && s.socket.IsConnectedAndIdle()
+	return s.nextState == httpDone && s.socket.IsConnectedAndIdle()
 }
-
-func (s *httpProxyClientSocket) LocalAddr() net.Addr  { return s.socket.LocalAddr() }
-func (s *httpProxyClientSocket) RemoteAddr() net.Addr { return s.socket.RemoteAddr() }
 
 func (s *httpProxyClientSocket) ReadAsync(buf []byte, done func(int, error)) (int, error) {
 	if !s.checkDone() {
@@ -127,10 +112,6 @@ func (s *httpProxyClientSocket) ReadAsync(buf []byte, done func(int, error)) (in
 	}
 	if len(buf) == 0 {
 		return 0, nil
-	}
-	if err := s.pendingReadErr; err != nil {
-		s.pendingReadErr = nil
-		return 0, err
 	}
 	return s.socket.ReadAsync(buf, done)
 }
@@ -149,9 +130,25 @@ func (s *httpProxyClientSocket) CloseWriteAsync(done func(int, error)) error {
 	return s.socket.CloseWriteAsync(done)
 }
 
+func (s *httpProxyClientSocket) RemoteAddr() net.Addr { return s.socket.RemoteAddr() }
+func (s *httpProxyClientSocket) LocalAddr() net.Addr  { return s.socket.LocalAddr() }
+
 func (s *httpProxyClientSocket) ObserveIdleTransport() {
 	if idle, ok := s.socket.(interface{ ObserveIdleTransport() }); ok {
 		idle.ObserveIdleTransport()
+	}
+}
+
+func (s *httpProxyClientSocket) doCallback(result error) {
+	callback := s.userCallback
+	s.userCallback = nil
+	callback(result)
+}
+
+func (s *httpProxyClientSocket) onIOComplete(result error) {
+	rv := s.doLoop(result)
+	if rv != base.ERR_IO_PENDING {
+		s.doCallback(rv)
 	}
 }
 
@@ -292,9 +289,6 @@ func (s *httpProxyClientSocket) doProcessResponseCode() error {
 			return base.ERR_TUNNEL_CONNECTION_FAILED
 		}
 		s.nextState = httpDone
-		// A Go Read can report a transport error with the final header
-		// bytes. Deliver it on the next tunnel read, before reading ahead.
-		s.pendingReadErr = s.httpStreamParser.pendingReadErr
 		// The successful tunnel no longer needs the parser's header buffer.
 		s.httpStreamParser, s.parserBuf = nil, nil
 		return nil

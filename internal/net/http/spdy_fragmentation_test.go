@@ -3,7 +3,6 @@ package http
 import (
 	"bytes"
 	"encoding/binary"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"io"
 	"testing"
 	"time"
@@ -162,7 +161,7 @@ func TestSettingsResumeActiveStreamsInIDOrder(t *testing.T) {
 		// stream map, whereas a session WINDOW_UPDATE uses the stall queue.
 		for i := len(streams) - 1; i >= 0; i-- {
 			st := streams[i]
-			st.SendData([]byte{byte(i)}, spdy.MoreDataToSend)
+			st.SendData([]byte{byte(i)}, moreDataToSend)
 		}
 	})
 	sendFrames(t, server, f.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{decoder.InitialWindowSize: 1}}))
@@ -186,8 +185,8 @@ func TestSessionStallQueueRetainsEarlierStreamIDs(t *testing.T) {
 	b := openStream(t, s, server, 3).(*testSpdyStream)
 	s.call(func() {
 		s.sessionSendWindowSize = 1
-		a.SendData([]byte("AB"), spdy.MoreDataToSend)
-		b.SendData([]byte("C"), spdy.MoreDataToSend)
+		a.SendData([]byte("AB"), moreDataToSend)
+		b.SendData([]byte("C"), moreDataToSend)
 	})
 	sendFrames(t, server, f.SerializeWindowUpdate(wire.NewWindowUpdateIR(1, int32(1))))
 	checkFrame(t, server, "00000100000000000141")
@@ -221,7 +220,7 @@ func TestPostEndStreamAfterReadCallbacks(t *testing.T) {
 	readResponse(t, a, 200)
 	s.call(func() {
 		b.sendWindowSize = 0
-		b.SendData([]byte{'b'}, spdy.MoreDataToSend)
+		b.SendData([]byte{'b'}, moreDataToSend)
 	})
 	// OnDataReceived(nullptr) posts MaybeSendEndStream. A later
 	// WINDOW_UPDATE in this same DoReadComplete immediately resumes B.

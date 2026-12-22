@@ -6,6 +6,9 @@ package quic
 
 import (
 	"context"
+	"net"
+	"net/netip"
+	"reflect"
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/socket"
@@ -30,17 +33,16 @@ func (s *SessionPool) cancelAndWaitForJobs() {
 // Request shutdown for all sessions on the network sequence before
 // waiting on any host socket. Neither wait may run on that sequence.
 func (s *SessionPool) closeAllSessionsAndWait(netError error, quicError uint32) {
-	var sessions []*Session
+	var sockets []<-chan struct{}
 	s.Runner.Call(func() {
-		sessions = make([]*Session, 0, len(s.allSessions))
-		for _, session := range s.allSessions {
-			sessions = append(sessions, session)
+		sockets = make([]<-chan struct{}, 0, len(s.allSessions))
+		for session := range s.allSessions {
+			sockets = append(sockets, session.Done())
 		}
 		s.closeAllSessions(netError, quicError)
 	})
-	for _, session := range sessions {
-		<-session.done
-		<-session.SpdySession.Done()
+	for _, done := range sockets {
+		<-done
 	}
 }
 
@@ -54,14 +56,48 @@ func (j *directJob) startResolveHost() error {
 	j.ctx, j.cancel = dial, cancel
 	j.done = make(chan struct{})
 	go func() {
-		endpoint, rv := j.pool.hostResolver(dial)
-		if rv == base.ERR_IO_PENDING {
-			rv = base.ERR_UNEXPECTED
-		}
+		endpoint, rv := j.pool.clientSocketFactory.ResolveHost(dial)
 		j.pool.Runner.PostTask(func() {
 			j.endpoint = endpoint
 			j.onResolveHostComplete(rv)
 		})
 	}()
 	return base.ERR_IO_PENDING
+}
+
+// connectAndConfigureSocket uses the pool's host dialer both for the
+// original connection and for a probe to the same resolved peer. Post
+// even immediate failures to the owning sequence, as with ConnectAsync.
+func (p *SessionPool) connectAndConfigureSocket(ctx context.Context, callback func(net.Conn, error), addr netip.AddrPort, current net.Conn) {
+	go func() {
+		udp, rv := p.configureSocket(ctx, addr, current)
+		if !p.Runner.PostTask(func() { callback(udp, rv) }) && udp != nil {
+			_ = udp.Close()
+		}
+	}()
+}
+
+// QuicSessionPool::ConfigureSocket. The host dialer creates and connects
+// the socket, including any platform socket options. net.Conn provides no
+// socket tags, DF, ECN or buffer-size controls.
+func (p *SessionPool) configureSocket(ctx context.Context, addr netip.AddrPort, current net.Conn) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	socket, rv := p.clientSocketFactory.DialEndpoint(ctx, "udp", addr)
+	// The dialer must return a fresh socket. Never close the active path
+	// if it is inadvertently returned for a port migration probe.
+	if current != nil && socket != nil && reflect.ValueOf(socket).Comparable() && socket == current {
+		return nil, base.ERR_UNEXPECTED
+	}
+	if rv == nil {
+		rv = ctx.Err()
+	}
+	if rv != nil {
+		if socket != nil {
+			_ = socket.Close()
+		}
+		return nil, rv
+	}
+	return socket, nil
 }

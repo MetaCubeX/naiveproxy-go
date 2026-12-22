@@ -49,9 +49,9 @@ func newFlowController(session *Session, id uint32, isConnectionFlowController b
 	}
 }
 
-func (c *flowController) addBytesConsumed(bytesConsumed uint64, now time.Time) {
+func (c *flowController) addBytesConsumed(bytesConsumed uint64) {
 	c.bytesConsumed += bytesConsumed
-	c.maybeSendWindowUpdate(now)
+	c.maybeSendWindowUpdate()
 }
 
 func (c *flowController) updateHighestReceivedOffset(newOffset uint64) bool {
@@ -75,7 +75,8 @@ func (c *flowController) flowControlViolation() bool {
 	return c.highestReceivedByteOffset > c.receiveWindowOffset
 }
 
-func (c *flowController) maybeIncreaseMaxWindowSize(now time.Time) {
+func (c *flowController) maybeIncreaseMaxWindowSize() {
+	now := c.session.clock.approximateNow()
 	prev := c.prevWindowUpdateTime
 	c.prevWindowUpdateTime = now
 	if prev.IsZero() {
@@ -116,8 +117,8 @@ func (c *flowController) windowUpdateThreshold() uint64 {
 	return c.receiveWindowSize / 2
 }
 
-func (c *flowController) maybeSendWindowUpdate(now time.Time) {
-	if c.session.err != nil {
+func (c *flowController) maybeSendWindowUpdate() {
+	if !c.session.connected() {
 		return
 	}
 
@@ -126,14 +127,14 @@ func (c *flowController) maybeSendWindowUpdate(now time.Time) {
 
 	if c.prevWindowUpdateTime.IsZero() {
 		// Treat the initial window as a window update.
-		c.prevWindowUpdateTime = now
+		c.prevWindowUpdateTime = c.session.clock.approximateNow()
 	}
 
 	if availableWindow >= threshold {
 		return
 	}
 
-	c.maybeIncreaseMaxWindowSize(now)
+	c.maybeIncreaseMaxWindowSize()
 	c.updateReceiveWindowOffsetAndSendWindowUpdate(availableWindow)
 }
 
@@ -184,7 +185,7 @@ func (c *flowController) sendWindowSize() uint64 {
 func (c *flowController) sendWindowUpdate() {
 	id := c.id
 	if c.isConnectionFlowController {
-		id = invalidStreamID
+		id = getInvalidStreamID()
 	}
 	c.session.sendWindowUpdate(id, c.receiveWindowOffset)
 }

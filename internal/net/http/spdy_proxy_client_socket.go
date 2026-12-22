@@ -1,6 +1,6 @@
 // Copyright The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
-// Go translation of net/spdy/spdy_proxy_client_socket.cc in NaiveProxy v154.0.8037.49-5.
+// Go translation of net/spdy/spdy_proxy_client_socket.{h,cc} in NaiveProxy v154.0.8037.49-5.
 
 package http
 
@@ -42,8 +42,11 @@ const (
 )
 
 type spdyProxyClientSocket struct {
-	nextState            spdyProxySocketState
-	spdyStream           spdy.ClientStream
+	nextState     spdyProxySocketState
+	spdyStream    *spdyStream
+	readCallback  func(int, error)
+	writeCallback func(int, error)
+
 	request              requestInfo
 	response             responseInfo
 	authorizationHeaders RequestHeaders
@@ -56,27 +59,22 @@ type spdyProxyClientSocket struct {
 
 	readBufferQueue    spdy.ReadQueue
 	userBuffer         []byte
-	readCallback       func(int, error)
-	writeCallback      func(int, error)
 	writeBufferLen     int
-	endStreamState     endStreamState
-	readHeadersPending optionalBool
 	useFastOpen        bool
+	readHeadersPending optionalBool
 	preambleIndex      int
+	endStreamState     endStreamState
 
 	// Go socket lifetime and asynchronous host I/O.
 	runner      interface{ PostTask(func()) bool }
 	transport   base.StreamSocket // Address queries can outlive the stream.
-	finCallback func(int, error)
 	finComplete bool
 	closed      bool
 	err         error
 }
 
-func newSpdyProxyClientSocket(runner *chromium.SingleThreadTaskRunner, spdyStream spdy.ClientStream, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *spdyProxyClientSocket {
+func newSpdyProxyClientSocket(spdyStream *spdyStream, chain base.ProxyChain, chainIndex int, endpoint base.HostPortPair, auth *authController, delegate ProxyDelegate) *spdyProxyClientSocket {
 	s := &spdyProxyClientSocket{
-		runner:          runner,
-		transport:       spdyStream.Transport(),
 		spdyStream:      spdyStream,
 		endpoint:        endpoint,
 		auth:            auth,
@@ -84,6 +82,8 @@ func newSpdyProxyClientSocket(runner *chromium.SingleThreadTaskRunner, spdyStrea
 		proxyChainIndex: chainIndex,
 		proxyDelegate:   delegate,
 		preambleIndex:   -1,
+		runner:          spdyStream.session.runner,
+		transport:       spdyStream.session.socket,
 	}
 	s.request.method = "CONNECT"
 	s.request.url = url.NewGURL("https://" + endpoint.ToString())
@@ -111,22 +111,16 @@ func (s *spdyProxyClientSocket) connect(callback func(error)) error {
 	return rv
 }
 
-func (s *spdyProxyClientSocket) Close() error {
-	if s.closed {
-		return nil
-	}
-	s.closed = true
+func (s *spdyProxyClientSocket) disconnect() {
 	s.readBufferQueue.Clear()
 	s.userBuffer = nil
 	s.readCallback = nil
 	s.writeBufferLen = 0
 	s.writeCallback = nil
-	s.finCallback = nil
 	s.nextState = spdyDisconnected
 	if s.spdyStream != nil {
 		s.spdyStream.Cancel(base.ERR_ABORTED)
 	}
-	return nil
 }
 
 func (s *spdyProxyClientSocket) IsConnected() bool {
@@ -167,6 +161,10 @@ func (s *spdyProxyClientSocket) cancelReadIfReady() {
 	s.readCallback = nil
 }
 
+func (s *spdyProxyClientSocket) populateUserReadBuffer(data []byte) int {
+	return s.readBufferQueue.Dequeue(data)
+}
+
 func (s *spdyProxyClientSocket) WriteAsync(buf []byte, callback func(int, error)) (int, error) {
 	if s.nextState != spdyOpen {
 		return 0, s.uploadError(disconnectedError(s.err))
@@ -180,7 +178,7 @@ func (s *spdyProxyClientSocket) WriteAsync(buf []byte, callback func(int, error)
 	if len(buf) == 0 {
 		return 0, nil
 	}
-	s.spdyStream.SendData(buf, spdy.MoreDataToSend)
+	s.spdyStream.SendData(buf, moreDataToSend)
 	s.writeCallback = callback
 	s.writeBufferLen = len(buf)
 	return 0, base.ERR_IO_PENDING
@@ -189,37 +187,35 @@ func (s *spdyProxyClientSocket) WriteAsync(buf []byte, callback func(int, error)
 func (s *spdyProxyClientSocket) runWriteCallback(result int) {
 	if callback := s.writeCallback; callback != nil {
 		s.writeCallback = nil
-		s.writeBufferLen = 0
 		callback(result, nil)
 	}
-	if s.closed || s.spdyStream == nil {
+	if s.closed {
 		return
 	}
-	if s.endStreamState == endStreamReceived || s.finCallback != nil {
+	if s.endStreamState == endStreamReceived {
 		s.runner.PostTask(s.maybeSendEndStream)
 	}
 }
 
 func (s *spdyProxyClientSocket) onIOComplete(result error) {
 	rv := s.doLoop(result)
-	if rv == base.ERR_IO_PENDING {
-		return
-	}
-	if s.useFastOpen && s.readHeadersPending == optionalFalse {
-		if rv != nil {
-			s.nextState = spdyDisconnected
-			s.err = rv
-			if callback := s.readCallback; callback != nil {
-				s.readCallback = nil
+	if rv != base.ERR_IO_PENDING {
+		if s.useFastOpen && s.readHeadersPending == optionalFalse {
+			if rv != nil {
+				s.nextState = spdyDisconnected
+				s.err = rv
+			}
+			if callback := s.readCallback; callback != nil && rv != nil {
 				s.userBuffer = nil
+				s.readCallback = nil
 				callback(0, rv)
 			}
+			return
 		}
-		return
+		callback := s.readCallback
+		s.readCallback = nil
+		callback(0, rv)
 	}
-	callback := s.readCallback
-	s.readCallback = nil
-	callback(0, rv)
 }
 
 func (s *spdyProxyClientSocket) doLoop(lastIOResult error) error {
@@ -236,12 +232,12 @@ func (s *spdyProxyClientSocket) doLoop(lastIOResult error) error {
 			rv = s.doCalculateHeaders()
 		case spdyCalculateHeadersComplete:
 			rv = s.doCalculateHeadersComplete(rv)
-			if rv != nil {
-				// A missing preamble field or failed priority update must not
-				// enter the next state with a partially built request.
-				s.nextState = spdyDisconnected
-			}
 		case spdySendRequest:
+			// Enforce the DCHECK_EQ(OK, rv) precondition even for a
+			// missing preamble field. Never send an incomplete request.
+			if rv != nil {
+				return rv
+			}
 			rv = s.doSendRequest()
 		case spdySendRequestComplete:
 			rv = s.doSendRequestComplete(rv)
@@ -336,9 +332,9 @@ func (s *spdyProxyClientSocket) doSendRequest() error {
 	headers := new(common.HttpHeaderBlock)
 	createSpdyHeadersFromHttpRequest(&s.request, s.request.extraHeaders, headers)
 	if s.preambleIndex >= 0 {
-		return s.spdyStream.SendRequestHeaders(headers, spdy.NoMoreDataToSend)
+		return s.spdyStream.SendRequestHeaders(headers, noMoreDataToSend)
 	}
-	return s.spdyStream.SendRequestHeaders(headers, spdy.MoreDataToSend)
+	return s.spdyStream.SendRequestHeaders(headers, moreDataToSend)
 }
 
 func (s *spdyProxyClientSocket) doSendRequestComplete(result error) error {
@@ -429,11 +425,6 @@ func (s *spdyProxyClientSocket) OnDataReceived(buffer *spdy.Buffer) {
 		}
 	}
 	if callback := s.readCallback; callback != nil {
-		// Let OnClose report a FIN already in flight before delivering
-		// EOF to a relay that may immediately disconnect the socket.
-		if s.readBufferQueue.IsEmpty() && s.spdyStream != nil && s.spdyStream.FinInFlight() {
-			return
-		}
 		s.readCallback = nil
 		if s.userBuffer != nil {
 			n := s.populateUserReadBuffer(s.userBuffer)
@@ -455,15 +446,11 @@ func (s *spdyProxyClientSocket) OnDataReceived(buffer *spdy.Buffer) {
 func (s *spdyProxyClientSocket) OnDataSent() {
 	if s.endStreamState == endStreamSent {
 		s.finComplete = true
-		if callback := s.finCallback; callback != nil {
-			s.finCallback = nil
-			callback(0, nil)
-		}
+		s.runWriteCallback(0)
 		return
 	}
-	// A host write can return the last payload byte together with an
-	// error. Keep the byte count for OnClose until the task runs.
 	rv := s.writeBufferLen
+	s.writeBufferLen = 0
 	// Unwind SpdyStream's write callback chain before resuming the relay.
 	s.runner.PostTask(func() { s.runWriteCallback(rv) })
 }
@@ -472,7 +459,6 @@ func (s *spdyProxyClientSocket) OnDataSent() {
 func (*spdyProxyClientSocket) OnTrailers(*common.HttpHeaderBlock) {}
 
 func (s *spdyProxyClientSocket) OnClose(status error) {
-	stream := s.spdyStream
 	s.spdyStream = nil
 	if s.err == nil {
 		s.err = status
@@ -486,17 +472,8 @@ func (s *spdyProxyClientSocket) OnClose(status error) {
 
 	writeCallback := s.writeCallback
 	s.writeCallback = nil
-	written := s.writeBufferLen
-	if pending := stream.PendingSendData(); pending != nil {
-		written = pending.BytesConsumed()
-	}
 	s.writeBufferLen = 0
 
-	// Deliver the local FIN result before a pending EOF can close the relay.
-	if callback := s.finCallback; callback != nil {
-		s.finCallback = nil
-		callback(0, s.writeError())
-	}
 	if connecting {
 		if status == nil {
 			status = base.ERR_CONNECTION_CLOSED
@@ -508,24 +485,20 @@ func (s *spdyProxyClientSocket) OnClose(status error) {
 		s.OnDataReceived(nil)
 	}
 	if !s.closed && writeCallback != nil {
-		writeCallback(written, s.uploadError(base.ERR_CONNECTION_CLOSED))
+		writeCallback(0, s.uploadError(base.ERR_CONNECTION_CLOSED))
 	}
-}
-
-func (s *spdyProxyClientSocket) populateUserReadBuffer(data []byte) int {
-	return s.readBufferQueue.Dequeue(data)
 }
 
 func (s *spdyProxyClientSocket) maybeSendEndStream() {
 	if s.endStreamState == endStreamSent {
 		return
 	}
-	if s.spdyStream == nil || s.nextState != spdyOpen || s.spdyStream.IsLocallyClosed() {
+	if s.spdyStream == nil {
 		return
 	}
-	if s.writeCallback != nil || s.spdyStream.PendingSendData() != nil {
+	if s.writeCallback != nil {
 		return
 	}
-	s.spdyStream.SendData(nil, spdy.NoMoreDataToSend)
+	s.spdyStream.SendData(nil, noMoreDataToSend)
 	s.endStreamState = endStreamSent
 }

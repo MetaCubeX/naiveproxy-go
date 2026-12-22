@@ -11,45 +11,38 @@ import (
 	"math/bits"
 )
 
-// The C++ runtime stores xoshiro256++ state per thread. Go sessions migrate
-// between threads, so each connection owns its state. All unpredictable
-// protocol values, including the initial server ID, still use crypto/rand.
-type quicheRandom struct {
+// QuicheRandom keeps the thread-local xoshiro256++ state on one client's
+// network sequence. Only that sequence can advance it. Connection IDs,
+// challenges and other unpredictable values use the secure reader.
+type QuicheRandom struct {
 	secure io.Reader
 	state  [4]uint64
+	seeded bool
 }
 
-func NewQuicheRandom(src io.Reader) (*quicheRandom, error) {
-	if src == nil {
-		src = rand.Reader
-	}
-	q := &quicheRandom{secure: src}
-	for i := range q.state {
-		v, err := q.xoshiro256InitializeRNGStateMember()
-		if err != nil {
-			return nil, err
-		}
-		q.state[i] = v
-	}
-	return q, nil
-}
-
-func (q *quicheRandom) randBytes(dst []byte) error {
-	_, err := io.ReadFull(q.secure, dst)
-	return err
-}
-
-func (q *quicheRandom) randUint64() (uint64, error) {
-	var b [8]byte
-	err := q.randBytes(b[:])
-	return binary.LittleEndian.Uint64(b[:]), err
-}
-
-func (q *quicheRandom) xoshiro256InitializeRNGStateMember() (uint64, error) {
+func (q *QuicheRandom) xoshiro256InitializeRNGStateMember() (uint64, error) {
 	return q.randUint64()
 }
 
-func (q *quicheRandom) xoshiro256PlusPlus() uint64 {
+// QUICHE initializes its thread-local state on the first InsecureRandUint64.
+// The client's first use is the transport parameter shuffle, before packet
+// creation. Seed there so a failed entropy read can abort the handshake.
+func (q *QuicheRandom) initializeXoshiro256() error {
+	if q.seeded {
+		return nil
+	}
+	for i := range q.state {
+		v, err := q.xoshiro256InitializeRNGStateMember()
+		if err != nil {
+			return err
+		}
+		q.state[i] = v
+	}
+	q.seeded = true
+	return nil
+}
+
+func (q *QuicheRandom) xoshiro256PlusPlus() uint64 {
 	rngState := &q.state
 	result := bits.RotateLeft64(rngState[0]+rngState[3], 23) + rngState[0]
 	t := rngState[1] << 17
@@ -62,7 +55,33 @@ func (q *quicheRandom) xoshiro256PlusPlus() uint64 {
 	return result
 }
 
-func (q *quicheRandom) insecureRandBytes(data []byte) {
+func NewQuicheRandom(src io.Reader) *QuicheRandom {
+	if src == nil {
+		src = rand.Reader
+	}
+	return &QuicheRandom{secure: src}
+}
+
+func (q *QuicheRandom) randBytes(dst []byte) error {
+	_, err := io.ReadFull(q.secure, dst)
+	return err
+}
+
+// RandBytes(&result, sizeof(result)) with a uint32_t destination on
+// NaiveProxy's little-endian reference targets.
+func (q *QuicheRandom) randUint32() (uint32, error) {
+	var b [4]byte
+	err := q.randBytes(b[:])
+	return binary.LittleEndian.Uint32(b[:]), err
+}
+
+func (q *QuicheRandom) randUint64() (uint64, error) {
+	var b [8]byte
+	err := q.randBytes(b[:])
+	return binary.LittleEndian.Uint64(b[:]), err
+}
+
+func (q *QuicheRandom) insecureRandBytes(data []byte) {
 	for len(data) >= 8 {
 		randomBytes64 := q.xoshiro256PlusPlus()
 		binary.LittleEndian.PutUint64(data, randomBytes64)
@@ -76,6 +95,6 @@ func (q *quicheRandom) insecureRandBytes(data []byte) {
 	}
 }
 
-func (q *quicheRandom) insecureRandUint64() uint64 {
+func (q *QuicheRandom) insecureRandUint64() uint64 {
 	return q.xoshiro256PlusPlus()
 }

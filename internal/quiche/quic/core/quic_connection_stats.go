@@ -21,9 +21,9 @@ type quicConnectionStats struct {
 	packetsDropped                                                 uint64
 	undecryptablePacketsReceivedBeforeHandshakeComplete            uint64
 	cryptoRetransmitCount, lossTimeoutCount, ptoCount              uint32
-	minRTTUS, srttUS                                               int64
+	minRTTUS, SRTTUS                                               int64
 	egressMTU, maxEgressMTU, ingressMTU                            uint64
-	estimatedBandwidth                                             bandwidth
+	EstimatedBandwidth                                             bandwidth
 	packetsReordered, maxSequenceReordering                        uint64
 	maxTimeReorderingUS                                            int64
 	sentPacketsMaxSequenceReordering                               uint64

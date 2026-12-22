@@ -11,10 +11,12 @@ import (
 	"encoding/binary"
 )
 
-func RemovePadding(in []byte) (ok int, length int) {
-	const overhead = 1 + sha1.Size
-	if len(in) < overhead {
-		return 0, 0
+// RemovePadding returns false only for an invalid public length.
+// Combine outPaddingOK with the MAC result before testing either value.
+func RemovePadding(outPaddingOK, outLen *int, in []byte, blockSize, macSize int) bool {
+	overhead := 1 + macSize
+	if overhead > len(in) {
+		return false
 	}
 	paddingLength := int(in[len(in)-1])
 	good := uint8(0 - subtle.ConstantTimeLessOrEq(overhead+paddingLength, len(in)))
@@ -27,42 +29,44 @@ func RemovePadding(in []byte) (ok int, length int) {
 		b := in[len(in)-1-i]
 		good &= ^(mask & (uint8(paddingLength) ^ b))
 	}
-	ok = subtle.ConstantTimeByteEq(0xff, good)
-	paddingLength = (0 - ok) & (paddingLength + 1)
-	return ok, len(in) - paddingLength
+	paddingOK := subtle.ConstantTimeByteEq(0xff, good)
+	paddingLength = (0 - paddingOK) & (paddingLength + 1)
+	*outLen = len(in) - paddingLength
+	*outPaddingOK = paddingOK
+	return true
 }
 
 func CopyMAC(in []byte, lenWithoutPadding int) (out [sha1.Size]byte) {
-	var a, b [sha1.Size]byte
-	rotated, tmp := &a, &b
+	var rotatedMAC1, rotatedMAC2 [sha1.Size]byte
+	rotatedMAC, rotatedMACTmp := &rotatedMAC1, &rotatedMAC2
 	macEnd := lenWithoutPadding
 	macStart := macEnd - sha1.Size
 	scanStart := 0
 	if len(in) > sha1.Size+256 {
 		scanStart = len(in) - sha1.Size - 256
 	}
-	offset, started := 0, 0
+	rotateOffset, macStarted := 0, 0
 	for i, j := scanStart, 0; i < len(in); i, j = i+1, j+1 {
 		if j >= sha1.Size {
 			j -= sha1.Size
 		}
-		isStart := 0 - subtle.ConstantTimeEq(int32(i), int32(macStart))
-		started |= isStart
-		ended := 0 - subtle.ConstantTimeLessOrEq(macEnd, i)
-		rotated[j] |= in[i] & byte(started) &^ byte(ended)
-		offset |= j & isStart
+		isMACStart := 0 - subtle.ConstantTimeEq(int32(i), int32(macStart))
+		macStarted |= isMACStart
+		macEnded := 0 - subtle.ConstantTimeLessOrEq(macEnd, i)
+		rotatedMAC[j] |= in[i] & byte(macStarted) &^ byte(macEnded)
+		rotateOffset |= j & isMACStart
 	}
-	for n := 1; n < sha1.Size; n, offset = n*2, offset>>1 {
-		skip := byte((offset & 1) - 1)
-		for i, j := 0, n; i < sha1.Size; i, j = i+1, j+1 {
+	for offset := 1; offset < sha1.Size; offset, rotateOffset = offset*2, rotateOffset>>1 {
+		skipRotate := byte((rotateOffset & 1) - 1)
+		for i, j := 0, offset; i < sha1.Size; i, j = i+1, j+1 {
 			if j >= sha1.Size {
 				j -= sha1.Size
 			}
-			tmp[i] = skip&rotated[i] | (^skip)&rotated[j]
+			rotatedMACTmp[i] = skipRotate&rotatedMAC[i] | (^skipRotate)&rotatedMAC[j]
 		}
-		rotated, tmp = tmp, rotated
+		rotatedMAC, rotatedMACTmp = rotatedMACTmp, rotatedMAC
 	}
-	return *rotated
+	return *rotatedMAC
 }
 
 // sha1FinalWithSecretSuffix hashes an entire public-length trailer but selects
@@ -83,28 +87,28 @@ func sha1FinalWithSecretSuffix(s *sha1Context, out *[sha1.Size]byte, in []byte, 
 	var result [5]uint32
 	inputIdx := 0
 	for i := 0; i < maxBlocks; i++ {
-		start := 0
+		blockStart := 0
 		if i == 0 {
-			start = copy(block[:], s.data[:s.num])
+			blockStart = copy(block[:], s.data[:s.num])
 		}
 		if inputIdx < len(in) {
-			copy(block[start:], in[inputIdx:])
+			copy(block[blockStart:], in[inputIdx:])
 		}
-		for j := start; j < 64; j++ {
-			idx := inputIdx + j - start
-			inBounds := byte(0 - subtle.ConstantTimeLessOrEq(idx+1, length))
-			pad := byte(0 - subtle.ConstantTimeEq(int32(idx), int32(length)))
-			block[j] &= inBounds
-			block[j] |= 0x80 & pad
+		for j := blockStart; j < 64; j++ {
+			idx := inputIdx + j - blockStart
+			isInBounds := byte(0 - subtle.ConstantTimeLessOrEq(idx+1, length))
+			isPaddingByte := byte(0 - subtle.ConstantTimeEq(int32(idx), int32(length)))
+			block[j] &= isInBounds
+			block[j] |= 0x80 & isPaddingByte
 		}
-		inputIdx += 64 - start
-		last := uint32(0 - subtle.ConstantTimeEq(int32(i), int32(lastBlock)))
+		inputIdx += 64 - blockStart
+		isLastBlock := uint32(0 - subtle.ConstantTimeEq(int32(i), int32(lastBlock)))
 		for j := 0; j < 4; j++ {
-			block[60+j] |= byte(last) & lengthBytes[j]
+			block[60+j] |= byte(isLastBlock) & lengthBytes[j]
 		}
 		s.transform(block[:])
 		for j := range result {
-			result[j] |= last & s.h[j]
+			result[j] |= isLastBlock & s.h[j]
 		}
 	}
 	for i := range result {

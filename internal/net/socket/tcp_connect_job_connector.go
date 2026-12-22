@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 
+	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
@@ -103,6 +104,7 @@ func (c *tcpConnector) doObtainIPEndPoint() error {
 			c.nextState = waitForIPEndPoint
 			return base.ERR_IO_PENDING
 		}
+		chromium.Check(err == base.ERR_NAME_NOT_RESOLVED, "unexpected IP endpoint error")
 		c.onDone()
 		return err
 	}

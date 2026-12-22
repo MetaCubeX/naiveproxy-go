@@ -213,13 +213,13 @@ func TestPublicRootVerificationMetadata(t *testing.T) {
 		if data != getOrCreatePathBuilderDelegateData(path) {
 			t.Fatal("path delegate state was recreated")
 		}
-		data.scts = []signedCertificateTimestampAndStatus{{status: sctStatusOK}}
-		data.ctPolicyCompliance = ctPolicyBuildNotTimely
+		data.scts = []SignedCertificateTimestampAndStatus{{status: sctStatusOK}}
+		data.ctPolicyCompliance = CTPolicyBuildNotTimely
 		data.ctRequirementStatus = ctRequirementsMet
 		result := NewCertVerifyResult()
 		if code := assignVerifyResult(target, path, verificationDV, true, trust, &result); code != base.OK ||
 			!result.IsIssuedByKnownRoot || result.CRSRootID != info.crsRootID ||
-			len(result.SCTs) != 1 || result.SCTs[0].status != sctStatusOK || result.PolicyCompliance != ctPolicyBuildNotTimely ||
+			len(result.SCTs) != 1 || result.SCTs[0].status != sctStatusOK || result.PolicyCompliance != CTPolicyBuildNotTimely ||
 			result.CTRequirementStatus != ctRequirementsMet || result.CertStatus&CERT_STATUS_REV_CHECKING_ENABLED == 0 {
 			t.Fatalf("metadata for root %d: code=%v result=%+v", info.crsRootID, code, result)
 		}
@@ -246,7 +246,7 @@ func TestRevocationPolicyAndDefaultCT(t *testing.T) {
 	if p := d.chooseRevocationPolicy(public); !p.checkRevocation || p.crlAllowed || !p.enforceBaselineRequirements || !p.allowMissingInfo {
 		t.Fatal("wrong public policy")
 	}
-	out := []signedCertificateTimestampAndStatus{{status: sctStatusOK}}
+	out := []SignedCertificateTimestampAndStatus{{status: sctStatusOK}}
 	d.ctVerifier.verify(nil, nil, []byte{1}, time.Time{}, &out)
 	if len(out) != 0 || d.ctPolicyEnforcer.isCTEnabled() || d.ctPolicyEnforcer.isLogDataTimely(time.Time{}) {
 		t.Fatal("default CT implementation should produce no SCTs")
@@ -311,7 +311,7 @@ func TestVerifyIsolation(t *testing.T) {
 		if err == nil && (result.IsIssuedByKnownRoot || len(result.VerifiedCert.CertBuffers) != 2 || !bytes.Equal(result.VerifiedCert.CertBuffers[1], test.cert)) {
 			t.Fatal("unexpected path")
 		}
-		if err == nil && (result.CRSRootID != crsRootIDPrivatelyTrustedRoot || result.PolicyCompliance != ctPolicyComplianceDetailsNotAvailable ||
+		if err == nil && (result.CRSRootID != CRSRootIDPrivatelyTrustedRoot || result.PolicyCompliance != CTPolicyComplianceDetailsNotAvailable ||
 			result.CTRequirementStatus != ctNotRequired || len(result.SCTs) != 0 || result.CertStatus&CERT_STATUS_REV_CHECKING_ENABLED != 0) {
 			t.Fatalf("unexpected verification metadata: %+v", result)
 		}
@@ -465,14 +465,14 @@ func TestCertVerifyResultReset(t *testing.T) {
 	r.IsIssuedByKnownRoot = true
 	r.PublicKeyHashes = [][32]byte{{1}}
 	r.OCSPResult = pki.OCSPVerifyResult{ResponseStatus: pki.OCSPProvided, RevocationStatus: pki.OCSPRevoked}
-	r.SCTs = []signedCertificateTimestampAndStatus{{sct: new(signedCertificateTimestamp)}}
-	r.PolicyCompliance = ctPolicyCompliesViaSCTs
+	r.SCTs = []SignedCertificateTimestampAndStatus{{sct: new(signedCertificateTimestamp)}}
+	r.PolicyCompliance = CTPolicyCompliesViaSCTs
 	r.CTRequirementStatus = ctRequirementsMet
 	r.CRSRootID = 42
 	r.reset()
 	if r.VerifiedCert != nil || r.CertStatus != 0 || r.IsIssuedByKnownRoot || len(r.PublicKeyHashes) != 0 ||
 		r.OCSPResult.ResponseStatus != pki.OCSPNotChecked || r.OCSPResult.RevocationStatus != pki.OCSPUnknown ||
-		len(r.SCTs) != 0 || r.PolicyCompliance != ctPolicyComplianceDetailsNotAvailable || r.CTRequirementStatus != ctNotRequired {
+		len(r.SCTs) != 0 || r.PolicyCompliance != CTPolicyComplianceDetailsNotAvailable || r.CTRequirementStatus != ctNotRequired {
 		t.Fatalf("incomplete Reset: %+v", r)
 	}
 	if r.CRSRootID != 42 {

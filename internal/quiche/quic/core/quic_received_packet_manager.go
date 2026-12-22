@@ -38,7 +38,7 @@ func newReceivedPacketManager(stats *quicConnectionStats) receivedPacketManager 
 		ackFrame:                   ackFrame{largestAcked: noPacketNumber},
 		leastReceivedPacketNumber:  noPacketNumber,
 		ackFrequency:               defaultRetransmittablePacketsBeforeAck,
-		localMaxAckDelay:           defaultDelayedAckTime,
+		localMaxAckDelay:           time.Duration(getDefaultDelayedAckTimeMS()) * time.Millisecond,
 		lastSentLargestAcked:       noPacketNumber,
 	}
 }
@@ -96,7 +96,7 @@ func (m *receivedPacketManager) getUpdatedAckFrame(approximateNow time.Time) qui
 	for m.maxAckRanges > 0 && m.ackFrame.packets.numIntervals() > m.maxAckRanges {
 		m.ackFrame.packets.removeSmallestInterval()
 	}
-	return quicFrame{typ: frameAck, ack: &m.ackFrame}
+	return m.ackFrame.quicFrame()
 }
 
 func (m *receivedPacketManager) dontWaitForPacketsBefore(leastUnacked uint64) {

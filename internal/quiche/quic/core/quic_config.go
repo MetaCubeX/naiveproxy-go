@@ -45,6 +45,19 @@ func (f *fixedUint62) setReceivedValue(value uint64) {
 	f.receiveValue = value
 }
 
+// QuicFixedTagVector distinguishes unset values (nil) from an empty list.
+type fixedTagVector struct {
+	sendValues, receiveValues []uint32
+}
+
+func (f *fixedTagVector) setSendValues(values []uint32) {
+	f.sendValues = append([]uint32{}, values...)
+}
+
+func (f *fixedTagVector) setReceivedValues(values []uint32) {
+	f.receiveValues = append([]uint32{}, values...)
+}
+
 type connectionIDAndToken struct {
 	connectionID        connectionID
 	statelessResetToken [statelessResetTokenLength]byte
@@ -55,8 +68,7 @@ type QuicConfig struct {
 	maxTimeBeforeCryptoHandshake                   time.Duration
 	maxIdleTimeBeforeCryptoHandshake               time.Duration
 	maxUndecryptablePackets                        int
-	connectionOptionsToSend                        []uint32
-	receivedConnectionOptions                      []uint32
+	connectionOptions                              fixedTagVector
 	maxIdleTimeoutToSend                           time.Duration
 	receivedMaxIdleTimeout                         time.Duration
 	maxBidirectionalStreams                        fixedUint32
@@ -92,23 +104,33 @@ type QuicConfig struct {
 	reliableStreamReset                            bool
 }
 
+func NewQuicConfig() QuicConfig {
+	var config QuicConfig
+	config.setDefaults()
+	return config
+}
+
+func (c *QuicConfig) SetMaxUndecryptablePackets(packets int) {
+	c.maxUndecryptablePackets = packets
+}
+
 func (c *QuicConfig) setConnectionOptionsToSend(connectionOptions []uint32) {
-	c.connectionOptionsToSend = connectionOptions
+	c.connectionOptions.setSendValues(connectionOptions)
 }
 
 func (c *QuicConfig) AddConnectionOptionsToSend(connectionOptions []uint32) {
-	if c.connectionOptionsToSend == nil {
-		c.setConnectionOptionsToSend(append([]uint32(nil), connectionOptions...))
+	if c.connectionOptions.sendValues == nil {
+		c.setConnectionOptionsToSend(connectionOptions)
 		return
 	}
-	existingConnectionOptions := c.connectionOptionsToSend
+	existingConnectionOptions := c.connectionOptions.sendValues
 	connectionOptionsToSend := make([]uint32, 0, len(existingConnectionOptions)+len(connectionOptions))
 	connectionOptionsToSend = append(connectionOptionsToSend, existingConnectionOptions...)
 	connectionOptionsToSend = append(connectionOptionsToSend, connectionOptions...)
 	c.setConnectionOptionsToSend(connectionOptionsToSend)
 }
 
-func (c *QuicConfig) setIdleNetworkTimeout(idleNetworkTimeout time.Duration) {
+func (c *QuicConfig) SetIdleNetworkTimeout(idleNetworkTimeout time.Duration) {
 	if idleNetworkTimeout.Microseconds() <= 0 {
 		return
 	}
@@ -123,7 +145,11 @@ func (c *QuicConfig) idleNetworkTimeout() time.Duration {
 	return c.receivedMaxIdleTimeout
 }
 
-func (c *QuicConfig) setInitialStreamFlowControlWindowToSend(windowBytes uint64) {
+func (c *QuicConfig) SetInitialRoundTripTimeUSToSend(rtt uint64) {
+	c.initialRoundTripTimeUS.setSendValue(rtt)
+}
+
+func (c *QuicConfig) SetInitialStreamFlowControlWindowToSend(windowBytes uint64) {
 	if windowBytes < minimumFlowControlSendWindow {
 		windowBytes = minimumFlowControlSendWindow
 	}
@@ -151,7 +177,7 @@ func (c *QuicConfig) getInitialMaxStreamDataBytesUnidirectionalToSend() uint64 {
 	return c.initialStreamFlowControlWindowBytes.sendValue
 }
 
-func (c *QuicConfig) setInitialSessionFlowControlWindowToSend(windowBytes uint64) {
+func (c *QuicConfig) SetInitialSessionFlowControlWindowToSend(windowBytes uint64) {
 	if windowBytes < minimumFlowControlSendWindow {
 		windowBytes = minimumFlowControlSendWindow
 	}
@@ -159,15 +185,15 @@ func (c *QuicConfig) setInitialSessionFlowControlWindowToSend(windowBytes uint64
 }
 
 func (c *QuicConfig) setDefaults() {
-	c.setIdleNetworkTimeout(maximumIdleTimeout)
+	c.SetIdleNetworkTimeout(maximumIdleTimeout)
 	c.maxBidirectionalStreams.setSendValue(defaultMaxStreamsPerConnection)
 	c.maxUnidirectionalStreams.setSendValue(defaultMaxStreamsPerConnection)
 	c.maxTimeBeforeCryptoHandshake = maxTimeForCryptoHandshake
 	c.maxIdleTimeBeforeCryptoHandshake = initialIdleTimeout
 	c.maxUndecryptablePackets = defaultMaxUndecryptablePackets
-	c.setInitialStreamFlowControlWindowToSend(minimumFlowControlSendWindow)
-	c.setInitialSessionFlowControlWindowToSend(minimumFlowControlSendWindow)
-	c.maxAckDelayMS.setSendValue(uint32(defaultDelayedAckTime / time.Millisecond))
+	c.SetInitialStreamFlowControlWindowToSend(minimumFlowControlSendWindow)
+	c.SetInitialSessionFlowControlWindowToSend(minimumFlowControlSendWindow)
+	c.maxAckDelayMS.setSendValue(uint32(getDefaultDelayedAckTimeMS()))
 	c.ackDelayExponent.setSendValue(defaultAckDelayExponent)
 	c.maxUDPPayloadSize.setSendValue(maxIncomingPacketSize)
 	c.maxDatagramFrameSize.setSendValue(maxAcceptedDatagramFrameSize)
@@ -207,8 +233,8 @@ func (c *QuicConfig) fillTransportParameters(params *transportParameters) bool {
 	if c.initialRoundTripTimeUS.hasSendValue {
 		params.initialRoundTripTimeUS.value = c.initialRoundTripTimeUS.sendValue
 	}
-	if len(c.connectionOptionsToSend) != 0 {
-		params.googleConnectionOptions = append([]uint32(nil), c.connectionOptionsToSend...)
+	if len(c.connectionOptions.sendValues) != 0 {
+		params.googleConnectionOptions = append([]uint32(nil), c.connectionOptions.sendValues...)
 	}
 	params.discardLength = c.discardLengthToSend
 	params.reliableStreamReset = c.reliableStreamReset
@@ -290,7 +316,7 @@ func (c *QuicConfig) processTransportParameters(params *transportParameters, isR
 		c.initialRoundTripTimeUS.setReceivedValue(params.initialRoundTripTimeUS.value)
 	}
 	if params.googleConnectionOptions != nil {
-		c.receivedConnectionOptions = append([]uint32{}, params.googleConnectionOptions...)
+		c.connectionOptions.setReceivedValues(params.googleConnectionOptions)
 	}
 	if params.googleHandshakeMessage != nil {
 		c.receivedGoogleHandshakeMessage = bytes.Clone(params.googleHandshakeMessage)

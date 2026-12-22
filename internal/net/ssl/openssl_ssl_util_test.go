@@ -26,7 +26,7 @@ func TestMapLastOpenSSLError(t *testing.T) {
 			if !errors.Is(mapped, want) || !errors.Is(mapped, err) {
 				t.Errorf("mapPayloadError(%v) = %v, want cause and %v", err, mapped, want)
 			}
-		} else if bssl.WantsIO(err) {
+		} else if err == bssl.ErrWantRead || err == bssl.ErrWantWrite {
 			if mapped != base.ERR_IO_PENDING {
 				t.Errorf("mapPayloadError(%v) = %v, want ERR_IO_PENDING", err, mapped)
 			}
@@ -38,6 +38,7 @@ func TestMapLastOpenSSLError(t *testing.T) {
 	check(bssl.ErrWantRead, base.ERR_IO_PENDING)
 	check(bssl.ErrWantWrite, base.ERR_IO_PENDING)
 	check(bssl.ErrEarlyDataRejected, base.ERR_EARLY_DATA_REJECTED)
+	check(fmt.Errorf("handshake: %w", bssl.ErrEarlyDataRejected), base.ERR_EARLY_DATA_REJECTED)
 	check(context.Canceled, base.ERR_ABORTED)
 	check(net.ErrClosed, base.ERR_ABORTED)
 	check(context.DeadlineExceeded, base.ERR_TIMED_OUT)
@@ -104,6 +105,31 @@ func TestMapLastOpenSSLError(t *testing.T) {
 		for _, alert := range tc.alerts {
 			check(&bssl.AlertError{Alert: alert, Remote: true}, tc.want)
 			check(bssl.SSL_AD_REASON_OFFSET+bssl.Reason(alert), tc.want)
+		}
+	}
+}
+
+func TestOpenSSLErrorQueueOrder(t *testing.T) {
+	handshakeFailure := bssl.SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE
+	onClientHello := bssl.SSL_R_HANDSHAKE_FAILURE_ON_CLIENT_HELLO
+	for _, tc := range []struct {
+		err    error
+		want   base.NetError
+		reason bssl.Reason
+	}{
+		{fmt.Errorf("read: %w", bssl.ErrWantRead), base.ERR_IO_PENDING, 0},
+		{fmt.Errorf("write: %w", bssl.ErrWantWrite), base.ERR_IO_PENDING, 0},
+		{errors.Join(base.ERR_CERT_INVALID, bssl.ErrEarlyDataRejected), base.ERR_CERT_INVALID, 0},
+		{errors.Join(bssl.SSL_R_UNSUPPORTED_PROTOCOL, base.ERR_CERT_INVALID), base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH, bssl.SSL_R_UNSUPPORTED_PROTOCOL},
+		{errors.Join(base.ERR_CERT_INVALID, bssl.SSL_R_UNSUPPORTED_PROTOCOL), base.ERR_CERT_INVALID, 0},
+		{errors.Join(handshakeFailure, bssl.SSL_R_DECODE_ERROR, onClientHello), base.ERR_SSL_PROTOCOL_ERROR, handshakeFailure},
+		{errors.Join(handshakeFailure, base.ERR_CERT_INVALID, onClientHello), base.ERR_SSL_PROTOCOL_ERROR, handshakeFailure},
+		{errors.Join(handshakeFailure, onClientHello, base.ERR_CERT_INVALID), base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH, handshakeFailure},
+		{&bssl.AlertError{Alert: 40, Remote: true, Err: errors.Join(handshakeFailure, onClientHello)}, base.ERR_SSL_VERSION_OR_CIPHER_MISMATCH, handshakeFailure},
+	} {
+		got, reason := mapOpenSSLErrorWithDetails(tc.err)
+		if got != tc.want || reason != tc.reason {
+			t.Errorf("%v mapped to %v/%d, want %v/%d", tc.err, got, reason, tc.want, tc.reason)
 		}
 	}
 }

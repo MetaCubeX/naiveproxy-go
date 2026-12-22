@@ -104,6 +104,30 @@ func TestEVPAEADReference(t *testing.T) {
 	}
 }
 
+func TestOverlappingVectors(t *testing.T) {
+	ctx, err := ChaCha20Poly1305().Init(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, ctx.NonceSize())
+	for _, op := range []string{"seal", "scatter", "open"} {
+		out := bytes.Repeat([]byte{1}, 64)
+		in := out[1:33]
+		var err error
+		switch op {
+		case "seal":
+			_, err = SealInto(ctx, out, nonce, in, nil)
+		case "scatter":
+			_, err = SealScatter(ctx, out, nonce, in, nil, nil)
+		case "open":
+			_, err = OpenInto(ctx, out, nonce, in, nil)
+		}
+		if err == nil || !bytes.Equal(out, make([]byte, len(out))) {
+			t.Fatalf("%s: overlapping vectors: %v, output %x", op, err, out)
+		}
+	}
+}
+
 func TestTagLength(t *testing.T) {
 	for _, a := range []*Algorithm{AES128CBCSHA1TLS(), AES256CBCSHA1TLS(), AES128GCMTLS12(), AES256GCMTLS13(), ChaCha20Poly1305()} {
 		ctx, err := a.InitWithDirection(make([]byte, a.KeyLength()), Seal)

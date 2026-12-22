@@ -23,15 +23,6 @@ func NewStringViewTokenizer(input, delims string) StringViewTokenizer {
 	return t
 }
 
-func (t *StringViewTokenizer) init(input, delims string) {
-	t.input = input
-	t.TokenBegin = 0
-	t.TokenEnd = 0
-	t.delims = delims
-	t.ReturnEmptyTokens = false
-	t.tokenIsDelim = true
-}
-
 func (t *StringViewTokenizer) GetNext() bool {
 	if t.QuoteChars == "" && !t.ReturnEmptyTokens {
 		return t.quickGetNext()
@@ -40,6 +31,15 @@ func (t *StringViewTokenizer) GetNext() bool {
 }
 
 func (t *StringViewTokenizer) Token() string { return t.input[t.TokenBegin:t.TokenEnd] }
+
+func (t *StringViewTokenizer) init(input, delims string) {
+	t.input = input
+	t.TokenBegin = 0
+	t.TokenEnd = 0
+	t.delims = delims
+	t.ReturnEmptyTokens = false
+	t.tokenIsDelim = true
+}
 
 func (t *StringViewTokenizer) quickGetNext() bool {
 	t.tokenIsDelim = false

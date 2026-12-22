@@ -68,9 +68,11 @@ func (b *streamSequencerBuffer) maybeAddMoreBlocks(nextExpectedByte uint64) {
 		return
 	}
 	lastByte := nextExpectedByte - 1
-	numOfBlocksNeeded := b.maxBlocksCount
+	var numOfBlocksNeeded uint64
 	if lastByte < b.maxBufferCapacityBytes {
 		numOfBlocksNeeded = max(b.getBlockIndex(lastByte)+1, initialBlockCount)
+	} else {
+		numOfBlocksNeeded = b.maxBlocksCount
 	}
 	if currentBlocksCount >= numOfBlocksNeeded {
 		return
@@ -307,11 +309,12 @@ func (b *streamSequencerBuffer) retireBlockIfEmpty(blockIndex uint64) bool {
 		return true
 	}
 	if b.nextBlockToRead() == blockIndex {
-		if len(b.bytesReceived) <= 1 {
+		if len(b.bytesReceived) > 1 {
+			if b.getBlockIndex(b.bytesReceived[1].lo) == blockIndex {
+				return true
+			}
+		} else {
 			return false
-		}
-		if b.getBlockIndex(b.bytesReceived[1].lo) == blockIndex {
-			return true
 		}
 	}
 	return b.retireBlock(blockIndex)
@@ -324,9 +327,11 @@ func (b *streamSequencerBuffer) empty() bool {
 
 func (b *streamSequencerBuffer) getBlockCapacity(blockIndex uint64) uint64 {
 	if blockIndex+1 == b.maxBlocksCount {
-		if result := b.maxBufferCapacityBytes % blockSizeBytes; result != 0 {
-			return result
+		result := b.maxBufferCapacityBytes % blockSizeBytes
+		if result == 0 {
+			result = blockSizeBytes
 		}
+		return result
 	}
 	return blockSizeBytes
 }

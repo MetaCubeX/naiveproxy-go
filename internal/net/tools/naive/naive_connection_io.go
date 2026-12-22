@@ -30,28 +30,6 @@ func (c *connection) Close() error {
 	return nil
 }
 
-// Go can report both a prefix and a terminal error. Never advance
-// a DrainableIOBuffer by an invalid count or retry a stalled Write.
-func writeResult(size, n int, err error) (int, error) {
-	if n < 0 || n > size || n == 0 && err == nil {
-		return 0, io.ErrShortWrite
-	}
-	return n, err
-}
-
-// Go reports a prefix even on failure. Neither the frame header nor
-// the padding counts towards the application's write.
-func writtenPayload(sent, payloadLen int) int {
-	sent -= frameHeaderSize
-	if sent < 0 {
-		return 0
-	}
-	if sent > payloadLen {
-		return payloadLen
-	}
-	return sent
-}
-
 func (c *connection) read(from direction) (int, error) {
 	// The application hands off its queued block. Reuse the server block
 	// only after the preceding Push has released it.
@@ -60,25 +38,16 @@ func (c *connection) read(from direction) (int, error) {
 		c.readBuffers[from] = buf
 		return n, err
 	}
-	if err := c.serverReadErr; err != nil {
-		c.serverReadErr = nil
-		return c.serverReadResult(0, err)
-	}
 	if c.readBuffers[from] == nil {
 		c.readBuffers[from] = relayBuffers.Get().(*relayBuffer)
 	}
 	return c.serverReadResult(c.server.Read(c.readBuffers[from][:], c.onServerRead))
 }
 
-// Deliver a final prefix before its error, even if the relay yields in
-// between. A peer may send EOF before the host completes our FIN. In
-// that case OnFinishWrite resumes the pending read.
+// A peer may send EOF before the host completes our FIN. In that case
+// OnFinishWrite resumes the pending read.
 func (c *connection) serverReadResult(n int, err error) (int, error) {
-	if n > 0 {
-		c.serverReadErr = err
-		return n, nil
-	}
-	if c.finPending && (err == io.EOF || err == nil) {
+	if c.finPending && n == 0 && (err == io.EOF || err == nil) {
 		c.errors[serverSide] = io.EOF
 		return 0, base.ERR_IO_PENDING
 	}
@@ -96,11 +65,10 @@ func (c *connection) releaseWriteBuffer(from, to direction) {
 // A local Close leaves accepted uploads for the upstream Pull. A
 // completed HTTP response can likewise have data waiting for Read.
 func (c *connection) deferDisconnect(to direction, err error) bool {
-	if to == serverSide && errors.Is(err, http.ErrResponseComplete) && c.clientSocket.stopWriting() {
-		c.clientSocket.finishWrite(err)
-		return true
+	if to == clientSide {
+		return err == net.ErrClosed
 	}
-	return to == clientSide && err == net.ErrClosed
+	return errors.Is(err, http.ErrResponseComplete) && c.clientSocket.stopWriting(err)
 }
 
 // CloseWrite drains every accepted application write before FIN.
@@ -114,8 +82,7 @@ func (c *connection) finishWrite() {
 
 func (c *connection) write(to direction, data []byte) (int, error) {
 	if to == serverSide {
-		n, err := c.server.Write(data, c.onServerWrite)
-		return writeResult(len(data), n, err)
+		return c.server.Write(data, c.onServerWrite)
 	}
 	return c.clientSocket.push(data, c.resumeClientPush)
 }
@@ -140,7 +107,6 @@ func (c *connection) onServerRead(n int, err error) {
 }
 
 func (c *connection) onServerWrite(n int, err error) {
-	n, err = writeResult(c.writeBuffers[serverSide].BytesRemaining(), n, err)
 	c.onPushComplete(clientSide, serverSide, n, err)
 }
 

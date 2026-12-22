@@ -14,13 +14,6 @@ func (q *quicFramer) removeDecrypter(level encryptionLevel) {
 	q.decrypter[level] = nil
 }
 
-func (q *quicFramer) getOneRTTEncrypterConfidentialityLimit() uint64 {
-	if q.encrypter[application] == nil {
-		return 0
-	}
-	return q.encrypter[application].confidentialityLimit()
-}
-
 func (q *quicFramer) setKeyUpdateSupportForConnection(enabled bool) {
 	q.supportKeyUpdateForConnection = enabled
 }
@@ -55,6 +48,13 @@ func (q *quicFramer) setEncrypter(level encryptionLevel, encrypter *quicCrypter)
 
 func (q *quicFramer) removeEncrypter(level encryptionLevel) {
 	q.encrypter[level] = nil
+}
+
+func (q *quicFramer) getOneRTTEncrypterConfidentialityLimit() uint64 {
+	if q.encrypter[application] == nil {
+		return 0
+	}
+	return q.encrypter[application].confidentialityLimit()
 }
 
 // Authentication success is independent of length. Even an empty

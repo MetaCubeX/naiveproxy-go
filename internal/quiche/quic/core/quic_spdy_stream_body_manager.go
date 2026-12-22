@@ -91,10 +91,7 @@ func (m *StreamBodyManager) ReadBody(iov [][]byte, totalBytesRead *int) uint64 {
 	for !m.fragments.Empty() {
 		fragment := m.fragments.Front()
 		body := fragment.body
-		bytesToCopy := len(body)
-		if bytesToCopy > destRemaining {
-			bytesToCopy = destRemaining
-		}
+		bytesToCopy := min(len(body), destRemaining)
 		if bytesToCopy > 0 {
 			copy(dest[:bytesToCopy], body[:bytesToCopy])
 		}

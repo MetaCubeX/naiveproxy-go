@@ -76,7 +76,7 @@ func (h *handshake) generateMasterSecret(premaster []byte) []byte {
 		if hash == nil {
 			return nil
 		}
-		return hkdf.TLS1PRF(h.transcript.digest(), premaster, "extended master secret", hash, nil, 48)
+		return hkdf.TLS1PRF(h.transcript.digest(), premaster, "extended master secret", hash, nil, masterSecretSize)
 	}
-	return hkdf.TLS1PRF(h.transcript.digest(), premaster, "master secret", h.ssl.clientRandom[:], h.ssl.serverRandom[:], 48)
+	return hkdf.TLS1PRF(h.transcript.digest(), premaster, "master secret", h.ssl.clientRandom[:], h.ssl.serverRandom[:], masterSecretSize)
 }

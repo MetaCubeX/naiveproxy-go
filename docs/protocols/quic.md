@@ -19,7 +19,7 @@ one waiter leaves the other requests in place. The
 [direct job](../../internal/net/quic/quic_session_pool_direct_job.go)
 resolves the proxy and the [session attempt](../../internal/net/quic/quic_session_attempt.go)
 calls the pool's `createSessionAsync`. The
-[dial worker](../../internal/quiche/quic/core/quic_session_pool_io.go)
+[dial worker](../../internal/net/quic/quic_session_pool_io.go)
 opens a connected UDP socket through the host dialer. On the network
 sequence, `finishCreateSession` checks the result before
 `createSessionHelper` takes ownership of the socket. A failed handshake
@@ -35,10 +35,12 @@ A client starts with an empty source connection ID. The pool brings a
 connection into service in three steps.
 
 1. [createSessionHelper](../../internal/net/quic/quic_session_pool.go)
-   chooses a random destination ID and calls
+   uses the network sequence's QUICHE generator to draw a fresh destination
+   ID from the secure source. Only non-cryptographic choices such as frame
+   splitting share the sequence's xoshiro256++ state. The pool calls
    [NewConnection](../../internal/quiche/quic/core/quic_connection.go) to
    install the initial keys. It sets the packet size, initial RTT, keepalive
-   and confirmation policy for this attempt. The [client session](../../internal/quiche/quic/core/quic_chromium_client_session.go)
+   and confirmation policy for this attempt. The [client session](../../internal/net/quic/quic_chromium_client_session.go)
    initializes the [stream ID manager](../../internal/quiche/quic/core/uber_quic_stream_id_manager.go),
    takes ownership of UDP and creates the [CRYPTO stream](../../internal/quiche/quic/core/quic_crypto_client_stream.go).
    The [TLS connection](../../internal/quiche/quic/core/tls_connection.go)
@@ -122,13 +124,16 @@ The [connection](../../internal/quiche/quic/core/quic_connection.go) owns
 packet processing, encryption levels and timers. The
 [session](../../internal/quiche/quic/core/quic_session.go) owns stream
 lifetime, connection events and send scheduling. The
-[request queue](../../internal/quiche/quic/core/quic_chromium_client_session.go)
-assigns bidirectional streams in order as credit becomes available. Each
+[request queue](../../internal/net/quic/quic_chromium_client_session.go)
+assigns bidirectional streams in order as credit becomes available. The
+client constructs the [HTTP/3 stream](../../internal/quiche/quic/core/quic_spdy_stream.go)
+and its decoder before activating the stream. Each outgoing
 [request](../../internal/net/quic/quic_chromium_client_session_stream_request.go)
-receives its stream handle on the network sequence. An immediate grant
-returns directly. For a queued grant the success callback runs before the
-session selects another request, so it can cancel a later request. Session
-shutdown posts failure callbacks, which remain cancellable until they run.
+then receives a handle with the time spent waiting for stream credit.
+An immediate grant returns directly with zero wait time. For a queued
+grant the success callback runs before the session selects another
+request, so it can cancel a later request. Session shutdown posts failure
+callbacks, which remain cancellable until they run.
 
 [HTTP/3 GOAWAY](http.md#goaway) prevents new streams. A request waiting
 for an ID can remain queued until cancellation or closure.
@@ -179,7 +184,10 @@ The [Go writer](../../internal/quiche/quic/core/quic_chromium_packet_writer_io.g
 keeps one datagram in its scratch buffer. It allocates a batch only when
 the creator requests another write location. A full batch holds back
 retransmittable frames until write completion. ACK and PATH_RESPONSE can
-still enter the buffered packet queue.
+still enter the buffered packet queue. The outer scope calls `FlushPackets`
+after coalescing and before notifying the handshake or updating the
+retransmission alarm. Submission hands the datagrams to the socket worker.
+The network sequence can continue while the host is writing.
 
 After coalescing, the connection sets the temporary packet length to the
 remaining datagram space, if the next header can fit. It uses the resulting
@@ -193,7 +201,7 @@ decoder instructions, then other data or control frames. The decoder
 stream observes flow control. A pending socket write retains its buffer.
 Stream resets use the same session callback as other control frames.
 
-[QuicStream](../../internal/quiche/quic/core/quic_stream_write.go)
+[QuicStream](../../internal/quiche/quic/core/quic_stream.go)
 tries to send new data immediately. A [packet flusher](../../internal/quiche/quic/core/quic_connection_flusher.go)
 lets several writes share a datagram. The [session](../../internal/quiche/quic/core/quic_session.go)
 resumes blocked streams in priority order after retransmissions and
@@ -220,7 +228,13 @@ Before it opens a stream near the idle deadline, the client can also
 test liveness with a padded PATH_CHALLENGE. It skips this probe when the
 writer is busy. An authenticated packet lets queued stream requests resume.
 
-When closing, the connection creates packets for available key levels.
+For a local error that calls for a reply, the [connection](../../internal/quiche/quic/core/quic_connection.go)
+serializes the close at each available key level before notifying the
+session. It can bundle pending QPACK instructions with the close. The
+same writer submits any datagrams it already accepted followed by the
+close, in order. A blocked writer drops unsent close datagrams and
+keeps ownership of the write in progress. The client never replies to a
+peer's close.
 An ACK that does not fit triggers a flush before another attempt. Following
 [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3), 0-RTT
 packets carry no ACK. Initial and Handshake packets encode application
@@ -241,7 +255,7 @@ next retransmission.
 ## Local port migration
 
 [Path probing](../../internal/quiche/quic/core/quic_chromium_client_session_path.go)
-uses the pool's [dial worker](../../internal/quiche/quic/core/quic_session_pool_io.go)
+uses the pool's [dial worker](../../internal/net/quic/quic_session_pool_io.go)
 with the original resolved endpoint. Probing keeps the remote address and
 skips DNS. A preferred address
 advertised by the server can trigger probing only if it matches that
@@ -279,10 +293,11 @@ The client handles two additional cases to keep the connection usable.
 
 - A PATH_RESPONSE followed by PATH_CHALLENGE in the same packet can leave
   the new writer temporarily blocked. The [connection](../../internal/quiche/quic/core/quic_connection_path.go)
-  retains the first challenge and attempts one reply when the writer
-  unblocks. The reply counts as the first packet on the new path, so the
-  client skips the fallback PING. Changing writers or closing drops the
-  pending reply.
+  retains the first challenge until the posted write confirms that this
+  socket still owns the path. The response enters the connection's packet
+  queue before the writer unblocks. The regular write loop sends it ahead
+  of new stream data and skips the fallback PING. Closing or replacing the
+  socket before the posted write discards the challenge.
 - If both connection IDs retire together and the peer supplies one
   replacement, the main path gets it. When ID management is enabled the
   client drops a candidate without a usable ID and keeps the main path.
@@ -296,10 +311,15 @@ transport. Each call handles one datagram. Blocking I/O runs outside the
 client queue, which owns packet processing, congestion control and timers.
 
 The read worker can hold up to 32 datagrams, including the one being
-processed. The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
+processed. If a read returns a final datagram and a terminal error, the
+worker queues them in that order. A truncated datagram stays with its
+size error and is discarded. The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
 yields after 32 synchronous reads or 2 ms so other tasks can run.
 Waiting for a datagram ends the current burst. When that read completes,
-the next synchronous read starts a new budget.
+the next synchronous read starts a new budget. Each socket keeps its own
+results until the network sequence dispatches them. During migration,
+a reader that yields gives the other paths a turn.
+
 When a stream or handshake write spans multiple packets, the
 [writer](../../internal/quiche/quic/core/quic_chromium_packet_writer.go)
 can hand off up to 20 datagrams in order. It never waits for more
@@ -312,18 +332,24 @@ keeps separate alarms for immediate and future work. Each
 [alarm](../../internal/quiche/quic/core/quic_chromium_alarm_factory.go)
 runs on the network sequence and checks its deadline again before firing.
 The multiplexer collects due slots and processes them in deadline order.
-Connection ID retirement and socket retries have independent timers.
+Connection ID retirement, path validation and socket retries have
+independent timers. Each timer invokes its own callback. Socket
+completions only dispatch ready reads and writes. An ignored datagram
+does not cause a pending ACK to be sent before its alarm.
 The [session](../../internal/quiche/quic/core/quic_session.go) also schedules
 its own alarm to release closed streams after the current task. This lets
 callbacks finish using the streams even when no more datagrams arrive.
 
-The first shutdown error cancels pending probe dials and closes owned
-sockets. Each reader closes its socket. Cancellation during the handshake
-can close silently. A fallback timer can close the current socket if a
-close packet is blocked. Both paths share the same close operation.
+The first shutdown error immediately removes the session from the pool's
+active entries and closes its streams. Destruction waits for the current
+callback to return. The [I/O binding](../../internal/quiche/quic/core/quic_session_io.go)
+cancels pending probe dials. Only a batch submitted during teardown gets
+a bounded wait off the network sequence. Closing the socket interrupts
+an earlier blocked write. A fallback timer covers transports that ignore
+write deadlines. Cancellation during the handshake can close silently.
 
 The network sequence releases the session before waiting for host I/O
-to finish. A [probe dial](../../internal/quiche/quic/core/quic_session_pool_io.go)
+to finish. A [probe dial](../../internal/net/quic/quic_session_pool_io.go)
 hands its result to the session on the next turn. If cancellation wins,
 the pool closes the late socket outside the network sequence. That
 cleanup can finish after `Client.Close`.

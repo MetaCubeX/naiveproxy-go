@@ -57,7 +57,7 @@ func (r *referenceCases) run(t *testing.T, expectedDigest string) {
 
 func TestWriteRandomBytesReservesThenCommits(t *testing.T) {
 	src := bytes.NewReader([]byte("abc"))
-	rand := &quicheRandom{secure: src}
+	rand := &QuicheRandom{secure: src}
 	w := newWriter(make([]byte, 4))
 	if w.writeRandomBytes(rand, 5) || src.Len() != 3 || w.Length() != 0 {
 		t.Fatal("consumed entropy before checking available space")

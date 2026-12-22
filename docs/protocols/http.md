@@ -70,11 +70,10 @@ Fast Open.
 - [HTTP/2](../../internal/net/http/spdy_proxy_client_socket.go) can return
   the stream from `OnHeadersSent`. The proxy socket is the delegate of
   [SpdyStream](../../internal/net/http/spdy_stream.go). It owns the CONNECT
-  state and DATA queue. If a reply arrives before the host reports the
-  HEADERS write completion, the [stream](../../internal/net/http/spdy_stream_io.go)
-  accounts for flow control immediately and delays only its own delegate
-  callbacks. The socket sees the send notification before the reply and
-  validates the reply before exposing DATA to a pending read.
+  state and DATA queue. The stream enters the open state when the session
+  completes the request HEADERS write. A final response received while
+  the stream is still idle causes an HTTP/2 protocol error. Once open,
+  the socket validates the reply before exposing DATA to a pending read.
 - [HTTP/3](../../internal/net/http/quic_proxy_client_socket.go) calls
   `ReadInitialHeaders` once. If the reply is ready, the socket validates
   it immediately. Only a pending read allows an early return. Its callback
@@ -108,9 +107,10 @@ in the same read as the response headers can cause
 | Reused connection closes before any response | `ERR_CONNECTION_CLOSED` |
 | Connection closes partway through headers | `ERR_RESPONSE_HEADERS_TRUNCATED` |
 
-The header buffer starts at 4 KiB. If a read returns bytes and an error
-together, the parser consumes the bytes first. It uses the error only if
-it still needs input.
+The header buffer starts at 4 KiB. If a Go read returns bytes and an
+error together, the [host socket](../../internal/net/base/stream_socket_io.go)
+delivers the bytes first. The next nonempty read receives the error,
+even when the parser has handed the connection to the tunnel.
 
 For an HTTPS connection negotiated down to HTTP/1.1, a preamble is a
 regular CONNECT to `preamble:0`. Even when the request includes `fastopen`,
@@ -156,7 +156,7 @@ slot was available.
 ### Data and liveness
 
 The [read loop](../../internal/net/http/spdy_session_io.go) offers TLS
-an 8 KiB buffer and processes bytes before a simultaneous error. It yields
+an 8 KiB buffer. TLS delivers data before any terminal error. The loop yields
 before another read once a batch exceeds 32 KiB or 20 ms. The
 [boundary tests](../../internal/net/http/spdy_read_loop_test.go) cover
 equality. Outgoing DATA payloads fit within 16 KiB minus the nine-byte
@@ -179,8 +179,8 @@ for another stream.
 ### EOF, resets and fallback
 
 - Preambles send END_STREAM with HEADERS. Their local write side is closed,
-  so the stream cannot return to the idle pool. CONNECT waits for pending
-  reads and writes before sending its end frame.
+  so the stream cannot return to the idle pool. A CONNECT stream finishes any
+  pending DATA write before sending its own END_STREAM.
 - A reset before response headers reports its cause to a pending dial.
   With fast open, a pending write on a delivered socket receives
   `ERR_CONNECTION_CLOSED`. Closing the socket locally cancels pending work.
@@ -192,9 +192,10 @@ for another stream.
   waits for `OnHeadersReceived`. One read can combine several DATA frames.
   After the last frame of a write, `OnDataSent` posts the write callback
   so the session can finish handling that frame first.
-- If the peer's END_STREAM arrives while the local `CloseWrite` end frame
-  is still being written, the [socket](../../internal/net/http/spdy_proxy_client_socket.go)
-  waits for that write to finish or fail before delivering EOF.
+- When the peer sends END_STREAM, the [HTTP/2 socket](../../internal/net/http/spdy_proxy_client_socket.go)
+  completes a pending read after the last buffered byte. If a local
+  `CloseWrite` is in progress, the [relay](../../internal/net/tools/naive/naive_connection_io.go)
+  waits for its result before returning EOF to the application.
 - [Idle session cleanup](../../internal/net/http/spdy_session_pool.go)
   skips draining sessions and those with active or newly created streams.
   Requests still waiting for stream slots do not keep a session active.
@@ -310,7 +311,13 @@ They interpret the identifier differently.
 | HTTP/2 | Last accepted stream | A clean GOAWAY rejects queued, newly created and higher-numbered streams with `ERR_HTTP2_SERVER_REFUSED_STREAM`. New requests on the session receive `ERR_FAILED` while earlier streams remain and `ERR_CONNECTION_CLOSED` once draining. |
 | HTTP/3 | First rejected request | Assigned IDs at or above the boundary receive `ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED`. New requests on that handle fail with `ERR_CONNECTION_CLOSED`. Requests already waiting for `MAX_STREAMS` without an ID can wait for cancellation or closure. |
 
-For HTTP/3, a GOAWAY in the [same packet](../../internal/net/quic/http3_interop_test.go)
+The [HTTP/3 session](../../internal/quiche/quic/core/quic_spdy_session.go)
+records the first rejected ID before the
+[client session](../../internal/net/quic/quic_chromium_client_session.go)
+notifies the pool. An ID of zero rejects every request stream. A later
+GOAWAY may repeat or lower the boundary. Raising it closes the connection.
+
+A GOAWAY in the [same packet](../../internal/net/quic/http3_interop_test.go)
 as a 200 response can reject the stream before the response is delivered.
 Streams below the boundary keep the 200. A stream assigned an ID just
 before its HTTP/3 handle attaches also checks the recorded boundary.

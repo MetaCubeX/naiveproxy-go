@@ -26,7 +26,7 @@ func isIETFFrameTypeExpectedForEncryptionLevel(frameType uint64, level encryptio
 	return false
 }
 
-func (q *quicFramer) processIETFFrameData(reader *dataReader, header *packetHeader, decryptedLevel encryptionLevel, visitor quicFramerVisitor) bool {
+func (q *quicFramer) processIETFFrameData(reader *dataReader, header *packetHeader, decryptedLevel encryptionLevel) bool {
 	if reader.IsDoneReading() {
 		q.detailedError = "Packet has no frames."
 		return q.raiseError(qMissingPayload)
@@ -51,120 +51,120 @@ func (q *quicFramer) processIETFFrameData(reader *dataReader, header *packetHead
 		}
 
 		if isIETFStreamFrame(frameType) {
-			frame := quicFrame{typ: frameStream}
+			var frame streamFrame
 			if !q.processIETFStreamFrame(reader, frameType, &frame) {
 				return q.raiseError(qInvalidStreamData)
 			}
-			if !visitor.onStreamFrame(frame) {
+			if !q.visitor.onStreamFrame(frame) {
 				return true
 			}
 		} else {
 			switch frameType {
 			case fPadding:
-				frame := quicFrame{typ: framePadding}
+				var frame paddingFrame
 				q.processPaddingFrame(reader, &frame)
-				if !visitor.onPaddingFrame(frame) {
+				if !q.visitor.onPaddingFrame(frame) {
 					return true
 				}
 			case fRSTStream:
-				frame := quicFrame{typ: frameRSTStream}
+				var frame rstStreamFrame
 				if !q.processIETFResetStreamFrame(reader, &frame) {
 					return q.raiseError(qInvalidRSTStreamData)
 				}
-				if !visitor.onRSTStreamFrame(frame) {
+				if !q.visitor.onRSTStreamFrame(frame) {
 					return true
 				}
 			case fApplicationClose, fConnectionClose:
-				frame := quicFrame{typ: frameConnectionClose}
+				var frame ConnectionError
 				if !q.processIETFConnectionCloseFrame(reader, frameType == fApplicationClose, &frame) {
 					return q.raiseError(qInvalidConnectionCloseData)
 				}
-				if !visitor.onConnectionCloseFrame(frame) {
+				if !q.visitor.onConnectionCloseFrame(frame) {
 					return true
 				}
 			case fMaxData:
-				frame := quicFrame{typ: frameWindowUpdate}
+				var frame windowUpdateFrame
 				if !q.processMaxDataFrame(reader, &frame) {
 					return q.raiseError(qInvalidMaxDataFrameData)
 				}
-				if !visitor.onWindowUpdateFrame(frame) {
+				if !q.visitor.onWindowUpdateFrame(frame) {
 					return true
 				}
 			case fMaxStreamData:
-				frame := quicFrame{typ: frameWindowUpdate}
+				var frame windowUpdateFrame
 				if !q.processMaxStreamDataFrame(reader, &frame) {
 					return q.raiseError(qInvalidMaxStreamDataFrameData)
 				}
-				if !visitor.onWindowUpdateFrame(frame) {
+				if !q.visitor.onWindowUpdateFrame(frame) {
 					return true
 				}
 			case fMaxStreamsBidirectional, fMaxStreamsUnidirectional:
-				frame := quicFrame{typ: frameMaxStreams}
+				var frame maxStreamsFrame
 				if !q.processMaxStreamsFrame(reader, &frame, frameType) {
 					return q.raiseError(qMaxStreamsData)
 				}
-				if !visitor.onMaxStreamsFrame(frame) {
+				if !q.visitor.onMaxStreamsFrame(frame) {
 					return true
 				}
 			case fPing:
-				frame := quicFrame{typ: framePing}
-				if !visitor.onPingFrame(frame) {
+				var frame pingFrame
+				if !q.visitor.onPingFrame(frame) {
 					return true
 				}
 			case fDataBlocked:
-				frame := quicFrame{typ: frameBlocked}
+				var frame blockedFrame
 				if !q.processDataBlockedFrame(reader, &frame) {
 					return q.raiseError(qInvalidBlockedData)
 				}
-				if !visitor.onBlockedFrame(frame) {
+				if !q.visitor.onBlockedFrame(frame) {
 					return true
 				}
 			case fStreamDataBlocked:
-				frame := quicFrame{typ: frameBlocked}
+				var frame blockedFrame
 				if !q.processStreamDataBlockedFrame(reader, &frame) {
 					return q.raiseError(qInvalidStreamBlockedData)
 				}
-				if !visitor.onBlockedFrame(frame) {
+				if !q.visitor.onBlockedFrame(frame) {
 					return true
 				}
 			case fStreamsBlockedUnidirectional, fStreamsBlockedBidirectional:
-				frame := quicFrame{typ: frameStreamsBlocked}
+				var frame streamsBlockedFrame
 				if !q.processStreamsBlockedFrame(reader, &frame, frameType) {
 					return q.raiseError(qStreamsBlockedData)
 				}
-				if !visitor.onStreamsBlockedFrame(frame) {
+				if !q.visitor.onStreamsBlockedFrame(frame) {
 					return true
 				}
 			case fNewConnectionID:
-				frame := quicFrame{typ: frameNewConnectionID}
+				var frame newConnectionIDFrame
 				if !q.processNewConnectionIDFrame(reader, &frame) {
 					return q.raiseError(qInvalidNewConnectionIDData)
 				}
-				if !visitor.onNewConnectionIDFrame(frame) {
+				if !q.visitor.onNewConnectionIDFrame(frame) {
 					return true
 				}
 			case fRetireConnectionID:
-				frame := quicFrame{typ: frameRetireConnectionID}
+				var frame retireConnectionIDFrame
 				if !q.processRetireConnectionIDFrame(reader, &frame) {
 					return q.raiseError(qInvalidRetireConnectionIDData)
 				}
-				if !visitor.onRetireConnectionIDFrame(frame) {
+				if !q.visitor.onRetireConnectionIDFrame(frame) {
 					return true
 				}
 			case fNewToken:
-				frame := quicFrame{typ: frameNewToken}
+				var frame newTokenFrame
 				if !q.processNewTokenFrame(reader, &frame) {
 					return q.raiseError(qInvalidNewToken)
 				}
-				if !visitor.onNewTokenFrame(frame) {
+				if !q.visitor.onNewTokenFrame(frame) {
 					return true
 				}
 			case fStopSending:
-				frame := quicFrame{typ: frameStopSending}
+				var frame stopSendingFrame
 				if !q.processStopSendingFrame(reader, &frame) {
 					return q.raiseError(qInvalidStopSendingFrameData)
 				}
-				if !visitor.onStopSendingFrame(frame) {
+				if !q.visitor.onStopSendingFrame(frame) {
 					return true
 				}
 			case fAckReceiveTimestamps, fAckReceiveTimestampsECN:
@@ -172,57 +172,58 @@ func (q *quicFramer) processIETFFrameData(reader *dataReader, header *packetHead
 				q.detailedError = "Unsupported frame type."
 				return q.raiseError(qInvalidFrameData)
 			case fAckECN, fAck:
-				if !q.processIETFAckFrame(reader, frameType, visitor) {
+				var frame ackFrame
+				if !q.processIETFAckFrame(reader, frameType, &frame) {
 					return q.raiseError(qInvalidAckData)
 				}
 			case fPathChallenge:
-				frame := quicFrame{typ: framePathChallenge}
+				var frame pathChallengeFrame
 				if !q.processPathChallengeFrame(reader, &frame) {
 					return q.raiseError(qInvalidPathChallengeData)
 				}
-				if !visitor.onPathChallengeFrame(frame) {
+				if !q.visitor.onPathChallengeFrame(frame) {
 					return true
 				}
 			case fPathResponse:
-				frame := quicFrame{typ: framePathResponse}
+				var frame pathResponseFrame
 				if !q.processPathResponseFrame(reader, &frame) {
 					return q.raiseError(qInvalidPathResponseData)
 				}
-				if !visitor.onPathResponseFrame(frame) {
+				if !q.visitor.onPathResponseFrame(frame) {
 					return true
 				}
 			case fExtensionDatagramNoLengthV99, fExtensionDatagramV99:
-				frame := quicFrame{typ: frameDatagram}
+				var frame datagramFrame
 				if !q.processDatagramFrame(reader, frameType == fExtensionDatagramNoLengthV99, &frame) {
 					return q.raiseError(qInvalidDatagramData)
 				}
-				if !visitor.onDatagramFrame(frame) {
+				if !q.visitor.onDatagramFrame(frame) {
 					return true
 				}
 			case fCrypto:
-				frame := quicFrame{typ: frameCrypto}
+				var frame cryptoFrame
 				if !q.processCryptoFrame(reader, header.getEncryptionLevel(), &frame) {
 					return q.raiseError(qInvalidFrameData)
 				}
-				if !visitor.onCryptoFrame(frame) {
+				if !q.visitor.onCryptoFrame(frame) {
 					return true
 				}
 			case fHandshakeDone:
-				frame := quicFrame{typ: frameHandshakeDone}
-				if !visitor.onHandshakeDoneFrame(frame) {
+				var frame handshakeDoneFrame
+				if !q.visitor.onHandshakeDoneFrame(frame) {
 					return true
 				}
 			case fAckFrequency:
-				frame := quicFrame{typ: frameAckFrequency}
+				var frame ackFrequencyFrame
 				if !q.processAckFrequencyFrame(reader, &frame) {
 					return q.raiseError(qInvalidFrameData)
 				}
-				if !visitor.onAckFrequencyFrame(frame) {
+				if !q.visitor.onAckFrequencyFrame(frame) {
 					return true
 				}
 			case fImmediateAck:
-				frame := quicFrame{typ: frameImmediateAck}
-				if !visitor.onImmediateAckFrame(frame) {
+				var frame immediateAckFrame
+				if !q.visitor.onImmediateAckFrame(frame) {
 					return true
 				}
 			case fResetStreamAt:
@@ -243,8 +244,8 @@ const (
 	ietfStreamFrameOffBit = 4
 )
 
-func (q *quicFramer) processIETFStreamFrame(r *dataReader, frameType uint64, frame *quicFrame) bool {
-	if !q.readUint32FromVarInt62(r, fStream, &frame.id) {
+func (q *quicFramer) processIETFStreamFrame(r *dataReader, frameType uint64, frame *streamFrame) bool {
+	if !q.readUint32FromVarInt62(r, fStream, &frame.streamID) {
 		return false
 	}
 	if frameType&ietfStreamFrameOffBit != 0 {
@@ -271,14 +272,14 @@ func (q *quicFramer) processIETFStreamFrame(r *dataReader, frameType uint64, fra
 		frame.dataLength = uint16(r.BytesRemaining())
 	}
 	frame.fin = frameType&ietfStreamFrameFinBit != 0
-	if !r.ReadStringPiece(&frame.data, uint64(frame.dataLength)) {
+	if !r.ReadStringPiece(&frame.dataBuffer, uint64(frame.dataLength)) {
 		q.detailedError = "Unable to read frame data."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processCryptoFrame(r *dataReader, level encryptionLevel, frame *quicFrame) bool {
+func (q *quicFramer) processCryptoFrame(r *dataReader, level encryptionLevel, frame *cryptoFrame) bool {
 	frame.level = level
 	if !r.ReadVarInt62(&frame.offset) {
 		q.detailedError = "Unable to read crypto data offset."
@@ -290,20 +291,19 @@ func (q *quicFramer) processCryptoFrame(r *dataReader, level encryptionLevel, fr
 		return false
 	}
 	frame.dataLength = uint16(length)
-	if !r.ReadStringPiece(&frame.data, uint64(frame.dataLength)) {
+	if !r.ReadStringPiece(&frame.dataBuffer, uint64(frame.dataLength)) {
 		q.detailedError = "Unable to read frame data."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processAckFrequencyFrame(r *dataReader, frame *quicFrame) bool {
-	a := new(ackFrequencyFrame)
-	if !r.ReadVarInt62(&a.sequenceNumber) {
+func (q *quicFramer) processAckFrequencyFrame(r *dataReader, frame *ackFrequencyFrame) bool {
+	if !r.ReadVarInt62(&frame.sequenceNumber) {
 		q.detailedError = "Unable to read sequence number."
 		return false
 	}
-	if !r.ReadVarInt62(&a.ackElicitingThreshold) {
+	if !r.ReadVarInt62(&frame.ackElicitingThreshold) {
 		q.detailedError = "Unable to read packet tolerance."
 		return false
 	}
@@ -317,19 +317,17 @@ func (q *quicFramer) processAckFrequencyFrame(r *dataReader, frame *quicFrame) b
 		q.detailedError = "Invalid max_ack_delay_us."
 		return false
 	}
-	a.requestedMaxAckDelay = microseconds(int64(maxAckDelayUS))
-	if !r.ReadVarInt62(&a.reorderingThreshold) {
+	frame.requestedMaxAckDelay = microseconds(int64(maxAckDelayUS))
+	if !r.ReadVarInt62(&frame.reorderingThreshold) {
 		q.detailedError = "Unable to read reordering_threshold."
 		return false
 	}
-	frame.frequency = a
 	return true
 }
 
 const infiniteDuration = time.Duration(1<<63 - 1)
 
-func (q *quicFramer) processIETFAckFrame(r *dataReader, frameType uint64, visitor quicFramerVisitor) bool {
-	var ack ackFrame
+func (q *quicFramer) processIETFAckFrame(r *dataReader, frameType uint64, ack *ackFrame) bool {
 	var largestAcked uint64
 	if !r.ReadVarInt62(&largestAcked) {
 		q.detailedError = "Unable to read largest acked."
@@ -354,7 +352,7 @@ func (q *quicFramer) processIETFAckFrame(r *dataReader, frameType uint64, visito
 		ackDelayTimeUS <<= q.peerAckDelayExponent
 		ack.ackDelayTime = microseconds(int64(ackDelayTimeUS))
 	}
-	if !visitor.onAckFrameStart(ack.largestAcked, ack.ackDelayTime) {
+	if !q.visitor.onAckFrameStart(ack.largestAcked, ack.ackDelayTime) {
 		q.detailedError = "Visitor suppresses further processing of ACK frame."
 		return false
 	}
@@ -375,7 +373,7 @@ func (q *quicFramer) processIETFAckFrame(r *dataReader, frameType uint64, visito
 		q.detailedError = fmt.Sprintf("Underflow with first ack block length %d largest acked is %d.", ackBlockValue+1, largestAcked)
 		return false
 	}
-	if !visitor.onAckRange(blockLow, blockHigh) {
+	if !q.visitor.onAckRange(blockLow, blockHigh) {
 		q.detailedError = "Visitor suppresses further processing of ACK frame."
 		return false
 	}
@@ -399,7 +397,7 @@ func (q *quicFramer) processIETFAckFrame(r *dataReader, frameType uint64, visito
 			return false
 		}
 		blockLow = blockHigh - 1 - ackBlockValue
-		if !visitor.onAckRange(blockLow, blockHigh) {
+		if !q.visitor.onAckRange(blockLow, blockHigh) {
 			q.detailedError = "Visitor suppresses further processing of ACK frame."
 			return false
 		}
@@ -421,26 +419,26 @@ func (q *quicFramer) processIETFAckFrame(r *dataReader, frameType uint64, visito
 			return false
 		}
 	}
-	if !visitor.onAckFrameEnd(blockLow, ack.ecnCounters) {
+	if !q.visitor.onAckFrameEnd(blockLow, ack.ecnCounters) {
 		q.detailedError = "Error occurs when visitor finishes processing the ACK frame."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processPaddingFrame(r *dataReader, frame *quicFrame) {
-	frame.value = 1
+func (q *quicFramer) processPaddingFrame(r *dataReader, frame *paddingFrame) {
+	frame.numPaddingBytes = 1
 	for !r.IsDoneReading() && r.PeekByte() == 0 {
 		r.AdvancePos(1)
-		frame.value++
+		frame.numPaddingBytes++
 	}
 }
 
-func (q *quicFramer) processDatagramFrame(r *dataReader, noDatagramLength bool, f *quicFrame) bool {
+func (q *quicFramer) processDatagramFrame(r *dataReader, noDatagramLength bool, frame *datagramFrame) bool {
 	if noDatagramLength {
 		remaining := r.ReadRemainingPayload()
-		f.dataLength = uint16(len(remaining))
-		f.data = remaining[:f.dataLength:f.dataLength]
+		frame.datagramLength = uint16(len(remaining))
+		frame.data = remaining[:frame.datagramLength:frame.datagramLength]
 		return true
 	}
 	var n uint64
@@ -453,12 +451,12 @@ func (q *quicFramer) processDatagramFrame(r *dataReader, noDatagramLength bool, 
 		q.detailedError = "Unable to read datagram data"
 		return false
 	}
-	f.dataLength = uint16(n)
-	f.data = data[:f.dataLength:f.dataLength]
+	frame.datagramLength = uint16(n)
+	frame.data = data[:frame.datagramLength:frame.datagramLength]
 	return true
 }
 
-func (q *quicFramer) processNewTokenFrame(r *dataReader, f *quicFrame) bool {
+func (q *quicFramer) processNewTokenFrame(r *dataReader, frame *newTokenFrame) bool {
 	var n uint64
 	if !r.ReadVarInt62(&n) {
 		q.detailedError = "Unable to read new token length."
@@ -473,18 +471,19 @@ func (q *quicFramer) processNewTokenFrame(r *dataReader, f *quicFrame) bool {
 		q.detailedError = "Unable to read new token data."
 		return false
 	}
-	f.data = bytes.Clone(data)
+	frame.token = bytes.Clone(data)
 	return true
 }
 
-func (q *quicFramer) processIETFConnectionCloseFrame(r *dataReader, applicationClose bool, frame *quicFrame) bool {
-	e := &ConnectionError{Application: applicationClose, Remote: true}
-	if !r.ReadVarInt62(&e.Code) {
+func (q *quicFramer) processIETFConnectionCloseFrame(r *dataReader, applicationClose bool, frame *ConnectionError) bool {
+	frame.Application = applicationClose
+	frame.Remote = true
+	if !r.ReadVarInt62(&frame.Code) {
 		q.detailedError = "Unable to read connection close error code."
 		return false
 	}
-	if !e.Application {
-		if !r.ReadVarInt62(&e.FrameType) {
+	if !frame.Application {
+		if !r.ReadVarInt62(&frame.FrameType) {
 			q.detailedError = "Unable to read connection close frame type."
 			return false
 		}
@@ -499,81 +498,76 @@ func (q *quicFramer) processIETFConnectionCloseFrame(r *dataReader, applicationC
 		q.detailedError = "Unable to read connection close error details."
 		return false
 	}
-	e.Reason = string(phrase)
-	maybeExtractQuicErrorCode(e)
-	frame.close = e
+	frame.Reason = string(phrase)
+	maybeExtractQuicErrorCode(frame)
 	return true
 }
 
-func (q *quicFramer) processPathChallengeFrame(r *dataReader, frame *quicFrame) bool {
-	var data [pathFrameBufferSize]byte
-	if !r.ReadBytes(data[:]) {
+func (q *quicFramer) processPathChallengeFrame(r *dataReader, frame *pathChallengeFrame) bool {
+	if !r.ReadBytes(frame.dataBuffer[:]) {
 		q.detailedError = "Can not read path challenge data."
 		return false
 	}
-	frame.data = data[:]
 	return true
 }
 
-func (q *quicFramer) processPathResponseFrame(r *dataReader, frame *quicFrame) bool {
-	var data [pathFrameBufferSize]byte
-	if !r.ReadBytes(data[:]) {
+func (q *quicFramer) processPathResponseFrame(r *dataReader, frame *pathResponseFrame) bool {
+	if !r.ReadBytes(frame.dataBuffer[:]) {
 		q.detailedError = "Can not read path response data."
 		return false
 	}
-	frame.data = data[:]
 	return true
 }
 
-func (q *quicFramer) processIETFResetStreamFrame(r *dataReader, f *quicFrame) bool {
-	if !q.readUint32FromVarInt62(r, fRSTStream, &f.id) {
+func (q *quicFramer) processIETFResetStreamFrame(r *dataReader, frame *rstStreamFrame) bool {
+	if !q.readUint32FromVarInt62(r, fRSTStream, &frame.streamID) {
 		return false
 	}
-	if !r.ReadVarInt62(&f.value) {
+	if !r.ReadVarInt62(&frame.ietfErrorCode) {
 		q.detailedError = "Unable to read rst stream error code."
 		return false
 	}
-	f.resetCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(f.value)
-	if !r.ReadVarInt62(&f.offset) {
+	frame.errorCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(frame.ietfErrorCode)
+	if !r.ReadVarInt62(&frame.byteOffset) {
 		q.detailedError = "Unable to read rst stream sent byte offset."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processStopSendingFrame(r *dataReader, frame *quicFrame) bool {
-	if !q.readUint32FromVarInt62(r, fStopSending, &frame.id) {
+func (q *quicFramer) processStopSendingFrame(r *dataReader, frame *stopSendingFrame) bool {
+	if !q.readUint32FromVarInt62(r, fStopSending, &frame.streamID) {
 		return false
 	}
-	if !r.ReadVarInt62(&frame.value) {
+	if !r.ReadVarInt62(&frame.ietfErrorCode) {
 		q.detailedError = "Unable to read stop sending application error code."
 		return false
 	}
-	frame.resetCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(frame.value)
+	frame.errorCode = ietfResetStreamErrorCodeToRSTStreamErrorCode(frame.ietfErrorCode)
 	return true
 }
 
-func (q *quicFramer) processMaxDataFrame(r *dataReader, frame *quicFrame) bool {
-	frame.id = invalidStreamID
-	if !r.ReadVarInt62(&frame.offset) {
+func (q *quicFramer) processMaxDataFrame(r *dataReader, frame *windowUpdateFrame) bool {
+	frame.streamID = getInvalidStreamID()
+	if !r.ReadVarInt62(&frame.maxData) {
 		q.detailedError = "Can not read MAX_DATA byte-offset"
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processMaxStreamDataFrame(r *dataReader, frame *quicFrame) bool {
-	if !q.readUint32FromVarInt62(r, fMaxStreamData, &frame.id) {
+func (q *quicFramer) processMaxStreamDataFrame(r *dataReader, frame *windowUpdateFrame) bool {
+	if !q.readUint32FromVarInt62(r, fMaxStreamData, &frame.streamID) {
 		return false
 	}
-	if !r.ReadVarInt62(&frame.offset) {
+	if !r.ReadVarInt62(&frame.maxData) {
 		q.detailedError = "Can not read MAX_STREAM_DATA byte-count"
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) processMaxStreamsFrame(r *dataReader, frame *quicFrame, frameType uint64) bool {
+func (q *quicFramer) processMaxStreamsFrame(r *dataReader, frame *maxStreamsFrame, frameType uint64) bool {
 	if !q.readUint32FromVarInt62(r, frameType, &frame.streamCount) {
 		return false
 	}
@@ -581,8 +575,8 @@ func (q *quicFramer) processMaxStreamsFrame(r *dataReader, frame *quicFrame, fra
 	return true
 }
 
-func (q *quicFramer) processDataBlockedFrame(r *dataReader, frame *quicFrame) bool {
-	frame.id = invalidStreamID
+func (q *quicFramer) processDataBlockedFrame(r *dataReader, frame *blockedFrame) bool {
+	frame.streamID = getInvalidStreamID()
 	if !r.ReadVarInt62(&frame.offset) {
 		q.detailedError = "Can not read blocked offset."
 		return false
@@ -590,8 +584,8 @@ func (q *quicFramer) processDataBlockedFrame(r *dataReader, frame *quicFrame) bo
 	return true
 }
 
-func (q *quicFramer) processStreamDataBlockedFrame(r *dataReader, frame *quicFrame) bool {
-	if !q.readUint32FromVarInt62(r, fStreamDataBlocked, &frame.id) {
+func (q *quicFramer) processStreamDataBlockedFrame(r *dataReader, frame *blockedFrame) bool {
+	if !q.readUint32FromVarInt62(r, fStreamDataBlocked, &frame.streamID) {
 		return false
 	}
 	if !r.ReadVarInt62(&frame.offset) {
@@ -601,11 +595,11 @@ func (q *quicFramer) processStreamDataBlockedFrame(r *dataReader, frame *quicFra
 	return true
 }
 
-func (q *quicFramer) processStreamsBlockedFrame(r *dataReader, frame *quicFrame, frameType uint64) bool {
+func (q *quicFramer) processStreamsBlockedFrame(r *dataReader, frame *streamsBlockedFrame, frameType uint64) bool {
 	if !q.readUint32FromVarInt62(r, frameType, &frame.streamCount) {
 		return false
 	}
-	if frame.streamCount > maxStreamCount {
+	if frame.streamCount > getMaxStreamCount() {
 		q.detailedError = "STREAMS_BLOCKED stream count exceeds implementation limit."
 		return false
 	}
@@ -613,42 +607,40 @@ func (q *quicFramer) processStreamsBlockedFrame(r *dataReader, frame *quicFrame,
 	return true
 }
 
-func (q *quicFramer) processNewConnectionIDFrame(r *dataReader, f *quicFrame) bool {
-	c := new(newConnectionIDFrame)
-	if !r.ReadVarInt62(&c.sequenceNumber) {
+func (q *quicFramer) processNewConnectionIDFrame(r *dataReader, frame *newConnectionIDFrame) bool {
+	if !r.ReadVarInt62(&frame.sequenceNumber) {
 		q.detailedError = "Unable to read new connection ID frame sequence number."
 		return false
 	}
-	if !r.ReadVarInt62(&c.retirePriorTo) {
+	if !r.ReadVarInt62(&frame.retirePriorTo) {
 		q.detailedError = "Unable to read new connection ID frame retire_prior_to."
 		return false
 	}
-	if c.retirePriorTo > c.sequenceNumber {
+	if frame.retirePriorTo > frame.sequenceNumber {
 		q.detailedError = "Retire_prior_to > sequence_number."
 		return false
 	}
-	if !r.readLengthPrefixedConnectionID(&c.connectionID) {
+	if !r.readLengthPrefixedConnectionID(&frame.connectionID) {
 		q.detailedError = "Unable to read new connection ID frame connection id."
 		return false
 	}
-	if c.connectionID.isEmpty() {
+	if frame.connectionID.isEmpty() {
 		q.detailedError = "Connection IDs in NEW_CONNECTION_ID cannot be empty."
 		return false
 	}
-	if !isConnectionIDValidForVersion(c.connectionID, q.version) {
+	if !isConnectionIDValidForVersion(frame.connectionID, q.version) {
 		q.detailedError = "Invalid new connection ID length for version."
 		return false
 	}
-	if !r.ReadBytes(c.statelessResetToken[:]) {
+	if !r.ReadBytes(frame.statelessResetToken[:]) {
 		q.detailedError = "Can not read new connection ID frame reset token."
 		return false
 	}
-	f.newID = c
 	return true
 }
 
-func (q *quicFramer) processRetireConnectionIDFrame(r *dataReader, frame *quicFrame) bool {
-	if !r.ReadVarInt62(&frame.value) {
+func (q *quicFramer) processRetireConnectionIDFrame(r *dataReader, frame *retireConnectionIDFrame) bool {
+	if !r.ReadVarInt62(&frame.sequenceNumber) {
 		q.detailedError = "Unable to read retire connection ID frame sequence number."
 		return false
 	}

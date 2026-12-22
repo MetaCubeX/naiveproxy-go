@@ -42,7 +42,7 @@ func TestAbortBothRecordDirections(t *testing.T) {
 		c := recordConn(t, 0x1301)
 		input := bytes.Repeat([]byte{byte(i + 1)}, maxPlainLength)
 		c.transport = &fragmentedBIO{input: sealForTest(t, c, recordApplicationData, input)}
-		if err := c.Peek(); err != nil || c.readBuffer.storage == nil || !bytes.Equal(c.pendingAppData, input) {
+		if _, err := c.Peek(make([]byte, 1)); err != nil || c.readBuffer.storage == nil || !bytes.Equal(c.pendingAppData, input) {
 			t.Fatal("peek lost record", err)
 		}
 		c.transport = &boundedBIO{out: io.Discard, credit: 5}
@@ -52,13 +52,31 @@ func TestAbortBothRecordDirections(t *testing.T) {
 		if c.readBuffer.storage == c.writeBuffer.storage || !bytes.Equal(c.pendingAppData, input) {
 			t.Fatal("write reused live plaintext")
 		}
-		if n := c.Abort(); n != 0 || c.readBuffer.storage != nil || c.writeBuffer.storage != nil ||
+		c.Abort()
+		if c.readBuffer.storage != nil || c.writeBuffer.storage != nil ||
 			c.pendingAppData != nil || c.pendingWrite != nil || c.readBuffer.data != nil || c.writeBuffer.data != nil {
 			t.Fatal("aborted socket retained buffers")
 		}
-		if err := c.Peek(); err != net.ErrClosed {
+		if _, err := c.Peek(make([]byte, 1)); err != net.ErrClosed {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestPeekLeavesPlaintextForRead(t *testing.T) {
+	c := recordConn(t, 0x1301)
+	defer c.Abort()
+	data := []byte("plaintext")
+	c.transport = &fragmentedBIO{input: sealForTest(t, c, recordApplicationData, data)}
+	var buf [16]byte
+	for _, size := range []int{0, 1, len(buf)} {
+		n, err := c.Peek(buf[:size])
+		if err != nil || n != min(size, len(data)) || !bytes.Equal(buf[:n], data[:n]) || !bytes.Equal(c.pendingAppData, data) {
+			t.Fatalf("SSL_peek(%d) = %d %q, %v", size, n, buf[:n], err)
+		}
+	}
+	if n, err := c.Read(buf[:]); err != nil || !bytes.Equal(buf[:n], data) || c.pendingAppData != nil {
+		t.Fatalf("SSL_read = %q, %v", buf[:n], err)
 	}
 }
 
@@ -70,22 +88,22 @@ func TestReadRecordStorage(t *testing.T) {
 		for _, size := range []int{maxPlainLength, 2, maxPlainLength} {
 			input := bytes.Repeat([]byte{0x75}, size)
 			wire := sealForTest(t, c, recordApplicationData, input)
-			if err := c.Peek(); err != ErrWantRead || c.readBuffer.data != nil || c.readBuffer.storage != nil {
+			if _, err := c.Peek(make([]byte, 1)); err != ErrWantRead || c.readBuffer.data != nil || c.readBuffer.storage != nil {
 				t.Fatal("idle socket retained a record", err)
 			}
 			raw.input = wire[:4]
-			if err := c.Peek(); err != ErrWantRead || len(c.readBuffer.data) != 4 || &c.readBuffer.data[0] != &c.readBuffer.inlineBuf[0] {
+			if _, err := c.Peek(make([]byte, 1)); err != ErrWantRead || len(c.readBuffer.data) != 4 || &c.readBuffer.data[0] != &c.readBuffer.inlineBuf[0] {
 				t.Fatal("header did not use inline storage", err)
 			}
 			raw.input = wire[4:7]
-			if err := c.Peek(); err != ErrWantRead || !bytes.Equal(c.readBuffer.data, wire[:7]) {
+			if _, err := c.Peek(make([]byte, 1)); err != ErrWantRead || !bytes.Equal(c.readBuffer.data, wire[:7]) {
 				t.Fatal("lost partial ciphertext", err)
 			}
 			if cap(c.readBuffer.data) != len(wire) || (c.readBuffer.storage != nil) != (size == maxPlainLength) {
 				t.Fatalf("length %d: capacity %d, pooled=%v", len(wire), cap(c.readBuffer.data), c.readBuffer.storage != nil)
 			}
 			raw.input = wire[7:]
-			if err := c.Peek(); err != nil || !bytes.Equal(c.pendingAppData, input) {
+			if _, err := c.Peek(make([]byte, 1)); err != nil || !bytes.Equal(c.pendingAppData, input) {
 				t.Fatal("peek lost plaintext", err)
 			}
 			storage := c.readBuffer.storage
@@ -110,15 +128,19 @@ func TestRecordStorageOnError(t *testing.T) {
 	if n, err := c.Write(make([]byte, maxPlainLength)); n != 0 || err != io.ErrClosedPipe {
 		t.Fatal(n, err)
 	}
-	if c.writeBuffer.data != nil || c.writeBuffer.storage != nil {
-		t.Fatal("permanent write failure retained storage")
+	if len(c.writeBuffer.data) == 0 || c.writeBuffer.storage == nil {
+		t.Fatal("lost pending record before disconnect")
+	}
+	c.Abort()
+	if c.writeBuffer.data != nil || c.writeBuffer.storage != nil || c.pendingWrite != nil {
+		t.Fatal("disconnect retained a failed record")
 	}
 
 	c = recordConn(t, 0x1301)
 	c.transport = raw
 	wire := sealForTest(t, c, recordApplicationData, make([]byte, maxPlainLength))
 	raw.out = bytes.NewBuffer(wire[:len(wire)-1])
-	if err := c.Peek(); err != io.ErrUnexpectedEOF {
+	if _, err := c.Peek(make([]byte, 1)); err != io.ErrUnexpectedEOF {
 		t.Fatal(err)
 	}
 	if c.readBuffer.storage != nil || c.readBuffer.data != nil {
@@ -139,7 +161,7 @@ func TestBIOReadAfterWriteError(t *testing.T) {
 		}
 		raw := &fragmentedBIO{input: wire[:cut], readErr: io.ErrClosedPipe}
 		c.transport = raw
-		if err := c.Peek(); err != io.ErrClosedPipe {
+		if _, err := c.Peek(make([]byte, 1)); err != io.ErrClosedPipe {
 			t.Fatalf("cut %d: peek returned %v", cut, err)
 		}
 		out := make([]byte, len(payload))

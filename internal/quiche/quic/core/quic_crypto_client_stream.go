@@ -18,10 +18,8 @@ type quicCryptoClientStream struct {
 }
 
 func (stream *quicCryptoClientStream) construct(serverID qcrypto.ServerID, session *Session, verifyContext *qcrypto.ProofVerifyContext, config *CryptoClientConfig, sslConfig qcrypto.SSLConfig) error {
-	handshaker := &stream.TLSClientHandshaker
-	stream.quicCryptoStream.initialize(handshaker)
-	handshaker.session = session
-	return handshaker.Initialize(serverID, verifyContext, config, sslConfig)
+	stream.initialize()
+	return stream.TLSClientHandshaker.construct(serverID, session, verifyContext, config, sslConfig)
 }
 
 func (stream *quicCryptoClientStream) cryptoConnect(ctx context.Context) error {

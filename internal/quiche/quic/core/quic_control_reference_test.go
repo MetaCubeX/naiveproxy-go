@@ -5,7 +5,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/metacubex/naiveproxy-go/internal/quiche/internal/reference"
+	"github.com/metacubex/naiveproxy-go/internal/testutil/reference"
 )
 
 // Compare boundaries of individual WriteOrBufferData calls and outer
@@ -66,7 +66,7 @@ func TestH3SendControlReference(t *testing.T) {
 			}
 		}
 		out := &c.Output
-		ctrl := newSendControlStream(&sendTrace{Buffer: out, id: 2}, settings, bytes.NewReader(entropy))
+		ctrl := newSendControlStream(&sendTrace{Buffer: out, id: 2}, settings, NewQuicheRandom(bytes.NewReader(entropy)))
 		enc := newQpackSendStream(&sendTrace{Buffer: out, id: 10}, QpackEncoderStream)
 		dec := newQpackSendStream(&sendTrace{Buffer: out, id: 6}, QpackDecoderStream)
 		const steps = 14
@@ -107,10 +107,21 @@ func TestH3SendControlReference(t *testing.T) {
 	c.Check(t, "QUICHE_HTTP3_REFERENCE", "dbe27aa14bbc1fccf1c6ee65a00d6a42f8c661022a2b2dc522c550394a17f89b")
 }
 
-type receiveTrace struct{ *reference.Buffer }
+type receiveTrace struct {
+	*SpdySession
+	*reference.Buffer
+}
 
-func (r receiveTrace) SetServerApplicationStateForResumption(data []byte) { r.U8('S'); r.Data(data) }
-func (r receiveTrace) OnHttp3GoAway(id uint64)                            { r.U8('G'); r.U64(id) }
+func (r receiveTrace) OnSettingsFrame(frame SettingsFrame) bool {
+	if !r.SpdySession.OnSettingsFrame(frame) {
+		return false
+	}
+	r.U8('S')
+	r.Data(r.cryptoStream.receivedApplicationState)
+	return true
+}
+
+func (r receiveTrace) OnHttp3GoAway(id uint64) { r.U8('G'); r.U64(id) }
 func (r receiveTrace) OnOriginFrame(f OriginFrame) {
 	r.U8('O')
 	r.Data(SerializeOriginFrame(f))
@@ -131,10 +142,8 @@ func TestH3ReceiveControlReference(t *testing.T) {
 		c.Op('R')
 		c.Input.U32(uint32(len(parts)))
 		s := newTestSpdySession(1 << 18)
-		trace := receiveTrace{&c.Output}
-		s.ControlStreamVisitor = trace
-		s.cryptoStream = trace
-		ctrl := newReceiveControlStream(newPendingStream(3, s.Session), s)
+		trace := receiveTrace{s, &c.Output}
+		ctrl := newReceiveControlStream(newPendingStream(3, s.Session), trace)
 		ctrl.sequencer.stream = &controlInput{ctrl, trace.markConsumed}
 		for _, data := range parts {
 			c.Input.Data(data)

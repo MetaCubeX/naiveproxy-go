@@ -92,9 +92,7 @@ type versionNegotiationPacket struct {
 type serializedPacket struct {
 	encryptedBuffer []byte
 
-	retransmittableFrames []quicFrame
-	// Only Initial packets need full non-retransmittable frames for
-	// serialization a second time during datagram coalescing.
+	retransmittableFrames        []quicFrame
 	nonretransmittableFrames     []quicFrame
 	hasCryptoHandshake           bool
 	packetNumber                 uint64

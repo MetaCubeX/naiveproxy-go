@@ -14,7 +14,7 @@ type QpackDecoder struct {
 	encoderStreamReceiver                     *EncoderStreamReceiver
 	decoderStreamSender                       DecoderStreamSender
 	headerTable                               *QpackDecoderHeaderTable
-	blockedStreams                            map[uint64]struct{}
+	blockedStreams                            map[uint32]struct{}
 	maximumBlockedStreams, knownReceivedCount uint64
 }
 
@@ -24,7 +24,7 @@ func NewQpackDecoder(maximumDynamicTableCapacity, maximumBlockedStreams uint64, 
 	d.encoderStreamReceiver = newEncoderStreamReceiver(d)
 	d.decoderStreamSender = newDecoderStreamSender()
 	d.headerTable = NewQpackDecoderHeaderTable()
-	d.blockedStreams = make(map[uint64]struct{})
+	d.blockedStreams = make(map[uint32]struct{})
 	d.maximumBlockedStreams = maximumBlockedStreams
 	d.headerTable.SetMaximumDynamicTableCapacity(maximumDynamicTableCapacity)
 	return d
@@ -32,20 +32,20 @@ func NewQpackDecoder(maximumDynamicTableCapacity, maximumBlockedStreams uint64, 
 
 func (d *QpackDecoder) Close() { d.headerTable.Close() }
 
-func (d *QpackDecoder) OnStreamReset(streamID uint64) {
+func (d *QpackDecoder) OnStreamReset(streamID uint32) {
 	if d.headerTable.MaximumDynamicTableCapacity() > 0 {
 		d.decoderStreamSender.SendStreamCancellation(streamID)
 	}
 }
 
-func (d *QpackDecoder) OnStreamBlocked(streamID uint64) bool {
+func (d *QpackDecoder) OnStreamBlocked(streamID uint32) bool {
 	d.blockedStreams[streamID] = struct{}{}
 	return uint64(len(d.blockedStreams)) <= d.maximumBlockedStreams
 }
 
-func (d *QpackDecoder) OnStreamUnblocked(streamID uint64) { delete(d.blockedStreams, streamID) }
+func (d *QpackDecoder) OnStreamUnblocked(streamID uint32) { delete(d.blockedStreams, streamID) }
 
-func (d *QpackDecoder) OnDecodingCompleted(streamID, requiredInsertCount uint64) {
+func (d *QpackDecoder) OnDecodingCompleted(streamID uint32, requiredInsertCount uint64) {
 	if requiredInsertCount > 0 {
 		d.decoderStreamSender.SendHeaderAcknowledgement(streamID)
 		if d.knownReceivedCount < requiredInsertCount {
@@ -125,7 +125,7 @@ func (d *QpackDecoder) OnErrorDetected(errorCode ErrorCode, errorMessage string)
 	d.encoderStreamErrorDelegate.OnEncoderStreamError(errorCode, errorMessage)
 }
 
-func (d *QpackDecoder) CreateProgressiveDecoder(streamID, maxBufferedData uint64, handler HeadersHandler) *ProgressiveDecoder {
+func (d *QpackDecoder) CreateProgressiveDecoder(streamID uint32, maxBufferedData uint64, handler HeadersHandler) *ProgressiveDecoder {
 	return newProgressiveDecoder(streamID, maxBufferedData, d, d, d.headerTable, handler)
 }
 

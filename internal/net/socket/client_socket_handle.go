@@ -99,6 +99,7 @@ func (h *ClientSocketHandle) handleInitCompletion(result error) {
 		return
 	}
 	h.initialized = true
+	chromium.Check(h.group != nil, "socket pool did not assign a group")
 }
 
 func (h *ClientSocketHandle) resetInternal(cancel, cancelConnectJob bool) bool {
@@ -107,7 +108,9 @@ func (h *ClientSocketHandle) resetInternal(cancel, cancelConnectJob bool) bool {
 	if pool != nil {
 		if h.initialized {
 			if h.Socket != nil {
-				pool.releaseSocket(h.group, h.passSocket(), false)
+				// Only ResetAndCloseSocket passes true for an initialized
+				// handle. It has already disconnected the socket.
+				pool.releaseSocket(h.group, h.passSocket(), cancelConnectJob)
 			}
 		} else if cancel {
 			canceled = pool.cancelRequest(h, cancelConnectJob)

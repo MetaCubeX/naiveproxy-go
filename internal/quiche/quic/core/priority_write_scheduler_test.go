@@ -1,8 +1,6 @@
 package core
 
-import (
-	"testing"
-)
+import "testing"
 
 func TestPrioritySchedulerRegistrationAndYield(t *testing.T) {
 	var w writeBlockedList

@@ -10,12 +10,20 @@ import (
 
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/http/serverproperties"
-	"github.com/metacubex/naiveproxy-go/internal/net/spdy"
 	"github.com/metacubex/naiveproxy-go/internal/net/ssl"
 	wire "github.com/metacubex/naiveproxy-go/internal/quiche/http2"
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 	"github.com/metacubex/naiveproxy-go/internal/testutil"
 )
+
+// Manual I/O tests install an already active session without running
+// InsertSession's TLS checks or sending a connection preface.
+func poolForTestSession(s *spdySession) *spdySessionPool {
+	pool := newSpdySessionPool(nil, nil, 0, nil)
+	pool.sessions[s] = struct{}{}
+	pool.mapKeyToAvailableSession(s.spdySessionKey, s)
+	return pool
+}
 
 func TestCloseIdleWithPendingRequest(t *testing.T) {
 	var f wire.Framer
@@ -24,9 +32,9 @@ func TestCloseIdleWithPendingRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	request := s.NewStreamRequest()
+	var request spdyStreamRequest
 	var rv error
-	s.call(func() { rv = request.StartRequest(ctx, base.DefaultPriority, func(err error) { done <- err }) })
+	s.call(func() { rv = request.StartRequest(ctx, s, base.DefaultPriority, func(err error) { done <- err }) })
 	if rv != base.ERR_IO_PENDING {
 		t.Fatalf("stream request returned %v", rv)
 	}
@@ -91,7 +99,7 @@ func TestPostInsertionChecks(t *testing.T) {
 			}
 			return tc.status
 		}}
-		var entry spdy.Session
+		var entry *spdySession
 		var err error
 		pool.runner.Call(func() { entry, err = pool.CreateAvailableSessionFromSocket(key, socket) })
 		if socket.readSettings != (tc.want != base.ERR_HTTP2_INADEQUATE_TRANSPORT_SECURITY) {
@@ -130,7 +138,7 @@ func TestAlpsSettingCanDrainInsertedSession(t *testing.T) {
 	// The decoder accepts the SETTINGS frame. HandleSetting rejects its
 	// value and drains the session, but ParseAlps still returns OK.
 	alps := framer.SerializeSettings(&wire.SettingsIR{Values: wire.SettingsMap{wire.EnableConnectProtocol: 2}})
-	var session spdy.Session
+	var session *spdySession
 	var err error
 	pool.runner.Call(func() {
 		session, err = pool.CreateAvailableSessionFromSocket(SpdySessionKey{}, &testutil.SSLClientSocket{Runner: pool.runner, Conn: client, ALPS: alps})
@@ -138,11 +146,11 @@ func TestAlpsSettingCanDrainInsertedSession(t *testing.T) {
 	if err != nil || session == nil || pool.FindAvailableSession(SpdySessionKey{}) != nil {
 		t.Fatalf("insertion returned %v, %v", session, err)
 	}
-	request := session.NewStreamRequest()
-	if err := request.StartRequest(context.Background(), base.DefaultPriority, nil); err != base.ERR_CONNECTION_CLOSED {
+	var request spdyStreamRequest
+	if err := request.StartRequest(context.Background(), session, base.DefaultPriority, nil); err != base.ERR_CONNECTION_CLOSED {
 		t.Fatalf("stream request on draining session returned %v", err)
 	}
-	if err := session.(*spdySession).Err(); err != base.ERR_HTTP2_PROTOCOL_ERROR {
+	if err := session.Err(); err != base.ERR_HTTP2_PROTOCOL_ERROR {
 		t.Fatalf("lost actual session error: %v", err)
 	}
 }
@@ -151,9 +159,9 @@ func TestCanceledStreamRequests(t *testing.T) {
 	s, _ := pipeSession(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	requests := []spdy.StreamRequest{s.NewStreamRequest(), s.NewStreamRequest()}
-	for _, r := range requests {
-		if err := r.StartRequest(ctx, base.DefaultPriority, nil); !errors.Is(err, context.Canceled) {
+	var r spdyStreamRequest
+	for i := 0; i < 2; i++ {
+		if err := r.StartRequest(ctx, s, base.DefaultPriority, nil); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
 	}
@@ -179,7 +187,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 		}
 
 		client, nextPeer := net.Pipe()
-		var next spdy.Session
+		var next *spdySession
 		var err error
 		pool.runner.Call(func() {
 			next, err = pool.CreateAvailableSessionFromSocket(key, &testutil.SSLClientSocket{Runner: pool.runner, Conn: client})
@@ -192,7 +200,7 @@ func TestSessionUnmapAfterReplacement(t *testing.T) {
 		}
 		if shutdown {
 			pool.runner.Call(pool.Close)
-			if pool.FindAvailableSession(key) != nil || old.CanOpenStream() || next.(*spdySession).CanOpenStream() {
+			if pool.FindAvailableSession(key) != nil || old.CanOpenStream() || next.CanOpenStream() {
 				t.Fatal("pool shutdown missed a session")
 			}
 		} else {

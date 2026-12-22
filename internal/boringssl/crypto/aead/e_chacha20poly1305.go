@@ -16,16 +16,14 @@ import (
 type aeadChaCha20Poly1305 struct{ key [32]byte }
 
 func initChaCha20Poly1305(key []byte) (Context, error) {
-	if len(key) != 32 {
+	c20Ctx := new(aeadChaCha20Poly1305)
+	// TLS and QUIC use the default full-length Poly1305 tag.
+	if len(key) != len(c20Ctx.key) {
 		return nil, errors.New("ChaCha20-Poly1305: invalid key size")
 	}
-	a := new(aeadChaCha20Poly1305)
-	copy(a.key[:], key)
-	return a, nil
+	copy(c20Ctx.key[:], key)
+	return c20Ctx, nil
 }
-
-func (a *aeadChaCha20Poly1305) Overhead() int  { return 16 }
-func (a *aeadChaCha20Poly1305) NonceSize() int { return 12 }
 
 func poly1305UpdateLength(s *poly1305.State, dataLen int) {
 	var lengthBytes [8]byte
@@ -66,7 +64,7 @@ func chacha20Poly1305SealV(key []byte, vecs []ioVec, outTag, nonce, ad []byte) (
 	if len(nonce) != 12 {
 		return 0, errors.New("ChaCha20-Poly1305: invalid nonce size")
 	}
-	if !isValid(vecs) || uint64(totalLength(vecs)) >= (1<<32)*64-64 {
+	if uint64(totalLength(vecs)) >= (1<<32)*64-64 {
 		return 0, errors.New("ChaCha20-Poly1305: invalid size")
 	}
 	var ctx poly1305.State
@@ -107,7 +105,7 @@ func chacha20Poly1305OpenVDetached(key []byte, vecs []ioVec, nonce, inTag, ad []
 	if len(inTag) != 16 {
 		return false
 	}
-	if !isValid(vecs) || uint64(totalLength(vecs)) >= (1<<32)*64-64 {
+	if uint64(totalLength(vecs)) >= (1<<32)*64-64 {
 		return false
 	}
 	var ctx poly1305.State
@@ -137,6 +135,9 @@ func chacha20Poly1305OpenVDetached(key []byte, vecs []ioVec, nonce, inTag, ad []
 func (a *aeadChaCha20Poly1305) openVDetached(v ioVec, nonce, inTag, ad []byte) bool {
 	return chacha20Poly1305OpenVDetached(a.key[:], []ioVec{v}, nonce, inTag, ad)
 }
+
+func (a *aeadChaCha20Poly1305) Overhead() int  { return 16 }
+func (a *aeadChaCha20Poly1305) NonceSize() int { return 12 }
 
 var chaCha20Poly1305 = Algorithm{keyLen: 32, nonceLen: 12, overhead: 16, init: initChaCha20Poly1305}
 

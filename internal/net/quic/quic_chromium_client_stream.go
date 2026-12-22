@@ -7,6 +7,7 @@ package quic
 import (
 	"io"
 	"net"
+	"time"
 
 	chromium "github.com/metacubex/naiveproxy-go/internal/base"
 	"github.com/metacubex/naiveproxy-go/internal/net/base"
@@ -15,40 +16,69 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/qpack"
 )
 
+// Only outgoing streams have a max_stream_limit_pending_delay. An immediate
+// grant has zero delay, so use a negative value for std::nullopt.
+const noStreamLimitPendingDelay time.Duration = -1
+
+// ScopedBoolSaver prevents a synchronous stream operation from invoking
+// its owner's completion callback on the same stack.
+func scopedBoolSaver(v *bool, newValue bool) func() {
+	old := *v
+	*v = newValue
+	return func() { *v = old }
+}
+
+type earlyHints struct {
+	headers  common.HttpHeaderBlock
+	frameLen uint64
+}
+
 // A handle may detach while the stream continues to process QPACK.
 type Stream struct {
-	handle  *streamHandle
-	session *Session
 	*core.SpdyStream
-
-	initialHeadersArrived bool
-	headersDelivered      bool
-	initialHeaders        *common.HttpHeaderBlock
-	trailers              *common.HttpHeaderBlock
-	earlyHints            []*common.HttpHeaderBlock
+	handle                     *streamHandle
+	session                    *Session
+	initialHeadersArrived      bool
+	headersDelivered           bool
+	initialHeaders             common.HttpHeaderBlock
+	initialHeadersFrameLen     uint64
+	earlyHints                 chromium.CircularDeque[earlyHints]
+	maxStreamLimitPendingDelay time.Duration
 }
 
 // QuicChromiumClientStream::Handle can outlive the stream. SaveState keeps
 // the fields queried by the proxy once OnError clears the live pointer.
 type streamHandle struct {
-	stream              *Stream
-	id                  uint64
-	readHeadersCallback func(*common.HttpHeaderBlock, error)
-	readBodyCallback    func(int, error)
-	readBodyBuffer      []byte
-	writeCallback       func(error)
-	doneReading         bool
-	finSent             bool
-	finReceived         bool
-	streamError         core.RstStreamErrorCode
-	connectionError     core.QuicErrorCode
-	err                 error
+	stream                     *Stream
+	mayInvokeCallbacks         bool
+	readHeadersCallback        func(int, error)
+	readHeadersBuffer          *common.HttpHeaderBlock
+	readBodyCallback           func(int, error)
+	readBodyBuffer             []byte
+	writeCallback              func(int, error)
+	id                         uint32
+	connectionError            core.QuicErrorCode
+	streamError                core.RstStreamErrorCode
+	finSent, finReceived       bool
+	doneReading                bool
+	err                        error
+	maxStreamLimitPendingDelay time.Duration
+}
+
+func newStreamHandle(stream *Stream, maxStreamLimitPendingDelay time.Duration) *streamHandle {
+	h := &streamHandle{
+		stream:                     stream,
+		mayInvokeCallbacks:         true,
+		maxStreamLimitPendingDelay: maxStreamLimitPendingDelay,
+	}
+	h.saveState()
+	return h
 }
 
 // Handle::~Handle invalidates callbacks and releases the handle. The
 // owner decides whether to reset the stream before dropping its reference.
 func (h *streamHandle) Close() {
-	h.readHeadersCallback = nil
+	h.readHeadersCallback, h.readHeadersBuffer = nil, nil
 	h.CancelReadBody()
 	h.writeCallback = nil
 	if h.stream != nil {
@@ -65,20 +95,18 @@ func (h *streamHandle) onEarlyHintsAvailable() {
 	if h.readHeadersCallback == nil {
 		return
 	}
-	headers, rv := h.stream.deliverEarlyHints()
-	callback := h.readHeadersCallback
-	h.readHeadersCallback = nil
-	callback(headers, rv)
+	n, rv := h.stream.deliverEarlyHints(h.readHeadersBuffer)
+	h.readHeadersBuffer = nil
+	h.resetAndRun(&h.readHeadersCallback, n, rv)
 }
 
 func (h *streamHandle) onInitialHeadersAvailable() {
 	if h.readHeadersCallback == nil {
 		return
 	}
-	headers, rv := h.stream.deliverInitialHeaders()
-	callback := h.readHeadersCallback
-	h.readHeadersCallback = nil
-	callback(headers, rv)
+	n, rv := h.stream.deliverInitialHeaders(h.readHeadersBuffer)
+	h.readHeadersBuffer = nil
+	h.resetAndRun(&h.readHeadersCallback, n, rv)
 }
 
 func (h *streamHandle) onDataAvailable() {
@@ -90,18 +118,14 @@ func (h *streamHandle) onDataAvailable() {
 		return
 	}
 	h.readBodyBuffer = nil
-	callback := h.readBodyCallback
-	h.readBodyCallback = nil
-	callback(n, rv)
+	h.resetAndRun(&h.readBodyCallback, n, rv)
 }
 
 func (h *streamHandle) OnCanWrite() {
 	if h.writeCallback == nil {
 		return
 	}
-	callback := h.writeCallback
-	h.writeCallback = nil
-	callback(nil)
+	h.resetAndRun(&h.writeCallback, 0, nil)
 }
 
 func (h *streamHandle) onClose() {
@@ -130,41 +154,37 @@ func (h *streamHandle) onError(err error) {
 
 func (h *streamHandle) invokeCallbacksOnClose(err error) {
 	h.readBodyBuffer = nil
-	// Headers, body and write have different Go callback signatures.
-	// Disconnect clears the remaining callbacks, like invalidating a WeakPtr.
-	if callback := h.readHeadersCallback; callback != nil {
-		h.readHeadersCallback = nil
-		callback(nil, err)
-	}
-	if callback := h.readBodyCallback; callback != nil {
-		h.readBodyCallback = nil
-		callback(0, err)
-	}
-	if callback := h.writeCallback; callback != nil {
-		h.writeCallback = nil
-		callback(err)
+	h.readHeadersBuffer = nil
+	// Close clears the remaining callbacks if the owner disconnects.
+	for _, callback := range [...]*func(int, error){&h.readHeadersCallback, &h.readBodyCallback, &h.writeCallback} {
+		if *callback != nil {
+			h.resetAndRun(callback, 0, err)
+		}
 	}
 }
 
-func (h *streamHandle) ReadInitialHeaders(callback func(*common.HttpHeaderBlock, error)) (*common.HttpHeaderBlock, error) {
+func (h *streamHandle) ReadInitialHeaders(headerBlock *common.HttpHeaderBlock, callback func(int, error)) (int, error) {
+	defer scopedBoolSaver(&h.mayInvokeCallbacks, false)()
 	if h.stream == nil {
-		return nil, h.err
+		return 0, h.err
 	}
-	response, rv := h.stream.deliverEarlyHints()
+	n, rv := h.stream.deliverEarlyHints(headerBlock)
 	if rv != base.ERR_IO_PENDING {
-		return response, rv
+		return n, rv
 	}
-	response, rv = h.stream.deliverInitialHeaders()
+	n, rv = h.stream.deliverInitialHeaders(headerBlock)
 	if rv != base.ERR_IO_PENDING {
-		return response, rv
+		return n, rv
 	}
-	h.readHeadersCallback = callback
-	return nil, base.ERR_IO_PENDING
+	h.readHeadersBuffer = headerBlock
+	h.setCallback(callback, &h.readHeadersCallback)
+	return 0, base.ERR_IO_PENDING
 }
 
 // The proxy never calls ReadTrailingHeaders. FIN alone does not complete
 // a read when trailing headers are still undelivered.
 func (h *streamHandle) ReadBody(buffer []byte, callback func(int, error)) (int, error) {
+	defer scopedBoolSaver(&h.mayInvokeCallbacks, false)()
 	if h.isDoneReading() {
 		return 0, io.EOF
 	}
@@ -183,25 +203,26 @@ func (h *streamHandle) ReadBody(buffer []byte, callback func(int, error)) (int, 
 	if rv != base.ERR_IO_PENDING {
 		return n, rv
 	}
-	h.readBodyCallback = callback
+	h.setCallback(callback, &h.readBodyCallback)
 	h.readBodyBuffer = buffer
 	return 0, base.ERR_IO_PENDING
 }
 
 // WriteHeaders returns zero on a detached handle. The proxy reads the
 // saved error through ReadInitialHeaders after DoSendRequestComplete.
-func (h *streamHandle) WriteHeaders(headers *common.HttpHeaderBlock, fin bool) error {
+func (h *streamHandle) WriteHeaders(headers *common.HttpHeaderBlock, fin bool) (int, error) {
 	if h.stream == nil {
-		return nil
+		return 0, nil
 	}
-	h.stream.writeHeaders(headers, fin)
-	return h.handleIOComplete(nil)
+	return h.handleIOComplete(h.stream.writeHeaders(headers, fin), nil)
 }
 
-func (h *streamHandle) WriteStreamData(data []byte, fin bool, callback func(error)) error {
+func (h *streamHandle) WriteStreamData(data []byte, fin bool, callback func(int, error)) error {
+	defer scopedBoolSaver(&h.mayInvokeCallbacks, false)()
 	if h.stream == nil {
 		return h.err
 	}
+	// The Go endpoint can half-close or issue an empty Write.
 	if h.stream.FinBuffered() {
 		return net.ErrClosed
 	}
@@ -209,9 +230,10 @@ func (h *streamHandle) WriteStreamData(data []byte, fin bool, callback func(erro
 		return nil
 	}
 	if h.stream.writeStreamData(data, fin) {
-		return h.handleIOComplete(nil)
+		_, rv := h.handleIOComplete(0, nil)
+		return rv
 	}
-	h.writeCallback = callback
+	h.setCallback(callback, &h.writeCallback)
 	return base.ERR_IO_PENDING
 }
 
@@ -227,7 +249,7 @@ func (h *streamHandle) Reset(code core.RstStreamErrorCode) {
 	}
 }
 
-func (h *streamHandle) ID() uint64 {
+func (h *streamHandle) ID() uint32 {
 	if h.stream == nil {
 		return h.id
 	}
@@ -257,29 +279,41 @@ func (h *streamHandle) saveState() {
 	h.doneReading = h.stream.IsDoneReading()
 }
 
-// An error raised during a synchronous write can detach the handle.
-// A clean close after both FINs still preserves the accepted write.
-func (h *streamHandle) handleIOComplete(rv error) error {
-	if rv != nil || h.stream != nil {
-		return rv
-	}
-	if h.streamError == core.StreamNoError && h.connectionError == core.NoError && h.finSent && h.finReceived {
-		return rv
-	}
-	return h.err
+func (h *streamHandle) setCallback(newCallback func(int, error), callback *func(int, error)) {
+	chromium.Check(!h.mayInvokeCallbacks, "setting a QUIC stream callback outside an I/O operation")
+	*callback = newCallback
 }
 
-func newStream(s *Session, raw *core.Stream) *Stream {
-	st := &Stream{session: s}
-	st.SpdyStream = core.NewSpdyStream(s.SpdySession, raw, st)
-	raw.SetClientStream(st)
+func (h *streamHandle) resetAndRun(callback *func(int, error), n int, rv error) {
+	chromium.Check(h.mayInvokeCallbacks, "reentrant QUIC stream callback")
+	run := *callback
+	*callback = nil
+	run(n, rv)
+}
+
+// An error raised during a synchronous write can detach the handle.
+// A clean close after both FINs still preserves the accepted write.
+func (h *streamHandle) handleIOComplete(n int, rv error) (int, error) {
+	if rv != nil || h.stream != nil {
+		return n, rv
+	}
+	if h.streamError == core.StreamNoError && h.connectionError == core.NoError && h.finSent && h.finReceived {
+		return n, rv
+	}
+	return 0, h.err
+}
+
+func newStream(id uint32, s *Session, maxStreamLimitPendingDelay time.Duration) *Stream {
+	st := &Stream{session: s, maxStreamLimitPendingDelay: maxStreamLimitPendingDelay}
+	st.SpdyStream = core.NewSpdyStream(id, s.SpdySession)
+	st.SetClientStream(st)
 	return st
 }
 
-func (st *Stream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, frameLen uint64) {
+func (st *Stream) OnInitialHeadersComplete(frameLen uint64, headerList qpack.QuicHeaderList) {
 	// The base method returns void. Even if it reset the stream, Chromium
 	// continues to check the header block and parse the status code.
-	st.SpdyStream.OnInitialHeadersComplete(headerList, frameLen)
+	st.SpdyStream.OnInitialHeadersComplete(frameLen, headerList)
 	var headerBlock common.HttpHeaderBlock
 	length := int64(-1)
 	if !core.CopyAndValidateHeaders(headerList, &length, &headerBlock) {
@@ -300,7 +334,7 @@ func (st *Stream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, fram
 		st.SetHeadersDecompressed(false)
 		st.ConsumeHeaderList()
 		if responseCode == 103 {
-			st.earlyHints = append(st.earlyHints, &headerBlock)
+			st.earlyHints.PushBack(earlyHints{headerBlock, frameLen})
 			if st.handle != nil {
 				st.handle.onEarlyHintsAvailable()
 			}
@@ -309,14 +343,15 @@ func (st *Stream) OnInitialHeadersComplete(headerList qpack.QuicHeaderList, fram
 	}
 	st.ConsumeHeaderList()
 	st.initialHeadersArrived = true
-	st.initialHeaders = &headerBlock
+	st.initialHeaders = headerBlock
+	st.initialHeadersFrameLen = frameLen
 	if st.handle != nil {
 		st.notifyHandleOfInitialHeadersAvailableLater()
 	}
 }
 
-func (st *Stream) OnTrailingHeadersComplete(trailers *common.HttpHeaderBlock, _ uint64) {
-	st.trailers = trailers
+func (st *Stream) OnTrailingHeadersComplete(frameLen uint64, headerList qpack.QuicHeaderList) {
+	st.SpdyStream.OnTrailingHeadersComplete(frameLen, headerList)
 	if st.handle != nil {
 		st.notifyHandleOfTrailingHeadersAvailableLater()
 	}
@@ -343,9 +378,15 @@ func (st *Stream) OnClose() {
 		st.handle = nil
 	}
 	st.Stream.OnClose()
-	st.earlyHints = nil
-	st.initialHeaders = nil
-	st.trailers = nil
+	st.earlyHints.Clear()
+	st.initialHeaders.Clear()
+}
+
+func (st *Stream) OnCanWrite() {
+	st.Stream.OnCanWrite()
+	if !st.HasBufferedData() && st.handle != nil {
+		st.handle.OnCanWrite()
+	}
 }
 
 func (st *Stream) writeHeaders(headers *common.HttpHeaderBlock, fin bool) int {
@@ -362,8 +403,8 @@ func (st *Stream) writeStreamData(data []byte, fin bool) bool {
 
 func (st *Stream) createHandle() *streamHandle {
 	chromium.Check(st.handle == nil, "QUIC stream already has a handle")
-	handle := &streamHandle{stream: st}
-	handle.saveState()
+	chromium.Check(st.maxStreamLimitPendingDelay != noStreamLimitPendingDelay, "cannot create a handle for an incoming stream")
+	handle := newStreamHandle(st, st.maxStreamLimitPendingDelay)
 	st.handle = handle
 	if st.initialHeadersArrived {
 		st.handle.onInitialHeadersAvailable()
@@ -373,13 +414,6 @@ func (st *Stream) createHandle() *streamHandle {
 
 func (st *Stream) clearHandle() {
 	st.handle = nil
-}
-
-func (st *Stream) OnCanWrite() {
-	st.Stream.OnCanWrite()
-	if !st.HasBufferedData() && st.handle != nil {
-		st.handle.OnCanWrite()
-	}
 }
 
 func (st *Stream) OnError(err error) {
@@ -432,6 +466,31 @@ func (st *Stream) notifyHandleOfTrailingHeadersAvailable() {
 	// no header callback to run and the trailers remain unconsumed.
 }
 
+func (st *Stream) deliverEarlyHints(headers *common.HttpHeaderBlock) (int, error) {
+	if st.earlyHints.Empty() {
+		return 0, base.ERR_IO_PENDING
+	}
+	hints := st.earlyHints.Front()
+	*headers = hints.headers
+	frameLen := hints.frameLen
+	st.earlyHints.PopFront()
+	return int(frameLen), nil
+}
+
+func (st *Stream) deliverInitialHeaders(headers *common.HttpHeaderBlock) (int, error) {
+	if !st.initialHeadersArrived {
+		return 0, base.ERR_IO_PENDING
+	}
+	st.headersDelivered = true
+	if st.initialHeaders.Len() == 0 {
+		return 0, base.ERR_INVALID_RESPONSE
+	}
+	st.OnBodyAvailable()
+	*headers = st.initialHeaders
+	st.initialHeaders.Clear()
+	return int(st.initialHeadersFrameLen), nil
+}
+
 func (st *Stream) notifyHandleOfDataAvailableLater() {
 	st.session.runner.PostTask(st.notifyHandleOfDataAvailable)
 }
@@ -440,31 +499,4 @@ func (st *Stream) notifyHandleOfDataAvailable() {
 	if st.handle != nil {
 		st.handle.onDataAvailable()
 	}
-}
-
-// For the proxy a non-negative frame length is success. It does not use
-// that byte count, so deliver the header block and the error directly.
-func (st *Stream) deliverEarlyHints() (*common.HttpHeaderBlock, error) {
-	if len(st.earlyHints) == 0 {
-		return nil, base.ERR_IO_PENDING
-	}
-	hints := st.earlyHints[0]
-	st.earlyHints[0] = nil
-	st.earlyHints = st.earlyHints[1:]
-	return hints, nil
-}
-
-func (st *Stream) deliverInitialHeaders() (*common.HttpHeaderBlock, error) {
-	if !st.initialHeadersArrived {
-		return nil, base.ERR_IO_PENDING
-	}
-	st.headersDelivered = true
-	if st.initialHeaders == nil || st.initialHeaders.Len() == 0 {
-		return nil, base.ERR_INVALID_RESPONSE
-	}
-	// OnBodyAvailable may have run before the header callback was installed.
-	st.OnBodyAvailable()
-	headers := st.initialHeaders
-	st.initialHeaders = nil
-	return headers, nil
 }

@@ -18,8 +18,8 @@ func newSavedConfig(config QuicConfig) savedConfig {
 	return savedConfig{config: &config}
 }
 
-func (s *Session) config() *QuicConfig {
-	return s.savedConfig.config
+func (s *savedConfig) rawConfig() *QuicConfig {
+	return s.config
 }
 
 func (s *savedConfig) deleteConfig() {

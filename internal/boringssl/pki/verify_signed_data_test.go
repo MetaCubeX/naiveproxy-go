@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	bs "github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/bytestring"
+	"github.com/metacubex/naiveproxy-go/internal/boringssl/crypto/mem"
 	"github.com/metacubex/naiveproxy-go/internal/boringssl/pki/der"
 )
 
@@ -111,7 +112,7 @@ func TestSignatureReference(t *testing.T) {
 	// C++ hashes the native representation of length and version. The second
 	// baseline uses byte-swapped integer inputs in both test processes.
 	want := "f28e173aea2f92355e165c486b0d8bda018b0db4733ec15eac3c5cc2512b546f"
-	if cacheByteOrder() == binary.BigEndian {
+	if mem.NativeByteOrder() == binary.BigEndian {
 		want = "0aeed96754f774ee12736d25e6c3525a85e31199356e96faa7fe9e416ee67112"
 	}
 	comparePKI(t, cases, want)

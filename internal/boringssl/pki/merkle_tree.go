@@ -17,6 +17,30 @@ func (s Subtree) Less(t Subtree) bool {
 
 func (s Subtree) Size() uint64 { return s.End - s.Start }
 
+func (s Subtree) Split() uint64 {
+	n := s.Size()
+	if n < 2 {
+		return s.End
+	}
+	k := pow2Smaller(n)
+	return s.Start + k
+}
+
+func (s Subtree) Left() Subtree  { return Subtree{s.Start, s.Split()} }
+func (s Subtree) Right() Subtree { return Subtree{s.Split(), s.End} }
+
+func (s Subtree) IsValid() bool {
+	if s.Start >= s.End {
+		return false
+	}
+	n := s.Size()
+	k := s.Start & (^s.Start + 1)
+	return s.Start == 0 || n <= k
+}
+
+func (s Subtree) Contains(i uint64) bool         { return s.Start <= i && i < s.End }
+func (s Subtree) ContainsSubtree(t Subtree) bool { return s.Start <= t.Start && t.End <= s.End }
+
 func pow2Smaller(n uint64) uint64 {
 	n--
 	n |= n >> 1
@@ -27,28 +51,6 @@ func pow2Smaller(n uint64) uint64 {
 	n |= n >> 32
 	return (n >> 1) + 1
 }
-
-func (s Subtree) Split() uint64 {
-	n := s.Size()
-	if n < 2 {
-		return s.End
-	}
-	return s.Start + pow2Smaller(n)
-}
-
-func (s Subtree) Left() Subtree  { return Subtree{s.Start, s.Split()} }
-func (s Subtree) Right() Subtree { return Subtree{s.Split(), s.End} }
-
-func (s Subtree) IsValid() bool {
-	if s.Start >= s.End {
-		return false
-	}
-	k := s.Start & (^s.Start + 1)
-	return s.Start == 0 || s.Size() <= k
-}
-
-func (s Subtree) Contains(i uint64) bool         { return s.Start <= i && i < s.End }
-func (s Subtree) ContainsSubtree(t Subtree) bool { return s.Start <= t.Start && t.End <= s.End }
 
 type TreeHash [sha256.Size]byte
 
@@ -107,42 +109,48 @@ func EvaluateMerkleSubtreeConsistencyProof(n uint64, subtree Subtree, proof []by
 			tn >>= 1
 		}
 	}
-	var computedNode, computedRoot TreeHash
+	var computedNodeHash, computedRootHash TreeHash
 	if fn == sn {
-		computedNode, computedRoot = nodeHash, nodeHash
+		computedNodeHash, computedRootHash = nodeHash, nodeHash
 	} else {
-		first := nextProofHash(&proof)
-		if first == nil {
+		firstHash := nextProofHash(&proof)
+		if firstHash == nil {
 			return nil
 		}
-		computedNode, computedRoot = *first, *first
+		computedNodeHash, computedRootHash = *firstHash, *firstHash
 	}
 	for len(proof) > 0 {
 		p := nextProofHash(&proof)
-		if p == nil || tn == 0 {
+		if p == nil {
+			return nil
+		}
+		if tn == 0 {
 			return nil
 		}
 		if sn&1 == 1 || sn == tn {
 			if fn < sn {
-				computedNode = HashNode(*p, computedNode)
+				computedNodeHash = HashNode(*p, computedNodeHash)
 			}
-			computedRoot = HashNode(*p, computedRoot)
+			computedRootHash = HashNode(*p, computedRootHash)
 			for sn&1 == 0 {
 				fn >>= 1
 				sn >>= 1
 				tn >>= 1
 			}
 		} else {
-			computedRoot = HashNode(computedRoot, *p)
+			computedRootHash = HashNode(computedRootHash, *p)
 		}
 		fn >>= 1
 		sn >>= 1
 		tn >>= 1
 	}
-	if tn != 0 || subtle.ConstantTimeCompare(computedNode[:], nodeHash[:]) != 1 {
+	if tn != 0 {
 		return nil
 	}
-	return &computedRoot
+	if subtle.ConstantTimeCompare(computedNodeHash[:], nodeHash[:]) != 1 {
+		return nil
+	}
+	return &computedRootHash
 }
 
 func EvaluateMerkleSubtreeInclusionProof(proof []byte, index uint64, entryHash TreeHash, subtree Subtree) *TreeHash {

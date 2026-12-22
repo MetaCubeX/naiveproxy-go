@@ -25,7 +25,7 @@ type DecodedHeadersAccumulator struct {
 	errorDetected                            bool
 }
 
-func NewDecodedHeadersAccumulator(id uint64, qpackDecoder *QpackDecoder, visitor DecodedHeadersVisitor, maxHeaderListSize uint64) *DecodedHeadersAccumulator {
+func NewDecodedHeadersAccumulator(id uint32, qpackDecoder *QpackDecoder, visitor DecodedHeadersVisitor, maxHeaderListSize uint64) *DecodedHeadersAccumulator {
 	a := new(DecodedHeadersAccumulator)
 	a.decoder = qpackDecoder.CreateProgressiveDecoder(id, maxHeaderListSize, a)
 	a.visitor = visitor

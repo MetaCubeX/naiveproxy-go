@@ -60,15 +60,18 @@ func (s *clientSocket) disconnect(err error) {
 
 // Stop accepting uploads while the application drains the response.
 // If Close already handed shutdown to this writer, it must finish it.
-func (s *clientSocket) stopWriting() bool {
+func (s *clientSocket) stopWriting(err error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return false
 	}
-	s.finRequested = true
+	// Publish the failed FIN and drop queued output in one transition.
+	// CloseWrite must see the result even if Close runs immediately after.
+	s.finRequested, s.finSent, s.finErr = true, true, err
 	s.writing = false
 	s.discardOutput()
+	s.changed.Broadcast()
 	return true
 }
 

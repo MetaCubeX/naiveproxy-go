@@ -32,7 +32,7 @@ func (p *messagePump) scheduleWork() {
 // Run is the host binding of the outer base::RunLoop. Call it once,
 // after the client has installed its initial tasks and timers.
 func (e *SingleThreadTaskExecutor) Run() {
-	defer close(e.runner.done)
+	defer close(e.TaskRunner().done)
 	c := &e.sequenceManager.controller
 	c.pump.run(c)
 }

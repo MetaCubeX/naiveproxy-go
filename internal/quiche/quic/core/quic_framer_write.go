@@ -6,10 +6,7 @@ package core
 
 import "github.com/metacubex/naiveproxy-go/internal/quiche/common"
 
-const (
-	quicFrameTypeSize   = 1
-	pathFrameBufferSize = 8
-)
+const quicFrameTypeSize = 1
 
 func ackECNCountSize(frame *ackFrame) int {
 	if frame.ecnCounters == nil {
@@ -72,8 +69,8 @@ func (q *quicFramer) getMinAckFrameSize(frame *ackFrame) int {
 	return minSize
 }
 
-func getRSTStreamFrameSize(frame quicFrame) int {
-	return common.GetVarInt62Len(uint64(frame.id)) + common.GetVarInt62Len(frame.offset) + quicFrameTypeSize + common.GetVarInt62Len(frame.value)
+func getRSTStreamFrameSize(frame *rstStreamFrame) int {
+	return common.GetVarInt62Len(uint64(frame.streamID)) + common.GetVarInt62Len(frame.byteOffset) + quicFrameTypeSize + common.GetVarInt62Len(frame.ietfErrorCode)
 }
 
 func getConnectionCloseFrameSize(frame *ConnectionError) int {
@@ -87,30 +84,30 @@ func getConnectionCloseFrameSize(frame *ConnectionError) int {
 	return frameSize + common.GetVarInt62Len(frame.FrameType)
 }
 
-func getWindowUpdateFrameSize(frame quicFrame) int {
-	if frame.id == invalidStreamID {
-		return quicFrameTypeSize + common.GetVarInt62Len(frame.offset)
+func getWindowUpdateFrameSize(frame windowUpdateFrame) int {
+	if frame.streamID == getInvalidStreamID() {
+		return quicFrameTypeSize + common.GetVarInt62Len(frame.maxData)
 	}
-	return quicFrameTypeSize + common.GetVarInt62Len(frame.offset) + common.GetVarInt62Len(uint64(frame.id))
+	return quicFrameTypeSize + common.GetVarInt62Len(frame.maxData) + common.GetVarInt62Len(uint64(frame.streamID))
 }
 
-func getMaxStreamsFrameSize(frame quicFrame) int {
+func getMaxStreamsFrameSize(frame maxStreamsFrame) int {
 	return quicFrameTypeSize + common.GetVarInt62Len(uint64(frame.streamCount))
 }
 
-func getStreamsBlockedFrameSize(frame quicFrame) int {
+func getStreamsBlockedFrameSize(frame streamsBlockedFrame) int {
 	return quicFrameTypeSize + common.GetVarInt62Len(uint64(frame.streamCount))
 }
 
-func getBlockedFrameSize(frame quicFrame) int {
-	if frame.id == invalidStreamID {
+func getBlockedFrameSize(frame blockedFrame) int {
+	if frame.streamID == getInvalidStreamID() {
 		return quicFrameTypeSize + common.GetVarInt62Len(frame.offset)
 	}
-	return quicFrameTypeSize + common.GetVarInt62Len(frame.offset) + common.GetVarInt62Len(uint64(frame.id))
+	return quicFrameTypeSize + common.GetVarInt62Len(frame.offset) + common.GetVarInt62Len(uint64(frame.streamID))
 }
 
-func getStopSendingFrameSize(frame quicFrame) int {
-	return quicFrameTypeSize + common.GetVarInt62Len(uint64(frame.id)) + common.GetVarInt62Len(frame.value)
+func getStopSendingFrameSize(frame stopSendingFrame) int {
+	return quicFrameTypeSize + common.GetVarInt62Len(uint64(frame.streamID)) + common.GetVarInt62Len(frame.ietfErrorCode)
 }
 
 func getAckFrequencyFrameSize(frame *ackFrequencyFrame) int {
@@ -129,38 +126,38 @@ func getPathResponseFrameSize() int {
 	return quicFrameTypeSize + pathFrameBufferSize
 }
 
-func getRetransmittableControlFrameSize(frame quicFrame) int {
+func getRetransmittableControlFrameSize(frame *quicFrame) int {
 	switch frame.typ {
 	case framePing:
 		return quicFrameTypeSize
 	case frameRSTStream:
-		return getRSTStreamFrameSize(frame)
+		return getRSTStreamFrameSize(frame.rstStreamFrame)
 	case frameConnectionClose:
-		return getConnectionCloseFrameSize(frame.close)
+		return getConnectionCloseFrameSize(frame.connectionCloseFrame)
 	case frameWindowUpdate:
-		return getWindowUpdateFrameSize(frame)
+		return getWindowUpdateFrameSize(frame.windowUpdateFrame)
 	case frameBlocked:
-		return getBlockedFrameSize(frame)
+		return getBlockedFrameSize(frame.blockedFrame)
 	case frameNewConnectionID:
-		return getNewConnectionIDFrameSize(frame.newID)
+		return getNewConnectionIDFrameSize(frame.newConnectionIDFrame)
 	case frameRetireConnectionID:
-		return getRetireConnectionIDFrameSize(frame)
+		return getRetireConnectionIDFrameSize(frame.retireConnectionIDFrame)
 	case frameNewToken:
-		return getNewTokenFrameSize(frame)
+		return getNewTokenFrameSize(frame.newTokenFrame)
 	case frameMaxStreams:
-		return getMaxStreamsFrameSize(frame)
+		return getMaxStreamsFrameSize(frame.maxStreamsFrame)
 	case frameStreamsBlocked:
-		return getStreamsBlockedFrameSize(frame)
+		return getStreamsBlockedFrameSize(frame.streamsBlockedFrame)
 	case framePathResponse:
 		return getPathResponseFrameSize()
 	case framePathChallenge:
 		return getPathChallengeFrameSize()
 	case frameStopSending:
-		return getStopSendingFrameSize(frame)
+		return getStopSendingFrameSize(frame.stopSendingFrame)
 	case frameHandshakeDone:
 		return quicFrameTypeSize
 	case frameAckFrequency:
-		return getAckFrequencyFrameSize(frame.frequency)
+		return getAckFrequencyFrameSize(frame.ackFrequencyFrame)
 	case frameImmediateAck:
 		return common.GetVarInt62Len(fImmediateAck)
 	}
@@ -172,27 +169,27 @@ func getNewConnectionIDFrameSize(frame *newConnectionIDFrame) int {
 		connectionIDLengthSize + len(frame.connectionID) + len(frame.statelessResetToken)
 }
 
-func getRetireConnectionIDFrameSize(frame quicFrame) int {
-	return quicFrameTypeSize + common.GetVarInt62Len(frame.value)
+func getRetireConnectionIDFrameSize(frame *retireConnectionIDFrame) int {
+	return quicFrameTypeSize + common.GetVarInt62Len(frame.sequenceNumber)
 }
 
-func getNewTokenFrameSize(frame quicFrame) int {
-	return quicFrameTypeSize + common.GetVarInt62Len(uint64(len(frame.data))) + len(frame.data)
+func getNewTokenFrameSize(frame *newTokenFrame) int {
+	return quicFrameTypeSize + common.GetVarInt62Len(uint64(len(frame.token))) + len(frame.token)
 }
 
-func (q *quicFramer) getSerializedFrameLength(frame quicFrame, freeBytes int, firstFrame, lastFrame bool) int {
-	if frame.typ == frameAck && frame.ack == nil {
+func (q *quicFramer) getSerializedFrameLength(frame *quicFrame, freeBytes int, firstFrame, lastFrame bool) int {
+	if frame.typ == frameAck && frame.ackFrame == nil {
 		q.raiseError(qInternalError)
 		return 0
 	}
 	if frame.typ == framePadding {
-		if frame.value == ^uint64(0) {
+		if frame.paddingFrame.numPaddingBytes == -1 {
 			return freeBytes
 		}
-		if uint64(freeBytes) < frame.value {
+		if uint64(freeBytes) < uint64(frame.paddingFrame.numPaddingBytes) {
 			return freeBytes
 		}
-		return int(frame.value)
+		return int(frame.paddingFrame.numPaddingBytes)
 	}
 	frameLen := q.computeFrameLength(frame, lastFrame)
 	if frameLen <= freeBytes {
@@ -201,7 +198,7 @@ func (q *quicFramer) getSerializedFrameLength(frame quicFrame, freeBytes int, fi
 	if !firstFrame {
 		return 0
 	}
-	canTruncate := frame.typ == frameAck && freeBytes >= q.getMinAckFrameSize(frame.ack)
+	canTruncate := frame.typ == frameAck && freeBytes >= q.getMinAckFrameSize(frame.ackFrame)
 	if canTruncate {
 		return freeBytes
 	}
@@ -209,92 +206,93 @@ func (q *quicFramer) getSerializedFrameLength(frame quicFrame, freeBytes int, fi
 }
 
 func (q *quicFramer) appendIETFFrames(frames []quicFrame, writer *dataWriter) int {
-	for i, frame := range frames {
+	for i := range frames {
+		frame := &frames[i]
 		lastFrameInPacket := i == len(frames)-1
 		if !q.appendIETFFrameType(frame, lastFrameInPacket, writer) {
 			return 0
 		}
 		switch frame.typ {
 		case framePadding:
-			if !q.appendPaddingFrame(frame, writer) {
+			if !q.appendPaddingFrame(frame.paddingFrame, writer) {
 				return 0
 			}
 		case frameStream:
-			if !q.appendIETFStreamFrame(frame, lastFrameInPacket, writer) {
+			if !q.appendIETFStreamFrame(frame.streamFrame, lastFrameInPacket, writer) {
 				return 0
 			}
 		case frameAck:
-			if !q.appendIETFAckFrameAndTypeByte(frame.ack, writer) {
+			if !q.appendIETFAckFrameAndTypeByte(frame.ackFrame, writer) {
 				return 0
 			}
 		case framePing:
 			break
 		case frameRSTStream:
-			if !q.appendIETFResetStreamFrame(frame, writer) {
+			if !q.appendIETFResetStreamFrame(frame.rstStreamFrame, writer) {
 				return 0
 			}
 		case frameConnectionClose:
-			if !q.appendIETFConnectionCloseFrame(frame.close, writer) {
+			if !q.appendIETFConnectionCloseFrame(frame.connectionCloseFrame, writer) {
 				return 0
 			}
 		case frameWindowUpdate:
-			if frame.id == invalidStreamID {
-				if !q.appendMaxDataFrame(frame, writer) {
+			if frame.windowUpdateFrame.streamID == getInvalidStreamID() {
+				if !q.appendMaxDataFrame(frame.windowUpdateFrame, writer) {
 					return 0
 				}
 			} else {
-				if !q.appendMaxStreamDataFrame(frame, writer) {
+				if !q.appendMaxStreamDataFrame(frame.windowUpdateFrame, writer) {
 					return 0
 				}
 			}
 		case frameBlocked:
-			if !q.appendBlockedFrame(frame, writer) {
+			if !q.appendBlockedFrame(frame.blockedFrame, writer) {
 				return 0
 			}
 		case frameMaxStreams:
-			if !q.appendMaxStreamsFrame(frame, writer) {
+			if !q.appendMaxStreamsFrame(frame.maxStreamsFrame, writer) {
 				return 0
 			}
 		case frameStreamsBlocked:
-			if !q.appendStreamsBlockedFrame(frame, writer) {
+			if !q.appendStreamsBlockedFrame(frame.streamsBlockedFrame, writer) {
 				return 0
 			}
 		case frameNewConnectionID:
-			if !q.appendNewConnectionIDFrame(frame.newID, writer) {
+			if !q.appendNewConnectionIDFrame(frame.newConnectionIDFrame, writer) {
 				return 0
 			}
 		case frameRetireConnectionID:
-			if !q.appendRetireConnectionIDFrame(frame, writer) {
+			if !q.appendRetireConnectionIDFrame(frame.retireConnectionIDFrame, writer) {
 				return 0
 			}
 		case frameNewToken:
-			if !q.appendNewTokenFrame(frame, writer) {
+			if !q.appendNewTokenFrame(frame.newTokenFrame, writer) {
 				return 0
 			}
 		case frameStopSending:
-			if !q.appendStopSendingFrame(frame, writer) {
+			if !q.appendStopSendingFrame(frame.stopSendingFrame, writer) {
 				return 0
 			}
 		case framePathChallenge:
-			if !q.appendPathChallengeFrame(frame, writer) {
+			if !q.appendPathChallengeFrame(frame.pathChallengeFrame, writer) {
 				return 0
 			}
 		case framePathResponse:
-			if !q.appendPathResponseFrame(frame, writer) {
+			if !q.appendPathResponseFrame(frame.pathResponseFrame, writer) {
 				return 0
 			}
 		case frameDatagram:
-			if !q.appendDatagramFrameAndTypeByte(frame, lastFrameInPacket, writer) {
+			if !q.appendDatagramFrameAndTypeByte(frame.datagramFrame, lastFrameInPacket, writer) {
 				return 0
 			}
 		case frameCrypto:
-			if !q.appendCryptoFrame(frame, writer) {
+			if !q.appendCryptoFrame(frame.cryptoFrame, writer) {
 				return 0
 			}
 		case frameHandshakeDone:
 			break
 		case frameAckFrequency:
-			if !q.appendAckFrequencyFrame(frame.frequency, writer) {
+			if !q.appendAckFrequencyFrame(frame.ackFrequencyFrame, writer) {
 				return 0
 			}
 		case frameImmediateAck:
@@ -334,16 +332,17 @@ func (q *quicFramer) getIETFAckFrameSize(frame *ackFrame) int {
 	return ackFrameSize
 }
 
-func (q *quicFramer) computeFrameLength(frame quicFrame, lastFrameInPacket bool) int {
+func (q *quicFramer) computeFrameLength(frame *quicFrame, lastFrameInPacket bool) int {
 	switch frame.typ {
 	case frameStream:
-		return getMinStreamFrameSize(frame.id, frame.offset, lastFrameInPacket, int(frame.dataLength)) + int(frame.dataLength)
+		return getMinStreamFrameSize(frame.streamFrame.streamID, frame.streamFrame.offset,
+			lastFrameInPacket, int(frame.streamFrame.dataLength)) + int(frame.streamFrame.dataLength)
 	case frameCrypto:
-		return getMinCryptoFrameSize(frame.offset, int(frame.dataLength)) + int(frame.dataLength)
+		return getMinCryptoFrameSize(frame.cryptoFrame.offset, int(frame.cryptoFrame.dataLength)) + int(frame.cryptoFrame.dataLength)
 	case frameAck:
-		return q.getIETFAckFrameSize(frame.ack)
+		return q.getIETFAckFrameSize(frame.ackFrame)
 	case frameDatagram:
-		return getDatagramFrameSize(lastFrameInPacket, len(frame.data))
+		return getDatagramFrameSize(lastFrameInPacket, int(frame.datagramFrame.datagramLength))
 	case framePadding:
 		// GetSerializedFrameLength handles padding before dispatch.
 		return 0
@@ -352,7 +351,7 @@ func (q *quicFramer) computeFrameLength(frame quicFrame, lastFrameInPacket bool)
 	}
 }
 
-func (q *quicFramer) appendIETFFrameType(frame quicFrame, lastFrameInPacket bool, writer *dataWriter) bool {
+func (q *quicFramer) appendIETFFrameType(frame *quicFrame, lastFrameInPacket bool, writer *dataWriter) bool {
 	// ACK and DATAGRAM write their own type together with the body.
 	var typeByte uint64
 	switch frame.typ {
@@ -361,19 +360,19 @@ func (q *quicFramer) appendIETFFrameType(frame quicFrame, lastFrameInPacket bool
 	case frameRSTStream:
 		typeByte = fRSTStream
 	case frameConnectionClose:
-		if frame.close.Application {
+		if frame.connectionCloseFrame.Application {
 			typeByte = fApplicationClose
 		} else {
 			typeByte = fConnectionClose
 		}
 	case frameWindowUpdate:
-		if frame.id == invalidStreamID {
+		if frame.windowUpdateFrame.streamID == getInvalidStreamID() {
 			typeByte = fMaxData
 		} else {
 			typeByte = fMaxStreamData
 		}
 	case frameBlocked:
-		if frame.id == invalidStreamID {
+		if frame.blockedFrame.streamID == getInvalidStreamID() {
 			typeByte = fDataBlocked
 		} else {
 			typeByte = fStreamDataBlocked
@@ -381,7 +380,7 @@ func (q *quicFramer) appendIETFFrameType(frame quicFrame, lastFrameInPacket bool
 	case framePing:
 		typeByte = fPing
 	case frameStream:
-		typeByte = getIETFStreamFrameTypeByte(frame, lastFrameInPacket)
+		typeByte = getIETFStreamFrameTypeByte(frame.streamFrame, lastFrameInPacket)
 	case frameAck:
 		return true
 	case frameNewConnectionID:
@@ -391,13 +390,13 @@ func (q *quicFramer) appendIETFFrameType(frame quicFrame, lastFrameInPacket bool
 	case frameNewToken:
 		typeByte = fNewToken
 	case frameMaxStreams:
-		if frame.unidirectional {
+		if frame.maxStreamsFrame.unidirectional {
 			typeByte = fMaxStreamsUnidirectional
 		} else {
 			typeByte = fMaxStreamsBidirectional
 		}
 	case frameStreamsBlocked:
-		if frame.unidirectional {
+		if frame.streamsBlockedFrame.unidirectional {
 			typeByte = fStreamsBlockedUnidirectional
 		} else {
 			typeByte = fStreamsBlockedBidirectional
@@ -424,20 +423,20 @@ func (q *quicFramer) appendIETFFrameType(frame quicFrame, lastFrameInPacket bool
 	return writer.WriteVarInt62(typeByte)
 }
 
-func (q *quicFramer) appendNewTokenFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(uint64(len(frame.data))) {
+func (q *quicFramer) appendNewTokenFrame(frame *newTokenFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(uint64(len(frame.token))) {
 		q.detailedError = "Writing token length failed."
 		return false
 	}
-	if !writer.WriteBytes(frame.data) {
+	if !writer.WriteBytes(frame.token) {
 		q.detailedError = "Writing token buffer failed."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendIETFStreamFrame(frame quicFrame, lastFrameInPacket bool, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(uint64(frame.id)) {
+func (q *quicFramer) appendIETFStreamFrame(frame streamFrame, lastFrameInPacket bool, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(uint64(frame.streamID)) {
 		q.detailedError = "Writing stream id failed."
 		return false
 	}
@@ -457,12 +456,12 @@ func (q *quicFramer) appendIETFStreamFrame(frame quicFrame, lastFrameInPacket bo
 		return true
 	}
 	if q.dataProducer == nil {
-		if int(frame.dataLength) > len(frame.data) || !writer.WriteBytes(frame.data[:frame.dataLength]) {
+		if int(frame.dataLength) > len(frame.dataBuffer) || !writer.WriteBytes(frame.dataBuffer[:frame.dataLength]) {
 			q.detailedError = "Writing frame data failed."
 			return false
 		}
 	} else {
-		if q.dataProducer.writeStreamData(frame.id, frame.offset, uint64(frame.dataLength), writer) != writeSuccess {
+		if q.dataProducer.writeStreamData(frame.streamID, frame.offset, uint64(frame.dataLength), writer) != writeSuccess {
 			q.detailedError = "Writing frame data from producer failed."
 			return false
 		}
@@ -470,7 +469,7 @@ func (q *quicFramer) appendIETFStreamFrame(frame quicFrame, lastFrameInPacket bo
 	return true
 }
 
-func (q *quicFramer) appendCryptoFrame(frame quicFrame, writer *dataWriter) bool {
+func (q *quicFramer) appendCryptoFrame(frame *cryptoFrame, writer *dataWriter) bool {
 	if !writer.WriteVarInt62(frame.offset) {
 		q.detailedError = "Writing data offset failed."
 		return false
@@ -480,7 +479,7 @@ func (q *quicFramer) appendCryptoFrame(frame quicFrame, writer *dataWriter) bool
 		return false
 	}
 	if q.dataProducer == nil {
-		if frame.data == nil || int(frame.dataLength) > len(frame.data) || !writer.WriteBytes(frame.data[:frame.dataLength]) {
+		if frame.dataBuffer == nil || int(frame.dataLength) > len(frame.dataBuffer) || !writer.WriteBytes(frame.dataBuffer[:frame.dataLength]) {
 			q.detailedError = "Writing frame data failed."
 			return false
 		}
@@ -593,25 +592,25 @@ func (q *quicFramer) appendIETFAckFrameAndTypeByte(frame *ackFrame, writer *data
 	return true
 }
 
-func (q *quicFramer) appendBlockedFrame(frame quicFrame, writer *dataWriter) bool {
-	if frame.id == invalidStreamID {
+func (q *quicFramer) appendBlockedFrame(frame blockedFrame, writer *dataWriter) bool {
+	if frame.streamID == getInvalidStreamID() {
 		return q.appendDataBlockedFrame(frame, writer)
 	}
 	return q.appendStreamDataBlockedFrame(frame, writer)
 }
 
-func (q *quicFramer) appendPaddingFrame(frame quicFrame, writer *dataWriter) bool {
-	if frame.value == 0 {
+func (q *quicFramer) appendPaddingFrame(frame paddingFrame, writer *dataWriter) bool {
+	if frame.numPaddingBytes == 0 {
 		return false
 	}
-	if frame.value == ^uint64(0) {
+	if frame.numPaddingBytes < 0 {
 		writer.WritePadding()
 		return true
 	}
-	return writer.WritePaddingBytes(int(frame.value) - 1)
+	return writer.WritePaddingBytes(int(frame.numPaddingBytes) - 1)
 }
 
-func (q *quicFramer) appendDatagramFrameAndTypeByte(frame quicFrame, lastFrameInPacket bool, writer *dataWriter) bool {
+func (q *quicFramer) appendDatagramFrameAndTypeByte(frame *datagramFrame, lastFrameInPacket bool, writer *dataWriter) bool {
 	typeByte := fExtensionDatagramV99
 	if lastFrameInPacket {
 		typeByte = fExtensionDatagramNoLengthV99
@@ -619,7 +618,7 @@ func (q *quicFramer) appendDatagramFrameAndTypeByte(frame quicFrame, lastFrameIn
 	if !writer.WriteUInt8(uint8(typeByte)) {
 		return false
 	}
-	if !lastFrameInPacket && !writer.WriteVarInt62(uint64(len(frame.data))) {
+	if !lastFrameInPacket && !writer.WriteVarInt62(uint64(frame.datagramLength)) {
 		return false
 	}
 	return writer.WriteBytes(frame.data)
@@ -644,71 +643,71 @@ func (q *quicFramer) appendIETFConnectionCloseFrame(frame *ConnectionError, writ
 	return true
 }
 
-func (q *quicFramer) appendPathChallengeFrame(frame quicFrame, writer *dataWriter) bool {
-	if len(frame.data) != pathFrameBufferSize || !writer.WriteBytes(frame.data) {
+func (q *quicFramer) appendPathChallengeFrame(frame pathChallengeFrame, writer *dataWriter) bool {
+	if !writer.WriteBytes(frame.dataBuffer[:]) {
 		q.detailedError = "Writing Path Challenge data failed."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendPathResponseFrame(frame quicFrame, writer *dataWriter) bool {
-	if len(frame.data) != pathFrameBufferSize || !writer.WriteBytes(frame.data) {
+func (q *quicFramer) appendPathResponseFrame(frame pathResponseFrame, writer *dataWriter) bool {
+	if !writer.WriteBytes(frame.dataBuffer[:]) {
 		q.detailedError = "Writing Path Response data failed."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendIETFResetStreamFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(uint64(frame.id)) {
+func (q *quicFramer) appendIETFResetStreamFrame(frame *rstStreamFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(uint64(frame.streamID)) {
 		q.detailedError = "Writing reset-stream stream id failed."
 		return false
 	}
-	if !writer.WriteVarInt62(frame.value) {
+	if !writer.WriteVarInt62(frame.ietfErrorCode) {
 		q.detailedError = "Writing reset-stream error code failed."
 		return false
 	}
-	if !writer.WriteVarInt62(frame.offset) {
+	if !writer.WriteVarInt62(frame.byteOffset) {
 		q.detailedError = "Writing reset-stream final-offset failed."
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendStopSendingFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(uint64(frame.id)) {
+func (q *quicFramer) appendStopSendingFrame(frame stopSendingFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(uint64(frame.streamID)) {
 		q.detailedError = "Can not write stop sending stream id"
 		return false
 	}
-	if !writer.WriteVarInt62(frame.value) {
+	if !writer.WriteVarInt62(frame.ietfErrorCode) {
 		q.detailedError = "Can not write application error code"
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendMaxDataFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(frame.offset) {
+func (q *quicFramer) appendMaxDataFrame(frame windowUpdateFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(frame.maxData) {
 		q.detailedError = "Can not write MAX_DATA byte-offset"
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendMaxStreamDataFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(uint64(frame.id)) {
+func (q *quicFramer) appendMaxStreamDataFrame(frame windowUpdateFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(uint64(frame.streamID)) {
 		q.detailedError = "Can not write MAX_STREAM_DATA stream id"
 		return false
 	}
-	if !writer.WriteVarInt62(frame.offset) {
+	if !writer.WriteVarInt62(frame.maxData) {
 		q.detailedError = "Can not write MAX_STREAM_DATA byte-offset"
 		return false
 	}
 	return true
 }
 
-func (q *quicFramer) appendMaxStreamsFrame(frame quicFrame, writer *dataWriter) bool {
+func (q *quicFramer) appendMaxStreamsFrame(frame maxStreamsFrame, writer *dataWriter) bool {
 	if !writer.WriteVarInt62(uint64(frame.streamCount)) {
 		q.detailedError = "Can not write MAX_STREAMS stream count"
 		return false
@@ -716,7 +715,7 @@ func (q *quicFramer) appendMaxStreamsFrame(frame quicFrame, writer *dataWriter) 
 	return true
 }
 
-func (q *quicFramer) appendDataBlockedFrame(frame quicFrame, writer *dataWriter) bool {
+func (q *quicFramer) appendDataBlockedFrame(frame blockedFrame, writer *dataWriter) bool {
 	if !writer.WriteVarInt62(frame.offset) {
 		q.detailedError = "Can not write blocked offset."
 		return false
@@ -724,8 +723,8 @@ func (q *quicFramer) appendDataBlockedFrame(frame quicFrame, writer *dataWriter)
 	return true
 }
 
-func (q *quicFramer) appendStreamDataBlockedFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(uint64(frame.id)) {
+func (q *quicFramer) appendStreamDataBlockedFrame(frame blockedFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(uint64(frame.streamID)) {
 		q.detailedError = "Can not write stream blocked stream id."
 		return false
 	}
@@ -736,7 +735,7 @@ func (q *quicFramer) appendStreamDataBlockedFrame(frame quicFrame, writer *dataW
 	return true
 }
 
-func (q *quicFramer) appendStreamsBlockedFrame(frame quicFrame, writer *dataWriter) bool {
+func (q *quicFramer) appendStreamsBlockedFrame(frame streamsBlockedFrame, writer *dataWriter) bool {
 	if !writer.WriteVarInt62(uint64(frame.streamCount)) {
 		q.detailedError = "Can not write STREAMS_BLOCKED stream count"
 		return false
@@ -764,15 +763,15 @@ func (q *quicFramer) appendNewConnectionIDFrame(frame *newConnectionIDFrame, wri
 	return true
 }
 
-func (q *quicFramer) appendRetireConnectionIDFrame(frame quicFrame, writer *dataWriter) bool {
-	if !writer.WriteVarInt62(frame.value) {
+func (q *quicFramer) appendRetireConnectionIDFrame(frame *retireConnectionIDFrame, writer *dataWriter) bool {
+	if !writer.WriteVarInt62(frame.sequenceNumber) {
 		q.detailedError = "Can not write Retire Connection ID sequence number"
 		return false
 	}
 	return true
 }
 
-func getIETFStreamFrameTypeByte(frame quicFrame, lastFrameInPacket bool) uint64 {
+func getIETFStreamFrameTypeByte(frame streamFrame, lastFrameInPacket bool) uint64 {
 	typeByte := fStream
 	if !lastFrameInPacket {
 		typeByte |= ietfStreamFrameLenBit

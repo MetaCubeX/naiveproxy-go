@@ -4,7 +4,7 @@
 
 package core
 
-func (p *packetCreator) serializePathChallengeConnectivityProbingPacket(dst []byte, payload []byte) (serializedPacket, bool) {
+func (p *packetCreator) serializePathChallengeConnectivityProbingPacket(dst []byte, payload pathFrameBuffer) (serializedPacket, bool) {
 	p.removeSoftMaxPacketLength()
 	if len(dst) < int(p.maxPacketLength) {
 		return serializedPacket{}, false
@@ -28,12 +28,7 @@ func (p *packetCreator) serializePathChallengeConnectivityProbingPacket(dst []by
 	return probe, true
 }
 
-func (p *packetCreator) buildPaddedPathChallengePacket(h *packetHeader, dst []byte, payload []byte) int {
-	frames := []quicFrame{{typ: framePathChallenge, data: payload}, {typ: framePadding, value: ^uint64(0)}}
-	return p.framer.buildDataPacket(h, frames, dst, application)
-}
-
-func (p *packetCreator) serializePathResponseConnectivityProbingPacket(dst []byte, payloads [][]byte, padded bool) (serializedPacket, bool) {
+func (p *packetCreator) serializePathResponseConnectivityProbingPacket(dst []byte, payloads []pathFrameBuffer, padded bool) (serializedPacket, bool) {
 	p.removeSoftMaxPacketLength()
 	if len(dst) < int(p.maxPacketLength) {
 		return serializedPacket{}, false
@@ -53,16 +48,21 @@ func (p *packetCreator) serializePathResponseConnectivityProbingPacket(dst []byt
 	return probe, true
 }
 
-func (p *packetCreator) buildPathResponsePacket(h *packetHeader, dst []byte, payloads [][]byte, padded bool) int {
+func (p *packetCreator) buildPaddedPathChallengePacket(h *packetHeader, dst []byte, payload pathFrameBuffer) int {
+	frames := []quicFrame{pathChallengeFrame{dataBuffer: payload}.quicFrame(), paddingFrame{numPaddingBytes: -1}.quicFrame()}
+	return p.framer.buildDataPacket(h, frames, dst, application)
+}
+
+func (p *packetCreator) buildPathResponsePacket(h *packetHeader, dst []byte, payloads []pathFrameBuffer, padded bool) int {
 	if len(payloads) == 0 {
 		return 0
 	}
 	frames := make([]quicFrame, 0, len(payloads)+1)
 	for _, payload := range payloads {
-		frames = append(frames, quicFrame{typ: framePathResponse, data: payload})
+		frames = append(frames, pathResponseFrame{dataBuffer: payload}.quicFrame())
 	}
 	if padded {
-		frames = append(frames, quicFrame{typ: framePadding, value: ^uint64(0)})
+		frames = append(frames, paddingFrame{numPaddingBytes: -1}.quicFrame())
 	}
 	return p.framer.buildDataPacket(h, frames, dst, application)
 }

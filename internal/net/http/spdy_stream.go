@@ -15,6 +15,23 @@ import (
 	"github.com/metacubex/naiveproxy-go/internal/quiche/http2/decoder"
 )
 
+type spdySendStatus int32
+
+const (
+	moreDataToSend spdySendStatus = iota
+	noMoreDataToSend
+)
+
+// spdyStreamDelegate receives stream events until OnClose detaches it.
+type spdyStreamDelegate interface {
+	OnHeadersSent()
+	OnHeadersReceived(*common.HttpHeaderBlock)
+	OnDataReceived(*spdy.Buffer)
+	OnDataSent()
+	OnTrailers(*common.HttpHeaderBlock)
+	OnClose(error)
+}
+
 type shouldRequeueStream uint8
 
 const (
@@ -54,11 +71,11 @@ type spdyStream struct {
 	lastRecvWindowUpdate     time.Time
 
 	session  *spdySession
-	delegate spdy.StreamDelegate
+	delegate spdyStreamDelegate
 
 	requestHeaders    *common.HttpHeaderBlock
 	pendingSendData   *netbase.DrainableIOBuffer
-	pendingSendStatus spdy.SendStatus
+	pendingSendStatus spdySendStatus
 	responseHeaders   *common.HttpHeaderBlock
 	responseState     responseState
 	ioState           streamState
@@ -93,7 +110,7 @@ func newSpdyStream(session *spdySession, priority netbase.RequestPriority, initi
 	}
 }
 
-func (st *spdyStream) SetDelegate(delegate spdy.StreamDelegate) {
+func (st *spdyStream) SetDelegate(delegate spdyStreamDelegate) {
 	base.Check(st.delegate == nil, "invalid SpdyStream delegate")
 	base.Check(delegate != nil, "invalid SpdyStream delegate")
 	st.delegate = delegate
@@ -105,7 +122,7 @@ func (st *spdyStream) produceHeadersFrame() []byte {
 	base.Check(st.requestHeaders != nil, "SpdyStream HEADERS produced outside activation")
 	base.Check(st.streamID > 0, "SpdyStream HEADERS produced outside activation")
 	var flags byte
-	if st.pendingSendStatus == spdy.NoMoreDataToSend {
+	if st.pendingSendStatus == noMoreDataToSend {
 		flags = decoder.FlagEndStream
 	}
 	frame := st.session.createHeaders(st.streamID, st.priority, flags, st.requestHeaders)
@@ -288,7 +305,7 @@ func (st *spdyStream) onFrameWriteComplete(frameType decoder.FrameType, frameSiz
 		return
 	}
 
-	if st.pendingSendStatus == spdy.NoMoreDataToSend {
+	if st.pendingSendStatus == noMoreDataToSend {
 		if st.ioState == stateOpen {
 			st.ioState = stateHalfClosedLocal
 		} else if st.ioState == stateHalfClosedRemote {
@@ -354,11 +371,18 @@ func (st *spdyStream) Cancel(err error) {
 	}
 }
 
-func (st *spdyStream) SendRequestHeaders(requestHeaders *common.HttpHeaderBlock, sendStatus spdy.SendStatus) error {
+func (st *spdyStream) closedError() error {
+	if st.closeErr != nil {
+		return st.closeErr
+	}
+	return netbase.ERR_CONNECTION_CLOSED
+}
+
+func (st *spdyStream) SendRequestHeaders(requestHeaders *common.HttpHeaderBlock, sendStatus spdySendStatus) error {
 	if st.isClosed() {
 		return st.closedError()
 	}
-	base.Check(st.pendingSendStatus == spdy.MoreDataToSend, "duplicate SpdyStream request headers")
+	base.Check(st.pendingSendStatus == moreDataToSend, "duplicate SpdyStream request headers")
 	base.Check(st.requestHeaders == nil, "duplicate SpdyStream request headers")
 	base.Check(st.pendingSendData == nil, "duplicate SpdyStream request headers")
 	base.Check(st.ioState == stateIdle, "duplicate SpdyStream request headers")
@@ -368,8 +392,8 @@ func (st *spdyStream) SendRequestHeaders(requestHeaders *common.HttpHeaderBlock,
 	return netbase.ERR_IO_PENDING
 }
 
-func (st *spdyStream) SendData(data []byte, sendStatus spdy.SendStatus) {
-	base.Check(st.pendingSendStatus == spdy.MoreDataToSend, "SpdyStream is not writable")
+func (st *spdyStream) SendData(data []byte, sendStatus spdySendStatus) {
+	base.Check(st.pendingSendStatus == moreDataToSend, "SpdyStream is not writable")
 	base.Check(st.ioState == stateOpen || st.ioState == stateHalfClosedRemote, "SpdyStream is not writable")
 	base.Check(st.pendingSendData == nil, "overlapping SpdyStream DATA writes")
 	pending := netbase.NewDrainableIOBuffer(data)
@@ -406,12 +430,12 @@ func (st *spdyStream) queueNextDataFrame() {
 	base.Check(st.streamID > 0, "no active SpdyStream DATA write")
 	base.Check(st.pendingSendData != nil, "no active SpdyStream DATA write")
 	// BytesRemaining is a slice length. Only the final frame may be empty.
-	if st.pendingSendStatus != spdy.NoMoreDataToSend {
+	if st.pendingSendStatus != noMoreDataToSend {
 		base.Check(st.pendingSendData.BytesRemaining() > 0, "empty SpdyStream DATA without FIN")
 	}
 
 	var flags byte
-	if st.pendingSendStatus == spdy.NoMoreDataToSend {
+	if st.pendingSendStatus == noMoreDataToSend {
 		flags = decoder.FlagEndStream
 	}
 	dataBuffer := st.session.createDataBuffer(st.streamID, st.pendingSendData.Data(), flags)

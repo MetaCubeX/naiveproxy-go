@@ -59,16 +59,16 @@ func (dctx *DStream) decompressSequencesSplitLitBuffer(dst []byte, ostart int, s
 			}
 			op += oneSeqSize
 			nbSeq--
+		}
 
-			if nbSeq > 0 {
-				for ; nbSeq != 0; nbSeq-- {
-					seq := seqState.decodeSequence(nbSeq == 1)
-					oneSeqSize := execSequence(dst, op, seq, &litPtr, litBufferEnd, history)
-					if oneSeqSize < 0 {
-						return oneSeqSize
-					}
-					op += oneSeqSize
+		if nbSeq > 0 {
+			for ; nbSeq != 0; nbSeq-- {
+				seq := seqState.decodeSequence(nbSeq == 1)
+				oneSeqSize := execSequence(dst, op, seq, &litPtr, litBufferEnd, history)
+				if oneSeqSize < 0 {
+					return oneSeqSize
 				}
+				op += oneSeqSize
 			}
 		}
 		if nbSeq != 0 {
