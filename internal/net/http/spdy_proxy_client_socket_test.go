@@ -376,8 +376,12 @@ func TestFastOpenResetBeforeHeadersCompletesPendingRead(t *testing.T) {
 		t.Fatal("expected a pending Fast Open read")
 	}
 	s.closeActiveStream(1, base.ERR_HTTP2_SERVER_REFUSED_STREAM)
-	if called != 1 || st.readCallback != nil || st.userBuffer != nil || st.endStreamState != endStreamReceived || len(s.manual().tasks) != 0 {
-		t.Fatal("OnClose must complete the read with EOF without scheduling another FIN")
+	if called != 1 || st.readCallback != nil || st.userBuffer != nil || st.endStreamState != endStreamReceived || len(s.manual().tasks) != 1 {
+		t.Fatal("OnClose must complete the read with EOF and post MaybeSendEndStream")
+	}
+	s.runNextTask()
+	if !s.writeQueue.isEmpty() || len(s.manual().tasks) != 0 || st.endStreamState != endStreamReceived {
+		t.Fatal("MaybeSendEndStream must not send FIN after the stream has closed")
 	}
 	if _, err := st.ReadResponse(context.Background()); err != base.ERR_HTTP2_SERVER_REFUSED_STREAM {
 		t.Fatalf("response callback lost the stream error: %v", err)

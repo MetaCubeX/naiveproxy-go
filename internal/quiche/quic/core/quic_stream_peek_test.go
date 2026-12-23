@@ -258,6 +258,15 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 			s := activeTestSession(t)
 			st := s.createStream(0)
 			st.setTestClientStream(nil, nil)
+			// Handle::OnClose detaches the proxy before the transport
+			// necessarily receives its final ACK.
+			handle := st
+			st.ClientStream().(*testClientStream).close = func() { handle = nil }
+			disconnect := func() {
+				if handle != nil {
+					handle.ResetWithError(resetErrorFromIETF(0x10c))
+				}
+			}
 			st.WriteOrBufferData([]byte("request"), true)
 			if err := st.session.err; err != nil {
 				t.Fatal(err)
@@ -310,17 +319,18 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 					t.Fatal("retained consumed data")
 				}
 			}
-			if st.rstReceived || st.stopSendingSent {
-				t.Fatal("EOF generated RESET_STREAM")
+			if st.rstReceived || st.stopSendingSent || handle == nil {
+				t.Fatal("EOF reset the stream or detached the handle")
 			}
 			if tt.peerReset {
 				if err := s.processFrame(application, rstStreamFrame{streamID: st.id, byteOffset: end, ietfErrorCode: 0x10d}.quicFrame(), s.stats.start); err != nil {
 					t.Fatal(err)
 				}
-				if !(st.rstReceived || st.stopSendingSent) {
-					t.Fatal("peer reset after EOF missed")
+				wantZombie := !tt.ackFirst
+				if !st.rstReceived || handle != nil || st.isZombie() != wantZombie {
+					t.Fatal("peer reset did not detach the handle at the expected ACK state")
 				}
-				st.ResetWithError(resetErrorFromIETF(0x10c))
+				disconnect()
 				if !tt.ackFirst {
 					ack()
 				}
@@ -329,8 +339,8 @@ func TestProxyHandleEOFLifecycle(t *testing.T) {
 				}
 				return
 			}
-			st.ResetWithError(resetErrorFromIETF(0x10c))
-			st.ResetWithError(resetErrorFromIETF(0x10c))
+			disconnect()
+			disconnect()
 			if !tt.ackFirst {
 				ack()
 			}

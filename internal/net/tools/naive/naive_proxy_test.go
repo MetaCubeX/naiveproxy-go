@@ -218,7 +218,7 @@ func (o *testOrigin) record(r testutil.Request) *scriptedStream {
 	return st
 }
 
-func (o *testOrigin) NewTCPConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
+func (o *testOrigin) NewTransportConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
 	client, server := net.Pipe()
 	go func() {
 		defer server.Close()
@@ -300,7 +300,7 @@ type blockedOrigin struct {
 	started chan struct{}
 }
 
-func (o *blockedOrigin) NewTCPConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
+func (o *blockedOrigin) NewTransportConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
 	job := &socket.ConnectJob{Context: ctx, Runner: runner}
 	job.ConnectJobImpl = &testutil.ConnectJob{Start: func() error {
 		go func() {
@@ -365,6 +365,7 @@ func TestPreambleResources(t *testing.T) {
 	// and images. Secondary requests never answer; CONNECT must still start.
 	const prefix = "<link href='/base.css'><script src='asset.js?x=1'></script>"
 	html := prefix + strings.Repeat(" ", maxBufferSize-len(prefix)-7) + "<img src='dir/../i.png'><link href='/base.css#frag'><img src='https://other.test:8443/b.jpg'><img src='//proxy.test/a.png'><img src='bad.txt'>"
+	html += "<img src='file://proxy.test/a.png'><script src='filesystem:https://proxy.test:8443/temporary/app.js'>"
 	o := &testOrigin{respond: func(r testutil.Request) *scriptedStream {
 		st := readyStream()
 		switch headerblock.Get(r.Headers, ":path") {

@@ -68,7 +68,7 @@ func backUpToPreviousSlash(pathBeginInOutput int, output *CanonOutput) {
 	*output = (*output)[:i+1]
 }
 
-func doPartialPathInternal(path *string, pathBeginInOutput int, canonMode ParserMode, output *CanonOutput) bool {
+func doPartialPathInternal(path *string, pathBeginInOutput int, canonMode CanonMode, output *CanonOutput) bool {
 	if path == nil || *path == "" {
 		return true
 	}
@@ -108,7 +108,7 @@ func doPartialPathInternal(path *string, pathBeginInOutput int, canonMode Parser
 					i += dotLen - 1
 				}
 			} else if outCh == '\\' {
-				if canonMode == SpecialURL {
+				if canonMode == canonSpecialURL || canonMode == canonFileURL {
 					output.pushBack('/')
 				} else {
 					output.pushBack(outCh)
@@ -132,16 +132,16 @@ func doPartialPathInternal(path *string, pathBeginInOutput int, canonMode Parser
 	return true
 }
 
-func doPath(path *string, canonMode ParserMode, output *CanonOutput, outPath *Component) bool {
+func doPath(path *string, canonMode CanonMode, output *CanonOutput, outPath *Component) bool {
 	success := true
 	outPath.Begin = len(*output)
 	if path != nil && *path != "" {
-		hasLeadingSlash := (*path)[0] == '/' || (canonMode == SpecialURL && (*path)[0] == '\\')
+		hasLeadingSlash := (*path)[0] == '/' || ((canonMode == canonSpecialURL || canonMode == canonFileURL) && (*path)[0] == '\\')
 		if !hasLeadingSlash {
 			output.pushBack('/')
 		}
 		success = doPartialPathInternal(path, outPath.Begin, canonMode, output)
-	} else if canonMode == SpecialURL {
+	} else if canonMode == canonSpecialURL || canonMode == canonFileURL {
 		output.pushBack('/')
 	}
 	outPath.Len = len(*output) - outPath.Begin

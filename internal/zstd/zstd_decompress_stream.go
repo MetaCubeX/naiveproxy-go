@@ -5,9 +5,11 @@
 // Package zstd decodes Zstandard streams for HTTP content filtering.
 package zstd
 
+import "math/bits"
+
 const (
 	windowLogAbsoluteMin         = 10
-	windowLogMax                 = 31
+	windowLogMax                 = 30 + bits.UintSize/64 // ZSTD_WINDOWLOG_MAX_32 (30) or ZSTD_WINDOWLOG_MAX_64 (31)
 	windowLogLimitDefault        = 27
 	workspaceTooLargeFactor      = 3
 	workspaceTooLargeMaxDuration = 128

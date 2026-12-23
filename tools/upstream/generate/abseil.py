@@ -2,18 +2,20 @@
 
 import re
 
-from tools.upstream import ABSEIL, git
+from tools.upstream import ABSEIL
 
 from . import gofmt
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def strings(file):
-        return git(repo, "show", f"{ABSEIL}:absl/strings/{file}.cc").decode()
+        return load(ABSEIL, f"absl/strings/{file}.cc").decode()
 
     def values(source, name, size):
-        body = re.search(rf"\b{name}(?:\[\d*\])?\s*=\s*\{{(.*?)\}};", source, re.S)[1]
-        body = re.sub(r"/\*.*?\*/|//[^\n]*", "", body, flags=re.S)
+        body = re.search(
+            rf"\b{name}(?:\[\d*\])?\s*=\s*\{{(.*?)\}};", source, re.DOTALL
+        )[1]
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", "", body, flags=re.DOTALL)
         entries = [s.strip().removesuffix("U") for s in body.split(",") if s.strip()]
         if not all(re.fullmatch(r"-?(?:\d+|0x[0-9a-fA-F]+)", s) for s in entries):
             raise ValueError(f"{name}: expected integer constants")
@@ -35,7 +37,9 @@ def generate(repo, emit):
         lines.append("}")
 
     # kPropertyBits has a zero-initialized tail for non-ASCII bytes.
-    array("propertyBits", "[256]byte", values(strings("ascii"), "kPropertyBits", 128), 8)
+    array(
+        "propertyBits", "[256]byte", values(strings("ascii"), "kPropertyBits", 128), 8
+    )
     array("asciiToInt", "[256]int8", values(strings("numbers"), "kAsciiToInt", 256), 16)
     escaping = strings("escaping")
     alphabet = re.search(r'kBase64Chars\[\]\s*=\s*("[^"]{64}");', escaping)[1]
@@ -52,7 +56,9 @@ def generate(repo, emit):
     for word in ("High", "Low"):
         name = f"Power10Mantissa{word}Table"
         table = values(charconv, "k" + name, hi - lo)
-        array("power10Mantissa" + word + "Table", "[4]uint64", table[-3 - lo : 1 - lo], 4)
+        array(
+            "power10Mantissa" + word + "Table", "[4]uint64", table[-3 - lo : 1 - lo], 4
+        )
     five_to_nth = values(strings("internal/charconv_bigint"), "kFiveToNth", 14)
     array("fiveToNth", "[4]uint64", five_to_nth[:4], 4)
     emit("quiche/common/abseil_tables.go", gofmt("\n".join(lines) + "\n"))

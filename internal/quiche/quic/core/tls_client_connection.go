@@ -26,7 +26,7 @@ func (c *tlsClientConnection) construct(ctx *ssl.Context, delegate *TLSClientHan
 }
 
 // CreateClientSSLCtx configures the TLS client callbacks for this partition.
-func CreateClientSSLCtx(noAESHardware bool) *ssl.Context {
+func CreateClientSSLCtx(enableEarlyData, noAESHardware bool) *ssl.Context {
 	config := createQUICSSLCtx(noAESHardware)
 	if config == nil {
 		return nil
@@ -35,7 +35,7 @@ func CreateClientSSLCtx(noAESHardware bool) *ssl.Context {
 	config.CertCallback = clientCertRequestCallback
 	config.ReverifyOnResume = true
 	config.NewSessionCallback = newSessionCallback
-	config.EnableEarlyData = true
+	config.EnableEarlyData = enableEarlyData
 	return config
 }
 

@@ -198,7 +198,7 @@ func TestPacketWriterNoBuffers(t *testing.T) {
 		writer.retryTimer.Stop()
 		writer.packet = packet
 		delegate.err = nil
-		writer.onWriteComplete(writePacketToSocketImpl(wire, packet))
+		writer.onWriteComplete(writeDatagram(wire, packet))
 		return delegate.err
 	}
 	if err := complete(); base.MapSystemError(err) != base.ERR_NO_BUFFER_SPACE || writer.isWriteBlocked() {

@@ -1105,7 +1105,7 @@ func testPTOWithBufferedFinishedAndLostEarlyData(t *testing.T, blocked bool) {
 	}
 }
 
-func TestHandshakeRetransmissionBeforeHigherSpace(t *testing.T) {
+func TestHandshakeRetransmissionCoalescesHigherSpace(t *testing.T) {
 	s := activeTestSession(t)
 	s.sentPacketManager.handshakeFinished = false
 	s.cryptoStream.state = handshakeComplete
@@ -1134,14 +1134,17 @@ func TestHandshakeRetransmissionBeforeHigherSpace(t *testing.T) {
 			t.Fatal("missing datagram", i, s.err)
 		}
 		h, _, tail := readPacket(t, k, wire)
-		if h.getEncryptionLevel() != handshake || (len(tail) != 0) != (i == 1) || s.hasPendingHandshake() != (i == 0) {
-			t.Fatal("premature higher-space retransmission", i, h.getEncryptionLevel(), len(tail))
+		if h.getEncryptionLevel() != handshake || s.hasPendingHandshake() != (i == 0) {
+			t.Fatal("unexpected handshake retransmission", i, h.getEncryptionLevel())
 		}
-		if i == 1 {
-			app, _, rest := readPacket(t, k, tail)
-			if app.getEncryptionLevel() != application || len(rest) != 0 {
-				t.Fatal("expected one coalesced application packet")
-			}
+		// QUICHE fills the space left by each Handshake retransmission,
+		// even when more CRYPTO data is waiting for the next datagram.
+		if len(tail) == 0 {
+			t.Fatal("missing coalesced application retransmission", i)
+		}
+		_, frames := readApplicationFrames(t, s, tail)
+		if len(frames) != 1 || frames[0].typ != frameStream || !bytes.Equal(frames[0].streamFrame.dataBuffer, payload) {
+			t.Fatal("expected one coalesced application packet", i)
 		}
 	}
 }

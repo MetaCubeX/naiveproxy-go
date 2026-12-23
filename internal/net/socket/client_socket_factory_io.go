@@ -17,7 +17,7 @@ import (
 // The host dialer returns connected sockets. A single factory supplies
 // both nested stream jobs and the QUIC session pool for this proxy.
 type ClientSocketFactory interface {
-	NewTCPConnectJob(context.Context, *chromium.SingleThreadTaskRunner) *ConnectJob
+	NewTransportConnectJob(context.Context, *chromium.SingleThreadTaskRunner) *ConnectJob
 	NewSSLConnectJob(context.Context, *ssl.ClientContext, SSLSocketParams) *ConnectJob
 	ResolveHost(context.Context) (ServiceEndpoint, error)
 	DialEndpoint(context.Context, string, netip.AddrPort) (net.Conn, error)

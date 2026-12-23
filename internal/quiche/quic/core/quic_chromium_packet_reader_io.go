@@ -16,7 +16,11 @@ type datagramRead struct {
 	packet *readBuffer
 }
 
-type readBuffer [maxIncomingPacketSize + 1]byte
+// Chromium allows kReadBufferSize bytes. Read one more because net.Conn
+// can return a full buffer without reporting that a datagram was truncated.
+const readBufferSize = maxIncomingPacketSize + 1
+
+type readBuffer [readBufferSize + 1]byte
 
 var readBuffers = sync.Pool{New: func() any { return new(readBuffer) }}
 
@@ -26,10 +30,10 @@ func (d datagramRead) release() {
 	}
 }
 
-// read gives the worker another slot. Only the sequence receives from
-// completed until it retires this reader. A ready packet can therefore
-// stay at the front of the queue while StartReading decides to yield.
-func (r *chromiumPacketReader) read() bool {
+// readMultiple gives the worker another slot. Only the sequence receives
+// from completed until it retires this reader. A synchronous result can
+// therefore stay queued across a yield.
+func (r *chromiumPacketReader) readMultiple() bool {
 	if r.resume == nil {
 		r.completed = make(chan datagramRead, yieldAfterPacketsRead)
 		r.resume = make(chan struct{}, yieldAfterPacketsRead)
@@ -59,8 +63,9 @@ func (r *chromiumPacketReader) readPackets() {
 	for range r.resume {
 		d := datagramRead{packet: readBuffers.Get().(*readBuffer)}
 		d.n, d.err = r.socket.Read(d.packet[:])
-		terminal := d.err != nil && base.MapSystemError(d.err) != base.ERR_MSG_TOO_BIG
-		if terminal && d.n > 0 {
+		if d.n > readBufferSize && base.MapSystemError(d.err) != base.ERR_MSG_TOO_BIG {
+			d.err = base.ERR_MSG_TOO_BIG
+		} else if d.err != nil && d.n > 0 && base.MapSystemError(d.err) != base.ERR_MSG_TOO_BIG {
 			// Deliver a final datagram and its error as separate socket
 			// results. A truncated datagram stays with ERR_MSG_TOO_BIG.
 			r.completed <- datagramRead{packet: d.packet, n: d.n}
@@ -72,13 +77,13 @@ func (r *chromiumPacketReader) readPackets() {
 		}
 		r.completed <- d
 		r.visitor.signal()
-		if terminal {
+		if d.err != nil {
 			return
 		}
 	}
 }
 
-// The socket is already closed. Invalidate a nested OnReadComplete before
+// The socket is already closed. Invalidate a nested OnReadMultipleComplete before
 // joining its worker, including a path discarded while visiting a packet.
 func (r *chromiumPacketReader) stopReading() {
 	r.stopped = true

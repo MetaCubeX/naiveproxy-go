@@ -21,11 +21,11 @@ proxy, including its protocol state, authentication and trust policy.
 3. **Find a connection.** The [socket pool](../internal/net/socket/transport_client_socket_pool.go)
    groups requests by destination and partition. The [proxy connect job](../internal/net/http/http_proxy_connect_job.go)
    can reuse a multiplexed session to open another stream.
-4. **Reach the proxy.** For a new connection, the [TCP job](../internal/net/socket/tcp_connect_job.go)
+4. **Reach the proxy.** For a new connection, the [TCP job](../internal/net/socket/transport_connect_job.go)
    or [QUIC job](../internal/net/quic/quic_session_pool_direct_job.go)
    asks the [host](../transport.go) for one proxy endpoint. It contains an IP
    address, port and optional [ECH configuration](protocols/tls.md#ech).
-   The [TCP](../internal/net/socket/tcp_connect_job_io.go) and
+   The [TCP](../internal/net/socket/transport_connect_job_io.go) and
    [QUIC](../internal/net/quic/quic_session_pool_io.go) workers use the same
    [socket factory](../internal/net/socket/client_socket_factory_io.go) to dial
    that endpoint and return the result to the client's network sequence.

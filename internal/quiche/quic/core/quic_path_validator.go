@@ -59,7 +59,9 @@ func (v *pathValidator) cancelPathValidation() {
 	if v.path == nil {
 		return
 	}
-	v.conn.visitor.onPathValidationFailure(v.path)
+	path := v.path
+	v.path = nil
+	v.conn.visitor.onPathValidationFailure(path)
 	v.resetPathValidation()
 }
 

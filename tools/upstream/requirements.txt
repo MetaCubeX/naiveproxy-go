@@ -1,0 +1,4 @@
+# Optional source review only. Regular and reference tests do not use these.
+tree-sitter==0.27.0
+tree-sitter-cpp==0.23.4
+tree-sitter-go==0.25.0

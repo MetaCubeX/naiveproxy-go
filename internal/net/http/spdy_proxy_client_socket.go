@@ -420,11 +420,11 @@ func (s *spdyProxyClientSocket) OnDataReceived(buffer *spdy.Buffer) {
 		s.readBufferQueue.Enqueue(buffer)
 	} else if s.endStreamState == endStreamNone {
 		s.endStreamState = endStreamReceived
-		if s.spdyStream != nil {
-			s.runner.PostTask(s.maybeSendEndStream)
-		}
+		s.runner.PostTask(s.maybeSendEndStream)
 	}
 	if callback := s.readCallback; callback != nil {
+		// Dequeue may close the stream through a consume callback.
+		// Take the read here so a reentrant OnClose cannot deliver it twice.
 		s.readCallback = nil
 		if s.userBuffer != nil {
 			n := s.populateUserReadBuffer(s.userBuffer)

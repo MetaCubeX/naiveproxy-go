@@ -332,9 +332,6 @@ func (conn *quicConnection) setDefaultEncryptionLevel(level encryptionLevel) {
 		flusher := conn.scopedPacketFlusher()
 		conn.packetCreator.flushCurrentPacket()
 		flusher.flush()
-		if !conn.connected() {
-			return
-		}
 	}
 	conn.encryptionLevel = level
 	conn.packetCreator.packet.encryptionLevel = level
@@ -502,6 +499,8 @@ func (conn *quicConnection) onPeerIssuedConnectionIDRetired() {
 		alternativePath.statelessResetToken = defaultPath.statelessResetToken
 	} else if !alternativePath.serverConnectionID.isEmpty() && !manager.isConnectionIDActive(alternativePath.serverConnectionID) {
 		alternativePath.serverConnectionID = ""
+		// The probe may outlive its CID when only the default path gets
+		// a replacement. Stop accepting resets for the retired CID.
 		alternativePath.statelessResetToken = nil
 		if next := manager.consumeOneUnusedConnectionID(); next != nil {
 			alternativePath.serverConnectionID = next.connectionID

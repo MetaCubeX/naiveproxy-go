@@ -351,7 +351,9 @@ func (st *Stream) Reset(code RstStreamErrorCode) {
 
 func (st *Stream) ResetWithError(code ResetStreamError) {
 	s := st.session
-	if s.streamMap[st.id] != st || st.isZombie() {
+	// A detached Go handle can outlive the stream. A stream still
+	// waiting for ACKs, however, can abandon retransmission on reset.
+	if s.streamMap[st.id] != st {
 		return
 	}
 	st.streamError = code

@@ -73,6 +73,8 @@ next to the decision they affect.
 | `base/task/sequence_manager/` | [Task queue](internal/base/task_queue_impl.go), [wake-ups](internal/base/wake_up_queue.go), [selection](internal/base/task_queue_selector.go), [sequence manager](internal/base/sequence_manager_impl.go), [controller](internal/base/thread_controller_with_message_pump_impl.go) |
 | `base/timer/timer.cc` | [One-shot and repeating timers](internal/base/timer.go) |
 | `net/tools/naive/naive_proxy_bin.cc` | [Session setup and credentials](internal/net/tools/naive/naive_proxy_bin.go), [TLS configuration service](internal/net/ssl/naive_proxy_bin.go) |
+| `net/socket/transport_connect_job.cc` | [Connection stages](internal/net/socket/transport_connect_job.go), [per-address attempt](internal/net/socket/transport_connect_sub_job.go), [host calls](internal/net/socket/transport_connect_job_io.go) |
+| `net/quic/quic_chromium_packet_reader.cc` | [ReadMultiple processing](internal/quiche/quic/core/quic_chromium_packet_reader.go), [socket reads](internal/quiche/quic/core/quic_chromium_packet_reader_io.go) |
 | `net/spdy/` | [HTTP/2 session](internal/net/http/spdy_session.go), [stream](internal/net/http/spdy_stream.go), [proxy socket](internal/net/http/spdy_proxy_client_socket.go), [buffers and framer](internal/net/spdy) |
 | `net/quic/quic_session_pool.cc` | [Session pool and transport setup](internal/net/quic/quic_session_pool.go), [crypto configuration ownership](internal/net/quic/quic_session_pool_crypto.go), [socket creation and probes](internal/net/quic/quic_session_pool_io.go) |
 | `net/quic/quic_chromium_client_session.cc` | [Stream requests, handles and session lifetime](internal/net/quic/quic_chromium_client_session.go), [handshake and packet callbacks](internal/quiche/quic/core/quic_chromium_client_session.go), [migration](internal/quiche/quic/core/quic_chromium_client_session_path.go), [TLS options](internal/net/ssl/quic_chromium_client_session.go) |
@@ -91,16 +93,21 @@ A match establishes a source location. Use protocol tests to check behavior.
 
 ## Updating the upstream revision
 
-1. Compare the old and new upstream trees, including headers, callers,
-   callbacks, feature defaults, trust policy and [licenses](licenses/README.md).
-   Update the [pinned revision and tree IDs](tools/upstream/__init__.py).
-2. Port changes along the same client paths. Update symbol mappings,
-   reference drivers and tests as needed. Keep the production dependency
-   graph compatible with [the dependency check](tools/check.py).
-3. Update the [generators](tools/upstream/generate) and regenerate the
-   tables and embedded resources. Review the generated diff. Run a fresh
-   [upstream verification](tools/README.md#upstream-comparisons), then
-   exercise the Mihomo outbound.
+1. Before changing the pin, [review the upstream diff](tools/README.md#review-upstream-changes).
+   Save the old review and check every hunk, including unmapped files.
+   Follow callers, callbacks, headers, trust policy and [licenses](licenses/README.md).
+   Check the release build flags and the overrides in `naive_proxy_bin.cc`
+   alongside Chromium feature defaults. Record any settings a decision
+   depends on as separate source ranges.
+2. Update the [revision and tree IDs](tools/upstream/__init__.py), port
+   changes along the same client paths and update symbol mappings,
+   [generators](tools/upstream/generate), reference drivers and tests.
+   Regenerate the tables and embedded resources and inspect their diff.
+3. [Migrate the review](tools/README.md#move-a-review-to-a-new-pin).
+   Recheck invalidated ranges, changed Go functions and affected callers.
+   Check [production dependencies](tools/check.py), run a fresh
+   [upstream verification](tools/README.md#upstream-comparisons) and
+   exercise the [Mihomo outbound](tools/README.md#test-with-mihomo).
 4. Update source links, file headers, version references, fixture digests
    and the [original client checksum](tools/diagnostics/original.py) for
    the new revision. Document any change to the wire behavior or defaults.

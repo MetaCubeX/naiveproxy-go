@@ -4,6 +4,14 @@
 
 package url
 
+type CanonMode uint8
+
+const (
+	canonSpecialURL CanonMode = iota
+	canonNonSpecialURL
+	canonFileURL
+)
+
 // CanonOutputT's written length and buffer length are len and cap.
 // Go's append handles growth when the input size was an underestimate.
 type CanonOutput []byte
@@ -117,6 +125,10 @@ func (r *Replacements) maybePassword() *string {
 func (r *Replacements) setHost(s *string, comp Component) {
 	r.sources.host = s
 	r.components.host = comp
+}
+
+func (r *Replacements) maybeHost() *string {
+	return r.components.host.maybeAsViewOn(*r.sources.host)
 }
 
 func (r *Replacements) specUntilHostOrEmpty() string {

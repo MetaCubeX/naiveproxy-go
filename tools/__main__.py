@@ -48,6 +48,28 @@ def main():
     )
     test_flags(verify)
 
+    review = commands.add_parser(
+        "review",
+        help="index client functions and locate changes in a new upstream revision",
+    )
+    review.add_argument("repo", type=Path, help="local NaiveProxy Git repository")
+    review.add_argument(
+        "--out", required=True, type=Path, help="output directory for CSV reports"
+    )
+    review.add_argument("--baseline", type=Path, help="previous review directory")
+    revision = review.add_mutually_exclusive_group()
+    revision.add_argument(
+        "--to", metavar="REV", help="compare the pinned sources to this revision"
+    )
+    revision.add_argument(
+        "--rebase",
+        action="store_true",
+        help="after a pin update, carry untouched reviews from the previous revision",
+    )
+    review.add_argument(
+        "--generators", action="store_true", help="verify and index generated resources"
+    )
+
     mihomo = commands.add_parser(
         "mihomo", help="test the adapter or build and exercise Mihomo"
     )
@@ -130,6 +152,13 @@ def main():
         from .upstream import verify
 
         verify.run(args)
+    elif args.command == "review":
+        from .upstream.review import run
+
+        try:
+            run(args)
+        except ValueError as exc:
+            parser.error(str(exc))
     elif args.command == "mihomo":
         from .mihomo import build
 

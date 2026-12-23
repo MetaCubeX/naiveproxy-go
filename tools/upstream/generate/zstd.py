@@ -2,14 +2,14 @@
 
 import re
 
-from tools.upstream import ZSTD, git
+from tools.upstream import ZSTD
 
 from . import gofmt
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def source(path):
-        return git(repo, "show", ZSTD + ":src/lib/" + path).decode()
+        return load(ZSTD, "src/lib/" + path).decode()
 
     files = "\n".join(
         source(path)

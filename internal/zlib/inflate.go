@@ -150,9 +150,8 @@ func (strm *Stream) updateWindow(end []byte, count int) {
 	}
 }
 
-// next and put stand in for next_in and next_out and stay local to this
-// call. LOAD computes avail_in and avail_out from those offsets, including
-// any bytes returned by inflate_fast_chunk_. Only hold and bits persist.
+// The input and output cursors and available counts stay in this call,
+// including across inflate_fast_chunk_. Only hold and bits persist.
 type buffers struct {
 	src, dst   []byte
 	next, put  int
@@ -162,8 +161,6 @@ type buffers struct {
 }
 
 func (b *buffers) load(state *inflateState) {
-	b.left = len(b.dst) - b.put
-	b.have = len(b.src) - b.next
 	b.hold = state.hold
 	b.bits = state.bits
 }
@@ -224,7 +221,7 @@ func (strm *Stream) Inflate(input, output []byte) (used, written, status int) {
 	if state.mode == blockType {
 		state.mode = typeDo
 	}
-	b := buffers{src: input, dst: output}
+	b := buffers{src: input, dst: output, have: len(input), left: len(output)}
 	b.load(state)
 	in := b.have
 	out := b.left

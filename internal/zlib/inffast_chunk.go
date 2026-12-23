@@ -146,9 +146,12 @@ func (strm *Stream) inflateFastChunk(b *buffers, start int) {
 	bits -= unused << 3
 	hold &= (1 << bits) - 1
 
-	// LOAD in inflate() recovers both available counts from in and out.
 	b.next = in
 	b.put = out
+	// Signed offsets cover both sides of the unsigned comparisons
+	// with last and end in inflate_fast_chunk_.
+	b.have = (fastMinInput - 1) + (last - in)
+	b.left = (fastMinOutput - 1) + (end - out)
 	state.hold = hold
 	state.bits = bits
 }

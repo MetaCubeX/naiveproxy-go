@@ -126,6 +126,23 @@ func TestResetFlushesPendingStreamPacket(t *testing.T) {
 	}
 }
 
+func TestResetWithErrorAbandonsOutstandingFin(t *testing.T) {
+	s := activeTestSession(t)
+	st := s.createStream(0)
+	st.finSent, st.finOutstanding = true, true
+	st.closeWriteSide()
+	st.CancelRead(0x10c)
+	if !st.isZombie() || s.numZombieStreams != 1 {
+		t.Fatal("stream should be waiting for the FIN acknowledgement")
+	}
+	s.streamsWithPendingRetransmission.Insert(st.id, true)
+	st.ResetWithError(resetErrorFromIETF(0x10c))
+	if !st.rstSent || st.isWaitingForAcks() || s.streamMap[st.id] != nil ||
+		!s.streamsWithPendingRetransmission.Empty() || s.numZombieStreams != 0 {
+		t.Fatal("reset kept a closed stream waiting for retransmission")
+	}
+}
+
 func TestClosedStreamCleanupAfterFinalAck(t *testing.T) {
 	s := activeTestSession(t)
 	st := s.createStream(0)

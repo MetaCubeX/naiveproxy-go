@@ -40,11 +40,14 @@ func TestURLReference(t *testing.T) {
 			input = append(input, "?"+prefix+tail, "custom://a"+tail+":80/p")
 		}
 	}
-	for _, scheme := range []string{"http", "https", "ftp", "ws", "wss", "quic", "socks", "redir", "custom", "mailto", "android", "drivefs", "chromeos-steam", "steam", "materialized-view"} {
+	for _, scheme := range []string{"http", "https", "ftp", "ws", "wss", "quic", "socks", "redir", "custom", "mailto", "android", "drivefs", "chromeos-steam", "steam", "materialized-view", "file"} {
 		for _, authority := range []string{"EXAMPLE.org", "domain:8443", "[::1]:0", "user:pw@host:443/a/../", "bad:65536", "0x7f.1:80/?q#ref", "host:00123/a\\b"} {
 			input = append(input, scheme+"://"+authority)
 		}
 	}
+	input = append(input, "file:", "file://", "file:///a/../b", "file://localhost/C|/a", "file://[::1]/a",
+		"filesystem:https://user@EXAMPLE.test:443/temporary/a/../b?q#x", "filesystem:file:///persistent/a",
+		"filesystem:https://host/", "filesystem:filesystem:file:///a/b", "filesystem:custom://host/a/b")
 	for i := 0; i <= 255; i++ {
 		s := string([]byte{byte(i)})
 		auth := EscapeProxyUserInfo("u;/:,+" + s + "🔑")
@@ -71,10 +74,9 @@ func TestURLReference(t *testing.T) {
 	peer.Compare(t, "CHROMIUM_URL_REFERENCE", input, func(s string) []string {
 		absolute := ""
 		inputURL := url.NewGURL(s)
-		if inputURL.IsValid() {
-			if origin := url.SchemeHostPortFromURL(inputURL); origin.IsValid() {
-				absolute = origin.Scheme + "://" + HostPortPairFromSchemeHostPort(origin).ToString() + inputURL.Path()
-			}
+		origin := url.SchemeHostPortFromURL(inputURL)
+		if origin.IsValid() {
+			absolute = origin.Scheme + "://" + HostPortPairFromSchemeHostPort(origin).ToString() + inputURL.Path()
 		}
 		username, password := GetIdentityFromURL(inputURL)
 		var removeAuth url.Replacements
@@ -83,7 +85,7 @@ func TestURLReference(t *testing.T) {
 		urlNoAuth := inputURL.ReplaceComponents(&removeAuth)
 		h, _ := CanonicalizeHost(s)
 		out := []string{
-			absolute, inputURL.HostNoBracketsPiece(), base.UTF16ToUTF8(username), base.UTF16ToUTF8(password),
+			origin.Serialize(), absolute, inputURL.HostNoBracketsPiece(), base.UTF16ToUTF8(username), base.UTF16ToUTF8(password),
 			base.UTF16ToUTF8(base.UTF8ToUTF16(s)), urlNoAuth.Spec(), urlNoAuth.GetWithEmptyPath().Spec(),
 			inputURL.GetAsReferrer().Spec(), h,
 		}

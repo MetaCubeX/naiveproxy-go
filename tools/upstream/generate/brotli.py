@@ -3,7 +3,7 @@
 import ast
 import re
 
-from tools.upstream import BROTLI, git
+from tools.upstream import BROTLI
 
 from . import gofmt
 
@@ -17,9 +17,9 @@ def initializer(text, name):
     return re.search(name + r"\[[^\]]*\]\s*=\s*\{(.*?)\};", text, re.DOTALL)[1]
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def source(name):
-        return git(repo, "show", BROTLI + ":" + name).decode()
+        return load(BROTLI, name).decode()
 
     dictionary = bytes(
         values(initializer(source("common/dictionary_inc.h"), "kBrotliDictionaryData"))

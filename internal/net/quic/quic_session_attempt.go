@@ -87,6 +87,8 @@ func (a *sessionAttempt) doCreateSession() error {
 	a.nextState = attemptCreateSessionComplete
 	// DirectJob has one fresh endpoint and no proxy stream.
 	requireConfirmation := a.wasAlternativeServiceRecentlyBroken
+	// Use the kAsyncQuicSession branch on all platforms. The host dialer
+	// can block and must not run on the network sequence.
 	return a.delegate.pool.createSessionAsync(a.ctx, a.onCreateSessionComplete, a.delegate.key, a.certVerifyFlags, requireConfirmation, a.endpoint)
 }
 

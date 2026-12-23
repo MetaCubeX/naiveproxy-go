@@ -70,7 +70,7 @@ func TestDoReadLoopYieldLimits(t *testing.T) {
 }
 
 func TestPrefacePingClock(t *testing.T) {
-	for _, mode := range []string{"ack", "read-then-idle", "timeout"} {
+	for _, mode := range []string{"ack", "drain", "read-then-idle", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			s := writeTestSession(t, &shortFrameConn{}, 100)
 			start := time.Unix(0, 0)
@@ -118,6 +118,16 @@ func TestPrefacePingClock(t *testing.T) {
 				s.maybeSendPrefacePing()
 				if !s.pingInFlight || s.nextPingID != 3 {
 					t.Fatal("did not resume health checks after the acknowledgment")
+				}
+				return
+			case "drain":
+				pending := s.checkPingStatusTimer
+				if !pending.IsValid() {
+					t.Fatal("missing status check before drain")
+				}
+				s.doDrainSession(base.ERR_CONNECTION_CLOSED, "Connection closed")
+				if pending.IsValid() || s.checkPingStatusTimer != nil {
+					t.Fatal("draining the session must cancel the pending status check")
 				}
 				return
 			case "read-then-idle":
@@ -529,7 +539,7 @@ func TestSessionInitialSettingsAndHandshakeState(t *testing.T) {
 	}
 }
 
-func TestDiscardAfterFramerDetached(t *testing.T) {
+func TestDiscardAfterSessionDestroyed(t *testing.T) {
 	s := writeTestSession(t, &shortFrameConn{}, 100)
 	s.sessionRecvWindowSize = 100
 	st := bindTestStream(newSpdyStream(s, base.DefaultPriority, 100, 100))
@@ -538,9 +548,12 @@ func TestDiscardAfterFramerDetached(t *testing.T) {
 	var framer wire.Framer
 	s.readTestFrames(framer.SerializeData(wire.NewDataIR(st.streamID, []byte("late"))))
 	s.doDrainSession(base.ERR_CONNECTION_CLOSED, "")
-	s.bufferedSpdyFramer = nil
+	s.runPostedTasks()
+	if !s.transportClosed || st.readBufferQueue.IsEmpty() {
+		t.Fatal("expected buffered DATA to outlive the session")
+	}
 	st.readBufferQueue.Clear()
 	if s.sessionRecvWindowSize != 96 || s.sessionUnackedRecvWindowBytes != 0 || !s.writeQueue.isEmpty() {
-		t.Fatal("detached session received a window callback")
+		t.Fatal("destroyed session received a window callback")
 	}
 }

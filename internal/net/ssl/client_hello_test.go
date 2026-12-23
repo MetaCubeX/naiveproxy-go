@@ -72,7 +72,7 @@ func firstQUICFlight(t *testing.T, client *ClientContext, name string, noAES, pe
 	if cfg.TLS.NoAESHardware != noAES {
 		// The upstream test harness overrides the hardware choice before
 		// SSL_CTX_new, so rebuild both cipher lists on the alternate path.
-		cfg.TLS = core.CreateClientSSLCtx(noAES)
+		cfg.TLS = core.CreateClientSSLCtx(cfg.TLS.EnableEarlyData, noAES)
 		ConfigureCertificateCompression(cfg.TLS)
 	}
 	rec := new(quicRecording)

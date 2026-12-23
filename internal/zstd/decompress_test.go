@@ -2,6 +2,7 @@ package zstd
 
 import (
 	"bytes"
+	"math/bits"
 	"os"
 	"testing"
 
@@ -55,6 +56,27 @@ func checkFrame(t *testing.T, s codec.Sample, src []byte) {
 		}
 		if pos != len(src) || total != len(dst) || !bytes.Equal(dst, s.Data) {
 			t.Fatalf("level=%d win=%d flags=%d step=%d used=%d written=%d", s.Level, s.Window, s.Flags, step, pos, total)
+		}
+	}
+}
+
+func TestWindowLogMax(t *testing.T) {
+	// ZSTD_WINDOWLOG_MAX follows the width of size_t.
+	maxLog := 31
+	if bits.UintSize == 32 {
+		maxLog = 30
+	}
+	for _, log := range []int{30, 31, 32} {
+		if ok := newDStream(log) != nil; ok != (log <= maxLog) {
+			t.Errorf("window log %d accepted by SetParameter: %t", log, ok)
+		}
+		src := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, byte(log-10) << 3}
+		want := 0
+		if log > maxLog {
+			want = ErrWindowTooLarge
+		}
+		if got := getFrameHeaderAdvanced(&frameHeader{}, src); got != want {
+			t.Errorf("window log %d in frame header: got %d, want %d", log, got, want)
 		}
 	}
 }

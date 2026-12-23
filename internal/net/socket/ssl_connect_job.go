@@ -49,10 +49,10 @@ type sslConnectJob struct {
 	network Network
 
 	nextState                       sslConnectState
-	nestedConnectJob                *tcpConnectJob
+	nestedConnectJob                *transportConnectJob
 	nestedSocket                    *base.HostStream
 	sslSocket                       *ssl.Conn
-	serviceEndpointResult           ServiceEndpoint
+	endpointResult                  ServiceEndpoint
 	echRetryConfigs                 []byte
 	disableLegacyCryptoWithFallback bool
 }
@@ -134,12 +134,13 @@ func (j *sslConnectJob) doLoop(result error) error {
 
 func (j *sslConnectJob) doTransportConnect() error {
 	j.nextState = sslTransportConnectComplete
-	j.nestedConnectJob = newTCPConnectJob(j.Context, j.network, j.Runner)
-	j.nestedConnectJob.Delegate = j.onConnectJobComplete
-	// Authenticated retry configs apply to the same server, without new DNS.
+	var endpointResultOverride *ServiceEndpoint
 	if j.echRetryConfigs != nil {
-		j.nestedConnectJob.endpoint = j.serviceEndpointResult
+		// Authenticated retry configs apply to the same server, without new DNS.
+		endpointResultOverride = &j.endpointResult
 	}
+	j.nestedConnectJob = newTransportConnectJob(j.Context, j.network, j.Runner, endpointResultOverride)
+	j.nestedConnectJob.Delegate = j.onConnectJobComplete
 	return j.nestedConnectJob.Connect()
 }
 
@@ -154,7 +155,7 @@ func (j *sslConnectJob) doTransportConnectComplete(result error) error {
 func (j *sslConnectJob) doSSLConnect() error {
 	j.nextState = sslConnectComplete
 	j.ResetTimer(sslHandshakeTimeout)
-	j.serviceEndpointResult = j.nestedConnectJob.passServiceEndpoint()
+	j.endpointResult = j.nestedConnectJob.getHostResolverEndpointResult()
 
 	sslConfig := j.params.SSLConfig
 	sslConfig.NetworkAnonymizationKey = j.params.NetworkAnonymizationKey
@@ -162,7 +163,7 @@ func (j *sslConnectJob) doSSLConnect() error {
 		if j.echRetryConfigs != nil {
 			sslConfig.ECHConfigList = j.echRetryConfigs
 		} else {
-			sslConfig.ECHConfigList = j.serviceEndpointResult.ECHConfigList
+			sslConfig.ECHConfigList = j.endpointResult.ECHConfigList
 		}
 	}
 	if j.client.ShouldAdvertiseTrustAnchorIDs() {
@@ -225,7 +226,7 @@ func (j *sslConnectJob) resetStateForRestart() error {
 	})
 }
 
-// DoSSLConnect transfers ownership from the TCP job to the TLS socket.
+// DoSSLConnect transfers ownership from the transport job to the TLS socket.
 // Only one of these sockets can be set when the job is abandoned or retried.
 func (j *sslConnectJob) closeSocket(done func()) error {
 	if j.nestedSocket != nil {

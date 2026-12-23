@@ -170,7 +170,7 @@ func doOpaqueHost(host string, output *CanonOutput) bool {
 	return true
 }
 
-func doHost(spec string, host Component, canonMode ParserMode, output *CanonOutput, hostInfo *CanonHostInfo) {
+func doHost(spec string, host Component, canonMode CanonMode, output *CanonOutput, hostInfo *CanonHostInfo) {
 	outputBegin := len(*output)
 	if host.IsEmpty() {
 		hostInfo.Family = Neutral
@@ -183,7 +183,7 @@ func doHost(spec string, host Component, canonMode ParserMode, output *CanonOutp
 	}
 	hostView := host.AsViewOn(spec)
 	var success bool
-	if canonMode == SpecialURL {
+	if canonMode == canonSpecialURL || canonMode == canonFileURL {
 		success = doHostSubstring(hostView, output)
 	} else {
 		success = doOpaqueHost(hostView, output)
@@ -192,7 +192,7 @@ func doHost(spec string, host Component, canonMode ParserMode, output *CanonOutp
 		var buffer [64]byte
 		canonIP := CanonOutput(buffer[:0])
 		outputView := string((*output)[outputBegin:])
-		if canonMode == SpecialURL {
+		if canonMode == canonSpecialURL || canonMode == canonFileURL {
 			canonicalizeIPAddress(outputView, &canonIP, hostInfo)
 		} else {
 			doCanonicalizeIPv6Address(outputView, &canonIP, hostInfo)
@@ -209,20 +209,31 @@ func doHost(spec string, host Component, canonMode ParserMode, output *CanonOutp
 
 func CanonicalizeSpecialHost(spec string, host Component, output *CanonOutput, outHost *Component) bool {
 	var hostInfo CanonHostInfo
-	doHost(spec, host, SpecialURL, output, &hostInfo)
+	doHost(spec, host, canonSpecialURL, output, &hostInfo)
+	*outHost = hostInfo.OutHost
+	return hostInfo.Family != Broken
+}
+
+func canonicalizeFileHost(spec string, host Component, output *CanonOutput, outHost *Component) bool {
+	var hostInfo CanonHostInfo
+	doHost(spec, host, canonFileURL, output, &hostInfo)
 	*outHost = hostInfo.OutHost
 	return hostInfo.Family != Broken
 }
 
 func canonicalizeNonSpecialHost(spec string, host Component, output *CanonOutput, outHost *Component) bool {
 	var hostInfo CanonHostInfo
-	doHost(spec, host, NonSpecialURL, output, &hostInfo)
+	doHost(spec, host, canonNonSpecialURL, output, &hostInfo)
 	*outHost = hostInfo.OutHost
 	return hostInfo.Family != Broken
 }
 
 func CanonicalizeSpecialHostVerbose(spec string, host Component, output *CanonOutput, hostInfo *CanonHostInfo) {
-	doHost(spec, host, SpecialURL, output, hostInfo)
+	doHost(spec, host, canonSpecialURL, output, hostInfo)
+}
+
+func canonicalizeFileHostVerbose(spec string, host Component, output *CanonOutput, hostInfo *CanonHostInfo) {
+	doHost(spec, host, canonFileURL, output, hostInfo)
 }
 
 // CanonicalizeHostSubstring appends a single host component without IP parsing.

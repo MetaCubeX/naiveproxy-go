@@ -23,7 +23,7 @@ type referenceHTTPTransport struct {
 	raw *captureSocket
 }
 
-func (t referenceHTTPTransport) NewTCPConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
+func (t referenceHTTPTransport) NewTransportConnectJob(ctx context.Context, runner *chromium.SingleThreadTaskRunner) *socket.ConnectJob {
 	return originJob(ctx, runner, &base.HostStream{Conn: t.raw, Runner: runner}, nil)
 }
 

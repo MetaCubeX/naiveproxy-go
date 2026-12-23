@@ -113,7 +113,7 @@ func copyOneComponent(source string, sourceComponent Component, output *CanonOut
 	outputComponent.Len = len(*output) - outputComponent.Begin
 }
 
-func doResolveRelativePath(baseURL string, baseParsed *Parsed, relativeURL string, canonMode ParserMode, output *CanonOutput, outParsed *Parsed) bool {
+func doResolveRelativePath(baseURL string, baseParsed *Parsed, relativeURL string, canonMode CanonMode, output *CanonOutput, outParsed *Parsed) bool {
 	success := true
 	var path, query, ref Component
 	parsePath(relativeURL, Component{0, len(relativeURL)}, &path, &query, &ref)
@@ -130,7 +130,7 @@ func doResolveRelativePath(baseURL string, baseParsed *Parsed, relativeURL strin
 		truePathBegin := len(*output)
 		basePathBegin := baseParsed.path.Begin
 		if isSlashOrBackslash(relativeURL[path.Begin]) {
-			success = doPath(path.maybeAsViewOn(relativeURL), SpecialURL, output, &outParsed.path) && success
+			success = doPath(path.maybeAsViewOn(relativeURL), canonSpecialURL, output, &outParsed.path) && success
 		} else {
 			pathBegin := len(*output)
 			if baseParsed.path.IsEmpty() && !path.IsEmpty() {
@@ -218,5 +218,5 @@ func doResolveRelativeURL(baseURL string, baseParsed *Parsed, relativeURL string
 	if numSlashes >= 2 {
 		return doResolveRelativeHost(baseURL, baseParsed, relativeURLView, output, outParsed)
 	}
-	return doResolveRelativePath(baseURL, baseParsed, relativeURLView, SpecialURL, output, outParsed)
+	return doResolveRelativePath(baseURL, baseParsed, relativeURLView, canonSpecialURL, output, outParsed)
 }

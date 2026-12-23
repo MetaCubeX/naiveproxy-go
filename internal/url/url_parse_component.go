@@ -77,6 +77,7 @@ type Parsed struct {
 	ref                       Component
 	potentiallyDanglingMarkup bool
 	hasOpaquePath             bool
+	innerParsed               *Parsed
 }
 
 const (

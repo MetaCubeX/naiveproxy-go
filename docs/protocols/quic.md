@@ -140,7 +140,7 @@ for an ID can remain queued until cancellation or closure.
 
 | Component | Behavior |
 | --- | --- |
-| [Datagram reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go) | Accepts up to 1472 bytes, reading one extra byte to detect oversized input. Ignores empty and oversized datagrams. |
+| [Datagram reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go) | Advertises 1472 bytes. Skips empty datagrams and reports truncation as a read error. |
 | [Coalesced input](../../internal/quiche/quic/core/quic_connection_receive.go) | Checks subsequent headers and destination IDs, then queues copies of valid packets. Serializes pending frames before processing another packet or retrying decryption. |
 | [Frame reader](../../internal/quiche/quic/core/quic_framer_read.go) and [writer](../../internal/quiche/quic/core/quic_framer_write.go) | Translate between IETF wire codes and QUICHE frame types. A transport error reports the original wire code, including STREAM flags. |
 | [Packet creator](../../internal/quiche/quic/core/quic_packet_creator.go) | Starts at 1250 bytes, reduced by 20 for a local IPv6 address. Applies smaller peer limits and reserves STREAM header space before combining adjacent bytes. |
@@ -310,14 +310,19 @@ They use the dialer's `net.Conn` directly, including when it wraps another
 transport. Each call handles one datagram. Blocking I/O runs outside the
 client queue, which owns packet processing, congestion control and timers.
 
-The read worker can hold up to 32 datagrams, including the one being
-processed. If a read returns a final datagram and a terminal error, the
-worker queues them in that order. A truncated datagram stays with its
-size error and is discarded. The [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
-yields after 32 synchronous reads or 2 ms so other tasks can run.
-Waiting for a datagram ends the current burst. When that read completes,
-the next synchronous read starts a new budget. Each socket keeps its own
-results until the network sequence dispatches them. During migration,
+Naive enables `QuicUseReadMultiple`. As in Chromium’s `ReadMultipleEmulator`,
+the [packet reader](../../internal/quiche/quic/core/quic_chromium_packet_reader.go)
+receives one datagram per batch. The worker can hold up to 32 datagrams,
+including the one being processed. It reads one byte beyond Chromium’s
+1473-byte buffer size to detect silent truncation. A truncated datagram
+ends reading on that socket. If a read returns a complete datagram and
+another error, the worker queues them in that order.
+
+The first completion after a wait starts a fresh budget. After processing
+each datagram, including an empty one, the reader yields if it has handled
+more than 32 datagrams or spent more than 2 ms. A nested read cannot
+overtake a pending batch. Each socket keeps its own results until the
+network sequence dispatches them. During migration,
 a reader that yields gives the other paths a turn.
 
 When a stream or handshake write spans multiple packets, the

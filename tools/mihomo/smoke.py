@@ -67,11 +67,14 @@ async def download(reader, writer):
 
 def available_port():
     # Both Mihomo SOCKS and Caddy need the same port for TCP and UDP.
-    for _ in range(32):
+    # Consecutive ephemeral ports for one protocol can all fall within
+    # a reserved range for the other, particularly on Windows.
+    for attempt in range(32):
         with socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
-            udp.bind((HOST, 0))
+            first, second = (udp, tcp) if attempt % 2 == 0 else (tcp, udp)
+            first.bind((HOST, 0))
             try:
-                tcp.bind(udp.getsockname())
+                second.bind(first.getsockname())
             except OSError:
                 continue
             return tcp.getsockname()[1]

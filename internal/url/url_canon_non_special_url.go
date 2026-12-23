@@ -42,7 +42,7 @@ func doCanonicalizeNonSpecialURL(source *Replacements, output *CanonOutput, newP
 			output.pushBack('/')
 			newParsed.path.Len = len(*output) - newParsed.path.Begin
 		} else {
-			success = doPath(source.maybePath(), NonSpecialURL, output, &newParsed.path) && success
+			success = doPath(source.maybePath(), canonNonSpecialURL, output, &newParsed.path) && success
 			if !parsed.host.IsValid() && newParsed.path.Len >= 2 && string((*output)[newParsed.path.Begin:newParsed.path.Begin+2]) == "//" {
 				priorOutputLength := len(*output)
 				output.insert(newParsed.path.Begin, "/.")

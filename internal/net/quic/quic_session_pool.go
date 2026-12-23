@@ -438,11 +438,15 @@ func (s *SessionPool) wasQuicRecentlyBroken(key SessionKey) bool {
 }
 
 func (s *SessionPool) processGoingAwaySession(session *Session, sessionWasActive bool) {
+	if s.httpServerProperties == nil {
+		return
+	}
 	stats := session.GetStats()
 	key := session.sessionAliasKey.SessionKey
 	alternativeService := base.HostPortPair{Host: key.ServerID.Host, Port: key.ServerID.Port}
 	server := url.NewSchemeHostPort("https", key.ServerID.Host, key.ServerID.Port)
-	// Explicit proxies never enter the timed broken-service list.
+	// An explicit proxy can be marked recently broken but is never
+	// disabled as an advertised alternative service.
 	recordNetworkStats := key.ProxyChain.IsDirect()
 	if session.OneRTTKeysAvailable() {
 		s.httpServerProperties.ConfirmAlternativeService(alternativeService, key.NetworkAnonymizationKey)

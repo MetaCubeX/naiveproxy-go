@@ -2,14 +2,14 @@
 
 import re
 
-from tools.upstream import source
+from tools.upstream import REV
 
 from . import gofmt
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def read(rel):
-        return source(repo, rel)
+        return load(REV, "src/" + rel).decode()
 
     quic = "net/third_party/quiche/src/quiche/quic/core/"
     header, impl = [read(quic + "quic_error_codes." + ext) for ext in ("h", "cc")]

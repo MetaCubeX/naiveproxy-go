@@ -9,30 +9,30 @@ import struct
 import subprocess
 import sys
 
-from tools.upstream import REV, VERSION, git
+from tools.upstream import REV, VERSION
 
 from . import gofmt
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def source(name):
-        return git(repo, "show", REV + ":src/net/" + name)
+        return load(REV, "src/net/" + name)
 
     def save(name, data):
         emit("net/" + name, bytes(data))
 
-    version_info(repo, emit)
-    modp_b64(repo, emit)
+    version_info(load, emit)
+    modp_b64(load, emit)
     errors(source, save)
     domains(source, save)
     crl_set(source, save)
     roots(source, save)
 
 
-def version_info(repo, emit):
+def version_info(load, emit):
     values = {}
     for path in ("chrome/VERSION", "chrome/app/theme/chromium/BRANDING"):
-        for line in git(repo, "show", REV + ":src/" + path).decode().splitlines():
+        for line in load(REV, "src/" + path).decode().splitlines():
             key, sep, value = line.partition("=")
             if sep:
                 values[key] = value
@@ -53,9 +53,9 @@ def version_info(repo, emit):
     emit("base/version_info/version_info_values.go", gofmt(text))
 
 
-def modp_b64(repo, emit):
+def modp_b64(load, emit):
     path = "third_party/modp_b64/modp_b64_data.h"
-    source = git(repo, "show", REV + ":src/" + path).decode()
+    source = load(REV, "src/" + path).decode()
     lines = [
         "// Copyright (c) 2005, 2006 Nick Galbreath. See licenses/modp_b64.txt.",
         "// Source: " + path + ".",
@@ -144,7 +144,12 @@ def roots(source, save):
             ids += 1
         crs_id = int(re.search(r"crs_root_id: (\d+)", entry)[1])
         constraints = []
-        for constraint in re.findall(r"constraints: \{([^}]+)\}", entry):
+        # Textproto permits the colon to be omitted before a message.
+        # Never silently drop a constraint if its representation changes.
+        blocks = re.findall(r"\bconstraints\s*:?\s*\{([^{}]+)\}", entry)
+        if len(blocks) != len(re.findall(r"\bconstraints\b", entry)):
+            raise ValueError(f"Unsupported constraints for Chrome root {crs_id}")
+        for constraint in blocks:
             fields = []
             for line in constraint.splitlines():
                 if not line.strip():

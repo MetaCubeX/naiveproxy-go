@@ -20,10 +20,6 @@ func bandwidthFromBytesAndTimeDelta(bytes uint64, delta time.Duration) bandwidth
 	if bytes == 0 {
 		return 0
 	}
-	// A host duration shorter than the source clock tick would divide by zero.
-	if delta.Microseconds() <= 0 {
-		return 0
-	}
 	numMicroBits := int64(8 * bytes * numMicrosPerSecond)
 	if numMicroBits < delta.Microseconds() {
 		return 1

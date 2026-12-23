@@ -250,6 +250,74 @@ func doParseNonSpecialURL(url string) Parsed {
 	return parsed
 }
 
+func doParseFileSystemURL(url string) Parsed {
+	begin, urlLen := trimURL(url)
+	if begin == urlLen {
+		return newParsedURL()
+	}
+	var innerStart int
+	parsed := newParsedURL()
+	if doExtractScheme(url[begin:urlLen], &parsed.scheme) {
+		parsed.scheme.Begin += begin
+		schemeEnd := parsed.scheme.End()
+		if schemeEnd == urlLen-1 {
+			return parsed
+		}
+		innerStart = schemeEnd + 1
+	} else {
+		return parsed
+	}
+	var innerScheme Component
+	innerURL := url[innerStart:urlLen]
+	if doExtractScheme(innerURL, &innerScheme) {
+		innerScheme.Begin += innerStart
+		if innerScheme.End() == urlLen-1 {
+			return parsed
+		}
+	} else {
+		return parsed
+	}
+	var innerParsed Parsed
+	if doCompareSchemeComponent(url, innerScheme, "file") {
+		innerParsed = doParseFileURL(innerURL)
+	} else if doCompareSchemeComponent(url, innerScheme, "filesystem") {
+		return parsed
+	} else if isStandard(innerScheme.maybeAsViewOn(url)) {
+		innerParsed = doParseStandardURL(innerURL)
+	} else {
+		return parsed
+	}
+	innerParsed.scheme.Begin += innerStart
+	innerParsed.username.Begin += innerStart
+	innerParsed.password.Begin += innerStart
+	innerParsed.host.Begin += innerStart
+	innerParsed.port.Begin += innerStart
+	innerParsed.query.Begin += innerStart
+	innerParsed.ref.Begin += innerStart
+	innerParsed.path.Begin += innerStart
+
+	parsed.query = innerParsed.query
+	innerParsed.query.reset()
+	parsed.ref = innerParsed.ref
+	innerParsed.ref.reset()
+	parsed.innerParsed = &innerParsed
+	if !innerParsed.scheme.IsValid() || !innerParsed.path.IsValid() || innerParsed.innerParsed != nil {
+		return parsed
+	}
+	if !isSlashOrBackslash(url[innerParsed.path.Begin]) {
+		return parsed
+	}
+	innerPathEnd := innerParsed.path.Begin + 1
+	for innerPathEnd < urlLen && !isSlashOrBackslash(url[innerPathEnd]) {
+		innerPathEnd++
+	}
+	parsed.path.Begin = innerPathEnd
+	newInnerPathLength := innerPathEnd - innerParsed.path.Begin
+	parsed.path.Len = innerParsed.path.Len - newInnerPathLength
+	parsed.innerParsed.path.Len = newInnerPathLength
+	return parsed
+}
+
 func doParsePathURL(url string) Parsed {
 	schemeBegin, urlLen := trimURL(url)
 	if schemeBegin == urlLen {

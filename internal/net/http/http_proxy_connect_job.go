@@ -231,7 +231,7 @@ func (j *httpProxyConnectJob) doTransportConnect() error {
 		return net.ErrClosed
 	}
 	if scheme == base.SchemeHTTP {
-		j.nestedConnectJob = s.ClientSocketFactory.NewTCPConnectJob(j.Context, s.Runner)
+		j.nestedConnectJob = s.ClientSocketFactory.NewTransportConnectJob(j.Context, s.Runner)
 	} else {
 		if s.spdySessionPool.FindAvailableSession(j.createSpdySessionKey()) != nil {
 			j.hasEstablishedConnection = true

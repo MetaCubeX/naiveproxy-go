@@ -234,8 +234,10 @@ func TestH3CancelBlockedHeaders(t *testing.T) {
 		if o.accumulatorAtClose != fin {
 			t.Fatalf("FIN %v observer lifetime did not follow ResetWithError", fin)
 		}
-		if st.qpackDecodedHeadersAccumulator != nil || st.BlockedOnDecodingHeaders() {
-			t.Fatal("OnClose retained a blocked header observer")
+		// OnClose drops the accumulator. Only successful header decoding
+		// unblocks a live stream and resumes HTTP/3 frame processing.
+		if st.qpackDecodedHeadersAccumulator != nil || !st.BlockedOnDecodingHeaders() {
+			t.Fatal("closing a blocked stream should detach its observer without resuming")
 		}
 		s.Decoder.FlushDecoderStream()
 		var want []byte

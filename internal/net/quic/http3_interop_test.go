@@ -243,7 +243,8 @@ func TestHTTP3Connect(t *testing.T) {
 				t.Fatalf("connection error: %v", s.Err())
 			}
 			var encoding, decoding bool
-			var maximum, fieldSectionSize uint64
+			var maximum uint64
+			var fieldSectionSize uint
 			var active int
 			s.call(func() {
 				encoding, decoding = s.Encoder.DynamicTableEntryReferenced(), s.Decoder.DynamicTableEntryReferenced()

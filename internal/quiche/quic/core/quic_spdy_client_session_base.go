@@ -13,7 +13,7 @@ func (s *Session) shouldKeepConnectionAlive() bool {
 // only if all checks and the underlying OnSettingsFrame succeeded.
 func (s *SpdySession) OnSettingsFrame(frame SettingsFrame) bool {
 	if !s.wasZeroRTTRejected {
-		if _, found := frame[SettingsMaxFieldSectionSize]; s.MaxOutboundHeaderListSize != ^uint64(0) && !found {
+		if _, found := frame[SettingsMaxFieldSectionSize]; s.MaxOutboundHeaderListSize != ^uint(0) && !found {
 			s.CloseConnectionWithDetails(qHTTPZeroRTTResumptionSettingsMismatch,
 				"Server accepted 0-RTT but omitted non-default SETTINGS_MAX_FIELD_SECTION_SIZE")
 			return false

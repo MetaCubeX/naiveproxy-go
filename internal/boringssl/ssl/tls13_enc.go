@@ -47,13 +47,15 @@ func (h *handshake) initEarlyKeySchedule(s *Session) bool {
 	return true
 }
 
+const tls13LabelDerived = "derived"
+
 func (h *handshake) advanceKeySchedule(in []byte) bool {
 	md := h.transcript.digest()
 	context := make([]byte, digest.Size(md))
 	if !digest.Digest(nil, context, nil, md) {
 		return false
 	}
-	derived := hkdf.ExpandLabel(md, h.secret, "derived", context, len(h.secret))
+	derived := hkdf.ExpandLabel(md, h.secret, tls13LabelDerived, context, len(h.secret))
 	if derived == nil {
 		return false
 	}
@@ -115,24 +117,35 @@ func (c *Conn) setTrafficKey(level EncryptionLevel, direction aead.Direction, se
 	return nil
 }
 
+const (
+	tls13LabelExporter                 = "exp master"
+	tls13LabelClientEarlyTraffic       = "c e traffic"
+	tls13LabelClientHandshakeTraffic   = "c hs traffic"
+	tls13LabelServerHandshakeTraffic   = "s hs traffic"
+	tls13LabelClientApplicationTraffic = "c ap traffic"
+	tls13LabelServerApplicationTraffic = "s ap traffic"
+)
+
 func (h *handshake) deriveEarlySecret() bool {
 	t := &h.transcript
 	if h.selectedECHConfig != nil {
 		t = &h.innerTranscript
 	}
-	return h.deriveSecretWithTranscript(&h.earlyTrafficSecret, t, "c e traffic")
+	return h.deriveSecretWithTranscript(&h.earlyTrafficSecret, t, tls13LabelClientEarlyTraffic)
 }
 
 func (h *handshake) deriveHandshakeSecrets() bool {
-	return h.deriveSecret(&h.clientHandshakeSecret, "c hs traffic") &&
-		h.deriveSecret(&h.serverHandshakeSecret, "s hs traffic")
+	return h.deriveSecret(&h.clientHandshakeSecret, tls13LabelClientHandshakeTraffic) &&
+		h.deriveSecret(&h.serverHandshakeSecret, tls13LabelServerHandshakeTraffic)
 }
 
 func (h *handshake) deriveApplicationSecrets() bool {
-	return h.deriveSecret(&h.clientTrafficSecret0, "c ap traffic") &&
-		h.deriveSecret(&h.serverTrafficSecret0, "s ap traffic") &&
-		h.deriveSecret(&h.ssl.exporterSecret, "exp master")
+	return h.deriveSecret(&h.clientTrafficSecret0, tls13LabelClientApplicationTraffic) &&
+		h.deriveSecret(&h.serverTrafficSecret0, tls13LabelServerApplicationTraffic) &&
+		h.deriveSecret(&h.ssl.exporterSecret, tls13LabelExporter)
 }
+
+const tls13LabelApplicationTraffic = "traffic upd"
 
 func (c *Conn) rotateTrafficKey(direction aead.Direction) error {
 	var secret []byte
@@ -142,19 +155,23 @@ func (c *Conn) rotateTrafficKey(direction aead.Direction) error {
 		secret = c.writeTrafficSecret
 	}
 	session := c.GetSession()
-	secret = hkdf.ExpandLabel(session.digest(), secret, "traffic upd", nil, len(secret))
+	secret = hkdf.ExpandLabel(session.digest(), secret, tls13LabelApplicationTraffic, nil, len(secret))
 	if secret == nil {
 		return ERR_R_INTERNAL_ERROR
 	}
 	return c.setTrafficKey(EncryptionApplication, direction, session, secret)
 }
 
+const tls13LabelResumption = "res master"
+
 func (h *handshake) deriveResumptionSecret() bool {
-	return h.deriveSecret(&h.newSession.secret, "res master")
+	return h.deriveSecret(&h.newSession.secret, tls13LabelResumption)
 }
 
+const tls13LabelFinished = "finished"
+
 func tls13VerifyData(md *digest.MD, secret, context []byte) []byte {
-	key := hkdf.ExpandLabel(md, secret, "finished", nil, digest.Size(md))
+	key := hkdf.ExpandLabel(md, secret, tls13LabelFinished, nil, digest.Size(md))
 	if key == nil {
 		return nil
 	}
@@ -175,8 +192,10 @@ func (h *handshake) tls13FinishedMAC(server bool) []byte {
 	return tls13VerifyData(h.transcript.digest(), secret, contextHash)
 }
 
+const tls13LabelResumptionPSK = "resumption"
+
 func (s *Session) deriveSessionPSK(nonce []byte) bool {
-	psk := hkdf.ExpandLabel(s.digest(), s.secret, "resumption", nonce, len(s.secret))
+	psk := hkdf.ExpandLabel(s.digest(), s.secret, tls13LabelResumptionPSK, nonce, len(s.secret))
 	if psk == nil {
 		return false
 	}

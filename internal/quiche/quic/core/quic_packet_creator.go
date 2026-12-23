@@ -694,9 +694,6 @@ func (p *packetCreator) consumeCryptoData(level encryptionLevel, writeLength, of
 }
 
 func (p *packetCreator) flushAckFrame(frame quicFrame) bool {
-	if frame.ackFrame == nil || frame.ackFrame.packets.empty() {
-		return false
-	}
 	if p.hasPendingFrames() {
 		if p.addFrame(frame, p.nextTransmissionType) {
 			return true
@@ -705,7 +702,10 @@ func (p *packetCreator) flushAckFrame(frame quicFrame) bool {
 	if !p.delegate.shouldGeneratePacket(noRetransmittableData, notHandshake) {
 		return false
 	}
-	return p.addFrame(frame, p.nextTransmissionType)
+	// The IETF client has one ACK and no STOP_WAITING. On a fresh
+	// packet the framer can truncate the ACK to fit.
+	p.addFrame(frame, p.nextTransmissionType)
+	return true
 }
 
 func (p *packetCreator) flush() {
@@ -956,7 +956,9 @@ func (p *packetCreator) addPaddedFrameWithRetry(frame quicFrame) bool {
 	if !p.delegate.shouldGeneratePacket(noRetransmittableData, notHandshake) {
 		return false
 	}
-	return p.addPaddedSavedFrame(frame, notRetransmission)
+	// A path frame always fits in a fresh packet.
+	p.addPaddedSavedFrame(frame, notRetransmission)
+	return true
 }
 
 func (p *packetCreator) hasRetryToken() bool { return len(p.retryToken) != 0 }

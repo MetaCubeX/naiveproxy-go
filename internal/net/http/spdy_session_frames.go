@@ -130,7 +130,7 @@ func (s *spdySession) sendWindowUpdateFrame(streamID, deltaWindowSize uint32, pr
 func (s *spdySession) writePingFrame(id uint64, ack bool) {
 	pingFrame := s.bufferedSpdyFramer.CreatePingFrame(id, ack)
 	s.enqueueSessionWrite(netbase.Highest, decoder.Ping, pingFrame)
-	if !ack && s.availabilityState != draining {
+	if !ack {
 		s.pingInFlight = true
 		s.nextPingID++
 		s.planToCheckPingStatus()
@@ -148,7 +148,7 @@ func (s *spdySession) planToCheckPingStatus() {
 
 func (s *spdySession) checkPingStatus(lastCheckTime time.Time) {
 	base.Check(!s.inIOLoop, "SpdySession ping timer during I/O")
-	if !s.pingInFlight || s.availabilityState == draining {
+	if !s.pingInFlight {
 		s.checkPingStatusTimer = nil
 		return
 	}
@@ -392,9 +392,9 @@ func (s *spdySession) decreaseSendWindowSize(deltaWindowSize int) {
 }
 
 func (s *spdySession) onReadBufferConsumed(consumeSize int, _ spdy.ConsumeSource) {
-	// A closed proxy stream can still deliver buffered DATA. Once the
-	// read pump has detached its framer, the C++ weak callback is gone.
-	if s.bufferedSpdyFramer == nil {
+	// OnStreamFrameData binds this callback to a weak session pointer.
+	// A proxy stream may still have buffered DATA after destroy.
+	if s.transportClosed {
 		return
 	}
 	s.increaseRecvWindowSize(consumeSize)

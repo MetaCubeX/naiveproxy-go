@@ -74,17 +74,22 @@ func (r *streamRequest) onRequestCompleteSuccess(stream *streamHandle) {
 
 func (r *streamRequest) onRequestCompleteFailure(rv error) {
 	if r.callback != nil {
-		// Avoid reentrancy into a closing session. Destruction clears
-		// the callback if its owner disconnects before the task runs.
-		r.session.runner.PostTask(func() { r.doCallback(rv) })
+		// The posted task holds a weak request in Chromium. Closing the
+		// handle drops the request before this task can run.
+		r.session.runner.PostTask(func() {
+			if r.session.streamRequest == r {
+				r.doCallback(rv)
+			}
+		})
 	}
 }
 
 func (r *streamRequest) doCallback(rv error) {
-	if callback := r.callback; callback != nil {
-		r.callback = nil
-		callback(rv)
-	}
+	chromium.Check(rv != base.ERR_IO_PENDING, "QUIC stream request completed with pending I/O")
+	chromium.Check(r.callback != nil, "missing QUIC stream request callback")
+	callback := r.callback
+	r.callback = nil
+	callback(rv)
 }
 
 func (r *streamRequest) doLoop(rv error) error {

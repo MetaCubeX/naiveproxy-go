@@ -45,7 +45,6 @@ func (conn *quicConnection) sendStreamData(id uint32, writeLength, offset uint64
 }
 
 func (conn *quicConnection) sendControlFrame(frame quicFrame) bool {
-	p := &conn.packetCreator
 	level := conn.encryptionLevel
 	if (level == initial || level == handshake) && frame.typ != framePing {
 		return false
@@ -58,7 +57,7 @@ func (conn *quicConnection) sendControlFrame(frame quicFrame) bool {
 		return false
 	}
 	if frame.typ == framePing {
-		p.flushCurrentPacket()
+		conn.packetCreator.flushCurrentPacket()
 		conn.stats.pingFramesSent++
 	}
 	if frame.typ == frameBlocked {
@@ -542,9 +541,7 @@ func (conn *quicConnection) maybeCoalescePacketOfHigherSpace() {
 	if !conn.connected() || !conn.packetCreator.hasSoftMaxPacketLength() {
 		return
 	}
-	// Keep earlier CRYPTO data ahead of higher-space retransmissions,
-	// including when a flight spans multiple socket writes.
-	if conn.fillCoalescedPacket || conn.visitor.hasPendingHandshake() {
+	if conn.fillCoalescedPacket {
 		return
 	}
 	for _, retransmissionLevel := range []encryptionLevel{initial, handshake} {
@@ -630,9 +627,7 @@ func (conn *quicConnection) sendPingAtLevel(level encryptionLevel) {
 		return
 	}
 	defer conn.scopedEncryptionLevelContext(level).restore()
-	flusher := conn.scopedPacketFlusher()
 	// PING bypasses ShouldGeneratePacket. A blocked writer still queues
 	// the protected datagram in order and starts the retransmission timer.
 	conn.sendControlFrame(pingFrame{}.quicFrame())
-	flusher.flush()
 }

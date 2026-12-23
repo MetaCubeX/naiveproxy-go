@@ -18,10 +18,11 @@ func TestPostedTasksAtReaderYield(t *testing.T) {
 	runner := testutil.NewTaskRunner()
 	defer runner.Close()
 	s := activeTestSession(t)
-	// Empty datagrams cause the visitor to issue another read immediately.
-	// Preload one more than the synchronous burst permits.
-	const count = yieldAfterPacketsRead + 1
+	// ReadMultiple yields after processing the packet that exceeded
+	// the budget. The next read waits for the posted task.
+	const count = yieldAfterPacketsRead + 2
 	r := s.reader
+	s.setTestTime(s.stats.start)
 	r.resume = make(chan struct{}, count+1)
 	r.completed = make(chan datagramRead, count)
 	for i := 0; i < count; i++ {
@@ -35,8 +36,9 @@ func TestPostedTasksAtReaderYield(t *testing.T) {
 	runner.Call(func() {
 		runner.PostTask(func() { observed <- count - len(r.completed) })
 		r.startReading()
+		r.startReading() // Must not bypass a pending yield.
 	})
-	if n := <-observed; n != yieldAfterPacketsRead {
+	if n := <-observed; n != yieldAfterPacketsRead+1 {
 		t.Fatalf("posted callback ran after %d datagrams", n)
 	}
 	runner.Call(func() {
@@ -70,12 +72,13 @@ func TestReaderYieldBudget(t *testing.T) {
 	if !r.readPending || r.numPacketsRead != 0 {
 		t.Fatal("waiting for data must reset burst")
 	}
-	// A pending completion starts a fresh burst. If it inherited the
-	// exhausted budget, it would yield before consuming the queued read.
+	// A pending completion starts a fresh burst, including the packet
+	// delivered by the callback. The wait does not consume its budget.
 	r.completed <- datagramRead{}
-	r.visitor.setTestTime(now)
-	r.onReadComplete(datagramRead{})
-	if len(r.completed) != 0 || !r.readPending || len(r.resume) != 3 {
+	next := now.Add(time.Hour)
+	r.visitor.setTestTime(next)
+	r.onReadMultipleComplete(datagramRead{})
+	if len(r.completed) != 0 || !r.readPending || len(r.resume) != 3 || !r.yieldAfter.Equal(next.Add(yieldAfterDuration)) {
 		t.Fatal("synchronous read after the callback did not start a new burst")
 	}
 }
@@ -92,24 +95,22 @@ func (w *packetReadFixture) Read(dst []byte) (int, error) {
 		return copy(dst, w.lastPacket), io.EOF
 	}
 	dst[0] = byte(w.reads)
-	return len(dst), base.ERR_MSG_TOO_BIG
+	return 0, nil
 }
 
 func TestReaderBoundedReadAhead(t *testing.T) {
 	udp := &packetReadFixture{}
 	r := newChromiumPacketReader(udp, new(Session))
-	r.read()
+	r.readMultiple()
 	const count = 75
 	for i := 1; i <= count; i++ {
 		d := <-r.completed
-		if d.n != 1473 || d.packet[0] != byte(i) {
+		if d.n != 0 || d.packet[0] != byte(i) {
 			t.Fatal("read", i, d)
 		}
-		if !r.processReadResult(d) {
-			t.Fatal("truncation stopped the reader")
-		}
+		d.release()
 		if i < count {
-			r.read()
+			r.readMultiple()
 		}
 	}
 	r.stopReading()
@@ -126,27 +127,97 @@ func TestReaderResult(t *testing.T) {
 	r := chromiumPacketReader{visitor: s}
 	s.reader = &r
 	now := time.Now()
-	for _, d := range []datagramRead{{}, {err: base.ERR_MSG_TOO_BIG}, {n: 1474}, {n: 1473, err: &net.OpError{Op: "read", Err: syscall.EMSGSIZE}}} {
-		r.processReadResult(d)
-		if s.err != nil {
-			t.Fatal("empty or oversized datagram", s.err)
-		}
-	}
-	if runtime.GOOS == "windows" && !r.processReadResult(datagramRead{err: syscall.Errno(10040)}) {
-		t.Fatal("WSAEMSGSIZE")
+	s.setTestTime(now)
+	if !r.processReadMultipleResult(datagramRead{}) || s.err != nil || r.numPacketsRead != 1 {
+		t.Fatal("empty datagram must count towards the burst", s.err)
 	}
 	p := peerPacket(t, s, 1, pingFrame{}.quicFrame(), paddingFrame{numPaddingBytes: 2}.quicFrame())
 	d := datagramRead{packet: new(readBuffer)}
 	d.n = copy(d.packet[:], p)
-	r.visitor.setTestTime(now)
-	r.processReadResult(d)
+	r.processReadMultipleResult(d)
 	if s.err != nil || s.idleNetworkDetector.timeOfLastReceivedPacket != now {
 		t.Fatal("visitor dispatch", s.err)
 	}
 	s.writer = newChromiumPacketWriter(nil)
-	r.processReadResult(datagramRead{err: io.ErrUnexpectedEOF})
+	r.processReadMultipleResult(datagramRead{err: io.ErrUnexpectedEOF})
 	if s.writer.finalWrite || !errors.Is(s.err, io.ErrUnexpectedEOF) {
 		t.Fatal("non-truncation error", s.err)
+	}
+}
+
+type reentrantReadObserver struct {
+	streamFrameHandler
+	read func()
+}
+
+func (o *reentrantReadObserver) OnDataAvailable() { o.read() }
+
+func TestReadMultipleDuringPacket(t *testing.T) {
+	s := activeTestSession(t)
+	s.setTestTime(s.stats.start)
+	r := s.reader
+	r.resume = make(chan struct{}, 3)
+	r.completed = make(chan datagramRead, 1)
+	r.completed <- datagramRead{}
+	st := s.createStream(0)
+	visited := false
+	st.sequencer.stream = &reentrantReadObserver{st.frameHandler(), func() {
+		visited = true
+		s.StartReading()
+		if !r.readPending || len(r.completed) != 1 || len(r.resume) != 0 {
+			t.Error("nested StartReading advanced the pending read")
+		}
+	}}
+	packet := peerPacket(t, s, 1, NewStreamFrame(0, false, 0, []byte("data")).quicFrame())
+	d := datagramRead{packet: new(readBuffer)}
+	d.n = copy(d.packet[:], packet)
+	r.readPending = true
+	r.onReadMultipleComplete(d)
+	if !visited || s.err != nil || len(r.completed) != 0 || len(r.resume) != 2 {
+		t.Fatal("reader did not resume after OnPacket", visited, s.err)
+	}
+}
+
+type truncatedReadFixture struct {
+	net.Conn
+	err   error
+	reads int
+}
+
+func (c *truncatedReadFixture) Read(dst []byte) (int, error) {
+	c.reads++
+	if c.reads > 1 {
+		return 0, io.EOF
+	}
+	if c.err == nil {
+		return len(dst), nil
+	}
+	return 1, c.err
+}
+
+func TestReadMultipleTruncation(t *testing.T) {
+	// Some net.Conn implementations truncate without reporting an error.
+	sizeErr := syscall.EMSGSIZE
+	if runtime.GOOS == "windows" {
+		sizeErr = syscall.Errno(10040)
+	}
+	cases := []error{nil, base.ERR_MSG_TOO_BIG, &net.OpError{Op: "read", Err: sizeErr}}
+	for _, err := range cases {
+		s := activeTestSession(t)
+		s.writer = newChromiumPacketWriter(nil)
+		socket := &truncatedReadFixture{err: err}
+		r := newChromiumPacketReader(socket, s)
+		s.reader = r
+		r.startReading()
+		r.onReadMultipleComplete(<-r.completed)
+		r.stopReading()
+		var e *ConnectionError
+		if r.readPending || socket.reads != 1 || !errors.As(s.err, &e) || e.Reason != "net::ERR_MSG_TOO_BIG" || s.writer.finalWrite {
+			t.Fatalf("read error %v: reads=%d, pending=%v, session error=%v", err, socket.reads, r.readPending, s.err)
+		}
+		if err != nil && !errors.Is(s.err, err) {
+			t.Fatal("lost host error", err)
+		}
 	}
 }
 
@@ -171,9 +242,9 @@ func TestChromiumReadErrorOnLastDatagram(t *testing.T) {
 		t.Fatal("final packet was not delivered separately", d.n, d.err)
 	}
 	r.visitor.setTestTime(now)
-	r.onReadComplete(d)
+	r.onReadMultipleComplete(d)
 	if r.readPending {
-		r.onReadComplete(<-r.completed)
+		r.onReadMultipleComplete(<-r.completed)
 	}
 	if r.readPending || udp.reads != 1 {
 		t.Fatal("read continued after the terminal error")

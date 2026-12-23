@@ -129,8 +129,11 @@ func TestH3QpackUnblockAfterConnectionClose(t *testing.T) {
 				t.Fatal("both requests must be blocked before the insert")
 			}
 			stream := newQpackReceiveStream(newPendingStream(7, s.Session), s.Decoder.EncoderStreamReceiver())
-			// Set capacity, optionally reference a missing name, then insert.
-			deliverControl(stream.Stream, httpHex("3fe101"+tc.instructions+"d903313033"))
+			// Place the error in the first region and a capacity update in
+			// the next. A session close does not stop this static stream.
+			data := httpHex("3fe101" + tc.instructions + "d903313033")
+			wire := append(bytes.Repeat([]byte{0x20}, blockSizeBytes-len(data)), data...)
+			deliverControl(stream.Stream, append(wire, 0x20))
 			requireSessionError(t, s, tc.code, tc.detail)
 			if len(stream.sequencer.GetReadableRegion()) != 0 || second.block != nil || second.unblocked != 0 {
 				t.Fatalf("remaining bytes %x, late headers %v, resumes %d", stream.sequencer.GetReadableRegion(), second.block, second.unblocked)
@@ -262,6 +265,18 @@ func TestH3ResumedSettings(t *testing.T) {
 	s := newTestSpdySession(1 << 18)
 	if s.ResumeApplicationState(httpHex("040201")) {
 		t.Fatal("resumed truncated SETTINGS")
+	}
+}
+
+func TestH3ResumedFieldSectionSize(t *testing.T) {
+	// QUICHE stores the 62-bit setting as size_t before comparing it on resumption.
+	s := newTestSpdySession(1 << 18)
+	value := uint64(1<<32 | 32)
+	if !s.ResumeApplicationState(SerializeSettingsFrame(SettingsFrame{SettingsMaxFieldSectionSize: value})) {
+		t.Fatal("could not restore the field section limit")
+	}
+	if got := s.OnSettingsFrame(SettingsFrame{SettingsMaxFieldSectionSize: 32}); got != (uint(value) == 32) {
+		t.Fatalf("restored %d, OnSettingsFrame returned %v", uint(value), got)
 	}
 }
 

@@ -115,6 +115,9 @@ func (h *TLSClientHandshaker) AdvanceHandshake() {
 		h.finishHandshake()
 		return
 	}
+	if err == ssl.ErrWantX509Lookup {
+		return
+	}
 	if err == h.expectedSSLError {
 		return
 	}

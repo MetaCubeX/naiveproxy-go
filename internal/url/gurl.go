@@ -5,8 +5,8 @@
 // Package url implements Chromium URL parsing and canonicalization for the proxy.
 package url
 
-// GURL keeps a canonical spec and offsets into that same string. Local
-// filesystem URLs and Chromium's optional scheme cache are not used.
+// GURL keeps a canonical spec and offsets into that same string. For
+// filesystem URLs the client needs only the nested offsets in Parsed.
 type GURL struct {
 	spec    string
 	isValid bool

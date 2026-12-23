@@ -101,11 +101,10 @@ func doCanonicalize(spec string, whitespacePolicy whitespaceRemovalPolicy, outpu
 	}
 
 	var success bool
-	// File and filesystem URLs cannot name outbound network origins.
 	if doCompareSchemeComponent(spec, scheme, "file") {
-		return false
+		success = canonicalizeFileURL(spec, doParseFileURL(spec), output, outputParsed)
 	} else if doCompareSchemeComponent(spec, scheme, "filesystem") {
-		return false
+		success = canonicalizeFileSystemURL(spec, doParseFileSystemURL(spec), output, outputParsed)
 	} else if schemeType, standard := doIsStandard(scheme.maybeAsViewOn(spec)); standard {
 		success = canonicalizeStandardURL(spec, doParseStandardURL(spec), schemeType, output, outputParsed)
 	} else {
@@ -149,9 +148,15 @@ func doResolveRelative(baseSpec string, baseParsed *Parsed, inRelative string, o
 }
 
 // The client replaces user info and relative authorities. Neither
-// operation can override a scheme or use a local file as the base.
+// operation overrides the scheme.
 func doReplaceComponents(spec string, parsed *Parsed, repl *Replacements, output *CanonOutput, outParsed *Parsed) bool {
 	output.reserveSizeIfNeeded(len(spec))
+	if doCompareSchemeComponent(spec, parsed.scheme, "file") {
+		return replaceFileURL(spec, parsed, repl, output, outParsed)
+	}
+	if doCompareSchemeComponent(spec, parsed.scheme, "filesystem") {
+		return replaceFileSystemURL(spec, parsed, repl, output, outParsed)
+	}
 	if schemeType, isStandard := doIsStandard(parsed.scheme.maybeAsViewOn(spec)); isStandard {
 		return replaceStandardURL(spec, parsed, repl, schemeType, output, outParsed)
 	}

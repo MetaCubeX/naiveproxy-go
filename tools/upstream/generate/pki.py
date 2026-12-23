@@ -4,14 +4,16 @@ import ast
 import json
 import re
 
-from tools.upstream import BORINGSSL, git
+from tools.upstream import BORINGSSL
 
 from . import gofmt
 
 
 def ssl_reasons(read, emit):
     """Encode SSL and common reason symbols in BoringSSL's lookup format."""
-    headers = "\n".join(read(f"include/openssl/{name}.h") for name in ("ssl", "ssl3", "tls1"))
+    headers = "\n".join(
+        read(f"include/openssl/{name}.h") for name in ("ssl", "ssl3", "tls1")
+    )
     defines = dict(re.findall(r"^#define (\w+) +(\w+)", headers, re.MULTILINE))
     err_h = read("include/openssl/err.h")
     libraries = re.search(r"ERR_LIB_NONE = 1,([^}]+)ERR_NUM_LIBS", err_h)[1]
@@ -45,9 +47,7 @@ def ssl_reasons(read, emit):
     for name, value in sorted(shared.items()):
         lines.append(f"{name} Reason = {value}")
     for name, value in sorted(defines.items()):
-        if name == "SSL_AD_REASON_OFFSET":
-            lines.append(f"{name} = {int(value)}")
-        elif name.startswith(("SSL3_AD_", "TLS1_AD_")):
+        if name == "SSL_AD_REASON_OFFSET" or name.startswith(("SSL3_AD_", "TLS1_AD_")):
             lines.append(f"{name} = {int(value)}")
         elif name.startswith("SSL_AD_"):
             # ssl.h aliases the wire constants used directly by ssl_stat.cc.
@@ -87,9 +87,9 @@ def ssl_reasons(read, emit):
     emit("boringssl/ssl/ssl_reasons.go", gofmt("\n".join(lines) + "\n"))
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def read(path):
-        return git(repo, "show", BORINGSSL + ":" + path).decode().replace("\\\n", "")
+        return load(BORINGSSL, path).decode().replace("\\\n", "")
 
     ssl_reasons(read, emit)
     macros = dict(

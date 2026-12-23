@@ -65,7 +65,13 @@ func newStreamParser(streamSocket base.AsyncStream, connectionIsReused bool, req
 		streamSocket:              streamSocket,
 		connectionIsReused:        connectionIsReused,
 	}
-	p.ioCallback = p.onIOComplete
+	// The parser's weak I/O callback expires with the pending CONNECT.
+	// A partial host write can still complete after Close.
+	p.ioCallback = func(result int, err error) {
+		if p.callback != nil {
+			p.onIOComplete(result, err)
+		}
+	}
 	return p
 }
 
@@ -106,11 +112,7 @@ func (p *streamParser) readResponseHeaders(callback func(error)) error {
 }
 
 func (p *streamParser) onIOComplete(result int, err error) {
-	// A partial host write may complete after its CONNECT was canceled.
-	if p.callback == nil {
-		return
-	}
-	if rv := p.doLoop(result, err); rv != base.ERR_IO_PENDING {
+	if rv := p.doLoop(result, err); rv != base.ERR_IO_PENDING && p.callback != nil {
 		callback := p.callback
 		p.callback = nil
 		callback(rv)

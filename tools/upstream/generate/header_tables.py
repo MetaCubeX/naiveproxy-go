@@ -2,11 +2,12 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from tools.upstream import QUICHE, git
+from tools.upstream import QUICHE
 
 from . import gofmt
 
@@ -16,9 +17,9 @@ def part(text, start, end):
     return text[begin : text.index(end, begin)]
 
 
-def generate(repo, emit):
+def generate(load, emit):
     def source(name):
-        return git(repo, "show", QUICHE + ":quiche/" + name).decode()
+        return load(QUICHE, "quiche/" + name).decode()
 
     # Compile only the three constant vectors, including STATIC_ENTRY and its
     # std::size calls. No Chromium build flags or Abseil containers are required.
@@ -51,11 +52,16 @@ def generate(repo, emit):
       }
     }
     """
+    compiler = os.environ.get("CXX", "c++")
+    if not shutil.which(compiler):
+        raise SystemExit(
+            f"Missing C++17 compiler {compiler!r}. Set CXX or run in Linux or WSL."
+        )
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "vectors"
         subprocess.run(
             [
-                os.environ.get("CXX", "c++"),
+                compiler,
                 "-std=c++17",
                 "-x",
                 "c++",

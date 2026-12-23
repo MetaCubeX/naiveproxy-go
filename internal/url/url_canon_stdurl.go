@@ -41,7 +41,7 @@ func doCanonicalizeStandardURL(source *Replacements, schemeType schemeType, outp
 		success = false
 	}
 	if parsed.path.IsValid() {
-		success = doPath(source.maybePath(), SpecialURL, output, &newParsed.path) && success
+		success = doPath(source.maybePath(), canonSpecialURL, output, &newParsed.path) && success
 	} else if haveAuthority || parsed.query.IsValid() || parsed.ref.IsValid() {
 		newParsed.path = Component{len(*output), 1}
 		output.pushBack('/')

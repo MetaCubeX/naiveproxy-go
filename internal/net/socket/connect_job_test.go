@@ -90,22 +90,21 @@ func TestConnectJobTimers(t *testing.T) {
 	})
 }
 
-func TestTCPConnectJobLateDial(t *testing.T) {
+func TestTransportConnectJobLateDial(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		r := testRunner(t)
 		conn, peer := net.Pipe()
 		defer peer.Close()
 		entered := make(chan context.Context, 1)
 		release := make(chan struct{})
-		job := newTCPConnectJob(context.Background(), Network{
+		job := newTransportConnectJob(context.Background(), Network{
 			Dial: func(ctx context.Context, _ string, _ netip.AddrPort) (net.Conn, error) {
 				entered <- ctx
 				<-release
 				return conn, nil
 			},
-		}, r)
+		}, r, &ServiceEndpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:443")})
 		job.timeoutDuration = time.Millisecond
-		job.endpoint = ServiceEndpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:443")}
 		result := make(chan error, 1)
 		job.Delegate = func(rv error) { result <- rv }
 		r.Call(func() {
@@ -170,14 +169,15 @@ func TestTCPEndpointExhaustion(t *testing.T) {
 			},
 		}
 		runner := testRunner(t)
-		job = network.NewTCPConnectJob(context.Background(), runner)
+		job = network.NewTransportConnectJob(context.Background(), runner)
 		got, err := runConnectJob(job)
 		runner.Close()
 		if err != tc.want || (got != nil) != (tc.want == nil) || (calls != 0) != (tc.dns == nil) || (conn.closes == 1) != (tc.dial != nil) {
 			t.Fatalf("case %+v: conn=%v, err=%v, attempts=%d, closes=%d", tc, got, err, calls, conn.closes)
 		}
-		if connected := job.HasEstablishedConnection(); connected != (tc.want == nil) {
-			t.Fatalf("established=%t after %v", connected, err)
+		// TransportConnectJob hands off a connected socket immediately.
+		if job.HasEstablishedConnection() || job.GetLoadState() != base.LoadStateIdle {
+			t.Fatalf("transport job still active after %v", err)
 		}
 	}
 }

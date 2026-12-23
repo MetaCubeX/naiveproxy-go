@@ -8,8 +8,6 @@ import (
 	"net"
 	"sync"
 	"time"
-
-	"github.com/metacubex/naiveproxy-go/internal/net/base"
 )
 
 const (
@@ -17,8 +15,8 @@ const (
 	yieldAfterDuration    = 2 * time.Millisecond
 )
 
-// QuicUseReadMultiple is disabled. StartReading takes one datagram at a
-// time and keeps its buffer until the visitor returns.
+// Naive enables QuicUseReadMultiple in naive_proxy_bin.cc. As in
+// ReadMultipleEmulator, a socket Read delivers a one-datagram batch.
 type chromiumPacketReader struct {
 	socket         net.Conn
 	visitor        *Session
@@ -44,16 +42,11 @@ func (r *chromiumPacketReader) startReading() {
 			r.yieldAfter = r.visitor.clock.now().Add(yieldAfterDuration)
 		}
 		r.readPending = true
-		if !r.read() {
+		if !r.readMultiple() {
 			r.numPacketsRead = 0
 			return
 		}
-		if r.shouldYield() {
-			// Leave the result queued for OnReadComplete on the next turn.
-			r.visitor.signal()
-			return
-		}
-		if !r.processReadResult(<-r.completed) {
+		if !r.processReadMultipleResult(<-r.completed) {
 			return
 		}
 	}
@@ -65,24 +58,6 @@ func (r *chromiumPacketReader) closeSocket() {
 	r.closeOnce.Do(func() { r.socket.Close() })
 }
 
-func (r *chromiumPacketReader) processReadResult(d datagramRead) bool {
-	r.readPending = false
-	defer d.release()
-	if r.stopped {
-		return false
-	}
-	if d.n == 0 && d.err == nil {
-		return true
-	}
-	if d.n > len(d.packet) || d.err != nil && base.MapSystemError(d.err) == base.ERR_MSG_TOO_BIG {
-		return true
-	}
-	if d.n <= 0 {
-		return r.visitor.onReadError(d.err, r)
-	}
-	return r.visitor.onPacket(r, d.packet[:d.n], r.visitor.clock.now()) && !r.stopped
-}
-
 func (r *chromiumPacketReader) shouldYield() bool {
 	r.numPacketsRead++
 	if r.numPacketsRead > yieldAfterPacketsRead || r.visitor.clock.now().After(r.yieldAfter) {
@@ -92,8 +67,47 @@ func (r *chromiumPacketReader) shouldYield() bool {
 	return false
 }
 
-func (r *chromiumPacketReader) onReadComplete(d datagramRead) {
-	if r.processReadResult(d) && r.visitor.connected() {
+func (r *chromiumPacketReader) onReadMultipleComplete(d datagramRead) {
+	if r.processReadMultipleResult(d) && r.visitor.connected() {
 		r.startReading()
 	}
+}
+
+func (r *chromiumPacketReader) processReadMultipleResult(d datagramRead) bool {
+	defer d.release()
+	if r.stopped {
+		return false
+	}
+	if d.err != nil {
+		r.readPending = false
+		r.visitor.onReadError(d.err, r)
+		return false
+	}
+	return r.processPendingPackets(d)
+}
+
+func (r *chromiumPacketReader) processPendingPackets(d datagramRead) bool {
+	if r.numPacketsRead == 0 {
+		r.yieldAfter = r.visitor.clock.now().Add(yieldAfterDuration)
+	}
+	if !r.processSingleDatagram(d) {
+		return false
+	}
+	if r.shouldYield() {
+		// This batch is empty now. Keep readPending set until the next
+		// pump, which also gives other sockets a turn during migration.
+		if r.readMultiple() {
+			r.visitor.signal()
+		}
+		return false
+	}
+	r.readPending = false
+	return true
+}
+
+func (r *chromiumPacketReader) processSingleDatagram(d datagramRead) bool {
+	if d.n == 0 {
+		return true
+	}
+	return r.visitor.onPacket(r, d.packet[:d.n], r.visitor.clock.now()) && !r.stopped
 }

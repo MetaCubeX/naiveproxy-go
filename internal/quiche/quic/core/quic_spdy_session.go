@@ -126,7 +126,7 @@ type SpdySession struct {
 	qpackDecoderReceiveStream        *qpackReceiveStream
 	qpackEncoderReceiveStream        *qpackReceiveStream
 	QpackEncoderSendStream           *qpackSendStream
-	MaxOutboundHeaderListSize        uint64
+	MaxOutboundHeaderListSize        uint
 	QpackDecoderSendStream           *qpackSendStream
 	lastReceivedHTTP3GoAwayID        *uint64
 	settings                         SettingsFrame
@@ -141,7 +141,7 @@ func NewSpdySession(session *Session, config *QuicConfig) *SpdySession {
 		qpackMaximumDynamicTableCapacity: DefaultQpackMaxDynamicTableCapacity,
 		qpackMaximumBlockedStreams:       DefaultMaximumBlockedStreams,
 		MaxInboundHeaderListSize:         DefaultMaxUncompressedHeaderSize,
-		MaxOutboundHeaderListSize:        ^uint64(0),
+		MaxOutboundHeaderListSize:        ^uint(0),
 		settings:                         make(SettingsFrame),
 	}
 	s.ControlStreamVisitor = s
@@ -322,7 +322,7 @@ func (s *SpdySession) onSetting(id, value uint64) bool {
 		}
 		s.Encoder.SetDynamicTableCapacity(min(value, s.qpackMaximumDynamicTableCapacity))
 	case SettingsMaxFieldSectionSize:
-		if s.MaxOutboundHeaderListSize != ^uint64(0) && s.MaxOutboundHeaderListSize > value {
+		if s.MaxOutboundHeaderListSize != ^uint(0) && uint64(s.MaxOutboundHeaderListSize) > value {
 			details := fmt.Sprintf("Server sent an SETTINGS_MAX_FIELD_SECTION_SIZE: %d which reduces current value: %d", value, s.MaxOutboundHeaderListSize)
 			if s.wasZeroRTTRejected {
 				s.CloseConnectionWithDetails(qHTTPZeroRTTRejectionSettingsMismatch, "Server rejected 0-RTT, aborting because "+details)
@@ -331,7 +331,7 @@ func (s *SpdySession) onSetting(id, value uint64) bool {
 			}
 			return false
 		}
-		s.MaxOutboundHeaderListSize = value
+		s.MaxOutboundHeaderListSize = uint(value)
 	case SettingsQpackBlockedStreams:
 		if !s.Encoder.SetMaximumBlockedStreams(value) {
 			details := fmt.Sprintf("Server sent an SETTINGS_QPACK_BLOCKED_STREAMS: %d which reduces current value: %d", value, s.Encoder.MaximumBlockedStreams())
@@ -470,7 +470,7 @@ func (s *SpdySession) MaybeInitializeHttp3UnidirectionalStreams() {
 }
 
 func (s *SpdySession) MaybeBundleOpportunistically() {
-	if s.Decoder != nil && s.IsConnected() {
+	if s.Decoder != nil {
 		s.Decoder.FlushDecoderStream()
 	}
 }

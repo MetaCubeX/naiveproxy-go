@@ -10,6 +10,9 @@ import (
 	qcrypto "github.com/metacubex/naiveproxy-go/internal/quiche/quic/core/crypto"
 )
 
+// quiche/common/quiche_protocol_flags_list.h
+const quicDisableClientTLSZeroRTT = false
+
 // CryptoClientConfig is owned by the session pool. Server IDs, verification
 // contexts and SSLConfig belong to individual connections.
 type CryptoClientConfig struct {
@@ -26,6 +29,6 @@ func NewCryptoClientConfig(proofVerifier qcrypto.ProofVerifier, sessionCache *qc
 	return &CryptoClientConfig{
 		ProofVerifier: proofVerifier,
 		SessionCache:  sessionCache,
-		TLS:           CreateClientSSLCtx(!aead.HasAESHardware()),
+		TLS:           CreateClientSSLCtx(!quicDisableClientTLSZeroRTT, !aead.HasAESHardware()),
 	}
 }

@@ -23,12 +23,16 @@ const (
 	AlreadyCanonicalized
 )
 
-func isCanonicalHost(host string) bool {
+func isCanonicalHost(host string, isFileScheme bool) bool {
 	var canonHost string
 	rawHostComponent := Component{0, len(host)}
 	var canonHostOutput CanonOutput
 	var hostInfo CanonHostInfo
-	CanonicalizeSpecialHostVerbose(host, rawHostComponent, &canonHostOutput, &hostInfo)
+	if isFileScheme {
+		canonicalizeFileHostVerbose(host, rawHostComponent, &canonHostOutput, &hostInfo)
+	} else {
+		CanonicalizeSpecialHostVerbose(host, rawHostComponent, &canonHostOutput, &hostInfo)
+	}
 	if hostInfo.OutHost.IsNonempty() && hostInfo.Family != Broken {
 		canonHost = string(canonHostOutput)
 	} else {
@@ -37,14 +41,18 @@ func isCanonicalHost(host string) bool {
 	return host == canonHost
 }
 
-// Only network origins are usable by ALPS and HTTP/3 ORIGIN. Local files,
-// no-access schemes and Android WebView custom schemes are excluded.
-func isValidInput(scheme, host string, policy ConstructPolicy) bool {
+func isValidInput(scheme, host string, port uint16, policy ConstructPolicy) bool {
 	if scheme == "" {
+		return false
+	}
+	switch scheme {
+	case "about", "javascript", "data":
 		return false
 	}
 	schemeType, isStandard := getStandardSchemeType(&scheme)
 	if !isStandard {
+		// The only local scheme is file, already standard. Naive does
+		// not enable custom schemes for Android WebView.
 		return false
 	}
 	switch schemeType {
@@ -52,18 +60,26 @@ func isValidInput(scheme, host string, policy ConstructPolicy) bool {
 		if host == "" {
 			return false
 		}
-		if policy == CheckCanonicalization && !isCanonicalHost(host) {
+		if policy == CheckCanonicalization && !isCanonicalHost(host, scheme == "file") {
 			return false
 		}
 		return true
-	case schemeWithHost, schemeWithoutAuthority:
+	case schemeWithHost:
+		if port != 0 {
+			return false
+		}
+		if policy == CheckCanonicalization && !isCanonicalHost(host, scheme == "file") {
+			return false
+		}
+		return true
+	case schemeWithoutAuthority:
 		return false
 	}
 	return false
 }
 
 func NewSchemeHostPortWithPolicy(scheme, host string, port uint16, policy ConstructPolicy) SchemeHostPort {
-	if !isValidInput(scheme, host, policy) {
+	if !isValidInput(scheme, host, port, policy) {
 		return SchemeHostPort{}
 	}
 	return SchemeHostPort{Scheme: scheme, Host: host, Port: port}
@@ -82,7 +98,7 @@ func SchemeHostPortFromURL(url GURL) SchemeHostPort {
 	if port == PortUnspecified {
 		port = 0
 	}
-	if !isValidInput(scheme, host, AlreadyCanonicalized) {
+	if !isValidInput(scheme, host, uint16(port), AlreadyCanonicalized) {
 		return SchemeHostPort{}
 	}
 	return SchemeHostPort{Scheme: strings.Clone(scheme), Host: strings.Clone(host), Port: uint16(port)}

@@ -664,6 +664,8 @@ func TestALPSOnlyClientHintsAndOrigins(t *testing.T) {
 		{Origin: "https://a.example:443", Value: "default port"},
 		{Origin: "https://a.example/", Value: "has path"},
 		{Origin: "https://b.example:8443", Value: "with port"},
+		{Origin: "file://", Value: "local"},
+		{Origin: "filesystem:https://proxy.example/temporary/", Value: "no authority"},
 		{Origin: "invalid", Value: "invalid"},
 		{Origin: "custom://proxy.example:443", Value: "unregistered"},
 	}}
@@ -672,7 +674,10 @@ func TestALPSOnlyClientHintsAndOrigins(t *testing.T) {
 		t.Fatal("client hints accepted from control stream")
 	}
 	s.OnAcceptCHFrameReceivedViaAlps(hints)
-	if len(s.acceptCHEntriesReceivedViaALPS) != 2 || s.GetAcceptCHViaALPS(url.NewSchemeHostPort("https", "proxy.example", 443)) != "first" || s.GetAcceptCHViaALPS(url.NewSchemeHostPort("https", "b.example", 8443)) != "with port" {
+	if len(s.acceptCHEntriesReceivedViaALPS) != 3 ||
+		s.GetAcceptCHViaALPS(url.NewSchemeHostPort("https", "proxy.example", 443)) != "first" ||
+		s.GetAcceptCHViaALPS(url.NewSchemeHostPort("https", "b.example", 8443)) != "with port" ||
+		s.GetAcceptCHViaALPS(url.NewSchemeHostPort("file", "", 0)) != "local" {
 		t.Fatalf("accepted hints %v", s.acceptCHEntriesReceivedViaALPS)
 	}
 	s.OnOriginFrame(core.OriginFrame{Origins: []string{"https://disabled.example"}})
@@ -682,6 +687,12 @@ func TestALPSOnlyClientHintsAndOrigins(t *testing.T) {
 	s.enableOriginFrame = NewParams().EnableOriginFrame
 	s.OnOriginFrame(core.OriginFrame{Origins: []string{"https://proxy.example", "https://PROXY.EXAMPLE:443", "https://example.org/path", "invalid", "custom://example.org:443"}})
 	if len(s.receivedOrigins) != 1 || s.receivedOrigins[0] != url.NewSchemeHostPort("https", "proxy.example", 443) {
+		t.Fatalf("origins %v", s.receivedOrigins)
+	}
+	// A file origin counts toward the limit, even though it cannot be
+	// used as a proxy destination. A filesystem URL has no tuple.
+	s.OnOriginFrame(core.OriginFrame{Origins: []string{"file://EXAMPLE.test", "filesystem:https://host/temporary"}})
+	if len(s.receivedOrigins) != 2 || s.receivedOrigins[0] != url.NewSchemeHostPort("file", "example.test", 0) {
 		t.Fatalf("origins %v", s.receivedOrigins)
 	}
 	var list []string

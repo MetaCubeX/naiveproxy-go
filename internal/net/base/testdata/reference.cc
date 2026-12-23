@@ -1,5 +1,6 @@
 #include "gurl_adapter.h"
 #include "reference_io.h"
+#include "url/scheme_host_port.h"
 
 #include <atomic>
 #include <climits>
@@ -23,22 +24,23 @@ bool IsStringASCII(std::basic_string_view<Char> s) {
 
 #include "methods_identity.h"
 
-// ALPS ACCEPT_CH and HTTP/3 ORIGIN consume registered network origins.
+// C++20 equivalent of std::ranges::contains in scheme_host_port.cc.
+template <class Range, class Value>
+bool Contains(const Range& range, const Value& value) {
+  return std::find(range.begin(), range.end(), value) != range.end();
+}
+#define NOTREACHED() std::abort()
+#include "methods_scheme_host_port.h"
+
 static void WriteAbsoluteOrigin(const GURL& input) {
-  using namespace url;
-  SchemeType type;
-  auto scheme = input.scheme();
-  if (!input.is_valid() || input.host().empty() ||
-      !GetStandardSchemeType(scheme, &type) ||
-      (type != SCHEME_WITH_HOST_PORT_AND_USER_INFORMATION &&
-       type != SCHEME_WITH_HOST_AND_PORT)) {
+  url::SchemeHostPort tuple(input);
+  put_string(tuple.Serialize());
+  if (!tuple.IsValid()) {
     put_string("");
     return;
   }
-  int port = input.EffectiveIntPort();
-  if (port == PORT_UNSPECIFIED) port = 0;
-  std::string origin = std::string(scheme) + "://" + std::string(input.host()) +
-                       ":" + std::to_string(port);
+  std::string origin = tuple.scheme() + "://" + tuple.host() +
+                       ":" + std::to_string(tuple.port());
   origin += input.ComponentStringView(input.parsed_.path);
   put_string(origin);
 }

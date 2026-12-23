@@ -599,7 +599,7 @@ func TestPathValidationPinnedPreferredAddress(t *testing.T) {
 	if s.defaultPath.selfAddress != c.local || s.err != nil || !s.stats.serverPreferredAddressValidated || s.reader != path.reader || s.writer != path.writer || s.packetCreator.serverConnectionID != "new" || s.defaultPath.statelessResetToken[0] != 1 {
 		t.Fatal("preferred path not activated", s.err)
 	}
-	if m.packetReaders[0].reader.processReadResult(datagramRead{err: net.ErrClosed}) || s.err != nil {
+	if m.packetReaders[0].reader.processReadMultipleResult(datagramRead{err: net.ErrClosed}) || s.err != nil {
 		t.Fatal("previous socket read error terminated active path", s.err)
 	}
 }
@@ -851,6 +851,9 @@ func TestPathValidationRetiresBothIDsWithOneReplacement(t *testing.T) {
 	s.peerIssuedCIDManager.retireConnectionIDAlarm.fire()
 	if s.packetCreator.serverConnectionID != "fresh" || !s.alternativePath.serverConnectionID.isEmpty() || s.stats.numRetireConnectionIDSent != 2 {
 		t.Fatal("replacement ID did not go to the default path")
+	}
+	if s.alternativePath.statelessResetToken != nil {
+		t.Fatal("probe kept the retired connection ID's reset token")
 	}
 	s.pathValidator.onPathResponse(challenge, path.reader)
 	if !path.validated || !c.closed || s.pathValidator.path != nil || len(m.packetReaders) != 1 || m.packetReaders[0].reader != reader {

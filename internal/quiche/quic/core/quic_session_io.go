@@ -97,7 +97,7 @@ func (s *Session) takeConnectCallback() func(error) {
 	return done
 }
 
-// Each reader runs its own synchronous burst in OnReadComplete. Dispatch
+// Each reader runs its own synchronous burst in OnReadMultipleComplete. Dispatch
 // pending socket callbacks on the shared network sequence.
 func (s *Session) pumpIO() {
 	if !s.io.active.Load() {
@@ -176,14 +176,14 @@ func (s *Session) dispatchCompletions() {
 			}
 		}
 		if reader, incoming := m.readIfReady(probe); reader != nil {
-			reader.onReadComplete(incoming)
+			reader.onReadMultipleComplete(incoming)
 			// Other readers may already have signaled this same turn.
 			if probe != nil || len(m.packetReaders) > 1 {
 				s.signal()
 			}
 		}
 	} else if incoming, ready := s.reader.readIfReady(); ready {
-		s.reader.onReadComplete(incoming)
+		s.reader.onReadMultipleComplete(incoming)
 	}
 }
 

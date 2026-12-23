@@ -1,4 +1,4 @@
-// Copyright The Chromium Authors
+// Copyright 2013 The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Go translation of net/quic/quic_chromium_packet_writer.cc in NaiveProxy v154.0.8037.49-5.
 
@@ -48,28 +48,26 @@ func (w *chromiumPacketWriter) setForceWriteBlocked(blocked bool) {
 	}
 }
 
-// WritePacket accepts a datagram into the current batch. As with
-// QuicBatchWriterBase, WRITE_STATUS_OK here need not mean a socket write.
-// Only Flush hands a batch to the worker, so an ACK or path response
-// generated in the same scope can still reach the connection's queue.
+// QuicBatchWriterBase::InternalWritePacket permits a buffered success.
+// Leave the last datagram in the outer packet scope until Flush. A second
+// ACK or PATH_RESPONSE can then be queued behind it before the worker starts.
 func (w *chromiumPacketWriter) writePacket(packet []byte) writeStatus {
-	dst := w.getNextWriteLocation(len(packet))
-	if dst == nil {
+	if !w.pushBufferedWrite(packet) {
 		return writeStatusBlocked
-	}
-	// Usually the creator serialized directly into this slot.
-	copy(dst, packet)
-	if b := w.batch; b != nil {
-		b.sizes[b.count] = len(packet)
-		b.count++
-	} else {
-		w.buffered = len(packet)
 	}
 	return writeStatusOK
 }
 
+// The host socket always completes asynchronously. As in the ERR_IO_PENDING
+// branch, keep the submitted ciphertext until OnWriteComplete or teardown.
+func (w *chromiumPacketWriter) writePacketToSocketImpl(packet []byte) writeStatus {
+	w.packet = packet
+	w.pending <- packet
+	return writeStatusBlockedDataBuffered
+}
+
 func (w *chromiumPacketWriter) retryPacketAfterNoBuffers() {
-	w.pending <- w.packet
+	w.writePacketToSocketImpl(w.packet)
 }
 
 func (w *chromiumPacketWriter) isWriteBlocked() bool { return w.forceWriteBlocked || w.packet != nil }
@@ -117,4 +115,21 @@ func (w *chromiumPacketWriter) maybeRetryAfterWriteError(err error, packet []byt
 
 func (*chromiumPacketWriter) getMaxPacketSize() uint64 {
 	return maxOutgoingPacketSize
+}
+
+// Flush submits all accepted datagrams. The worker borrows their storage
+// until OnWriteComplete, including when the socket blocks or needs a retry.
+func (w *chromiumPacketWriter) flush() writeStatus {
+	if w.isWriteBlocked() {
+		return writeStatusBlocked
+	}
+	if w.batch != nil {
+		return w.writePacketToSocketImpl(w.batch.packet(0))
+	}
+	if w.buffered == 0 {
+		return writeStatusOK
+	}
+	packet := w.buffer[:w.buffered]
+	w.buffered = 0
+	return w.writePacketToSocketImpl(packet)
 }

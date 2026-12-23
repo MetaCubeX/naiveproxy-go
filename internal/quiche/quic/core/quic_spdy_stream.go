@@ -407,7 +407,6 @@ func (s *SpdyStream) OnDataAvailable() {
 func (s *SpdyStream) OnClose() {
 	s.Stream.OnClose()
 	s.resetDecodedHeadersAccumulator()
-	s.blockedOnDecodingHeaders = false
 }
 
 func (s *SpdyStream) FinishedReadingHeaders() bool {

@@ -23,14 +23,14 @@ func peerIP(conn *base.HostStream) string {
 	if addr == nil {
 		return ""
 	}
-	if tcp, ok := addr.(*net.TCPAddr); ok && len(tcp.IP) > 0 {
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		if tcp == nil || tcp.IP.To16() == nil {
+			return ""
+		}
 		return tcp.IP.String()
 	}
 	host, _, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return ""
-	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := net.ParseIP(host); err == nil && ip != nil {
 		return ip.String()
 	}
 	return ""

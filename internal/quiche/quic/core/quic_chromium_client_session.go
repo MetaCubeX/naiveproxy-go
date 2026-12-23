@@ -160,6 +160,8 @@ func (s *Session) onNewEncryptionKeyAvailable(level encryptionLevel, encrypter *
 		s.attemptedZeroRTT = true
 	}
 	s.onSpdyNewEncryptionKeyAvailable(level, encrypter)
+	// A close during the initial HTTP/3 writes leaves the failure
+	// callback pending until the host socket has been released.
 	if s.callback != nil && !s.RequireConfirmation && level == earlyData && s.connected() {
 		callback := s.takeConnectCallback()
 		callback(nil)

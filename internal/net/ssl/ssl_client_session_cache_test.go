@@ -77,6 +77,11 @@ func TestSessionPeerIP(t *testing.T) {
 		{nil, ""}, {testAddr("bad:address:port"), ""}, {testAddr("proxy.example:443"), ""},
 		{testAddr("123.4.5.6:443"), "123.4.5.6"}, {testAddr("[2001:db8::1]:443"), "2001:db8::1"},
 		{&net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}, "192.0.2.1"},
+		{&net.TCPAddr{IP: net.IP{192, 0, 2, 1}, Port: 443}, "192.0.2.1"},
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}, "2001:db8::1"},
+		{&net.TCPAddr{IP: net.IP{192, 0, 2}, Port: 443}, ""},
+		{&net.TCPAddr{}, ""},
+		{(*net.TCPAddr)(nil), ""},
 	} {
 		if got := peerIP(&netbase.HostStream{Conn: peerWithAddr{addr: tc.addr}}); got != tc.ip {
 			t.Fatalf("addr %v got %q want %q", tc.addr, got, tc.ip)

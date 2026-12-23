@@ -26,8 +26,10 @@ def identity_methods(repo):
         section("base/strings/string_util.h", 487, 492),
         section("base/strings/string_util.cc", 350, 357),
         section("base/strings/escape.h", 74, 113),
-        "std::string UnescapeBinaryURLComponent(std::string_view, "
-        "UnescapeRule::Type = UnescapeRule::NORMAL);",
+        (
+            "std::string UnescapeBinaryURLComponent(std::string_view, "
+            "UnescapeRule::Type = UnescapeRule::NORMAL);"
+        ),
         section("base/strings/escape.cc", 186, 203),
         section("base/strings/escape.cc", 613, 632),
         section("base/strings/escape.cc", 538, 611),
@@ -89,6 +91,18 @@ def build(repo, root):
         start = gurl.index(method)
         methods.append(gurl[start : gurl.index("\n}", start) + 2])
     (dest / "methods_gurl.h").write_text("\n\n".join(methods) + "\n")
+    # Exercise Chromium's origin policy on ALPS and ORIGIN inputs. Skip
+    # GetURL and memory accounting, which require the full browser runtime.
+    origin = get(repo, "url/scheme_host_port.cc")
+    first = origin.index("namespace url {")
+    end = origin.index("GURL SchemeHostPort::GetURL()")
+    serialize = origin.index("std::string SchemeHostPort::SerializeInternal(")
+    origin = origin[first:end] + origin[serialize:]
+    (dest / "methods_scheme_host_port.h").write_text(
+        origin.replace("std::ranges::contains", "Contains").replace(
+            "base::NumberToString", "std::to_string"
+        )
+    )
     (dest / "methods_identity.h").write_text(identity_methods(repo))
     testdata = ROOT / "internal/net/base/testdata"
     flags = [

@@ -88,7 +88,7 @@ The resource table retains the full index.
   therefore see its dial return while the host is still connecting.
   When the group removes a [connect job](../../internal/net/socket/connect_job.go),
   it stops the timer and releases pending stream requests on the network
-  sequence. A [late TCP result](../../internal/net/socket/tcp_connect_job_io.go)
+  sequence. A [late TCP result](../../internal/net/socket/transport_connect_job_io.go)
   closes its socket without calling back into the group.
 - **Reuse.** The [idle pool](../../internal/net/socket/transport_client_socket_pool_idle.go)
   prefers the most recent usable connection in the group. It checks

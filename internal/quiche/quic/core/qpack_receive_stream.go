@@ -32,9 +32,5 @@ func (s *qpackReceiveStream) OnDataAvailable() {
 		}
 		s.receiver.Decode(iov)
 		s.sequencer.MarkConsumed(uint64(len(iov)))
-		// Static streams survive the synchronous close notification.
-		if !s.session.connected() {
-			return
-		}
 	}
 }

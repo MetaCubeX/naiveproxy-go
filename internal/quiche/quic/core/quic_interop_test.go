@@ -538,9 +538,24 @@ func TestQUICInteropPeerVerification(t *testing.T) {
 	if _, err := udp.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("failed handshake left socket open: %v", err)
 	}
-	s = p.dial(t, nil)
-	p.echo(t, s, []byte("oversize"))
-	p.echo(t, s, []byte("usable"))
+	p.echo(t, p.dial(t, nil), []byte("usable"))
+}
+
+func TestQUICInteropOversize(t *testing.T) {
+	p := echoServer(t)
+	s := p.dial(t, nil)
+	st, err := s.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Naive enables ReadMultiple. A truncated datagram fails the read
+	// on this path, even if the next datagram is a valid reply.
+	err = echoStream(st, []byte("oversize"))
+	var ce *ConnectionError
+	if !errors.As(err, &ce) || ce.Remote || ce.internal != qPacketReadError || ce.Reason != "net::ERR_MSG_TOO_BIG" {
+		t.Fatalf("expected a local packet read error, got %v", err)
+	}
+	p.echo(t, p.dial(t, nil), []byte("usable"))
 }
 
 type stallWriter struct {

@@ -54,10 +54,10 @@ func TestSSLDoesNotRestartOtherFailures(t *testing.T) {
 
 func TestDisabledECHDoesNotRestart(t *testing.T) {
 	j := sslConnectJob{
-		ConnectJob:            ConnectJob{Context: context.Background()},
-		client:                ssl.NewClientContext(ssl.NewNaiveConfigServiceWithECHMode(base.EchDisabled), nil, ssl.NewClientSessionCache()),
-		serviceEndpointResult: ServiceEndpoint{ECHConfigList: []byte{0, 0}},
-		nextState:             sslNone,
+		ConnectJob:     ConnectJob{Context: context.Background()},
+		client:         ssl.NewClientContext(ssl.NewNaiveConfigServiceWithECHMode(base.EchDisabled), nil, ssl.NewClientSessionCache()),
+		endpointResult: ServiceEndpoint{ECHConfigList: []byte{0, 0}},
+		nextState:      sslNone,
 	}
 	if rv := j.doSSLConnectComplete(base.ERR_ECH_NOT_NEGOTIATED); rv != base.ERR_ECH_NOT_NEGOTIATED || j.nextState != sslNone || j.echRetryConfigs != nil {
 		t.Fatalf("disabled ECH restarted the job: %v, state %v", rv, j.nextState)
@@ -115,7 +115,7 @@ func TestSSLNestedTransportOwnership(t *testing.T) {
 	j.Runner.Call(func() {
 		tcp := j.nestedConnectJob
 		stream := tcp.Socket().(*base.HostStream)
-		if stream.Conn != raw || j.nestedSocket != nil || tcp.finalServiceEndpoint == nil {
+		if stream.Conn != raw || j.nestedSocket != nil || !tcp.endpointResult.IsValid() {
 			t.Error("transport did not keep its socket and endpoint until completion")
 			return
 		}
@@ -123,15 +123,15 @@ func TestSSLNestedTransportOwnership(t *testing.T) {
 			t.Errorf("transport handoff failed: %v", err)
 			return
 		}
-		if j.serviceEndpointResult.IsValid() || tcp.finalServiceEndpoint == nil {
+		if j.endpointResult.IsValid() || !tcp.endpointResult.IsValid() {
 			t.Error("endpoint moved before DoSSLConnect")
 		}
 		// The empty server name fails Init before writing the ClientHello.
 		if err := j.doSSLConnect(); err != base.ERR_UNEXPECTED || j.nestedSocket != nil || j.nestedConnectJob != nil || j.sslSocket == nil {
 			t.Errorf("TLS did not take ownership before Connect: %v", err)
 		}
-		if tcp.finalServiceEndpoint != nil || j.serviceEndpointResult.AddrPort != netip.MustParseAddrPort("127.0.0.1:443") {
-			t.Error("TLS did not take the verified service endpoint")
+		if tcp.endpointResult.AddrPort != j.endpointResult.AddrPort || j.endpointResult.AddrPort != netip.MustParseAddrPort("127.0.0.1:443") {
+			t.Error("TLS did not copy the transport endpoint")
 		}
 		if state, established := j.GetLoadState(), j.HasEstablishedConnection(); state != base.LoadStateSSLHandshake || !established {
 			t.Errorf("during handshake: %v, %t", state, established)

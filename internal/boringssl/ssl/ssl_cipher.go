@@ -158,10 +158,16 @@ func (c *Cipher) getEVPAEAD(version uint16) (algorithm *aead.Algorithm, macSecre
 
 // ssl_get_handshake_digest resolves the default PRF for TLS 1.2 and later.
 func (c *Cipher) handshakeDigest() *digest.MD {
-	if c.algorithmPRF == prfDefault {
+	switch c.algorithmPRF {
+	case prfDefault:
 		return digest.SHA256()
+	case prfSHA256:
+		return digest.SHA256()
+	case prfSHA384:
+		return digest.SHA384()
+	default:
+		return nil
 	}
-	return c.HandshakeDigest()
 }
 
 func isCipherListSeparator(ch byte, strict bool) bool {

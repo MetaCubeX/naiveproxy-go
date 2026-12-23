@@ -141,6 +141,8 @@ func TestSettingsWriteFailureClosesQUIC(t *testing.T) {
 	s := activeTestSession(t)
 	spdy := s.testClient().SpdySession
 	s.application = spdy
+	s.RequireConfirmation = false
+	s.callback = func(err error) { t.Fatal("completed CryptoConnect before socket cleanup", err) }
 	s.writer = newChromiumPacketWriter(nil)
 	spdy.SendControlStream = newSendControlStream(&capturedStream{}, SettingsFrame{}, NewQuicheRandom(bytes.NewReader(nil)))
 	h := &s.cryptoStream.TLSClientHandshaker
@@ -149,6 +151,9 @@ func TestSettingsWriteFailureClosesQUIC(t *testing.T) {
 	}
 	if !errors.Is(s.err, io.EOF) || s.writer.finalWrite || spdy.SendControlStream.settingsSent {
 		t.Fatal("missing control stream entropy failure", s.err)
+	}
+	if s.callback == nil {
+		t.Fatal("lost the pending handshake failure")
 	}
 	if !h.isConnectionClosed || testQUICMethod.SetReadSecret(h.SSL, boringEncryptionLevel(handshake), testAES128, make([]byte, 32)) || !errors.Is(s.err, io.EOF) {
 		t.Fatal("SetReadSecret accepted a key or changed the original error", s.err)

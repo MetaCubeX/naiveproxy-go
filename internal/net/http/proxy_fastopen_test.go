@@ -156,8 +156,8 @@ func TestSpdyProxyCloseBeforeHeaders(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := setupSession(t).st.newSpdyStream()
-			socket := spdyProxyClientSocket{nextState: tc.start, spdyStream: st}
-			st.SetDelegate(&socket)
+			socket := newSpdyProxyClientSocket(st, testChain(base.SchemeHTTPS, 443), 0, endpoint, nil, nil)
+			socket.nextState = tc.start
 			var got error
 			if tc.start == spdyOpen {
 				socket.useFastOpen, socket.readHeadersPending = true, optionalTrue
